@@ -263,7 +263,7 @@ auto require_same_structure(const Graph& first, const Graph& second, std::string
         const auto& a = first.nodes_[index];
         const auto& b = second.nodes_[index];
         if (a.operation != b.operation) fail(index, "operator changed");
-        if (a.prepared != b.prepared || a.mode != b.mode || a.dtype != b.dtype ||
+        if (a.mode != b.mode || a.dtype != b.dtype ||
             std::bit_cast<std::uint32_t>(a.epsilon) != std::bit_cast<std::uint32_t>(b.epsilon) ||
             a.attributes != b.attributes || a.scales != b.scales || a.zero_points != b.zero_points ||
             a.block_sizes != b.block_sizes || a.dynamic_parameters != b.dynamic_parameters)

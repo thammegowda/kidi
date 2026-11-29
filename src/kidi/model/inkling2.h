@@ -23,6 +23,9 @@ struct Inkling2Visit {
     tensor::Tensor key_scales, value_scales; // INT8 KV: F32 [capacity, key_heads * groups_per_head]
     std::array<tensor::Tensor, 4> rewind_inputs;
     bool record_rewind = false;
+    /// Batched CUDA decode: when positive, every tensor above is a U64 [batch] table of per-request device pointers
+    /// and each request's KV caches have this many rows.
+    std::int64_t table_rows = 0;
 };
 
 struct Inkling2State : LanguageModelState {
@@ -96,6 +99,8 @@ public:
                  tensor::Tensor* hidden = nullptr) -> Result<tensor::Tensor> override;
     auto select_token(std::span<const std::int32_t> tokens, LanguageModelState& state, bool all_tokens = false,
                       tensor::Tensor* hidden = nullptr) -> Result<tensor::Tensor> override;
+    auto select_batch_tokens(std::span<const std::int32_t> tokens, std::span<LanguageModelState* const> states)
+        -> Result<tensor::Tensor> override;
     auto forward_device_token(const tensor::Tensor& token, LanguageModelState& state)
         -> Result<tensor::Tensor> override;
 
@@ -137,9 +142,11 @@ private:
                      std::int64_t T, bool all_logits, std::optional<ops::TokenOutput> select, tensor::Tensor* hidden,
                      bool need_logits = true) -> tensor::Tensor;
     auto execute_step(const tensor::Tensor& ids, const tensor::Tensor& positions, const tensor::Tensor& local_positions,
-                      const tensor::Tensor& conv_slot, const tensor::Tensor& tail_slots, Inkling2State& state,
-                      std::int64_t T, bool all_logits, std::optional<ops::TokenOutput> select, tensor::Tensor* hidden,
+                      const tensor::Tensor& conv_slot, const tensor::Tensor& tail_slots,
+                      std::span<Inkling2Visit> visits, std::int64_t T, bool all_logits,
+                      std::optional<ops::TokenOutput> select, tensor::Tensor* hidden,
                       bool need_logits = true) -> tensor::Tensor;
+    auto make_context() const -> std::unique_ptr<ops::Context>;
     auto local(std::int32_t layer) const -> bool;
     auto schedule() const -> std::vector<std::int32_t>;
     auto cache_capacities(std::size_t capacity) const -> std::pair<std::size_t, std::size_t>;
@@ -163,6 +170,9 @@ private:
     tensor::DType activation_ = tensor::DType::BF16;
     core::KVCachePrecision kv_cache_precision_ = core::KVCachePrecision::AUTO;
     std::unique_ptr<ops::Context> context_;
+    Inkling2State::StepInputs batch_step_;
+    /// Host U64 [visits, batch] pointer tables per cache kind (key, value, four conv rings, INT8 scales).
+    std::array<tensor::Tensor, 8> batch_tables_;
 };
 
 } // namespace kidi::model

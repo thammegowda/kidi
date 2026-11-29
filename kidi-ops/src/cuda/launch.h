@@ -98,6 +98,16 @@ __device__ inline void* address(const View& tensor) {
     return tensor.binding ? static_cast<unsigned char*>(*tensor.binding) + tensor.binding_offset : tensor.data;
 }
 
+__host__ __device__ inline bool is_table(const View& tensor) { return tensor.type == static_cast<int>(Type::U64); }
+
+/// Base of request `token`'s buffer: a U64 table of per-request device pointers (batched decode) holds one entry per
+/// token; any other view is one shared buffer.
+template <class T>
+__device__ inline T* request_base(const View& tensor, std::int64_t token) {
+    if (is_table(tensor)) return reinterpret_cast<T*>(static_cast<const std::uint64_t*>(address(tensor))[token]);
+    return static_cast<T*>(address(tensor));
+}
+
 __device__ inline float read(const View& tensor, std::size_t index) {
     const auto* data = address(tensor);
     switch (static_cast<Type>(tensor.type)) {

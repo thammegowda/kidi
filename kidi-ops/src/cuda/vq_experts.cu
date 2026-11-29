@@ -15,9 +15,11 @@ namespace {
 constexpr std::int64_t MAX_VQ_WIDTH = 48 * 1024 / sizeof(float);
 constexpr int THREADS = 256, ROW_WARPS = THREADS / 32;
 constexpr unsigned MAX_GRID_Y = 65535;
-constexpr int PREFILL_TOKENS = 16, TILE_M_SMALL = 16, TILE_M_LARGE = 32, TILE_N = 64, PREFILL_THREADS = 128;
-constexpr int DECODE_ROWS_PER_BLOCK = 16, DECODE_THREADS = 128;
+constexpr int PREFILL_TOKENS = 32, GROUP_TILE_M = 4, TILE_M_SMALL = 16, TILE_M_LARGE = 32, TILE_N = 64,
+              PREFILL_THREADS = 128;
+constexpr int DECODE_ROWS_PER_BLOCK = 32, DECODE_THREADS = 128;
 constexpr std::int64_t MAX_DECODE_SMEM_K = 8192;
+constexpr std::size_t MAX_GROUPED_SMEM = 48 * 1024;
 
 std::mutex codebook_mutex;
 std::array<float, VQ_CODEBOOK_FLOATS> codebook_table{};
@@ -62,16 +64,17 @@ struct Workspace {
 auto workspace_layout(const Geometry& g, bool bf16) -> Workspace {
     const auto input_rows = g.gated ? g.tokens : g.tokens * g.top;
     const bool prefill = g.tokens >= PREFILL_TOKENS;
+    const bool grouped = !prefill && g.tokens > 1 && bf16;
     const auto items = g.tokens * g.top;
     const std::size_t rotated_elem = prefill && bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
-    const int tile_m = prefill_tile_m(g, bf16);
+    const int tile_m = prefill ? prefill_tile_m(g, bf16) : GROUP_TILE_M;
     Workspace w{};
     w.projected = align(static_cast<std::size_t>(input_rows * g.k_pad) * rotated_elem);
     w.counts = w.projected + align(static_cast<std::size_t>(items * g.rows) * sizeof(float));
     w.pairs = w.counts + align(static_cast<std::size_t>(g.experts + 1) * sizeof(int));
     w.tiles = w.pairs + align(static_cast<std::size_t>(g.experts * g.tokens * g.top) * sizeof(int));
     const auto max_tiles = (g.tokens * g.top + tile_m - 1) / tile_m + g.experts;
-    w.bytes = prefill ? w.tiles + align(static_cast<std::size_t>(max_tiles) * 2 * sizeof(int)) : w.counts;
+    w.bytes = (prefill || grouped) ? w.tiles + align(static_cast<std::size_t>(max_tiles) * 2 * sizeof(int)) : w.counts;
     return w;
 }
 
@@ -167,104 +170,188 @@ __device__ __forceinline__ void load_rotate_bf16_padded(const __nv_bfloat16* __r
     for (int c = cols + threadIdx.x; c < k_pad; c += BLOCK_THREADS) x_rot[map(c)] = 0.F;
 }
 
-// Coalesced 8-lane-per-row BF16 decode kernel (4 rows/warp, 16 rows/CTA):
-// - 8 lanes load 8 consecutive 16B code groups (128B = 1 full L1 cache line / 4 HBM3 sectors) per row.
-// - Software-prefetches next group's codes & scale while computing the current 16-code dot product.
-// - Unrolls 4 codes (1 uint32 word) at a time to overlap shared-memory FP16 LUT latency.
-template <int DIM, bool GATED>
+// Coalesced BF16 decode kernel: 8 lanes per output row, 2 rows per thread (32 rows/CTA), exact pre-signed FP32 LUT.
+// Each block serves up to MAX_M routed pairs of one expert, so tokens sharing an expert share its code/scale loads.
+// `tiles == nullptr`: one pair per block (blockIdx.y), activations rotated in-kernel unless `pre_rotated` is set.
+// Otherwise block y is a bucketed (expert, origin) tile and `pre_rotated` holds every token's rotated activations.
+template <int DIM, bool GATED, int MAX_M>
 __global__ void __launch_bounds__(DECODE_THREADS)
-    vq_decode_bf16(const __grid_constant__ View input_view, const __grid_constant__ View values_view,
-                   const __grid_constant__ View scales_view, const __grid_constant__ View global_view,
-                   const __grid_constant__ View routes_view, const float4* __restrict__ codebook,
-                   float* __restrict__ projected, Geometry g, int x_block) {
+    vq_decode_bf16(const __grid_constant__ View input_view, const float* __restrict__ pre_rotated,
+                   const __grid_constant__ View values_view, const __grid_constant__ View scales_view,
+                   const __grid_constant__ View global_view, const __grid_constant__ View routes_view,
+                   const float4* __restrict__ codebook, const int* __restrict__ counts, const int* __restrict__ pairs,
+                   const int* __restrict__ tiles, float* __restrict__ projected, Geometry g, int x_block) {
     constexpr int GROUP = DIM * 16;
     constexpr int STRIDE = GROUP + 4;
     extern __shared__ __align__(16) unsigned char dynamic_smem[];
-    auto* lut0 = reinterpret_cast<float*>(dynamic_smem);
-    auto* lut1 = lut0 + 256;
-    auto* lut2 = lut1 + 256;
-    auto* lut3 = lut2 + 256;
-    auto* x_rot = lut0 + DIM * 256;
-
-    const auto pair = static_cast<std::int64_t>(blockIdx.y);
-    const auto* routes = static_cast<const float*>(address(routes_view));
-    const float id = routes[pair * 2];
+    auto* lut01 = reinterpret_cast<float2*>(dynamic_smem);
+    auto* lut23 = lut01 + 256;
+    auto* lut2 = reinterpret_cast<float*>(lut01 + 256);
+    auto* x_rot = reinterpret_cast<float*>(dynamic_smem) + DIM * 256;
+    const int token_stride = static_cast<int>(g.n_groups) * STRIDE;
     const auto row_block = static_cast<std::int64_t>(blockIdx.x) * DECODE_ROWS_PER_BLOCK;
-    if (!(id >= 0.F && id < static_cast<float>(g.experts) && id == truncf(id))) {
-        if (threadIdx.x < DECODE_ROWS_PER_BLOCK && row_block + threadIdx.x < g.rows)
-            projected[pair * g.rows + row_block + threadIdx.x] = nanf("");
-        return;
+
+    std::int64_t expert;
+    int n_act = 1;
+    const int* routed = nullptr;
+    if (!tiles) {
+        const auto pair = static_cast<std::int64_t>(blockIdx.y);
+        const float id = static_cast<const float*>(address(routes_view))[pair * 2];
+        if (!(id >= 0.F && id < static_cast<float>(g.experts) && id == truncf(id))) {
+            if (threadIdx.x < DECODE_ROWS_PER_BLOCK && row_block + threadIdx.x < g.rows)
+                projected[pair * g.rows + row_block + threadIdx.x] = nanf("");
+            return;
+        }
+        expert = static_cast<std::int64_t>(id);
+    } else {
+        if (static_cast<int>(blockIdx.y) >= counts[g.experts]) return;
+        expert = tiles[blockIdx.y * 2];
+        const int origin = tiles[blockIdx.y * 2 + 1];
+        n_act = min(MAX_M, counts[expert] - origin);
+        routed = pairs + expert * g.tokens * g.top + origin;
     }
+    // Indexed only with unrolled constants so the pairs stay in registers.
+    const auto pair_of = [&](int m) { return routed ? routed[m] : static_cast<int>(blockIdx.y); };
+    int tile_pairs[MAX_M];
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) tile_pairs[m] = m < n_act ? pair_of(m) : -1;
 
     for (int code = threadIdx.x; code < 256; code += DECODE_THREADS) {
         const float4 v = codebook[code & 127];
         const float s = (code & 128) ? -1.F : 1.F;
-        lut0[code] = v.x * s;
-        lut1[code] = v.y * s;
-        lut2[code] = v.z * s;
-        if constexpr (DIM == 4) lut3[code] = v.w * s;
+        lut01[code] = make_float2(v.x * s, v.y * s);
+        if constexpr (DIM == 4)
+            lut23[code] = make_float2(v.z * s, v.w * s);
+        else
+            lut2[code] = v.z * s;
     }
-    const auto* in_ptr = static_cast<const __nv_bfloat16*>(address(input_view)) + (GATED ? pair / g.top : pair) * g.cols;
-    load_rotate_bf16_padded<DIM, DECODE_THREADS>(in_ptr, x_rot, static_cast<int>(g.cols), static_cast<int>(g.k_pad),
-                                                 x_block);
+    for (int m = 0; m < n_act; ++m) {
+        const auto act_row = GATED ? static_cast<std::int64_t>(pair_of(m)) / g.top : pair_of(m);
+        float* dst_row = x_rot + m * token_stride;
+        if (pre_rotated) {
+            const auto* src = pre_rotated + act_row * g.k_pad;
+            for (int c = threadIdx.x; c < static_cast<int>(g.k_pad); c += DECODE_THREADS)
+                dst_row[DIM == 4 ? ((c >> 6) * STRIDE + (c & 63)) : ((c / GROUP) * STRIDE + (c % GROUP))] =
+                    __ldg(src + c);
+        } else {
+            const auto* in_ptr = static_cast<const __nv_bfloat16*>(address(input_view)) + act_row * g.cols;
+            load_rotate_bf16_padded<DIM, DECODE_THREADS>(in_ptr, dst_row, static_cast<int>(g.cols),
+                                                         static_cast<int>(g.k_pad), x_block);
+        }
+    }
     __syncthreads();
 
     const int sub = threadIdx.x & 7;
-    const auto row = row_block + (threadIdx.x >> 3);
-    if (row >= g.rows) return;
-    const auto r = static_cast<std::int64_t>(id) * g.rows + row;
+    const auto row0 = row_block + (threadIdx.x >> 3) * 2;
+    const auto row1 = row0 + 1;
+    const bool valid1 = row1 < g.rows;
+    if (row0 >= g.rows) return;
+    const auto r0 = expert * g.rows + row0;
+    const auto r1 = expert * g.rows + (valid1 ? row1 : row0);
     const auto row_codes = g.n_groups * 16;
-    const auto* codes = static_cast<const unsigned char*>(address(values_view)) + r * row_codes;
-    const auto* group_scales = static_cast<const unsigned char*>(address(scales_view)) + r * g.n_groups;
-
-    float total = 0.F;
+    const auto* values = static_cast<const unsigned char*>(address(values_view));
+    const auto* scales = static_cast<const unsigned char*>(address(scales_view));
+    const auto* codes0 = values + r0 * row_codes;
+    const auto* codes1 = values + r1 * row_codes;
+    const auto* scales0 = scales + r0 * g.n_groups;
+    const auto* scales1 = scales + r1 * g.n_groups;
     const int n_groups = static_cast<int>(g.n_groups);
-    if (sub < n_groups) {
-        float scale = static_cast<float>(__ldg(group_scales + sub));
-        uint4 packed = scale != 0.F ? __ldg(reinterpret_cast<const uint4*>(codes + sub * 16)) : make_uint4(0, 0, 0, 0);
-        for (int group = sub; group < n_groups; group += 8) {
-            const int next_g = group + 8;
-            float next_scale = 0.F;
-            uint4 next_packed = make_uint4(0, 0, 0, 0);
-            if (next_g < n_groups) {
-                next_scale = static_cast<float>(__ldg(group_scales + next_g));
-                if (next_scale != 0.F) next_packed = __ldg(reinterpret_cast<const uint4*>(codes + next_g * 16));
-            }
-            if (scale != 0.F) {
-                const unsigned words[4] = {packed.x, packed.y, packed.z, packed.w};
-                const float* xb = x_rot + group * STRIDE;
-                float sum = 0.F;
+
+    const auto run = [&](auto m_tag) {
+        constexpr int M = decltype(m_tag)::value;
+        float total0[M]{}, total1[M]{};
+        if (sub < n_groups) {
+            float s0 = static_cast<float>(__ldg(scales0 + sub));
+            float s1 = valid1 ? static_cast<float>(__ldg(scales1 + sub)) : 0.F;
+            uint4 p0 = s0 != 0.F ? __ldg(reinterpret_cast<const uint4*>(codes0 + sub * 16)) : make_uint4(0, 0, 0, 0);
+            uint4 p1 = s1 != 0.F ? __ldg(reinterpret_cast<const uint4*>(codes1 + sub * 16)) : make_uint4(0, 0, 0, 0);
+            for (int group = sub; group < n_groups; group += 8) {
+                const int next_g = group + 8;
+                float ns0 = 0.F, ns1 = 0.F;
+                uint4 np0 = make_uint4(0, 0, 0, 0), np1 = make_uint4(0, 0, 0, 0);
+                if (next_g < n_groups) {
+                    ns0 = static_cast<float>(__ldg(scales0 + next_g));
+                    ns1 = valid1 ? static_cast<float>(__ldg(scales1 + next_g)) : 0.F;
+                    if (ns0 != 0.F) np0 = __ldg(reinterpret_cast<const uint4*>(codes0 + next_g * 16));
+                    if (ns1 != 0.F) np1 = __ldg(reinterpret_cast<const uint4*>(codes1 + next_g * 16));
+                }
+                if (s0 != 0.F || s1 != 0.F) {
+                    const unsigned w0[4] = {p0.x, p0.y, p0.z, p0.w};
+                    const unsigned w1[4] = {p1.x, p1.y, p1.z, p1.w};
+                    const float* xg = x_rot + group * STRIDE;
+                    float sum0[M]{}, sum1[M]{};
 #pragma unroll
-                for (int w = 0; w < 4; ++w) {
-                    const unsigned word = words[w];
-                    const unsigned c0 = word & 255U, c1 = (word >> 8) & 255U, c2 = (word >> 16) & 255U,
-                                   c3 = (word >> 24) & 255U;
-                    const unsigned cs[4] = {c0, c1, c2, c3};
+                    for (int w = 0; w < 4; ++w) {
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const int v = w * 4 + j;
-                        const unsigned c = cs[j];
-                        if constexpr (DIM == 4) {
-                            const float4 a = *reinterpret_cast<const float4*>(xb + 4 * v);
-                            sum = fmaf(a.x, lut0[c], fmaf(a.y, lut1[c], fmaf(a.z, lut2[c], fmaf(a.w, lut3[c], sum))));
-                        } else {
-                            sum = fmaf(xb[3 * v], lut0[c],
-                                       fmaf(xb[3 * v + 1], lut1[c], fmaf(xb[3 * v + 2], lut2[c], sum)));
+                        for (int j = 0; j < 4; ++j) {
+                            const int v = w * 4 + j;
+                            const unsigned c0 = (w0[w] >> (j * 8)) & 255U;
+                            const unsigned c1 = (w1[w] >> (j * 8)) & 255U;
+                            const float2 a01 = lut01[c0];
+                            const float2 b01 = lut01[c1];
+                            if constexpr (DIM == 4) {
+                                const float2 a23 = lut23[c0];
+                                const float2 b23 = lut23[c1];
+#pragma unroll
+                                for (int m = 0; m < M; ++m) {
+                                    const float4 x = *reinterpret_cast<const float4*>(xg + m * token_stride + 4 * v);
+                                    sum0[m] = fmaf(x.x, a01.x, fmaf(x.y, a01.y, fmaf(x.z, a23.x, fmaf(x.w, a23.y, sum0[m]))));
+                                    sum1[m] = fmaf(x.x, b01.x, fmaf(x.y, b01.y, fmaf(x.z, b23.x, fmaf(x.w, b23.y, sum1[m]))));
+                                }
+                            } else {
+                                const float a2 = lut2[c0];
+                                const float b2 = lut2[c1];
+#pragma unroll
+                                for (int m = 0; m < M; ++m) {
+                                    const float* xb = xg + m * token_stride + 3 * v;
+                                    sum0[m] = fmaf(xb[0], a01.x, fmaf(xb[1], a01.y, fmaf(xb[2], a2, sum0[m])));
+                                    sum1[m] = fmaf(xb[0], b01.x, fmaf(xb[1], b01.y, fmaf(xb[2], b2, sum1[m])));
+                                }
+                            }
                         }
                     }
+#pragma unroll
+                    for (int m = 0; m < M; ++m) {
+                        total0[m] = fmaf(sum0[m], s0, total0[m]);
+                        total1[m] = fmaf(sum1[m], s1, total1[m]);
+                    }
                 }
-                total = fmaf(sum, scale, total);
+                s0 = ns0;
+                s1 = ns1;
+                p0 = np0;
+                p1 = np1;
             }
-            scale = next_scale;
-            packed = next_packed;
         }
-    }
-    total += __shfl_xor_sync(0xffffffffU, total, 4);
-    total += __shfl_xor_sync(0xffffffffU, total, 2);
-    total += __shfl_xor_sync(0xffffffffU, total, 1);
-    if (sub == 0) {
-        const auto* global = static_cast<const float*>(address(global_view));
-        projected[pair * g.rows + row] = total * __ldg(global + r);
+#pragma unroll
+        for (int m = 0; m < M; ++m)
+#pragma unroll
+            for (int offset = 4; offset; offset >>= 1) {
+                total0[m] += __shfl_xor_sync(0xffffffffU, total0[m], offset);
+                total1[m] += __shfl_xor_sync(0xffffffffU, total1[m], offset);
+            }
+        if (sub == 0) {
+            const auto* global = static_cast<const float*>(address(global_view));
+            const float g0 = __ldg(global + r0);
+            const float g1 = valid1 ? __ldg(global + r1) : 0.F;
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const auto p = static_cast<std::int64_t>(tile_pairs[m]);
+                projected[p * g.rows + row0] = total0[m] * g0;
+                if (valid1) projected[p * g.rows + row1] = total1[m] * g1;
+            }
+        }
+    };
+    if constexpr (MAX_M == 1) {
+        run(std::integral_constant<int, 1>{});
+    } else {
+        if (n_act == 1)
+            run(std::integral_constant<int, 1>{});
+        else if (n_act == 2)
+            run(std::integral_constant<int, 2>{});
+        else if (n_act == 3)
+            run(std::integral_constant<int, 3>{});
+        else
+            run(std::integral_constant<int, MAX_M>{});
     }
 }
 
@@ -722,6 +809,30 @@ __global__ void __launch_bounds__(THREADS) finish_rows(const float* projected,
 
 } // namespace kernel
 
+// Calls `f(dim, gated)` with compile-time constants for the four VQ kernel variants.
+template <class F>
+auto with_kind(const Geometry& g, F&& f) -> void {
+    using std::integral_constant;
+    if (g.dim == 3 && g.gated)
+        f(integral_constant<int, 3>{}, integral_constant<bool, true>{});
+    else if (g.dim == 3)
+        f(integral_constant<int, 3>{}, integral_constant<bool, false>{});
+    else if (g.gated)
+        f(integral_constant<int, 4>{}, integral_constant<bool, true>{});
+    else
+        f(integral_constant<int, 4>{}, integral_constant<bool, false>{});
+}
+
+// Groups routed pairs by expert into `tile_m`-row tiles; counts[experts] receives the tile count.
+auto bucket(const Launch& plan, int* counts, int* pairs, int* tiles, float* projected, const Geometry& g, int tile_m,
+            cudaStream_t stream) -> void {
+    check(cudaMemsetAsync(counts, 0, static_cast<std::size_t>(g.experts + 1) * sizeof(int), stream));
+    const auto pair_blocks = static_cast<unsigned>((g.tokens * g.top + THREADS - 1) / THREADS);
+    kernel::bucket_pairs<<<pair_blocks, THREADS, 0, stream>>>(plan.inputs[4], counts, pairs, projected, g);
+    kernel::bucket_tiles<<<static_cast<unsigned>((g.experts + 127) / 128), 128, 0, stream>>>(
+        counts, tiles, static_cast<int>(g.experts), tile_m);
+}
+
 template <int DIM, bool GATED>
 auto launch_rows(const Launch& plan, void* workspace, const float* codebook, float* projected, const Geometry& g,
                  bool bf16, cudaStream_t stream) -> void {
@@ -733,11 +844,7 @@ auto launch_rows(const Launch& plan, void* workspace, const float* codebook, flo
         auto* pairs = reinterpret_cast<int*>(base + layout.pairs);
         auto* tiles = reinterpret_cast<int*>(base + layout.tiles);
         const int tile_m = prefill_tile_m(g, bf16);
-        check(cudaMemsetAsync(counts, 0, static_cast<std::size_t>(g.experts + 1) * sizeof(int), stream));
-        const auto pair_blocks = static_cast<unsigned>((pairs_total + THREADS - 1) / THREADS);
-        kernel::bucket_pairs<<<pair_blocks, THREADS, 0, stream>>>(plan.inputs[4], counts, pairs, projected, g);
-        kernel::bucket_tiles<<<static_cast<unsigned>((g.experts + 127) / 128), 128, 0, stream>>>(
-            counts, tiles, static_cast<int>(g.experts), tile_m);
+        bucket(plan, counts, pairs, tiles, projected, g, tile_m, stream);
         const auto max_tiles = (pairs_total + tile_m - 1) / tile_m + g.experts;
         const dim3 prefill_grid(static_cast<unsigned>((g.rows + TILE_N - 1) / TILE_N),
                                 static_cast<unsigned>(std::min<std::int64_t>(max_tiles, MAX_GRID_Y)));
@@ -874,49 +981,51 @@ auto vq_expert_linear(const Launch& plan, const float* codebook, void* workspace
     const int x_block = hadamard_block(g.cols, false);
     const int y_block = hadamard_block(g.rows, true);
 
+    const auto rotate = [&](auto element_tag) {
+        using Element = decltype(element_tag);
+        kernel::rotate_columns<Element><<<static_cast<unsigned>(input_rows), THREADS, g.cols * sizeof(float), stream>>>(
+            input, static_cast<Element*>(workspace), static_cast<int>(g.cols), static_cast<int>(g.k_pad), x_block);
+    };
+    const auto decode_smem = [&](int tokens_per_block) {
+        return (static_cast<std::size_t>(g.dim) * 256 +
+                static_cast<std::size_t>(tokens_per_block * g.n_groups * (g.group + 4))) *
+               sizeof(float);
+    };
     if (g.tokens < PREFILL_TOKENS && bf16 && g.k_pad <= MAX_DECODE_SMEM_K) {
         const auto pairs_total = g.tokens * g.top;
         const dim3 grid(static_cast<unsigned>((g.rows + DECODE_ROWS_PER_BLOCK - 1) / DECODE_ROWS_PER_BLOCK),
                         static_cast<unsigned>(pairs_total));
-        const std::size_t stride = static_cast<std::size_t>(g.group + 4);
-        const std::size_t smem =
-            (static_cast<std::size_t>(g.dim) * 256 + static_cast<std::size_t>(g.n_groups) * stride) * sizeof(float);
-        if (g.dim == 3 && g.gated)
-            kernel::vq_decode_bf16<3, true><<<grid, DECODE_THREADS, smem, stream>>>(
-                input, plan.inputs[1], plan.inputs[2], plan.inputs[3], plan.inputs[4],
-                reinterpret_cast<const float4*>(table), projected, g, x_block);
-        else if (g.dim == 3)
-            kernel::vq_decode_bf16<3, false><<<grid, DECODE_THREADS, smem, stream>>>(
-                input, plan.inputs[1], plan.inputs[2], plan.inputs[3], plan.inputs[4],
-                reinterpret_cast<const float4*>(table), projected, g, x_block);
-        else if (g.gated)
-            kernel::vq_decode_bf16<4, true><<<grid, DECODE_THREADS, smem, stream>>>(
-                input, plan.inputs[1], plan.inputs[2], plan.inputs[3], plan.inputs[4],
-                reinterpret_cast<const float4*>(table), projected, g, x_block);
-        else
-            kernel::vq_decode_bf16<4, false><<<grid, DECODE_THREADS, smem, stream>>>(
-                input, plan.inputs[1], plan.inputs[2], plan.inputs[3], plan.inputs[4],
-                reinterpret_cast<const float4*>(table), projected, g, x_block);
-    } else {
-        if (g.tokens >= PREFILL_TOKENS && bf16) {
-            kernel::rotate_columns<__nv_bfloat16>
-                <<<static_cast<unsigned>(input_rows), THREADS, g.cols * sizeof(float), stream>>>(
-                    input, static_cast<__nv_bfloat16*>(workspace), static_cast<int>(g.cols), static_cast<int>(g.k_pad),
-                    x_block);
-        } else {
-            kernel::rotate_columns<float>
-                <<<static_cast<unsigned>(input_rows), THREADS, g.cols * sizeof(float), stream>>>(
-                    input, static_cast<float*>(workspace), static_cast<int>(g.cols), static_cast<int>(g.k_pad),
-                    x_block);
+        const bool grouped = g.tokens > 1 && decode_smem(GROUP_TILE_M) <= MAX_GROUPED_SMEM;
+        const float* pre_rotated = g.tokens > 1 ? static_cast<const float*>(workspace) : nullptr;
+        if (pre_rotated) rotate(float{});
+        int *counts = nullptr, *pairs = nullptr, *tiles = nullptr;
+        if (grouped) {
+            auto* base = static_cast<unsigned char*>(workspace);
+            counts = reinterpret_cast<int*>(base + layout.counts);
+            pairs = reinterpret_cast<int*>(base + layout.pairs);
+            tiles = reinterpret_cast<int*>(base + layout.tiles);
+            bucket(plan, counts, pairs, tiles, projected, g, GROUP_TILE_M, stream);
         }
-        if (g.dim == 3 && g.gated)
-            launch_rows<3, true>(plan, workspace, table, projected, g, bf16, stream);
-        else if (g.dim == 3)
-            launch_rows<3, false>(plan, workspace, table, projected, g, bf16, stream);
-        else if (g.gated)
-            launch_rows<4, true>(plan, workspace, table, projected, g, bf16, stream);
+        with_kind(g, [&](auto dim, auto gated) {
+            const auto launch = [&](auto max_m) {
+                kernel::vq_decode_bf16<dim(), gated(), max_m()>
+                    <<<grid, DECODE_THREADS, decode_smem(max_m()), stream>>>(
+                        input, pre_rotated, plan.inputs[1], plan.inputs[2], plan.inputs[3], plan.inputs[4],
+                        reinterpret_cast<const float4*>(table), counts, pairs, tiles, projected, g, x_block);
+            };
+            if (grouped)
+                launch(std::integral_constant<int, GROUP_TILE_M>{});
+            else
+                launch(std::integral_constant<int, 1>{});
+        });
+    } else {
+        if (g.tokens >= PREFILL_TOKENS && bf16)
+            rotate(__nv_bfloat16{});
         else
-            launch_rows<4, false>(plan, workspace, table, projected, g, bf16, stream);
+            rotate(float{});
+        with_kind(g, [&](auto dim, auto gated) {
+            launch_rows<dim(), gated()>(plan, workspace, table, projected, g, bf16, stream);
+        });
     }
     const auto shared = static_cast<std::size_t>(g.rows) * sizeof(float);
     if (g.gated && g.rows % 128 == 0 && items <= MAX_GRID_Y) {

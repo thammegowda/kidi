@@ -699,29 +699,23 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
             for (int j = 0; j < ColsPerWarp; ++j) {
                 if (col_base + j >= columns) break;
-                const uint4 packed_w = *reinterpret_cast<const uint4*>(weights + (col_base + j) * width + k);
-                const auto* w_pairs = reinterpret_cast<const std::uint16_t*>(&packed_w);
+                const uint4 packed_w = __ldg(reinterpret_cast<const uint4*>(weights + (col_base + j) * width + k));
+                const auto* w_bytes = reinterpret_cast<const std::int8_t*>(&packed_w);
+                float wf[16];
+#pragma unroll
+                for (int p = 0; p < 16; ++p) wf[p] = static_cast<float>(w_bytes[p]);
 #pragma unroll
                 for (int m = 0; m < Rows; ++m) {
-                    const uint4 x_lo = *reinterpret_cast<const uint4*>(input + m * width + k);
-                    const uint4 x_hi = *reinterpret_cast<const uint4*>(input + m * width + k + 8);
+                    const uint4 x_lo = __ldg(reinterpret_cast<const uint4*>(input + m * width + k));
+                    const uint4 x_hi = __ldg(reinterpret_cast<const uint4*>(input + m * width + k + 8));
                     const auto* x2_lo = reinterpret_cast<const __nv_bfloat162*>(&x_lo);
                     const auto* x2_hi = reinterpret_cast<const __nv_bfloat162*>(&x_hi);
                     float partial = 0.F;
 #pragma unroll
                     for (int p = 0; p < 8; ++p) {
-                        const std::uint32_t u = w_pairs[p];
-                        std::uint32_t lo_hi = 0, pos = 0, neg = 0;
-                        asm("prmt.b32 %0, %1, 0, 0x4140;" : "=r"(lo_hi) : "r"(u));
-                        constexpr std::uint32_t imm = (0xf0U & 0xccU) ^ 0xaaU;
-                        asm("lop3.b32 %0, %1, 0x007f007f, 0x43004300, %2;" : "=r"(pos) : "r"(lo_hi), "n"(imm));
-                        asm("lop3.b32 %0, %1, 0x00800080, 0x43004300, %2;" : "=r"(neg) : "r"(lo_hi), "n"(imm));
-                        const __nv_bfloat162 fw = __hsub2(reinterpret_cast<const __nv_bfloat162&>(pos),
-                                                          reinterpret_cast<const __nv_bfloat162&>(neg));
-                        const float2 wf = __bfloat1622float2(fw);
                         const float2 fx = __bfloat1622float2(p < 4 ? x2_lo[p] : x2_hi[p - 4]);
-                        partial = fmaf(fx.x, wf.x, partial);
-                        partial = fmaf(fx.y, wf.y, partial);
+                        partial = fmaf(fx.x, wf[2 * p], partial);
+                        partial = fmaf(fx.y, wf[2 * p + 1], partial);
                     }
                     if constexpr (Grouped)
                         acc[m][j] = fmaf(partial, scale_vals[j], acc[m][j]);

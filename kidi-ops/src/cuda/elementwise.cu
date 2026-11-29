@@ -477,6 +477,22 @@ __global__ void scatter_key_value_updates(Launch plan) {
     copy_element(plan.inputs[1], value_destination, plan.inputs[3], index);
 }
 
+/// Batched decode: writes each request's BF16 K/V row into its own cache (U64 pointer tables), 8 columns per thread.
+__global__ void scatter_key_value_batched_bf16(const __grid_constant__ Launch plan) {
+    const std::size_t vec_index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto width = plan.inputs[2].shape[2];
+    if (vec_index >= plan.elements / 8) return;
+    const auto row = static_cast<std::int64_t>(vec_index / (width / 8));
+    const auto c0 = static_cast<std::int64_t>(vec_index % (width / 8)) * 8;
+    const auto target = static_cast<const int*>(address(plan.inputs[4]))[row];
+    if (target < 0 || target >= plan.attributes[1]) return;
+    const auto dst = static_cast<std::size_t>(target) * width + c0, src = static_cast<std::size_t>(row) * width + c0;
+#pragma unroll
+    for (int kv = 0; kv < 2; ++kv)
+        *reinterpret_cast<uint4*>(request_base<__nv_bfloat16>(plan.inputs[kv], row) + dst) =
+            __ldg(reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(address(plan.inputs[2 + kv])) + src));
+}
+
 __global__ void embedding(Launch plan) {
     const std::size_t index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= plan.elements) return;
@@ -658,9 +674,13 @@ auto scatter_updates(const Launch& plan, cudaStream_t stream) -> void {
 }
 
 auto scatter_key_value_updates(const Launch& plan, cudaStream_t stream) -> void {
-    if (plan.elements)
-        kernel::scatter_key_value_updates<<<static_cast<unsigned int>((plan.elements + 255) / 256), 256, 0, stream>>>(
-            plan);
+    if (!plan.elements) return;
+    if (plan.inputs[0].type == static_cast<int>(Type::U64)) {
+        kernel::scatter_key_value_batched_bf16<<<static_cast<unsigned int>((plan.elements / 8 + 255) / 256), 256, 0,
+                                                 stream>>>(plan);
+        return;
+    }
+    kernel::scatter_key_value_updates<<<static_cast<unsigned int>((plan.elements + 255) / 256), 256, 0, stream>>>(plan);
 }
 
 auto embedding(const Launch& plan, cudaStream_t stream) -> void {

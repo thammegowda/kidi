@@ -201,7 +201,7 @@ private:
         std::string image_key;
     };
     std::optional<PrefixEntry> prefix_;
-    std::optional<PrefixEntry> serving_prefix_;
+    std::vector<PrefixEntry> serving_prefixes_;
     struct DecodeReadback {
         std::shared_ptr<tensor::Readback> transfer;
         std::size_t position;

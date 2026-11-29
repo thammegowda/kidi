@@ -494,6 +494,47 @@ auto check_cuda_long_prompt(const std::shared_ptr<model::CausalLanguageModel>& m
     EXPECT_LT(tails_before > tails_after ? tails_before - tails_after : 0, std::size_t{1} << 30);
 }
 
+auto check_cuda_batched_decode(const std::shared_ptr<model::CausalLanguageModel>& model,
+                               const text::Tokenizer& tokenizer) -> void {
+    const std::array<std::string_view, 3> texts{
+        "The capital of France is",
+        "Water freezes at zero degrees Celsius and boils at",
+        "In mathematics, a prime number is a natural number greater than",
+    };
+    std::vector<std::vector<std::int32_t>> prompts;
+    std::vector<std::unique_ptr<model::LanguageModelState>> serial_states, batch_states;
+    std::vector<std::int32_t> serial_tokens(texts.size()), batch_tokens(texts.size());
+    for (std::size_t i = 0; i < texts.size(); ++i) {
+        prompts.push_back(require(tokenizer.encode(texts[i])));
+        serial_states.push_back(require(model->create_state(256)));
+        batch_states.push_back(require(model->create_state(256)));
+        serial_tokens[i] = require(model->forward_token(prompts[i], *serial_states[i]));
+        batch_tokens[i] = require(model->forward_token(prompts[i], *batch_states[i]));
+        ASSERT_EQ(batch_tokens[i], serial_tokens[i]);
+    }
+    std::vector<model::LanguageModelState*> state_ptrs;
+    for (auto& s : batch_states) state_ptrs.push_back(s.get());
+    const auto previous = ops::profile_options();
+    auto logged = previous;
+    logged.log_graph_captures = true;
+    ops::set_profile_options(logged);
+    testing::internal::CaptureStderr();
+    for (int step = 0; step < 6; ++step) {
+        for (std::size_t i = 0; i < texts.size(); ++i)
+            serial_tokens[i] = require(model->forward_token(std::span(&serial_tokens[i], 1), *serial_states[i]));
+        batch_tokens = require(model->forward_batch_tokens(batch_tokens, state_ptrs));
+        ASSERT_EQ(batch_tokens.size(), texts.size());
+        for (std::size_t i = 0; i < texts.size(); ++i) {
+            EXPECT_EQ(batch_tokens[i], serial_tokens[i]) << "row " << i << " step " << step;
+            EXPECT_EQ(batch_states[i]->sequence_position(), serial_states[i]->sequence_position());
+        }
+    }
+    const auto captures = testing::internal::GetCapturedStderr();
+    ops::set_profile_options(previous);
+    EXPECT_NE(captures.find("kidi_cuda_graph|key=inkling2_batch:3:"), std::string::npos)
+        << "batched decode did not run through a compiled CUDA graph";
+}
+
 TEST_F(Inkling2Test, CudaExecution) {
     const auto& [config, weights, tokenizer] = inputs();
     using Clock = std::chrono::steady_clock;
@@ -517,6 +558,13 @@ TEST_F(Inkling2Test, CudaExecution) {
     }
     std::cout << "ring-cache parity: " << std::chrono::duration<double>(Clock::now() - started).count() << " s\n";
     model->set_kv_cache_precision(core::KVCachePrecision::AUTO);
+    model->release_workspaces();
+    started = Clock::now();
+    {
+        SCOPED_TRACE("batched decode parity");
+        ASSERT_NO_FATAL_FAILURE(check_cuda_batched_decode(model, tokenizer));
+    }
+    std::cout << "batched decode parity: " << std::chrono::duration<double>(Clock::now() - started).count() << " s\n";
     model->release_workspaces();
     started = Clock::now();
     {

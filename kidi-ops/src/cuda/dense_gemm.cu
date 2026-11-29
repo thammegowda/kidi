@@ -579,24 +579,34 @@ auto w8a16_gemm(int rows, int columns, int width, int group_size, const void* in
     const bool grouped = group_size < width;
     const int active_slices = workspace ? std::max(1, slices) : 1;
     const bool wide = active_slices == 1 && columns >= 4096;
+    const bool small_m = rows <= 16;
+    const int tile_rows = small_m ? 16 : 64;
     const int tile_cols = wide ? 128 : 64;
-    const dim3 grid((columns + tile_cols - 1) / tile_cols, (rows + 63) / 64, active_slices);
+    const dim3 grid((columns + tile_cols - 1) / tile_cols, (rows + tile_rows - 1) / tile_rows, active_slices);
     void* target = active_slices > 1 ? workspace : output;
-    if (grouped) {
+    const auto launch = [&](auto tile_m, auto tile_n, auto is_grouped) {
+        constexpr int TileRows = decltype(tile_m)::value, TileCols = decltype(tile_n)::value;
+        constexpr bool Grouped = decltype(is_grouped)::value;
+        constexpr int MWarps = Grouped && TileRows == 64 ? 2 : 1;
+        run_w8a16<TileRows, TileCols, MWarps, TileCols / 32, Grouped>(grid, stream, rows, columns, width, group_size,
+                                                                       activations, parameters, scales, target);
+    };
+    const auto with_cols = [&](auto tile_m, auto is_grouped) {
         if (wide)
-            run_w8a16<64, 128, 2, 4, true>(grid, stream, rows, columns, width, group_size, activations, parameters,
-                                           scales, target);
+            launch(tile_m, std::integral_constant<int, 128>{}, is_grouped);
         else
-            run_w8a16<64, 64, 2, 2, true>(grid, stream, rows, columns, width, group_size, activations, parameters,
-                                          scales, target);
-    } else {
-        if (wide)
-            run_w8a16<64, 128, 1, 4, false>(grid, stream, rows, columns, width, group_size, activations, parameters,
-                                            scales, target);
+            launch(tile_m, std::integral_constant<int, 64>{}, is_grouped);
+    };
+    const auto with_rows = [&](auto is_grouped) {
+        if (small_m)
+            with_cols(std::integral_constant<int, 16>{}, is_grouped);
         else
-            run_w8a16<64, 64, 1, 2, false>(grid, stream, rows, columns, width, group_size, activations, parameters,
-                                           scales, target);
-    }
+            with_cols(std::integral_constant<int, 64>{}, is_grouped);
+    };
+    if (grouped)
+        with_rows(std::true_type{});
+    else
+        with_rows(std::false_type{});
     if (active_slices > 1) {
         const auto pairs = static_cast<std::size_t>(rows) * (columns / 2);
         reduce_w8a16_partials<<<static_cast<unsigned int>((pairs + 255) / 256), 256, 0, stream>>>(

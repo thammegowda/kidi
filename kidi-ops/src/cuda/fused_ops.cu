@@ -1375,7 +1375,8 @@ __global__ void short_convolution(const __grid_constant__ Launch plan) {
 }
 
 /// Vectorized BF16 ring-buffered short_convolution for width == 4, ring == 4, channels % 8 == 0, with optional
-/// residual addition and BF16 or F32 output.
+/// residual addition, in-place state update and BF16 or F32 output. A U64 state is a per-token table of rings
+/// (batched decode), in which every token reads only its own ring.
 __global__ void short_convolution_bf16_w4(const __grid_constant__ Launch plan) {
     const std::size_t vec_index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const auto channels = plan.output.shape[1];
@@ -1384,14 +1385,15 @@ __global__ void short_convolution_bf16_w4(const __grid_constant__ Launch plan) {
     if (vec_index >= total_vecs) return;
     const auto token = static_cast<std::int64_t>(vec_index / vec_cols);
     const auto c0 = static_cast<std::int64_t>(vec_index % vec_cols) * 8;
-    const int slot = static_cast<const int*>(address(plan.inputs[3]))[0] & 3;
-    const auto* input = static_cast<const __nv_bfloat16*>(address(plan.inputs[0]));
-    auto* state = static_cast<__nv_bfloat16*>(address(plan.inputs[1]));
-    const auto* weight = static_cast<const __nv_bfloat16*>(address(plan.inputs[2]));
     const auto flags = plan.attribute_count == 3 ? plan.attributes[2] : 0;
     const bool dynamic = plan.attribute_count == 3 ? ((flags & 1) != 0) : (plan.count == 5);
     const bool has_residual = plan.attribute_count == 3 && ((flags & 2) != 0);
     const bool update_state = plan.attribute_count == 3 && ((flags & 4) != 0);
+    const bool batched = is_table(plan.inputs[1]);
+    const int slot = static_cast<const int*>(address(plan.inputs[3]))[batched ? token : 0] & 3;
+    const auto* input = static_cast<const __nv_bfloat16*>(address(plan.inputs[0]));
+    auto* state = request_base<__nv_bfloat16>(plan.inputs[1], token);
+    const auto* weight = static_cast<const __nv_bfloat16*>(address(plan.inputs[2]));
     const auto groups = dynamic ? plan.inputs[4].shape[1] / 4 : 1;
     const auto group = c0 / (channels / groups);
 
@@ -1421,10 +1423,10 @@ __global__ void short_convolution_bf16_w4(const __grid_constant__ Launch plan) {
         if (lag == 0) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) x[i] = cur[i];
-        } else if (token >= lag) {
+        } else if (!batched && token >= lag) {
             load8(input + (token - lag) * channels + c0, x);
         } else {
-            const int row = (slot + static_cast<int>(token) - lag + 4) & 3;
+            const int row = (slot + (batched ? 0 : static_cast<int>(token)) - lag + 4) & 3;
             load8(state + row * channels + c0, x);
         }
 #pragma unroll
@@ -1528,11 +1530,17 @@ __global__ void l2_clip_bf16_fast(Launch plan) {
     if (lane < 16) dst[lane] = __float2bfloat16(v * factor);
 }
 
+/// Rows of each attention cache: the key cache's first dimension, or attributes[8] when the caches are U64 tables of
+/// per-request pointers (batched decode).
+__host__ __device__ inline std::int64_t cache_rows(const Launch& plan) {
+    return plan.inputs[1].type == static_cast<int>(Type::U64) ? plan.attributes[8] : plan.inputs[1].shape[0];
+}
+
 /// Quantizes rows [tokens, width] to INT8 with one F32 scale per 32 columns (max |x| / 127, rounded to nearest even)
 /// and writes them to cache row `positions[token]`. One warp per 32-column group.
 __global__ void quantize_cache(Launch plan) {
     const auto& cache = plan.inputs[2];
-    const auto width = cache.shape[cache.rank - 1];
+    const auto width = plan.inputs[0].shape[1];
     const auto group = static_cast<std::int64_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
     if (group * 32 >= width) return;
     const int lane = threadIdx.x & 31;
@@ -1545,8 +1553,8 @@ __global__ void quantize_cache(Launch plan) {
     // IEEE division and rounding match the CPU cache quantizer.
     const float scale = maximum > 0 ? __fdiv_rn(maximum, 127.F) : 1.F;
     const float code = fminf(fmaxf(rintf(__fmul_rn(value, __fdiv_rn(1.F, scale))), -127.F), 127.F);
-    static_cast<signed char*>(address(cache))[row * width + group * 32 + lane] = static_cast<signed char>(code);
-    if (lane == 0) static_cast<float*>(address(plan.inputs[3]))[row * (width / 32) + group] = scale;
+    request_base<signed char>(cache, token)[row * width + group * 32 + lane] = static_cast<signed char>(code);
+    if (lane == 0) request_base<float>(plan.inputs[3], token)[row * (width / 32) + group] = scale;
 }
 
 /// Position of query `token`: `start + token`, or the I32 positions operand. Linear caches clamp it to their last row;
@@ -1554,7 +1562,7 @@ __global__ void quantize_cache(Launch plan) {
 __device__ std::int64_t relative_query_position(const Launch& plan, std::int64_t token, bool ring) {
     if (plan.count < 7) return plan.attributes[2] + token;
     const auto position = static_cast<std::int64_t>(static_cast<const int*>(address(plan.inputs[6]))[token]);
-    return ring ? position : min(position, plan.inputs[1].shape[0] - 1);
+    return ring ? position : min(position, cache_rows(plan) - 1);
 }
 
 /// One block per (query, head), one warp per key stride. The sink is a zero-valued key with logit `sink`;
@@ -1624,25 +1632,27 @@ __global__ void relative_attention(Launch plan) {
     }
 }
 
-constexpr int REL_SPLIT_PARTS = 16;
+constexpr int REL_SPLIT_PARTS = 8;
 constexpr int REL_SPLIT_STRIDE = 130; // peak, total, 128 output accumulators
 
-/// GQA-fused split-KV decode attention for width == 128, tokens == 1: each block covers one (partition, key_head)
-/// and shares each loaded K/V cache row across all `GQA` query heads in that group.
+/// GQA-fused split-KV decode attention for width == 128 (single-token or batched U64 pointer-table caches): each
+/// block covers one (partition, key_head, token) and shares each loaded K/V cache row across all `GQA` query heads.
 template <int GQA, bool INT8>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(256)
     relative_attention_d128_split(Launch plan, float* __restrict__ partials) {
-    constexpr int WARPS = 4, WIDTH = 128;
+    constexpr int WARPS = 8, WIDTH = 128;
     __shared__ float peaks[WARPS], totals[WARPS], warp_scales[WARPS], partial[WARPS][WIDTH];
-    const auto heads = plan.attributes[0], window = plan.attributes[3], extent = plan.attributes[4];
+    const auto heads = plan.attributes[0], key_heads = plan.attributes[1], window = plan.attributes[3],
+               extent = plan.attributes[4];
     const float log_alpha = attribute_float(plan, 5), log_floor = attribute_float(plan, 6);
     const int part = static_cast<int>(blockIdx.x);
     const auto key_head = static_cast<std::int64_t>(blockIdx.y);
+    const auto token = static_cast<std::int64_t>(blockIdx.z);
     const auto head_base = key_head * GQA;
-    const auto key_stride = plan.inputs[1].shape[1], rows = plan.inputs[1].shape[0];
+    const auto key_stride = key_heads * WIDTH, rows = cache_rows(plan);
     const bool ring = plan.attribute_count > 7 && plan.attributes[7];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const auto position = relative_query_position(plan, 0, ring);
+    const auto position = relative_query_position(plan, token, ring);
     const auto first = window ? max(static_cast<std::int64_t>(0), position - window + 1) : 0;
     const auto total_keys = position - first + 1;
     const auto chunk = (total_keys + REL_SPLIT_PARTS - 1) / REL_SPLIT_PARTS;
@@ -1650,7 +1660,8 @@ __global__ void __launch_bounds__(128)
     const auto k_end = min(position + 1, k_begin + chunk);
     if (k_begin >= k_end) {
         if (threadIdx.x < GQA) {
-            auto* dst = partials + ((head_base + threadIdx.x) * REL_SPLIT_PARTS + part) * REL_SPLIT_STRIDE;
+            auto* dst =
+                partials + (((token * heads + head_base + threadIdx.x) * REL_SPLIT_PARTS + part) * REL_SPLIT_STRIDE);
             dst[0] = -1e30F;
             dst[1] = 0.F;
         }
@@ -1660,11 +1671,11 @@ __global__ void __launch_bounds__(128)
     const float tau =
         log_floor > 0 ? 1.F + log_alpha * logf(fmaxf(1.F, static_cast<float>(position + 1) / log_floor)) : 1.F;
     const float scale = rsqrtf(static_cast<float>(WIDTH));
-    const auto* q_base = static_cast<const __nv_bfloat16*>(address(plan.inputs[0]));
-    const auto* k_cache = address(plan.inputs[1]);
-    const auto* v_cache = address(plan.inputs[2]);
-    const auto* key_scales = INT8 ? static_cast<const float*>(address(plan.inputs[7])) : nullptr;
-    const auto* value_scales = INT8 ? static_cast<const float*>(address(plan.inputs[8])) : nullptr;
+    const auto* q_base = static_cast<const __nv_bfloat16*>(address(plan.inputs[0])) + token * heads * WIDTH;
+    const void* k_cache = request_base<const void>(plan.inputs[1], token);
+    const void* v_cache = request_base<const void>(plan.inputs[2], token);
+    const float* key_scales = INT8 ? request_base<const float>(plan.inputs[7], token) : nullptr;
+    const float* value_scales = INT8 ? request_base<const float>(plan.inputs[8], token) : nullptr;
     const auto column = key_head * WIDTH + lane * 4, groups = key_stride / 32;
     const auto load = [&](const void* cache, const float* scales, std::int64_t row, float (&values)[4]) {
         if constexpr (INT8) {
@@ -1690,7 +1701,7 @@ __global__ void __launch_bounds__(128)
         peak[g] = -1e30F;
         total[g] = 0.F;
     }
-    const auto* rel_base = static_cast<const __nv_bfloat16*>(address(plan.inputs[3]));
+    const auto* rel_base = static_cast<const __nv_bfloat16*>(address(plan.inputs[3])) + token * heads * extent;
     const bool rel_bf16 = plan.inputs[3].type == static_cast<int>(Type::BF16);
 
     for (auto key = k_begin + warp; key < k_end; key += WARPS) {
@@ -1705,7 +1716,8 @@ __global__ void __launch_bounds__(128)
             float logit = warp_sum(dot);
             if (distance < extent) {
                 const auto rel_idx = (head_base + g) * extent + distance;
-                logit += rel_bf16 ? __bfloat162float(__ldg(rel_base + rel_idx)) : read(plan.inputs[3], rel_idx);
+                logit += rel_bf16 ? __bfloat162float(__ldg(rel_base + rel_idx))
+                                  : read(plan.inputs[3], token * heads * extent + rel_idx);
             }
             logit *= tau;
             const float next = fmaxf(peak[g], logit);
@@ -1742,32 +1754,37 @@ __global__ void __launch_bounds__(128)
                 warp_scales[w] = s;
                 denom += totals[w] * s;
             }
-            auto* dst = partials + ((head_base + g) * REL_SPLIT_PARTS + part) * REL_SPLIT_STRIDE;
+            auto* dst = partials + (((token * heads + head_base + g) * REL_SPLIT_PARTS + part) * REL_SPLIT_STRIDE);
             dst[0] = combined;
             dst[1] = denom;
         }
         __syncthreads();
-        float sum = 0.F;
+        if (threadIdx.x < WIDTH) {
+            float sum = 0.F;
 #pragma unroll
-        for (int w = 0; w < WARPS; ++w) sum += partial[w][threadIdx.x] * warp_scales[w];
-        partials[((head_base + g) * REL_SPLIT_PARTS + part) * REL_SPLIT_STRIDE + 2 + threadIdx.x] = sum;
+            for (int w = 0; w < WARPS; ++w) sum += partial[w][threadIdx.x] * warp_scales[w];
+            partials[(((token * heads + head_base + g) * REL_SPLIT_PARTS + part) * REL_SPLIT_STRIDE) + 2 +
+                     threadIdx.x] = sum;
+        }
         if (g + 1 < GQA) __syncthreads();
     }
-    (void)heads;
 }
 
 __global__ void __launch_bounds__(128)
     relative_attention_d128_reduce(Launch plan, const float* __restrict__ partials) {
     __shared__ float peaks[REL_SPLIT_PARTS], totals[REL_SPLIT_PARTS], p_scales[REL_SPLIT_PARTS];
+    const auto heads = plan.attributes[0];
+    const auto token = static_cast<std::int64_t>(blockIdx.x);
     const auto head = static_cast<std::int64_t>(blockIdx.y);
-    const auto* head_partials = partials + head * REL_SPLIT_PARTS * REL_SPLIT_STRIDE;
+    const auto th = token * heads + head;
+    const auto* head_partials = partials + th * REL_SPLIT_PARTS * REL_SPLIT_STRIDE;
     if (threadIdx.x < REL_SPLIT_PARTS) {
         peaks[threadIdx.x] = head_partials[threadIdx.x * REL_SPLIT_STRIDE];
         totals[threadIdx.x] = head_partials[threadIdx.x * REL_SPLIT_STRIDE + 1];
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        const float sink = read(plan.inputs[4], head);
+        const float sink = read(plan.inputs[4], th);
         float combined = sink;
 #pragma unroll
         for (int p = 0; p < REL_SPLIT_PARTS; ++p)
@@ -1789,14 +1806,14 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
     for (int p = 0; p < REL_SPLIT_PARTS; ++p)
         if (p_scales[p] > 0.F) sum += head_partials[p * REL_SPLIT_STRIDE + 2 + col] * p_scales[p];
-    const auto* gate_ptr = static_cast<const __nv_bfloat16*>(address(plan.inputs[5])) + head * 128;
+    const auto* gate_ptr = static_cast<const __nv_bfloat16*>(address(plan.inputs[5])) + th * 128;
     const float gate = __bfloat162float(__ldg(gate_ptr + col));
-    static_cast<__nv_bfloat16*>(address(plan.output))[head * 128 + col] =
+    static_cast<__nv_bfloat16*>(address(plan.output))[th * 128 + col] =
         __float2bfloat16(sum / (1.F + expf(-gate)));
 }
 
 /// Vectorized decode attention for width == 128 BF16 queries with configurable warps per head. Caches are BF16, or
-/// INT8 with one F32 scale per 32 columns (nine operands).
+/// INT8 with one F32 scale per 32 columns (nine operands), and may be per-token U64 device pointers when batched.
 template <int WARPS, bool INT8>
 __global__ void __launch_bounds__(WARPS * 32) relative_attention_d128(Launch plan) {
     __shared__ float peaks[WARPS], totals[WARPS], warp_scales[WARPS], partial[WARPS][128];
@@ -1806,7 +1823,7 @@ __global__ void __launch_bounds__(WARPS * 32) relative_attention_d128(Launch pla
     const auto token = static_cast<std::int64_t>(blockIdx.x), head = static_cast<std::int64_t>(blockIdx.y);
     constexpr int WIDTH = 128;
     const auto key_head = head / (heads / key_heads);
-    const auto key_stride = plan.inputs[1].shape[1], rows = plan.inputs[1].shape[0];
+    const auto key_stride = key_heads * WIDTH, rows = cache_rows(plan);
     const bool ring = plan.attribute_count > 7 && plan.attributes[7];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const auto position = relative_query_position(plan, token, ring);
@@ -1816,10 +1833,10 @@ __global__ void __launch_bounds__(WARPS * 32) relative_attention_d128(Launch pla
     const float scale = rsqrtf(static_cast<float>(WIDTH));
     const auto* q_ptr =
         static_cast<const __nv_bfloat16*>(address(plan.inputs[0])) + (token * heads + head) * WIDTH + lane * 4;
-    const auto* k_cache = address(plan.inputs[1]);
-    const auto* v_cache = address(plan.inputs[2]);
-    const auto* key_scales = INT8 ? static_cast<const float*>(address(plan.inputs[7])) : nullptr;
-    const auto* value_scales = INT8 ? static_cast<const float*>(address(plan.inputs[8])) : nullptr;
+    const void* k_cache = request_base<const void>(plan.inputs[1], token);
+    const void* v_cache = request_base<const void>(plan.inputs[2], token);
+    const float* key_scales = INT8 ? request_base<const float>(plan.inputs[7], token) : nullptr;
+    const float* value_scales = INT8 ? request_base<const float>(plan.inputs[8], token) : nullptr;
     // Each lane loads four columns of one 32-column scale group.
     const auto column = key_head * WIDTH + lane * 4, groups = key_stride / 32;
     const auto load = [&](const void* cache, const float* scales, std::int64_t row, float (&values)[4]) {
@@ -2254,21 +2271,26 @@ auto expert_linear(const Launch& plan, void* workspace, cudaStream_t stream) -> 
     if (!plan.attributes[0]) kernel::sum_slots<<<blocks(plan.elements, 256), 256, 0, stream>>>(plan, partial);
 }
 
+// Split-KV decode covers width-128 BF16 attention with one query per cache (a single token, or one per request when
+// the caches are U64 pointer tables) over more than 512 keys.
+auto split_attention(bool batched, std::int64_t tokens, std::int64_t heads, std::int64_t key_heads, bool d128,
+                     std::int64_t max_keys) -> bool {
+    return d128 && (tokens == 1 || batched) && heads % key_heads == 0 && heads / key_heads <= 4 && max_keys > 512;
+}
+
 auto relative_attention_workspace_bytes(const Descriptor& descriptor) -> std::size_t {
     if (descriptor.operation != Op::RELATIVE_ATTENTION || descriptor.input_count < 6) return 0;
-    const auto tokens = descriptor.inputs[0].shape[0];
-    const auto heads = descriptor.attributes[0], key_heads = descriptor.attributes[1];
-    const auto width = descriptor.inputs[0].shape[1] / heads;
-    const auto gqa = heads / key_heads;
-    const bool bf16_kv = descriptor.inputs[1].type == Type::BF16 && descriptor.inputs[2].type == Type::BF16;
-    const bool int8_kv = descriptor.input_count == 9;
-    const auto window = descriptor.attributes[3];
-    const auto max_keys = window > 0 ? window : descriptor.inputs[1].shape[0];
-    if (tokens != 1 || width != 128 || (!bf16_kv && !int8_kv) || descriptor.inputs[0].type != Type::BF16 ||
-        descriptor.inputs[5].type != Type::BF16 || descriptor.output.type != Type::BF16 ||
-        heads % key_heads != 0 || gqa < 1 || gqa > 4 || max_keys <= 512)
-        return 0;
-    return static_cast<std::size_t>(heads) * kernel::REL_SPLIT_PARTS * kernel::REL_SPLIT_STRIDE * sizeof(float);
+    const auto& inputs = descriptor.inputs;
+    const auto tokens = inputs[0].shape[0], heads = descriptor.attributes[0], window = descriptor.attributes[3];
+    const bool batched = inputs[1].type == Type::U64;
+    const bool kv_ok = batched || descriptor.input_count == 9 ||
+                       (inputs[1].type == Type::BF16 && inputs[2].type == Type::BF16);
+    const bool d128 = inputs[0].shape[1] / heads == 128 && kv_ok && inputs[0].type == Type::BF16 &&
+                      inputs[5].type == Type::BF16 && descriptor.output.type == Type::BF16;
+    const auto max_keys = window > 0 ? window : (batched ? descriptor.attributes[8] : inputs[1].shape[0]);
+    if (!split_attention(batched, tokens, heads, descriptor.attributes[1], d128, max_keys)) return 0;
+    return static_cast<std::size_t>(tokens * heads) * kernel::REL_SPLIT_PARTS * kernel::REL_SPLIT_STRIDE *
+           sizeof(float);
 }
 
 auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void* workspace) -> void {
@@ -2335,9 +2357,9 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
                 plan.output.type == static_cast<int>(Type::BF16) || plan.output.type == static_cast<int>(Type::F32);
             const bool res_ok = !has_residual || plan.inputs[plan.count - 1].type == static_cast<int>(Type::BF16) ||
                                 plan.inputs[plan.count - 1].type == static_cast<int>(Type::F32);
+            const bool state_ok = plan.inputs[1].type == static_cast<int>(Type::BF16) || is_table(plan.inputs[1]);
             const bool bf16_w4 = plan.attribute_count >= 2 && plan.attributes[0] == 4 && plan.attributes[1] == 4 &&
-                                 plan.inputs[0].type == static_cast<int>(Type::BF16) &&
-                                 plan.inputs[1].type == static_cast<int>(Type::BF16) &&
+                                 plan.inputs[0].type == static_cast<int>(Type::BF16) && state_ok &&
                                  plan.inputs[2].type == static_cast<int>(Type::BF16) && out_ok && res_ok &&
                                  channels % 8 == 0 && (!dynamic || channels % ((plan.inputs[4].shape[1] / 4) * 8) == 0);
             if (bf16_w4) {
@@ -2363,14 +2385,16 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
             const auto tokens = plan.inputs[0].shape[0], heads = plan.attributes[0], key_heads = plan.attributes[1],
                        start = plan.attributes[2], window = plan.attributes[3], extent = plan.attributes[4];
             const auto width = plan.inputs[0].shape[1] / heads;
-            const bool bf16_kv = plan.inputs[1].type == static_cast<int>(Type::BF16) &&
-                                 plan.inputs[2].type == static_cast<int>(Type::BF16);
+            const bool batched = plan.inputs[1].type == static_cast<int>(Type::U64);
+            const bool bf16_kv = batched ? plan.count != 9
+                                         : (plan.inputs[1].type == static_cast<int>(Type::BF16) &&
+                                            plan.inputs[2].type == static_cast<int>(Type::BF16));
             const bool int8_kv = plan.count == 9;
             const bool q_bf16_or_f32 =
                 plan.inputs[0].type == static_cast<int>(Type::BF16) || plan.inputs[0].type == static_cast<int>(Type::F32);
             const bool flash_aligned = aligned(plan.inputs[0]) && aligned(plan.inputs[1]) && aligned(plan.inputs[2]) &&
                                        aligned(plan.inputs[5]) && aligned(plan.output);
-            const bool flash_ok = tokens > 1 && (bf16_kv || int8_kv) && q_bf16_or_f32 &&
+            const bool flash_ok = !batched && tokens > 1 && (bf16_kv || int8_kv) && q_bf16_or_f32 &&
                                   plan.inputs[0].type == plan.inputs[5].type &&
                                   plan.inputs[0].type == plan.output.type && flash_aligned &&
                                   (width == 64 || width == 128 || width == 256 || width == 512);
@@ -2429,18 +2453,18 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
             const bool d128 = width == 128 && plan.inputs[0].type == static_cast<int>(Type::BF16) &&
                               (bf16_kv || int8_kv) && plan.inputs[5].type == static_cast<int>(Type::BF16) &&
                               plan.output.type == static_cast<int>(Type::BF16);
-            const auto max_keys = window > 0 ? window : plan.inputs[1].shape[0];
-            if (d128 && tokens == 1 && workspace && max_keys > 512 && heads % key_heads == 0 &&
-                heads / key_heads >= 1 && heads / key_heads <= 4) {
+            const auto max_keys = window > 0 ? window : kernel::cache_rows(plan);
+            if (workspace && split_attention(batched, tokens, heads, key_heads, d128, max_keys)) {
                 const auto gqa = heads / key_heads;
                 auto* partials = static_cast<float*>(workspace);
-                const dim3 split_grid(kernel::REL_SPLIT_PARTS, static_cast<unsigned>(key_heads));
+                const dim3 split_grid(kernel::REL_SPLIT_PARTS, static_cast<unsigned>(key_heads),
+                                      static_cast<unsigned>(tokens));
                 const auto launch_split = [&](auto gqa_tag) {
                     constexpr int G = decltype(gqa_tag)::value;
                     if (int8_kv)
-                        kernel::relative_attention_d128_split<G, true><<<split_grid, 128, 0, stream>>>(plan, partials);
+                        kernel::relative_attention_d128_split<G, true><<<split_grid, 256, 0, stream>>>(plan, partials);
                     else
-                        kernel::relative_attention_d128_split<G, false><<<split_grid, 128, 0, stream>>>(plan, partials);
+                        kernel::relative_attention_d128_split<G, false><<<split_grid, 256, 0, stream>>>(plan, partials);
                 };
                 if (gqa == 1)
                     launch_split(std::integral_constant<int, 1>{});
@@ -2450,11 +2474,12 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
                     launch_split(std::integral_constant<int, 3>{});
                 else
                     launch_split(std::integral_constant<int, 4>{});
-                kernel::relative_attention_d128_reduce<<<dim3(1, static_cast<unsigned>(heads)), 128, 0, stream>>>(
-                    plan, partials);
+                kernel::relative_attention_d128_reduce<<<
+                    dim3(static_cast<unsigned>(tokens), static_cast<unsigned>(heads)), 128, 0, stream>>>(plan,
+                                                                                                         partials);
             } else if (d128) {
                 const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(heads));
-                const bool few_keys = (window > 0 ? window : plan.inputs[1].shape[0]) <= 256;
+                const bool few_keys = max_keys <= 256;
                 if (int8_kv && few_keys)
                     kernel::relative_attention_d128<8, true><<<grid, 8 * 32, 0, stream>>>(plan);
                 else if (int8_kv)
@@ -2470,8 +2495,7 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
             break;
         }
         case Op::QUANTIZE_CACHE: {
-            const auto& cache = plan.inputs[2];
-            const auto groups = cache.shape[cache.rank - 1] / 32;
+            const auto groups = plan.inputs[0].shape[1] / 32;
             const dim3 grid(static_cast<unsigned>((groups + 7) / 8), static_cast<unsigned>(plan.inputs[0].shape[0]));
             kernel::quantize_cache<<<grid, 256, 0, stream>>>(plan);
             break;
