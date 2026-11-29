@@ -16,6 +16,8 @@ constexpr std::int64_t MAX_VQ_WIDTH = 48 * 1024 / sizeof(float);
 constexpr int THREADS = 256, ROW_WARPS = THREADS / 32;
 constexpr unsigned MAX_GRID_Y = 65535;
 constexpr int PREFILL_TOKENS = 16, TILE_M_SMALL = 16, TILE_M_LARGE = 32, TILE_N = 64, PREFILL_THREADS = 128;
+constexpr int DECODE_ROWS_PER_BLOCK = 16, DECODE_THREADS = 128;
+constexpr std::int64_t MAX_DECODE_SMEM_K = 8192;
 
 std::mutex codebook_mutex;
 std::array<float, VQ_CODEBOOK_FLOATS> codebook_table{};
@@ -60,7 +62,7 @@ struct Workspace {
 auto workspace_layout(const Geometry& g, bool bf16) -> Workspace {
     const auto input_rows = g.gated ? g.tokens : g.tokens * g.top;
     const bool prefill = g.tokens >= PREFILL_TOKENS;
-    const auto items = g.gated || prefill ? g.tokens * g.top : g.tokens;
+    const auto items = g.tokens * g.top;
     const std::size_t rotated_elem = prefill && bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
     const int tile_m = prefill_tile_m(g, bf16);
     Workspace w{};
@@ -116,8 +118,204 @@ __global__ void __launch_bounds__(THREADS) rotate_columns(const __grid_constant_
     }
 }
 
-// One warp per (row, item). Gated items are (token, slot) pairs; down items are tokens summing their slots in rotated
-// space, which is linear, so the row rotation runs once per token afterward.
+// Warp-level in-place normalized FWHT for block == 64 (32 lanes x 2 elements) or block == 32 (two 16-lane halves).
+__device__ __forceinline__ void hadamard_warp(float& v0, float& v1, int lane, int block) {
+    if (!block) return;
+    const float a = v0, b = v1;
+    v0 = a + b;
+    v1 = a - b;
+    const int limit = block >> 1;
+#pragma unroll
+    for (int mask = 1; mask < 32; mask <<= 1) {
+        if (mask >= limit) break;
+        const float p0 = __shfl_xor_sync(0xffffffffU, v0, mask);
+        const float p1 = __shfl_xor_sync(0xffffffffU, v1, mask);
+        const bool hi = (lane & mask) != 0;
+        v0 = hi ? (p0 - v0) : (v0 + p0);
+        v1 = hi ? (p1 - v1) : (v1 + p1);
+    }
+    const float scale = block == 64 ? 0.125F : rsqrtf(static_cast<float>(block));
+    v0 *= scale;
+    v1 *= scale;
+}
+
+template <int DIM, int BLOCK_THREADS>
+__device__ __forceinline__ void load_rotate_bf16_padded(const __nv_bfloat16* __restrict__ in_row, float* x_rot,
+                                                        int cols, int k_pad, int x_block) {
+    constexpr int GROUP = DIM * 16;
+    constexpr int STRIDE = GROUP + 4;
+    const auto map = [](int idx) -> int {
+        if constexpr (DIM == 4)
+            return (idx >> 6) * STRIDE + (idx & 63);
+        else
+            return (idx / GROUP) * STRIDE + (idx % GROUP);
+    };
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    constexpr int WARPS = BLOCK_THREADS / 32;
+    if (x_block) {
+        for (int base = warp * 64; base < cols; base += WARPS * 64) {
+            const int i0 = base + 2 * lane, i1 = i0 + 1;
+            float v0 = i0 < cols ? __bfloat162float(__ldg(in_row + i0)) : 0.F;
+            float v1 = i1 < cols ? __bfloat162float(__ldg(in_row + i1)) : 0.F;
+            hadamard_warp(v0, v1, lane, x_block);
+            if (i0 < cols) x_rot[map(i0)] = v0;
+            if (i1 < cols) x_rot[map(i1)] = v1;
+        }
+    } else {
+        for (int c = threadIdx.x; c < cols; c += BLOCK_THREADS) x_rot[map(c)] = __bfloat162float(__ldg(in_row + c));
+    }
+    for (int c = cols + threadIdx.x; c < k_pad; c += BLOCK_THREADS) x_rot[map(c)] = 0.F;
+}
+
+// Coalesced 8-lane-per-row BF16 decode kernel (4 rows/warp, 16 rows/CTA):
+// - 8 lanes load 8 consecutive 16B code groups (128B = 1 full L1 cache line / 4 HBM3 sectors) per row.
+// - Software-prefetches next group's codes & scale while computing the current 16-code dot product.
+// - Unrolls 4 codes (1 uint32 word) at a time to overlap shared-memory FP16 LUT latency.
+template <int DIM, bool GATED>
+__global__ void __launch_bounds__(DECODE_THREADS)
+    vq_decode_bf16(const __grid_constant__ View input_view, const __grid_constant__ View values_view,
+                   const __grid_constant__ View scales_view, const __grid_constant__ View global_view,
+                   const __grid_constant__ View routes_view, const float4* __restrict__ codebook,
+                   float* __restrict__ projected, Geometry g, int x_block) {
+    constexpr int GROUP = DIM * 16;
+    constexpr int STRIDE = GROUP + 4;
+    extern __shared__ __align__(16) unsigned char dynamic_smem[];
+    auto* lut0 = reinterpret_cast<float*>(dynamic_smem);
+    auto* lut1 = lut0 + 256;
+    auto* lut2 = lut1 + 256;
+    auto* lut3 = lut2 + 256;
+    auto* x_rot = lut0 + DIM * 256;
+
+    const auto pair = static_cast<std::int64_t>(blockIdx.y);
+    const auto* routes = static_cast<const float*>(address(routes_view));
+    const float id = routes[pair * 2];
+    const auto row_block = static_cast<std::int64_t>(blockIdx.x) * DECODE_ROWS_PER_BLOCK;
+    if (!(id >= 0.F && id < static_cast<float>(g.experts) && id == truncf(id))) {
+        if (threadIdx.x < DECODE_ROWS_PER_BLOCK && row_block + threadIdx.x < g.rows)
+            projected[pair * g.rows + row_block + threadIdx.x] = nanf("");
+        return;
+    }
+
+    for (int code = threadIdx.x; code < 256; code += DECODE_THREADS) {
+        const float4 v = codebook[code & 127];
+        const float s = (code & 128) ? -1.F : 1.F;
+        lut0[code] = v.x * s;
+        lut1[code] = v.y * s;
+        lut2[code] = v.z * s;
+        if constexpr (DIM == 4) lut3[code] = v.w * s;
+    }
+    const auto* in_ptr = static_cast<const __nv_bfloat16*>(address(input_view)) + (GATED ? pair / g.top : pair) * g.cols;
+    load_rotate_bf16_padded<DIM, DECODE_THREADS>(in_ptr, x_rot, static_cast<int>(g.cols), static_cast<int>(g.k_pad),
+                                                 x_block);
+    __syncthreads();
+
+    const int sub = threadIdx.x & 7;
+    const auto row = row_block + (threadIdx.x >> 3);
+    if (row >= g.rows) return;
+    const auto r = static_cast<std::int64_t>(id) * g.rows + row;
+    const auto row_codes = g.n_groups * 16;
+    const auto* codes = static_cast<const unsigned char*>(address(values_view)) + r * row_codes;
+    const auto* group_scales = static_cast<const unsigned char*>(address(scales_view)) + r * g.n_groups;
+
+    float total = 0.F;
+    const int n_groups = static_cast<int>(g.n_groups);
+    if (sub < n_groups) {
+        float scale = static_cast<float>(__ldg(group_scales + sub));
+        uint4 packed = scale != 0.F ? __ldg(reinterpret_cast<const uint4*>(codes + sub * 16)) : make_uint4(0, 0, 0, 0);
+        for (int group = sub; group < n_groups; group += 8) {
+            const int next_g = group + 8;
+            float next_scale = 0.F;
+            uint4 next_packed = make_uint4(0, 0, 0, 0);
+            if (next_g < n_groups) {
+                next_scale = static_cast<float>(__ldg(group_scales + next_g));
+                if (next_scale != 0.F) next_packed = __ldg(reinterpret_cast<const uint4*>(codes + next_g * 16));
+            }
+            if (scale != 0.F) {
+                const unsigned words[4] = {packed.x, packed.y, packed.z, packed.w};
+                const float* xb = x_rot + group * STRIDE;
+                float sum = 0.F;
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const unsigned word = words[w];
+                    const unsigned c0 = word & 255U, c1 = (word >> 8) & 255U, c2 = (word >> 16) & 255U,
+                                   c3 = (word >> 24) & 255U;
+                    const unsigned cs[4] = {c0, c1, c2, c3};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int v = w * 4 + j;
+                        const unsigned c = cs[j];
+                        if constexpr (DIM == 4) {
+                            const float4 a = *reinterpret_cast<const float4*>(xb + 4 * v);
+                            sum = fmaf(a.x, lut0[c], fmaf(a.y, lut1[c], fmaf(a.z, lut2[c], fmaf(a.w, lut3[c], sum))));
+                        } else {
+                            sum = fmaf(xb[3 * v], lut0[c],
+                                       fmaf(xb[3 * v + 1], lut1[c], fmaf(xb[3 * v + 2], lut2[c], sum)));
+                        }
+                    }
+                }
+                total = fmaf(sum, scale, total);
+            }
+            scale = next_scale;
+            packed = next_packed;
+        }
+    }
+    total += __shfl_xor_sync(0xffffffffU, total, 4);
+    total += __shfl_xor_sync(0xffffffffU, total, 2);
+    total += __shfl_xor_sync(0xffffffffU, total, 1);
+    if (sub == 0) {
+        const auto* global = static_cast<const float*>(address(global_view));
+        projected[pair * g.rows + row] = total * __ldg(global + r);
+    }
+}
+
+// Fast warp-level finish for gated projections when rows % 128 == 0: 1 warp per 64-row (gate, up) block,
+// running register-only FWHT-64, softcapped SiLU, and route weight with zero shared memory or __syncthreads().
+__global__ void __launch_bounds__(128) finish_gated_warp64(const float* __restrict__ projected,
+                                                           const __grid_constant__ View routes_view,
+                                                           const __grid_constant__ View output, Geometry g,
+                                                           float gate_cap, float up_cap) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const auto hidden = g.rows / 2;
+    const auto row_block = (static_cast<std::int64_t>(blockIdx.x) * 4 + warp) * 64;
+    if (row_block >= hidden) return;
+    const auto item = static_cast<std::int64_t>(blockIdx.y);
+    const auto r0 = row_block + 2 * lane, r1 = r0 + 1;
+    const auto base = item * g.rows;
+    float g0 = projected[base + r0], g1 = projected[base + r1];
+    float u0 = projected[base + hidden + r0], u1 = projected[base + hidden + r1];
+    hadamard_warp(g0, g1, lane, 64);
+    hadamard_warp(u0, u1, lane, 64);
+    const float weight = static_cast<const float*>(address(routes_view))[item * 2 + 1];
+    const auto apply = [&](float gate, float up) {
+        const float cg = tanhf(gate / gate_cap) * gate_cap;
+        const float cu = tanhf(up / up_cap) * up_cap;
+        return cg / (1.F + expf(-gate)) * cu * weight;
+    };
+    write(output, item * hidden + r0, apply(g0, u0));
+    write(output, item * hidden + r1, apply(g1, u1));
+}
+
+// Fast warp-level finish for down projections when rows % 64 == 0: 1 warp per 64-row block,
+// summing top-k slots and running register-only FWHT-64 with zero shared memory or __syncthreads().
+__global__ void __launch_bounds__(128) finish_down_warp64(const float* __restrict__ projected,
+                                                          const __grid_constant__ View output, Geometry g) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const auto row_block = (static_cast<std::int64_t>(blockIdx.x) * 4 + warp) * 64;
+    if (row_block >= g.rows) return;
+    const auto token = static_cast<std::int64_t>(blockIdx.y);
+    const auto r0 = row_block + 2 * lane, r1 = r0 + 1;
+    float v0 = 0.F, v1 = 0.F;
+    const auto base = token * g.top * g.rows;
+    for (std::int64_t slot = 0; slot < g.top; ++slot) {
+        v0 += projected[base + slot * g.rows + r0];
+        v1 += projected[base + slot * g.rows + r1];
+    }
+    hadamard_warp(v0, v1, lane, 64);
+    write(output, token * g.rows + r0, v0);
+    write(output, token * g.rows + r1, v1);
+}
+
+// One warp per (row, pair) fallback for F32 activations or k_pad > MAX_DECODE_SMEM_K.
 template <int DIM, bool GATED>
 __global__ void __launch_bounds__(THREADS)
     vq_rows(const float* rotated, const __grid_constant__ View values_view, const __grid_constant__ View scales_view,
@@ -135,16 +333,13 @@ __global__ void __launch_bounds__(THREADS)
     const auto row = static_cast<std::int64_t>(blockIdx.x) * ROW_WARPS + (threadIdx.x >> 5);
     if (row >= g.rows) return;
     const auto row_codes = g.n_groups * 16;
-    const auto items = GATED ? g.tokens * g.top : g.tokens;
-    for (auto item = static_cast<std::int64_t>(blockIdx.y); item < items; item += gridDim.y) {
+    const auto items = g.tokens * g.top;
+    for (auto pair = static_cast<std::int64_t>(blockIdx.y); pair < items; pair += gridDim.y) {
+        const float id = routes[pair * 2];
         float output = 0.F;
-        for (std::int64_t slot = 0; slot < (GATED ? 1 : g.top); ++slot) {
-            const auto pair = GATED ? item : item * g.top + slot;
-            const float id = routes[pair * 2];
-            if (!(id >= 0.F && id < static_cast<float>(g.experts) && id == truncf(id))) {
-                output = nanf("");
-                break;
-            }
+        if (!(id >= 0.F && id < static_cast<float>(g.experts) && id == truncf(id))) {
+            output = nanf("");
+        } else {
             const auto r = static_cast<std::int64_t>(id) * g.rows + row;
             const auto* codes = values + r * row_codes;
             const auto* group_scales = scales + r * g.n_groups;
@@ -172,9 +367,9 @@ __global__ void __launch_bounds__(THREADS)
                 }
                 total = fmaf(sum, scale, total);
             }
-            output += warp_sum(total) * global[r];
+            output = warp_sum(total) * global[r];
         }
-        if (lane == 0) projected[item * g.rows + row] = output;
+        if (lane == 0) projected[pair * g.rows + row] = output;
     }
 }
 
@@ -530,7 +725,7 @@ __global__ void __launch_bounds__(THREADS) finish_rows(const float* projected,
 template <int DIM, bool GATED>
 auto launch_rows(const Launch& plan, void* workspace, const float* codebook, float* projected, const Geometry& g,
                  bool bf16, cudaStream_t stream) -> void {
-    const auto items = GATED ? g.tokens * g.top : g.tokens;
+    const auto pairs_total = g.tokens * g.top;
     if (g.tokens >= PREFILL_TOKENS) {
         const auto layout = workspace_layout(g, bf16);
         auto* base = static_cast<unsigned char*>(workspace);
@@ -539,11 +734,11 @@ auto launch_rows(const Launch& plan, void* workspace, const float* codebook, flo
         auto* tiles = reinterpret_cast<int*>(base + layout.tiles);
         const int tile_m = prefill_tile_m(g, bf16);
         check(cudaMemsetAsync(counts, 0, static_cast<std::size_t>(g.experts + 1) * sizeof(int), stream));
-        const auto pair_blocks = static_cast<unsigned>((g.tokens * g.top + THREADS - 1) / THREADS);
+        const auto pair_blocks = static_cast<unsigned>((pairs_total + THREADS - 1) / THREADS);
         kernel::bucket_pairs<<<pair_blocks, THREADS, 0, stream>>>(plan.inputs[4], counts, pairs, projected, g);
         kernel::bucket_tiles<<<static_cast<unsigned>((g.experts + 127) / 128), 128, 0, stream>>>(
             counts, tiles, static_cast<int>(g.experts), tile_m);
-        const auto max_tiles = (g.tokens * g.top + tile_m - 1) / tile_m + g.experts;
+        const auto max_tiles = (pairs_total + tile_m - 1) / tile_m + g.experts;
         const dim3 prefill_grid(static_cast<unsigned>((g.rows + TILE_N - 1) / TILE_N),
                                 static_cast<unsigned>(std::min<std::int64_t>(max_tiles, MAX_GRID_Y)));
         if (bf16 && tile_m == TILE_M_LARGE) {
@@ -562,7 +757,7 @@ auto launch_rows(const Launch& plan, void* workspace, const float* codebook, flo
         return;
     }
     const dim3 grid(static_cast<unsigned>((g.rows + ROW_WARPS - 1) / ROW_WARPS),
-                    static_cast<unsigned>(std::min<std::int64_t>(items, MAX_GRID_Y)));
+                    static_cast<unsigned>(std::min<std::int64_t>(pairs_total, MAX_GRID_Y)));
     kernel::vq_rows<DIM, GATED><<<grid, THREADS, 0, stream>>>(
         static_cast<const float*>(workspace), plan.inputs[1], plan.inputs[2], plan.inputs[3], plan.inputs[4],
         reinterpret_cast<const float4*>(codebook), projected, g);
@@ -670,41 +865,74 @@ auto vq_expert_linear(const Launch& plan, const float* codebook, void* workspace
     const auto items = g.gated ? g.tokens * g.top : g.tokens;
     const auto layout = workspace_layout(g, bf16);
     auto* projected = reinterpret_cast<float*>(static_cast<unsigned char*>(workspace) + layout.projected);
-    if (g.tokens >= PREFILL_TOKENS && bf16) {
-        kernel::rotate_columns<__nv_bfloat16>
-            <<<static_cast<unsigned>(input_rows), THREADS, g.cols * sizeof(float), stream>>>(
-                input, static_cast<__nv_bfloat16*>(workspace), static_cast<int>(g.cols), static_cast<int>(g.k_pad),
-                hadamard_block(g.cols, false));
-    } else {
-        kernel::rotate_columns<float><<<static_cast<unsigned>(input_rows), THREADS, g.cols * sizeof(float), stream>>>(
-            input, static_cast<float*>(workspace), static_cast<int>(g.cols), static_cast<int>(g.k_pad),
-            hadamard_block(g.cols, false));
-    }
     const auto* table = codebook + (g.dim == 3 ? 0 : VQ_CODEBOOK_FLOATS / 2);
-    if (g.dim == 3 && g.gated)
-        launch_rows<3, true>(plan, workspace, table, projected, g, bf16, stream);
-    else if (g.dim == 3)
-        launch_rows<3, false>(plan, workspace, table, projected, g, bf16, stream);
-    else if (g.gated)
-        launch_rows<4, true>(plan, workspace, table, projected, g, bf16, stream);
-    else
-        launch_rows<4, false>(plan, workspace, table, projected, g, bf16, stream);
     float gate_cap = 0, up_cap = 0;
     const auto gate_bits = static_cast<std::int32_t>(plan.attributes[1]);
     const auto up_bits = static_cast<std::int32_t>(plan.attributes[2]);
     std::memcpy(&gate_cap, &gate_bits, sizeof(gate_cap));
     std::memcpy(&up_cap, &up_bits, sizeof(up_cap));
+    const int x_block = hadamard_block(g.cols, false);
+    const int y_block = hadamard_block(g.rows, true);
+
+    if (g.tokens < PREFILL_TOKENS && bf16 && g.k_pad <= MAX_DECODE_SMEM_K) {
+        const auto pairs_total = g.tokens * g.top;
+        const dim3 grid(static_cast<unsigned>((g.rows + DECODE_ROWS_PER_BLOCK - 1) / DECODE_ROWS_PER_BLOCK),
+                        static_cast<unsigned>(pairs_total));
+        const std::size_t stride = static_cast<std::size_t>(g.group + 4);
+        const std::size_t smem =
+            (static_cast<std::size_t>(g.dim) * 256 + static_cast<std::size_t>(g.n_groups) * stride) * sizeof(float);
+        if (g.dim == 3 && g.gated)
+            kernel::vq_decode_bf16<3, true><<<grid, DECODE_THREADS, smem, stream>>>(
+                input, plan.inputs[1], plan.inputs[2], plan.inputs[3], plan.inputs[4],
+                reinterpret_cast<const float4*>(table), projected, g, x_block);
+        else if (g.dim == 3)
+            kernel::vq_decode_bf16<3, false><<<grid, DECODE_THREADS, smem, stream>>>(
+                input, plan.inputs[1], plan.inputs[2], plan.inputs[3], plan.inputs[4],
+                reinterpret_cast<const float4*>(table), projected, g, x_block);
+        else if (g.gated)
+            kernel::vq_decode_bf16<4, true><<<grid, DECODE_THREADS, smem, stream>>>(
+                input, plan.inputs[1], plan.inputs[2], plan.inputs[3], plan.inputs[4],
+                reinterpret_cast<const float4*>(table), projected, g, x_block);
+        else
+            kernel::vq_decode_bf16<4, false><<<grid, DECODE_THREADS, smem, stream>>>(
+                input, plan.inputs[1], plan.inputs[2], plan.inputs[3], plan.inputs[4],
+                reinterpret_cast<const float4*>(table), projected, g, x_block);
+    } else {
+        if (g.tokens >= PREFILL_TOKENS && bf16) {
+            kernel::rotate_columns<__nv_bfloat16>
+                <<<static_cast<unsigned>(input_rows), THREADS, g.cols * sizeof(float), stream>>>(
+                    input, static_cast<__nv_bfloat16*>(workspace), static_cast<int>(g.cols), static_cast<int>(g.k_pad),
+                    x_block);
+        } else {
+            kernel::rotate_columns<float>
+                <<<static_cast<unsigned>(input_rows), THREADS, g.cols * sizeof(float), stream>>>(
+                    input, static_cast<float*>(workspace), static_cast<int>(g.cols), static_cast<int>(g.k_pad),
+                    x_block);
+        }
+        if (g.dim == 3 && g.gated)
+            launch_rows<3, true>(plan, workspace, table, projected, g, bf16, stream);
+        else if (g.dim == 3)
+            launch_rows<3, false>(plan, workspace, table, projected, g, bf16, stream);
+        else if (g.gated)
+            launch_rows<4, true>(plan, workspace, table, projected, g, bf16, stream);
+        else
+            launch_rows<4, false>(plan, workspace, table, projected, g, bf16, stream);
+    }
     const auto shared = static_cast<std::size_t>(g.rows) * sizeof(float);
-    const auto block = hadamard_block(g.rows, true);
-    if (g.gated)
+    if (g.gated && g.rows % 128 == 0 && items <= MAX_GRID_Y) {
+        const dim3 fgrid(static_cast<unsigned>((g.rows / 128 + 3) / 4), static_cast<unsigned>(items));
+        kernel::finish_gated_warp64<<<fgrid, 128, 0, stream>>>(projected, plan.inputs[4], plan.output, g, gate_cap,
+                                                               up_cap);
+    } else if (g.gated) {
         kernel::finish_rows<true><<<static_cast<unsigned>(items), THREADS, shared, stream>>>(
-            projected, plan.inputs[4], plan.output, g, block, gate_cap, up_cap);
-    else if (g.tokens >= PREFILL_TOKENS)
+            projected, plan.inputs[4], plan.output, g, y_block, gate_cap, up_cap);
+    } else if (y_block == 64 && g.tokens <= MAX_GRID_Y) {
+        const dim3 fgrid(static_cast<unsigned>((g.rows / 64 + 3) / 4), static_cast<unsigned>(g.tokens));
+        kernel::finish_down_warp64<<<fgrid, 128, 0, stream>>>(projected, plan.output, g);
+    } else {
         kernel::finish_rows<false, true><<<static_cast<unsigned>(items), THREADS, shared, stream>>>(
-            projected, plan.inputs[4], plan.output, g, block, gate_cap, up_cap);
-    else
-        kernel::finish_rows<false><<<static_cast<unsigned>(items), THREADS, shared, stream>>>(
-            projected, plan.inputs[4], plan.output, g, block, gate_cap, up_cap);
+            projected, plan.inputs[4], plan.output, g, y_block, gate_cap, up_cap);
+    }
 }
 
 } // namespace kidi::cuda

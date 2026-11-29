@@ -1217,6 +1217,13 @@ struct Program::Impl {
             } else if (tensor_projection && !vector_projection) {
                 accumulators.reset(allocate(descriptor.output.elements() * sizeof(int), device));
             }
+        } else if (operation == Op::RELATIVE_ATTENTION) {
+            if (const auto bytes = relative_attention_workspace_bytes(descriptor)) {
+                if (descriptor.projection_cache)
+                    shared_workspace = descriptor.projection_cache->workspace(device, bytes);
+                else
+                    scratch.reset(allocate(bytes, device));
+            }
         } else if (operation == Op::EXPERT_LINEAR && vq_format(descriptor.attributes[3])) {
             vq_codebook = vq_device_codebook(device);
             const auto bytes = vq_expert_workspace_bytes(descriptor);
@@ -1501,7 +1508,8 @@ void Program::run(const Tensor* inputs, int count, void* output) {
                operation == Op::DEQUANTIZE_EXPERTS ||
                operation == Op::BLOCK_SCALED_LINEAR || operation == Op::ROUTE_EXPERTS ||
                operation == Op::BLEND_PROLOGUE || operation == Op::BLEND_EPILOGUE) {
-        fused_operation(launch, operation, execution_stream);
+        fused_operation(launch, operation, execution_stream,
+                        impl_->shared_workspace ? impl_->shared_workspace.get() : impl_->scratch.get());
     } else if (operation == Op::EXPERT_LINEAR && vq_format(descriptor.attributes[3])) {
         vq_expert_linear(launch, impl_->vq_codebook,
                          impl_->shared_workspace ? impl_->shared_workspace.get() : impl_->scratch.get(),

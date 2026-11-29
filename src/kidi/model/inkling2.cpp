@@ -1098,10 +1098,11 @@ auto Inkling2Impl::attention(std::int32_t layer, const std::array<Tensor, 3>& in
     const auto& k_weight = weight(p + (is_local ? "k_sconv.weight" : "k_sconv.static_w"));
     const auto& v_weight = weight(p + (is_local ? "v_sconv.weight" : "v_sconv.static_w"));
     const auto conv_scale = is_local ? plain : dynamic;
+    const bool fuse_kv_conv = device().kind == tensor::DeviceKind::CUDA;
     k = convolve(k, cache.key_conv, k_weight, k_taps, conv_slot, tail_slots, conv_scale, {}, {},
-                 cache.record_rewind ? &cache.rewind_inputs[0] : nullptr, false);
+                 cache.record_rewind ? &cache.rewind_inputs[0] : nullptr, fuse_kv_conv);
     v = convolve(v, cache.value_conv, v_weight, v_taps, conv_slot, tail_slots, conv_scale, {}, {},
-                 cache.record_rewind ? &cache.rewind_inputs[1] : nullptr, false);
+                 cache.record_rewind ? &cache.rewind_inputs[1] : nullptr, fuse_kv_conv);
     q = context.l2_clip(context.reshape(q, {T, heads_, head_width_}), weight(p + "q_l2_clip.scale"), qk_clip_);
     k = context.l2_clip(context.reshape(k, {T, key_heads_, head_width_}), {}, qk_clip_);
     v = context.rms_norm(context.reshape(v, {T, key_heads_, head_width_}), weight("ones.head"), EPSILON);

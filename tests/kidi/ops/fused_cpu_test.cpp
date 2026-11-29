@@ -416,7 +416,8 @@ TEST(FusedCpuTest, CudaVqExpertsMatchCpu) {
                 SCOPED_TRACE(width);
                 SCOPED_TRACE(static_cast<int>(format));
                 SCOPED_TRACE(tokens);
-                const std::int64_t ROWS = width == 17 ? 70 : (width >= 1152 && tokens == 16 ? 2304 : 192);
+                const std::int64_t ROWS =
+                    width == 17 ? 70 : (width >= 1152 && (tokens == 1 || tokens == 16) ? 2304 : 192);
                 std::vector<float> weights(EXPERTS * ROWS * width), input(tokens * TOP * width), routes;
                 for (auto& value : weights) value = normal(random);
                 std::fill(weights.begin() + (EXPERTS - 1) * ROWS * width, weights.end(), 0.F);
