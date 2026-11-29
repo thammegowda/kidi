@@ -196,6 +196,17 @@ public:
     auto gelu_gate(const Tensor& gate_up) -> Tensor;
     auto silu_gate(const Tensor& gate_up, float gate_cap = 0.F, float up_cap = 0.F, const Tensor& row_weights = {})
         -> Tensor;
+    /// value * sigmoid(gate) for same-shaped operands. CPU only.
+    auto sigmoid_multiply(const Tensor& gate, const Tensor& value) -> Tensor;
+    /// Depthwise causal convolution + SiLU of `input` [..., tokens, channels] with `weight` [channels, kernel];
+    /// `state` (F32 [kernel - 1, channels]) supplies earlier rows and is advanced in place. Returns F32. CPU only.
+    auto causal_convolution_silu(const Tensor& input, const Tensor& weight, Tensor& state) -> Tensor;
+    /// Gated DeltaNet recurrence (see cpu::gated_delta_rule) over `mixed` [..., tokens, 2 * key_heads * key_width +
+    /// value_heads * value_width] with `a`/`b` [..., tokens, value_heads] and per-head `a_log`/`dt_bias`. `state`
+    /// (F32 [value_heads, key_width, value_width]) is advanced in place. Returns F32 [1, tokens, value_heads *
+    /// value_width]. CPU only.
+    auto gated_delta_rule(const Tensor& mixed, const Tensor& a, const Tensor& b, const Tensor& a_log,
+                          const Tensor& dt_bias, Tensor& state, std::int64_t key_heads) -> Tensor;
     /// Expands NVFP4 (U8, E4M3 block scales and FP32 expert scales) or MXFP8 (E4M3, U8 exponents) to
     /// BF16 [experts, rows, columns] for reference comparisons. Native inference does not expand or rearrange weights.
     auto dequantize_experts(const Tensor& values, const Tensor& scales, const Tensor& global = {},

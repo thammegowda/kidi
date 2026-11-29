@@ -94,8 +94,8 @@ RTG is an import/package format, not the owner of general modeling code. Do not
 add independent CPU and GPU model implementations. Backend fusion belongs in
 operators, not duplicated Transformer equations.
 
-`kidi::model` contains Gemma 4, its vision tower, Transformer, Whisper, Qwen3
-and OmniVoice model implementations. Model-specific validation, parameter binding and checkpoint
+`kidi::model` contains Gemma 4, its vision tower, Transformer, Whisper, Qwen3,
+Qwen3.5 and OmniVoice model implementations. Model-specific validation, parameter binding and checkpoint
 customizations stay with the model. Models define metadata layout, required
 sidecars, source compatibility, conversion/export rules and cache identity.
 `kidi::checkpoint` invokes those hooks while owning filesystem access, source
@@ -437,13 +437,24 @@ callback failures through the existing error result. Streaming starts after enco
 
 ## Image Input
 
-`image::prepare_gemma4` owns bounded Tahoma Vision decoding, aspect-preserving antialiased bicubic resizing, and RGB
-patch layout. `model::Gemma4Vision` binds the checkpoint vision tower/projector and composes existing eager operators
+`image::decode_resized` owns bounded Tahoma Vision decoding and antialiased bicubic resizing (float, or Pillow's
+8-bit fixed-point arithmetic) and composites transparent images over HF's checkerboard when a model asks for it.
+`image::prepare_gemma4`, `image::prepare_qwen3_5` and `image::prepare_inkling2` choose the target size and RGB patch
+layout. `model::Qwen3_5Vision` implements the Qwen3.5 ViT (interpolated learned positions, 2D rotary
+per-frame attention, 2x2 patch merger) behind the same `VisionModel::encode_image` interface; its spans carry the
+merged grid for the text model's M-RoPE positions. `model::Inkling2Vision` is a native-resolution ViT with a class
+token, interpolated learned positions, layer scale, axial 2D rotary attention (the shared `layers::VisionAttention`,
+with query/key heads reordered at load from interleaved to half-split rotation) and a 2x2 patch MLP; Inkling-2 splices
+its soft tokens after the embedding norm. `model::Gemma4Vision` binds the checkpoint vision tower/projector and composes existing eager operators
 for axial rotary attention, RMS normalization, gated feed-forward layers, and spatial pooling. The default mobile
 checkpoint uses trained INT8 vision projections; FP32 and QAT tiny fixtures are checked against Transformers.
 
-Chat messages may supply local image paths. `Generator::enqueue_chat` lazily loads the vision module, expands the
-checkpoint's image markers, and attaches positioned image vectors to the request. The text model uses PAD token lookup
+Each multimodal model type registers a `model::VisionDescriptor` (tower factory, config check, token count, and
+placeholder token with optional prefix/suffix); all model types are registered under their base name and gain image
+input whenever the checkpoint has a supported `vision_config`. Chat messages may supply local image paths.
+`Generator::enqueue_chat` lazily loads the vision module, renders image parts with the checkpoint's own chat template,
+expands each rendered placeholder to the image's soft-token count (as the HF processors do), and attaches positioned
+image vectors to the request. The text model uses PAD token lookup
 for image positions' per-layer token embeddings, inserts projected image vectors before the per-layer model projection,
 and uses the supported model's normal causal mask. Encoded images and features are bounded to the current request's
 eight-image/32-MiB limit. Exact encoded content joins the serving prefix compatibility key; matching placeholder IDs

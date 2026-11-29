@@ -64,6 +64,48 @@ auto normalize_for_slot(std::string_view name, tensor::Tensor value, const core:
 
 } // namespace
 
+auto zero_embedding_tokens(std::span<const std::int32_t> tokens, std::span<const EmbeddingSpan> spans,
+                           std::size_t position, std::int32_t placeholder) -> std::vector<std::int32_t> {
+    std::vector<std::int32_t> result(tokens.begin(), tokens.end());
+    for (const auto& span : spans) {
+        if (!span.embeddings.defined() || span.embeddings.dimensions() != 3 || span.embeddings.size(0) != 1)
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid multimodal embedding span"});
+        const auto start = std::max(position, span.position);
+        const auto end = std::min(position + tokens.size(), span.position + span.embeddings.size(1));
+        if (start < end) std::ranges::fill(std::span(result).subspan(start - position, end - start), placeholder);
+    }
+    return result;
+}
+
+auto apply_embedding_spans(ops::Context& context, tensor::Tensor& target, std::span<const EmbeddingSpan> spans,
+                           std::size_t position, std::int32_t hidden_size, std::int64_t sequence_axis,
+                           std::optional<tensor::DType> expected_dtype) -> void {
+    if (!target.defined() || target.dimensions() < 2) {
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "embedding target must have at least two dimensions"});
+    }
+    if (sequence_axis < 0) sequence_axis += target.dimensions();
+    if (sequence_axis < 0 || sequence_axis >= target.dimensions() - 1 ||
+        target.size(target.dimensions() - 1) != hidden_size || target.device() != context.device()) {
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid embedding target shape or device"});
+    }
+    const auto length = static_cast<std::size_t>(target.size(sequence_axis));
+    for (const auto& span : spans) {
+        if (!span.embeddings.defined() || span.embeddings.dimensions() != 3 || span.embeddings.size(0) != 1 ||
+            span.embeddings.size(2) != hidden_size || span.embeddings.device() != target.device() ||
+            (expected_dtype && span.embeddings.dtype() != *expected_dtype)) {
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid multimodal embedding span"});
+        }
+        const auto start = std::max(position, span.position);
+        const auto end = std::min(position + length, span.position + static_cast<std::size_t>(span.embeddings.size(1)));
+        if (start >= end) continue;
+        auto rows = context.slice(span.embeddings, 1, static_cast<std::int64_t>(start - span.position),
+                                  static_cast<std::int64_t>(end - start));
+        if (sequence_axis == 0) rows = context.reshape(rows, {static_cast<std::int64_t>(end - start), hidden_size});
+        if (!expected_dtype && rows.dtype() != target.dtype()) rows = context.cast(rows, target.dtype());
+        context.copy_slice_(target, rows, sequence_axis, static_cast<std::int64_t>(start - position));
+    }
+}
+
 auto Model::map_checkpoint(const checkpoint::Weights& weights) const -> Result<checkpoint::Weights> {
     const auto specs = state_mapping_specs();
     return weights.mapped(specs);

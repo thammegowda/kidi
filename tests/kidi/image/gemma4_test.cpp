@@ -118,7 +118,8 @@ rope_parameters: {rope_theta: 10000}
     const auto model = model::Gemma4Vision(config, 20, true);
     require(model->set_checkpoint(weights));
     for (const auto& [name, value] : model->state_dict())
-        EXPECT_EQ(value.dtype(), state.at("model." + name).dtype()) << "normalized vision weight dtype changed: " << name;
+        EXPECT_EQ(value.dtype(), state.at("model." + name).dtype())
+            << "normalized vision weight dtype changed: " << name;
     std::filesystem::remove(file);
 }
 
@@ -146,6 +147,20 @@ TEST(Gemma4ImageTest, PreparesPatches) {
         for (std::size_t index = 0; index < image->patches.size(); ++index)
             ASSERT_LE(std::abs(image->patches[index] * 255 - std::array<float, 3>{32, 128, 224}[index % 3]), 2)
                 << "patch value " << index;
+    }
+}
+
+TEST(Gemma4ImageTest, ReadsImageDimensionsFromHeaders) {
+    const std::vector<std::uint8_t> png{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13,
+                                        73,  72, 68, 82, 0,  0,  0,  48, 0, 0, 0, 96};
+    const std::vector<std::uint8_t> jpeg{0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x60,
+                                         0x00, 0x30, 0x03, 0x01, 0x11, 0x00, 0xff, 0xd9};
+    const std::string ppm = "P6\n# size\n48 96\n255\n";
+    for (const auto& encoded : {std::span<const std::uint8_t>(png), std::span<const std::uint8_t>(jpeg),
+                                std::span(reinterpret_cast<const std::uint8_t*>(ppm.data()), ppm.size())}) {
+        const auto dimensions = kidi::image::decoded_size(encoded);
+        ASSERT_TRUE(dimensions) << dimensions.error().message;
+        EXPECT_EQ(*dimensions, (std::pair{48, 96}));
     }
 }
 

@@ -890,6 +890,15 @@ auto Inkling2Impl::grow_state(LanguageModelState& base, std::size_t capacity) ->
     }
 }
 
+auto Inkling2State::attach_embeddings(std::vector<EmbeddingSpan> spans) -> Result<void> {
+    for (const auto& span : spans)
+        if (!span.embeddings.defined() || span.embeddings.dimensions() != 3 || span.embeddings.size(0) != 1 ||
+            span.position + span.embeddings.size(1) > capacity)
+            return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Inkling-2 embedding span"});
+    images = std::move(spans);
+    return {};
+}
+
 auto Inkling2Impl::rewind(LanguageModelState& base, std::size_t position) -> Result<void> {
     auto* state = dynamic_cast<Inkling2State*>(&base);
     if (!state || !state->capacity || state->position > state->capacity || position > state->position)
@@ -939,6 +948,7 @@ auto Inkling2Impl::rewind(LanguageModelState& base, std::size_t position) -> Res
         if (position < state->verify_position) state->verify_convs.clear();
         state->verify_end = std::min(state->verify_end, position);
         state->position = position;
+        std::erase_if(state->images, [&](const EmbeddingSpan& span) { return span.position >= position; });
         return {};
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
@@ -1346,7 +1356,9 @@ auto Inkling2Impl::execute_step(const Tensor& ids, const Tensor& positions, cons
         return rows;
     }();
     if (embedded.dtype() != activation_) embedded = context.cast(embedded, activation_);
-    Stream stream{{}, context.rms_norm(embedded, weight("embed_norm.weight"), EPSILON)};
+    auto normed = context.rms_norm(embedded, weight("embed_norm.weight"), EPSILON);
+    apply_embedding_spans(context, normed, state.images, state.position, hidden_, 0);
+    Stream stream{{}, std::move(normed)};
     std::size_t visit_index = 0;
     for (std::int32_t layer = 0; layer < core_start_; ++layer)
         stream = visit(layer, std::move(stream), state.visits[visit_index++], positions, local_positions, conv_slot,

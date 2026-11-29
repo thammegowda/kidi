@@ -64,7 +64,9 @@ auto find_package_spec(std::string_view type) -> const PackageSpec* {
     return nullptr;
 }
 
-auto is_weight_file(std::string_view name) -> bool { return name.ends_with(".safetensors") || name.ends_with(".bin"); }
+auto is_weight_file(std::string_view name) -> bool {
+    return name.ends_with(".safetensors") || name.ends_with(".bin") || name.ends_with(".safetensors.index.json");
+}
 
 auto config_key_for(std::string_view filename) -> std::string {
     const auto base = std::filesystem::path(filename).filename().string();
@@ -283,10 +285,7 @@ auto load_config(const std::filesystem::path& path) -> Result<YAML::Node> {
         config["format_version"] = 1;
         if (!spec->task.empty()) config["task"] = spec->task;
         if (document["external_tensors"]) config["external_tensors"] = YAML::Clone(document["external_tensors"]);
-        if (manifest["vision_config"]) {
-            config["vision"] = YAML::Clone(manifest["vision_config"]);
-            if (manifest["image_token_id"]) config["image_token_id"] = manifest["image_token_id"];
-        }
+        if (manifest["vision_config"]) config["vision"] = YAML::Clone(manifest["vision_config"]);
 
         const auto model_node = !spec->model_key.empty() ? manifest[spec->model_key] : manifest["model"];
         config["model"] = YAML::Clone(model_node && model_node.IsMap() ? model_node : manifest);

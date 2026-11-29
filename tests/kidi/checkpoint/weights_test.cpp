@@ -446,4 +446,31 @@ TEST_F(SafetensorsTest, SavesAndReloads) {
     std::filesystem::remove(saved_path);
 }
 
+TEST_F(SafetensorsTest, LoadsShardIndex) {
+    const auto directory = temp_path("kidi-weights-shards", "");
+    std::filesystem::create_directories(directory);
+    auto state = *weights->state_dict();
+    kidi::StateDict first, second;
+    for (auto& [name, value] : state) (name == "weight" ? first : second).emplace(name, std::move(value));
+    ASSERT_TRUE(kidi::checkpoint::Weights::save(directory / "a.safetensors", first));
+    ASSERT_TRUE(kidi::checkpoint::Weights::save(directory / "b.safetensors", second));
+    const auto index = directory / "model.safetensors.index.json";
+    const auto write_index = [&](std::string_view extra) {
+        std::ofstream output(index);
+        output << R"({"metadata":{},"weight_map":{"weight":"a.safetensors")" << extra;
+        for (const auto& [name, value] : second) output << ",\"" << name << "\":\"b.safetensors\"";
+        output << "}}";
+    };
+    write_index("");
+    EXPECT_EQ(*kidi::checkpoint::shard_files(index), (std::vector<std::string>{"a.safetensors", "b.safetensors"}));
+    const auto loaded = kidi::checkpoint::Weights::load(index);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+    EXPECT_EQ(loaded->size(), weights->size());
+    const auto shard_weight = *loaded->tensor("weight");
+    EXPECT_TRUE(std::ranges::equal(*std::as_const(shard_weight).data<float>(), *std::as_const(*tensor).data<float>()));
+    write_index(R"(,"missing":"c.safetensors")");
+    EXPECT_FALSE(kidi::checkpoint::Weights::load(index)) << "a missing shard must fail";
+    std::filesystem::remove_all(directory);
+}
+
 } // namespace

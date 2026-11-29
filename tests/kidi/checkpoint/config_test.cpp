@@ -218,7 +218,7 @@ TEST_F(ConfigTest, ImportsGemmaHubConfig) {
                                               << " quantized=" << quantized << ": "
                                               << (imported ? YAML::Dump(*imported) : imported.error().message));
             ASSERT_TRUE(imported.has_value());
-            EXPECT_EQ((*imported)["model"]["type"].as<std::string>(), "gemma4_text");
+            EXPECT_EQ((*imported)["model"]["type"].as<std::string>(), "gemma4");
             EXPECT_EQ((*imported)["model"]["hidden_size"].as<int>(), hidden);
             EXPECT_TRUE((*imported)["model"]["tie_word_embeddings"].as<bool>());
             EXPECT_EQ(static_cast<bool>((*imported)["model"]["quantization_config"]), quantized);

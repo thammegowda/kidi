@@ -1214,6 +1214,69 @@ auto Context::silu_gate(const Tensor& gate_up, float gate_cap, float up_cap, con
         return impl_->run({Operation::SILU_GATE, attributes, gate_up.dtype()}, {&gate_up, &row_weights});
     return impl_->run({Operation::SILU_GATE, attributes, gate_up.dtype()}, {&gate_up});
 }
+auto Context::sigmoid_multiply(const Tensor& gate, const Tensor& value) -> Tensor {
+    if (!gate.defined() || !value.defined() || !std::ranges::equal(gate.shape(), value.shape()) ||
+        gate.device() != device() || value.device() != device())
+        throw Failure({ErrorCode::INVALID_ARGUMENT, "sigmoid multiply requires same-shaped operands"});
+    if (device().kind != tensor::DeviceKind::CPU)
+        throw Failure({ErrorCode::UNSUPPORTED, "sigmoid multiply is implemented only on CPU"});
+    const auto gates = cpu_floats(*this, gate);
+    const auto values = cpu_floats(*this, value);
+    const auto count = static_cast<std::int64_t>(value.numel());
+    return cpu_output(*this, {value.shape().begin(), value.shape().end()}, tensor::DType::F32, [&](float* output) {
+        return cpu::parallel_rows(count, 1, [&](std::int64_t begin, std::int64_t end) {
+            for (auto index = begin; index < end; ++index)
+                output[index] =
+                    values[static_cast<std::size_t>(index)] / (1.F + std::exp(-gates[static_cast<std::size_t>(index)]));
+        });
+    });
+}
+auto Context::causal_convolution_silu(const Tensor& input, const Tensor& weight, Tensor& state) -> Tensor {
+    if (!input.defined() || input.dimensions() < 2 || weight.dimensions() != 2 || weight.size(0) != input.size(-1) ||
+        !weight.size(1) || state.dtype() != tensor::DType::F32 || state.dimensions() != 2 ||
+        state.size(0) + 1 != weight.size(1) || state.size(1) != input.size(-1) || !state.is_contiguous() ||
+        input.device() != device() || state.device() != device())
+        throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid causal convolution operands"});
+    if (device().kind != tensor::DeviceKind::CPU)
+        throw Failure({ErrorCode::UNSUPPORTED, "causal convolution is implemented only on CPU"});
+    const auto values = cpu_floats(*this, input);
+    const auto weights = cpu_floats(*this, weight);
+    const auto channels = static_cast<std::int64_t>(input.size(-1));
+    const auto tokens = static_cast<std::int64_t>(input.numel()) / channels;
+    auto* history = require(state.data<float>()).data();
+    return cpu_output(*this, {input.shape().begin(), input.shape().end()}, tensor::DType::F32, [&](float* output) {
+        return cpu::causal_convolution_silu(values.data(), tokens, channels, weights.data(),
+                                            static_cast<std::int64_t>(weight.size(1)), history, output);
+    });
+}
+auto Context::gated_delta_rule(const Tensor& mixed, const Tensor& a, const Tensor& b, const Tensor& a_log,
+                               const Tensor& dt_bias, Tensor& state, std::int64_t key_heads) -> Tensor {
+    if (!mixed.defined() || mixed.dimensions() < 2 || state.dtype() != tensor::DType::F32 || state.dimensions() != 3 ||
+        !state.is_contiguous() || key_heads <= 0)
+        throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid gated delta rule operands"});
+    const auto value_heads = static_cast<std::int64_t>(state.size(0));
+    const auto key_width = static_cast<std::int64_t>(state.size(1));
+    const auto value_width = static_cast<std::int64_t>(state.size(2));
+    const auto tokens = static_cast<std::int64_t>(mixed.numel() / mixed.size(-1));
+    if (static_cast<std::int64_t>(mixed.size(-1)) != 2 * key_heads * key_width + value_heads * value_width ||
+        value_heads % key_heads || a.numel() != static_cast<std::size_t>(tokens * value_heads) ||
+        b.numel() != a.numel() || a_log.numel() != static_cast<std::size_t>(value_heads) ||
+        dt_bias.numel() != a_log.numel())
+        throw Failure({ErrorCode::INVALID_ARGUMENT, "gated delta rule operand shapes do not match its state"});
+    if (device().kind != tensor::DeviceKind::CPU)
+        throw Failure({ErrorCode::UNSUPPORTED, "gated delta rule is implemented only on CPU"});
+    const auto mixed_values = cpu_floats(*this, mixed);
+    const auto a_values = cpu_floats(*this, a);
+    const auto b_values = cpu_floats(*this, b);
+    const auto log_rates = cpu_floats(*this, a_log);
+    const auto biases = cpu_floats(*this, dt_bias);
+    auto* recurrent = require(state.data<float>()).data();
+    const cpu::GatedDeltaShape shape{tokens, key_heads, value_heads, key_width, value_width};
+    return cpu_output(*this, {1, tokens, value_heads * value_width}, tensor::DType::F32, [&](float* output) {
+        return cpu::gated_delta_rule(mixed_values.data(), a_values.data(), b_values.data(), log_rates.data(),
+                                     biases.data(), shape, recurrent, output);
+    });
+}
 auto Context::gated_feed_forward(const Tensor& input, const Tensor& gate_up_weight, const Tensor& gate_up_scales,
                                  const Tensor& down_weight, const Tensor& down_scales, std::int32_t bits,
                                  std::int32_t input_size, std::int32_t intermediate_size, float gate_up_input_scale,

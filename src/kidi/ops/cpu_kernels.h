@@ -59,6 +59,25 @@ struct ShortConvolutionShape {
 auto short_convolution(const float* const* sources, const float* current, const float* weight, const float* taps,
                        const float* residual, const ShortConvolutionShape& shape, float* output) -> Result<void>;
 
+/// Depthwise causal convolution with SiLU over `input` [tokens, channels]:
+/// out[t, c] = silu(sum_j weight[c, j] * x[t - kernel + 1 + j, c]), where rows before token 0 come from `state`
+/// [kernel - 1, channels] (oldest first). `state` is updated in place to the last kernel - 1 input rows.
+auto causal_convolution_silu(const float* input, std::int64_t tokens, std::int64_t channels, const float* weight,
+                             std::int64_t kernel, float* state, float* output) -> Result<void>;
+
+struct GatedDeltaShape {
+    std::int64_t tokens, key_heads, value_heads, key_width, value_width;
+};
+
+/// Gated delta rule (Gated DeltaNet). `mixed` rows are [query | key | value] with key_heads * key_width query/key
+/// and value_heads * value_width value columns; each query/key head serves value_heads / key_heads consecutive
+/// value heads. Per value head h: q, k are L2-normalized (q also scaled by key_width^-0.5),
+/// g = -exp(a_log[h]) * softplus(a[t, h] + dt_bias[h]), beta = sigmoid(b[t, h]), and with S [key_width,
+/// value_width]: S *= exp(g); S += k (beta * (v - S^T k))^T; out = S^T q. `state` [value_heads, key_width,
+/// value_width] is updated in place; `output` is [tokens, value_heads * value_width].
+auto gated_delta_rule(const float* mixed, const float* a, const float* b, const float* a_log, const float* dt_bias,
+                      const GatedDeltaShape& shape, float* state, float* output) -> Result<void>;
+
 /// One routed expert in row-scaled INT8: gate_up is [2 * intermediate, hidden] laid out as [gate | up] rows and
 /// down is [hidden, intermediate], each with one F32 scale per row.
 struct ExpertRows {

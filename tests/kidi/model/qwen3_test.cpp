@@ -1,4 +1,5 @@
 #include "kidi/model/qwen3.h"
+#include "kidi/model/qwen_utils.h"
 
 #include <cmath>
 #include <filesystem>
@@ -73,6 +74,29 @@ TEST_F(Qwen3Test, FusesProjections) {
     EXPECT_TRUE(
         std::ranges::equal(state.at("layers.0.mlp.gate_up_proj.weight").shape(), std::array<std::int64_t, 2>{12, 4}))
         << "Qwen3 fused projection shape is invalid";
+}
+
+TEST(QwenUtilsTest, RotaryUsesSliceWidthAndPositionOffset) {
+    const auto tables = kidi::model::qwen_rotary_tables(10000.F, 4, 3, 2, kidi::tensor::Device::cpu());
+    EXPECT_TRUE(std::ranges::equal(tables.cosine.shape(), std::array<std::int64_t, 4>{1, 2, 1, 2}));
+    const auto cosine = kidi::ops::require(tables.cosine.data<float>());
+    const auto sine = kidi::ops::require(tables.sine.data<float>());
+    for (std::size_t row = 0; row < 2; ++row) {
+        const auto position = static_cast<float>(3 + row);
+        EXPECT_NEAR(cosine[row * 2], std::cos(position), 1e-6F);
+        EXPECT_NEAR(sine[row * 2], std::sin(position), 1e-6F);
+        EXPECT_NEAR(cosine[row * 2 + 1], std::cos(position * 0.01F), 1e-6F);
+        EXPECT_NEAR(sine[row * 2 + 1], std::sin(position * 0.01F), 1e-6F);
+    }
+    EXPECT_THROW(kidi::model::qwen_rotary_tables(10000.F, 3, 0, 2, kidi::tensor::Device::cpu()), kidi::ops::Failure);
+}
+
+TEST(QwenUtilsTest, CausalMaskIncludesCachedPrefix) {
+    const auto mask = kidi::model::qwen_causal_mask(2, 3, kidi::tensor::Device::cpu());
+    EXPECT_TRUE(std::ranges::equal(mask.shape(), std::array<std::int64_t, 4>{1, 1, 3, 5}));
+    const std::array expected{0.F, 0.F, 0.F, -1e9F, -1e9F, 0.F, 0.F, 0.F, 0.F, -1e9F, 0.F, 0.F, 0.F, 0.F, 0.F};
+    EXPECT_TRUE(std::ranges::equal(kidi::ops::require(mask.data<float>()), expected));
+    EXPECT_THROW(kidi::model::qwen_causal_mask(2, 0, kidi::tensor::Device::cpu()), kidi::ops::Failure);
 }
 
 TEST_F(Qwen3Test, FiniteAndMaskInvariant) {

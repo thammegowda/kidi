@@ -272,7 +272,7 @@ TEST_F(FusedMetalTest, VqExpertPrefillMatchesSingleTokenArithmetic) {
 
 TEST(Inkling2MetalTest, CacheGrowthKeepsPrefix) {
     const auto config = YAML::Load(R"(
-type: inkling2_text
+type: inkling2
 model_type: inkling2_loop_text
 hidden_size: 64
 num_hidden_layers: 2

@@ -1,0 +1,349 @@
+#include "kidi/model/qwen3_5.h"
+#include "kidi/model/qwen_utils.h"
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
+namespace kidi::model {
+using ops::require;
+using tensor::DType;
+using tensor::Tensor;
+
+namespace {
+
+auto shape_of(const YAML::Node& config) -> layers::Qwen3_5Shape {
+    const auto head_width = config["head_dim"].as<std::int32_t>();
+    const auto factor = config["rope_parameters"]["partial_rotary_factor"].as<float>(1.F);
+    return {
+        .common = qwen_shape(config),
+        .rotary_width = static_cast<std::int32_t>(std::lround(static_cast<float>(head_width) * factor)),
+        .linear_key_heads = config["linear_num_key_heads"].as<std::int32_t>(),
+        .linear_value_heads = config["linear_num_value_heads"].as<std::int32_t>(),
+        .linear_key_width = config["linear_key_head_dim"].as<std::int32_t>(),
+        .linear_value_width = config["linear_value_head_dim"].as<std::int32_t>(),
+        .convolution_kernel = config["linear_conv_kernel_dim"].as<std::int32_t>(),
+    };
+}
+
+auto linear_layer(const YAML::Node& config, std::int32_t layer) -> bool {
+    return config["layer_types"][static_cast<std::size_t>(layer)].as<std::string>() == "linear_attention";
+}
+
+auto mrope_of(const YAML::Node& config, std::int32_t rotary_width) -> QwenMRope {
+    const auto parameters = config["rope_parameters"];
+    if (!parameters["mrope_section"]) return {{rotary_width / 2, 0, 0}, false};
+    const auto section = parameters["mrope_section"].as<std::vector<std::int32_t>>();
+    if (section.size() != 3) return {};
+    return {{section[0], section[1], section[2]}, parameters["mrope_interleaved"].as<bool>(false)};
+}
+
+// Qwen3.5 RMS norms scale by (1 + weight); the gated linear-attention norm is the exception.
+auto zero_centered_norm(std::string_view name) -> bool {
+    return name == "norm.weight" || name.ends_with("layernorm.weight") || name.ends_with(".q_norm.weight") ||
+           name.ends_with(".k_norm.weight");
+}
+
+} // namespace
+
+auto Qwen3_5State::cache_bytes() const noexcept -> std::size_t {
+    std::size_t bytes = 0;
+    for (const auto& layer : layers)
+        for (const auto* value : {&layer.cache.key, &layer.cache.value, &layer.convolution, &layer.recurrent})
+            if (value->defined()) bytes += value->nbytes();
+    return bytes;
+}
+
+auto Qwen3_5State::attach_embeddings(std::vector<EmbeddingSpan> spans) -> Result<void> {
+    for (const auto& span : spans)
+        if (!span.embeddings.defined() || span.embeddings.dimensions() != 3 || span.embeddings.size(0) != 1 ||
+            span.position + span.embeddings.size(1) > capacity)
+            return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 embedding span"});
+    images = std::move(spans);
+    return {};
+}
+
+auto Qwen3_5Impl::validate_config(const YAML::Node& config) -> Result<void> {
+    try {
+        if (!config.IsMap() || config["hidden_act"].as<std::string>() != "silu" ||
+            !config["attn_output_gate"].as<bool>(true) || config["attention_bias"].as<bool>(false))
+            return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "expected a gated SiLU Qwen3.5 configuration"});
+        if (auto valid = validate_qwen_config(config); !valid) return valid;
+        const auto shape = shape_of(config);
+        const auto vocabulary = config["vocab_size"].as<std::int32_t>();
+        const auto unpadded = config["unpadded_vocab_size"].as<std::int32_t>(vocabulary);
+        const auto layers = config["num_hidden_layers"].as<std::int32_t>();
+        if (unpadded <= 0 || unpadded > vocabulary || shape.rotary_width <= 0 || shape.rotary_width % 2 ||
+            shape.rotary_width > shape.common.head_width || shape.linear_key_heads <= 0 ||
+            shape.linear_value_heads <= 0 || shape.linear_value_heads % shape.linear_key_heads ||
+            shape.linear_key_width <= 0 || shape.linear_value_width <= 0 || shape.convolution_kernel < 2)
+            return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "invalid Qwen3.5 dimensions"});
+        if (const auto mrope = mrope_of(config, shape.rotary_width);
+            mrope.section[0] < 0 || mrope.section[1] < 0 || mrope.section[2] < 0 ||
+            mrope.section[0] + mrope.section[1] + mrope.section[2] != shape.rotary_width / 2)
+            return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "invalid Qwen3.5 M-RoPE sections"});
+        const auto types = config["layer_types"];
+        if (!types || !types.IsSequence() || types.size() != static_cast<std::size_t>(layers))
+            return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "Qwen3.5 requires one layer type per layer"});
+        for (const auto& type : types)
+            if (const auto name = type.as<std::string>(); name != "linear_attention" && name != "full_attention")
+                return std::unexpected(Error{ErrorCode::UNSUPPORTED, "unsupported Qwen3.5 layer type: " + name});
+        if (const auto only = config["mlp_only_layers"]; only && only.IsSequence() && only.size())
+            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "Qwen3.5 MLP-only layers are not supported"});
+        return {};
+    } catch (const std::exception& error) {
+        return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, error.what()});
+    }
+}
+
+Qwen3_5Impl::Qwen3_5Impl(const YAML::Node& config)
+    : hidden_(config["hidden_size"].as<std::int32_t>()),
+      vocabulary_(config["unpadded_vocab_size"].as<std::int32_t>(config["vocab_size"].as<std::int32_t>())),
+      padded_vocabulary_(config["vocab_size"].as<std::int32_t>()),
+      layer_count_(config["num_hidden_layers"].as<std::int32_t>()),
+      key_value_heads_(config["num_key_value_heads"].as<std::int32_t>()),
+      head_width_(config["head_dim"].as<std::int32_t>()),
+      rotary_width_(shape_of(config).rotary_width),
+      max_positions_(config["max_position_embeddings"].as<std::size_t>()),
+      rope_theta_(config["rope_parameters"]["rope_theta"].as<float>()),
+      mrope_(mrope_of(config, rotary_width_)),
+      shape_(shape_of(config)),
+      parameter_dtype_(module_dtype),
+      tokens_(padded_vocabulary_, hidden_, 1.F),
+      norm_(hidden_, shape_.common.epsilon),
+      lm_head_(hidden_, vocabulary_, true, false),
+      context_(std::make_unique<ops::Context>(device())) {
+    if (device().kind != tensor::DeviceKind::CPU)
+        throw ops::Failure({ErrorCode::UNSUPPORTED, "Qwen3.5 is currently implemented only on CPU"});
+    for (std::int32_t layer = 0; layer < layer_count_; ++layer)
+        blocks_->push_back(layers::Qwen3_5Block(shape_, linear_layer(config, layer)));
+    register_module("embed_tokens", tokens_);
+    register_module("layers", blocks_);
+    register_module("norm", norm_);
+    register_module("lm_head", lm_head_);
+}
+
+auto Qwen3_5Impl::create(const YAML::Node& config) -> Result<Qwen3_5> {
+    if (auto valid = validate_config(config); !valid) return std::unexpected(std::move(valid.error()));
+    try {
+        return Qwen3_5(config);
+    } catch (const ops::Failure& error) {
+        return std::unexpected(error.error());
+    } catch (const std::exception& error) {
+        return std::unexpected(Error{ErrorCode::RUNTIME, error.what()});
+    }
+}
+
+auto Qwen3_5Impl::state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> {
+    using checkpoint::StateMappingOp;
+    std::vector<checkpoint::StateMappingSpec> mappings{
+        {.sources = {R"(^(?:mtp|model\.visual)\..*)"}, .op = StateMappingOp::IGNORE},
+        {.sources = {R"(^model\.language_model\.(.+)$)"}, .destination = "$1"},
+        {.sources = {R"(^model\.(.+)$)"}, .destination = "$1"},
+        // The head is narrowed to the tokenizer vocabulary in set_checkpoint.
+        {.sources = {R"(^lm_head\.weight$)"}, .destination = "head_source"},
+        {.sources = {R"(^layers\.(\d+)\.linear_attn\.in_proj_qkv\.weight$)", "layers.$1.linear_attn.in_proj_z.weight",
+                     "layers.$1.linear_attn.in_proj_b.weight", "layers.$1.linear_attn.in_proj_a.weight"},
+         .destination = "layers.$1.linear_attn.in_proj.weight"},
+        {.sources = {R"(^layers\.(\d+)\.linear_attn\.conv1d\.weight$)"}, .destination = "layers.$1.linear_attn.conv1d"},
+    };
+    const auto projections = qwen_projection_mappings(false);
+    mappings.insert(mappings.end(), projections.begin(), projections.end());
+    return mappings;
+}
+
+auto Qwen3_5Impl::set_checkpoint(const checkpoint::Weights& weights) -> Result<void> {
+    return set_checkpoint(weights, RuntimeQuantization{});
+}
+
+auto Qwen3_5Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization) -> Result<void> {
+    try {
+        const auto bits = quantization.weight_bits;
+        if ((bits != 0 && bits != 4 && bits != 8) || quantization.group_size <= 0)
+            throw ops::Failure(
+                {ErrorCode::INVALID_ARGUMENT, "weight bits must be 0, 4 or 8 and group size must be positive"});
+        StateDict extras;
+        auto state = require(prepare_checkpoint(weights, &extras));
+        Tensor head;
+        for (auto& [name, value] : extras) {
+            if (name != "head_source")
+                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "unknown Qwen3.5 checkpoint parameter: " + name});
+            head = std::move(value);
+        }
+        if (!head.defined()) {
+            const auto found = state.find("embed_tokens.weight");
+            if (found == state.end())
+                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Qwen3.5 checkpoint has no token embeddings"});
+            head = found->second;
+        }
+        if (head.dimensions() != 2 || head.size(0) < static_cast<std::size_t>(vocabulary_) ||
+            head.size(1) != static_cast<std::size_t>(hidden_) || head.dtype() != parameter_dtype_)
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Qwen3.5 output head does not match the model"});
+        state.insert_or_assign("lm_head.weight", require(head.narrow(0, 0, vocabulary_)));
+        for (auto& [name, value] : state) {
+            if (!zero_centered_norm(name)) continue;
+            const auto source = require(std::as_const(value).data<float>());
+            std::vector<float> shifted(source.begin(), source.end());
+            for (auto& weight : shifted) weight += 1.F;
+            value = require(Tensor::from_host({value.shape().begin(), value.shape().end()},
+                                              std::span<const float>(shifted), value.device()));
+        }
+        require(set_state(state));
+        context_ =
+            std::make_unique<ops::Context>(device(), quantization.packed_prefill, std::nullopt, parameter_dtype_);
+        if (bits)
+            for (const auto& [name, weight] : state_dict())
+                if (weight.dimensions() == 2 && name != "embed_tokens.weight") {
+                    const bool grouped = bits == 4 && weight.size(1) % quantization.group_size == 0;
+                    context_->prepare_linear_weights(
+                        weight, grouped ? 4 : 8,
+                        grouped ? quantization.group_size : static_cast<std::int32_t>(weight.size(1)),
+                        quantization.packed_prefill);
+                }
+        return {};
+    } catch (const ops::Failure& error) {
+        return std::unexpected(error.error());
+    }
+}
+
+auto Qwen3_5Impl::create_state(std::size_t capacity) -> Result<std::unique_ptr<LanguageModelState>> {
+    try {
+        if (!capacity || capacity > max_positions_)
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 cache capacity"});
+        auto state = std::make_unique<Qwen3_5State>();
+        state->capacity = capacity;
+        const auto channels = 2 * shape_.linear_key_heads * shape_.linear_key_width +
+                              shape_.linear_value_heads * shape_.linear_value_width;
+        for (const auto& block : *blocks_) {
+            auto& layer = state->layers.emplace_back();
+            if (block->linear()) {
+                layer.convolution =
+                    require(Tensor::zeros({shape_.convolution_kernel - 1, channels}, DType::F32, device()));
+                layer.recurrent = require(
+                    Tensor::zeros({shape_.linear_value_heads, shape_.linear_key_width, shape_.linear_value_width},
+                                  DType::F32, device()));
+            } else {
+                const std::vector<std::int64_t> shape{1, static_cast<std::int64_t>(capacity),
+                                                      key_value_heads_ * head_width_};
+                layer.cache.key = require(Tensor::zeros(shape, DType::F32, device()));
+                layer.cache.value = require(Tensor::zeros(shape, DType::F32, device()));
+            }
+        }
+        return std::unique_ptr<LanguageModelState>(std::move(state));
+    } catch (const ops::Failure& error) {
+        return std::unexpected(error.error());
+    }
+}
+
+auto Qwen3_5Impl::linear_states(Qwen3_5State& state) const -> std::vector<Tensor*> {
+    std::vector<Tensor*> result;
+    for (auto& layer : state.layers)
+        if (layer.recurrent.defined()) {
+            result.push_back(&layer.convolution);
+            result.push_back(&layer.recurrent);
+        }
+    return result;
+}
+
+auto Qwen3_5Impl::rewind(LanguageModelState& state, std::size_t position) -> Result<void> {
+    auto* qwen = dynamic_cast<Qwen3_5State*>(&state);
+    if (!qwen || position > qwen->position)
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 rewind"});
+    if (position == qwen->position) return {};
+    const auto states = linear_states(*qwen);
+    if (position == 0) {
+        for (auto* value : states) require(value->zero_());
+    } else if (position == qwen->rewind_position && qwen->rewind_states.size() == states.size()) {
+        for (std::size_t index = 0; index < states.size(); ++index)
+            require(states[index]->copy_from_host(require(std::as_const(qwen->rewind_states[index]).host_bytes())));
+    } else {
+        return std::unexpected(
+            Error{ErrorCode::UNSUPPORTED, "Qwen3.5 linear attention can rewind only to 0 or a marked point"});
+    }
+    qwen->position = position;
+    std::erase_if(qwen->images, [&](const EmbeddingSpan& span) { return span.position >= position; });
+    if (qwen->rewind_position > position) {
+        qwen->rewind_position = 0;
+        qwen->rewind_states.clear();
+    }
+    return {};
+}
+
+auto Qwen3_5Impl::mark_rewind_point(LanguageModelState& state) -> Result<void> {
+    auto* qwen = dynamic_cast<Qwen3_5State*>(&state);
+    if (!qwen) return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 state"});
+    const auto states = linear_states(*qwen);
+    qwen->rewind_states.resize(states.size());
+    for (std::size_t index = 0; index < states.size(); ++index) {
+        const auto& source = *states[index];
+        auto& saved = qwen->rewind_states[index];
+        if (!saved.defined() || !std::ranges::equal(saved.shape(), source.shape()))
+            saved = require(Tensor::empty({source.shape().begin(), source.shape().end()}, DType::F32));
+        require(saved.copy_from_host(require(source.host_bytes())));
+    }
+    qwen->rewind_position = qwen->position;
+    return {};
+}
+
+auto Qwen3_5Impl::rewind_floor(const LanguageModelState& state, std::size_t position) const -> std::size_t {
+    const auto* qwen = dynamic_cast<const Qwen3_5State*>(&state);
+    if (!qwen || position >= qwen->position) return position;
+    return qwen->rewind_position && qwen->rewind_position <= position ? qwen->rewind_position : 0;
+}
+
+auto Qwen3_5Impl::run(std::span<const std::int32_t> tokens, Qwen3_5State& state, bool head, bool all_logits,
+                      Tensor* hidden) -> Tensor {
+    const auto count = tokens.size();
+    if (!count || state.layers.size() != static_cast<std::size_t>(layer_count_) || state.position > state.capacity ||
+        count > state.capacity - state.position)
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 input or cache state"});
+    for (const auto token : tokens)
+        if (token < 0 || token >= padded_vocabulary_)
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "embedding token outside vocabulary"});
+    auto& context = *context_;
+    const auto length = static_cast<std::int64_t>(count);
+    const auto rotary = state.images.empty()
+                            ? qwen_rotary_tables(rope_theta_, rotary_width_, state.position, count, device())
+                            : qwen_mrope_tables(rope_theta_, rotary_width_, mrope_,
+                                                qwen_mrope_positions(state.images, state.position, count), device());
+    const auto masks = qwen_causal_mask(state.position, count, device());
+    const layers::Qwen3_5Step step{state.position, &masks, &rotary.cosine, &rotary.sine};
+
+    auto values = tokens_->forward(context, tokens);
+    apply_embedding_spans(context, values, state.images, state.position, hidden_);
+    for (std::size_t layer = 0; layer < state.layers.size(); ++layer)
+        values = blocks_->at(layer)->forward(context, std::move(values), state.layers[layer], step);
+    state.position += count;
+    if (!head) return {};
+    if (!all_logits) values = context.slice(values, 1, length - 1, 1);
+    const auto normed = norm_->forward(context, values);
+    if (hidden) *hidden = normed;
+    auto logits = lm_head_->forward(context, normed);
+    if (logits.dtype() != DType::F32) logits = context.cast(logits, DType::F32);
+    context.synchronize();
+    return logits;
+}
+
+auto Qwen3_5Impl::prefill(std::span<const std::int32_t> tokens, LanguageModelState& state) -> Result<void> {
+    auto* qwen = dynamic_cast<Qwen3_5State*>(&state);
+    if (!qwen) return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 state"});
+    try {
+        run(tokens, *qwen, false, false, nullptr);
+        return {};
+    } catch (const ops::Failure& error) {
+        return std::unexpected(error.error());
+    }
+}
+
+auto Qwen3_5Impl::forward(std::span<const std::int32_t> tokens, LanguageModelState& state, bool all_logits,
+                          Tensor* hidden) -> Result<Tensor> {
+    auto* qwen = dynamic_cast<Qwen3_5State*>(&state);
+    if (!qwen) return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 state"});
+    try {
+        return run(tokens, *qwen, true, all_logits, hidden);
+    } catch (const ops::Failure& error) {
+        return std::unexpected(error.error());
+    }
+}
+
+} // namespace kidi::model

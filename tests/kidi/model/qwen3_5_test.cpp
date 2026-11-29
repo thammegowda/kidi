@@ -1,0 +1,237 @@
+#include "kidi/model/qwen3_5.h"
+#include "kidi/model/qwen3_5_vision.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <optional>
+#include <string>
+
+#include <gtest/gtest.h>
+
+namespace {
+using kidi::ops::require;
+
+template <typename T>
+auto values_of(const kidi::tensor::Tensor& tensor) -> std::vector<T> {
+    const auto bytes = require(tensor.copy_to_host());
+    std::vector<T> values(bytes.size() / sizeof(T));
+    std::memcpy(values.data(), bytes.data(), values.size() * sizeof(T));
+    return values;
+}
+
+struct Reference {
+    std::vector<std::int32_t> tokens;
+    std::vector<float> logits;
+};
+
+auto load_reference(const std::filesystem::path& path) -> Reference {
+    const auto reference = require(kidi::checkpoint::Weights::load(path));
+    return {values_of<std::int32_t>(require(reference.tensor("tokens"))),
+            values_of<float>(require(reference.tensor("logits")))};
+}
+
+auto max_difference(std::span<const float> actual, std::span<const float> expected) -> float {
+    float largest = 0;
+    for (std::size_t index = 0; index < expected.size(); ++index)
+        largest = std::max(largest, std::abs(actual[index] - expected[index]));
+    return largest;
+}
+
+class Qwen3_5Test : public ::testing::Test {
+protected:
+    void SetUp() override {
+        const std::filesystem::path directory(KIDI_QWEN3_5_FIXTURE);
+        const auto config = YAML::LoadFile((directory / "config.json").string());
+        model = require(kidi::model::Qwen3_5Impl::create(config));
+        require(model->set_checkpoint(require(kidi::checkpoint::Weights::load(directory / "model.safetensors"))));
+        reference = load_reference(directory / "reference.safetensors");
+        vocabulary = static_cast<std::size_t>(model->vocabulary_size());
+        ASSERT_EQ(reference.logits.size(), reference.tokens.size() * vocabulary);
+    }
+    auto row(std::size_t token) const -> std::span<const float> {
+        return std::span(reference.logits).subspan(token * vocabulary, vocabulary);
+    }
+    auto step(kidi::model::LanguageModelState& state, std::size_t token) -> std::vector<float> {
+        return values_of<float>(require(model->forward(std::span(reference.tokens).subspan(token, 1), state)));
+    }
+
+    kidi::model::Qwen3_5 model{nullptr};
+    Reference reference;
+    std::size_t vocabulary = 0;
+};
+
+TEST_F(Qwen3_5Test, PrefillMatchesReference) {
+    auto state = require(model->create_state(16));
+    const auto logits = values_of<float>(require(model->forward(reference.tokens, *state, true)));
+    ASSERT_EQ(logits.size(), reference.logits.size()) << "logits must be narrowed to the unpadded vocabulary";
+    EXPECT_LT(max_difference(logits, reference.logits), 1e-4F);
+}
+
+TEST_F(Qwen3_5Test, ChunkedPrefillMatchesReference) {
+    auto state = require(model->create_state(16));
+    constexpr std::size_t PREFIX = 3;
+    require(model->prefill(std::span(reference.tokens).first(PREFIX), *state));
+    const auto logits =
+        values_of<float>(require(model->forward(std::span(reference.tokens).subspan(PREFIX), *state, true)));
+    const auto expected = std::span(reference.logits).subspan(PREFIX * vocabulary);
+    ASSERT_EQ(logits.size(), expected.size());
+    EXPECT_LT(max_difference(logits, expected), 1e-4F);
+}
+
+TEST_F(Qwen3_5Test, DecodeAndRewindMatchReference) {
+    auto state = require(model->create_state(16));
+    constexpr std::size_t PROMPT = 3;
+    require(model->prefill(std::span(reference.tokens).first(PROMPT), *state));
+    require(model->mark_rewind_point(*state));
+    for (auto pass = 0; pass < 2; ++pass) {
+        for (auto token = PROMPT; token < reference.tokens.size(); ++token)
+            EXPECT_LT(max_difference(step(*state, token), row(token)), 1e-4F) << "pass " << pass << " token " << token;
+        EXPECT_EQ(model->rewind_floor(*state, PROMPT + 1), PROMPT);
+        require(model->rewind(*state, PROMPT));
+    }
+    EXPECT_EQ(model->rewind_floor(*state, PROMPT - 1), 0U);
+    EXPECT_FALSE(model->rewind(*state, PROMPT - 1)) << "linear attention cannot rewind to an unmarked position";
+    require(model->rewind(*state, 0));
+    for (std::size_t token = 0; token < reference.tokens.size(); ++token)
+        EXPECT_LT(max_difference(step(*state, token), row(token)), 1e-4F) << "after reset, token " << token;
+}
+
+class Qwen3_5VisionTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        const std::filesystem::path directory(KIDI_QWEN3_5_VISION_FIXTURE);
+        config = YAML::LoadFile((directory / "config.json").string());
+        weights.emplace(require(kidi::checkpoint::Weights::load(directory / "model.safetensors")));
+        reference.emplace(require(kidi::checkpoint::Weights::load(directory / "reference.safetensors")));
+        image = values_of<std::uint8_t>(require(reference->tensor("image")));
+        const auto grid = values_of<std::int32_t>(require(reference->tensor("grid")));
+        expected_grid = {grid[0], grid[1] / 2, grid[2] / 2};
+        tokens = values_of<std::int32_t>(require(reference->tensor("tokens")));
+        image_start = static_cast<std::size_t>(std::ranges::find(tokens, IMAGE_TOKEN) - tokens.begin());
+    }
+    auto encode() -> kidi::model::EmbeddingSpan {
+        const kidi::ModuleScope scope(kidi::tensor::DType::F32, false, kidi::tensor::Device::cpu());
+        auto vision = kidi::model::Qwen3_5Vision(config["vision_config"]);
+        require(vision->set_checkpoint(*weights));
+        auto span = require(vision->encode_image(image, {SOFT_TOKENS}));
+        span.position = image_start;
+        return span;
+    }
+    auto text_model() -> kidi::model::Qwen3_5 {
+        auto text = YAML::Clone(config["text_config"]);
+        text["type"] = "qwen3_5";
+        auto model = require(kidi::model::Qwen3_5Impl::create(text));
+        require(model->set_checkpoint(*weights));
+        return model;
+    }
+
+    static constexpr std::int32_t IMAGE_TOKEN = 26, SOFT_TOKENS = 2;
+    YAML::Node config;
+    std::optional<kidi::checkpoint::Weights> weights, reference;
+    std::vector<std::uint8_t> image;
+    std::array<std::int32_t, 3> expected_grid{};
+    std::vector<std::int32_t> tokens;
+    std::size_t image_start = 0;
+};
+
+TEST_F(Qwen3_5VisionTest, PreprocessingMatchesPilProcessor) {
+    const auto options = kidi::model::qwen3_5_image_options(config["vision_config"], {SOFT_TOKENS});
+    const auto prepared = require(kidi::image::prepare_qwen3_5(image, options));
+    EXPECT_EQ(prepared.grid_t, expected_grid[0]);
+    EXPECT_EQ(prepared.grid_h, expected_grid[1] * 2);
+    EXPECT_EQ(prepared.grid_w, expected_grid[2] * 2);
+    const auto expected = values_of<float>(require(reference->tensor("patches")));
+    ASSERT_EQ(prepared.patches.size(), expected.size());
+    EXPECT_LT(max_difference(prepared.patches, expected), 1e-5F);
+    EXPECT_EQ(require(kidi::image::qwen3_5_image_tokens(image, options)),
+              static_cast<std::size_t>(expected_grid[1] * expected_grid[2]));
+}
+
+TEST_F(Qwen3_5VisionTest, FeaturesMatchReference) {
+    const auto span = encode();
+    EXPECT_EQ(span.grid, expected_grid);
+    const auto actual = values_of<float>(span.embeddings);
+    const auto expected = values_of<float>(require(reference->tensor("features")));
+    ASSERT_EQ(actual.size(), expected.size());
+    EXPECT_LT(max_difference(actual, expected), 1e-4F);
+}
+
+TEST_F(Qwen3_5VisionTest, ImagePromptLogitsMatchReference) {
+    const auto span = encode();
+    auto model = text_model();
+    const auto expected = values_of<float>(require(reference->tensor("logits")));
+    const auto vocabulary = static_cast<std::size_t>(model->vocabulary_size());
+    ASSERT_EQ(expected.size(), tokens.size() * vocabulary);
+    {
+        auto state = require(model->create_state(tokens.size()));
+        require(state->attach_embeddings({span}));
+        const auto logits = values_of<float>(require(model->forward(tokens, *state, true)));
+        ASSERT_EQ(logits.size(), expected.size());
+        EXPECT_LT(max_difference(logits, expected), 1e-4F);
+    }
+    // Chunks split the image span, and the text after it decodes one token at a time with shifted positions.
+    auto state = require(model->create_state(tokens.size()));
+    require(state->attach_embeddings({span}));
+    const auto split = image_start + 1, decoded = tokens.size() - 3;
+    require(model->prefill(std::span(tokens).first(split), *state));
+    const auto chunk =
+        values_of<float>(require(model->forward(std::span(tokens).subspan(split, decoded - split), *state, true)));
+    EXPECT_LT(max_difference(chunk, std::span(expected).subspan(split * vocabulary, (decoded - split) * vocabulary)),
+              1e-4F);
+    for (auto token = decoded; token < tokens.size(); ++token) {
+        const auto logits = values_of<float>(require(model->forward(std::span(tokens).subspan(token, 1), *state)));
+        EXPECT_LT(max_difference(logits, std::span(expected).subspan(token * vocabulary, vocabulary)), 1e-4F)
+            << "token " << token;
+    }
+}
+
+// Optional parity against a real checkpoint: KIDI_QWEN3_5_CHECKPOINT (directory) and KIDI_QWEN3_5_REFERENCE
+// (written by `tests/qwen3_5_reference.py --checkpoint`, optionally with `--image`).
+TEST(Qwen3_5CheckpointTest, MatchesReferenceLogits) {
+    const auto* checkpoint = std::getenv("KIDI_QWEN3_5_CHECKPOINT");
+    const auto* reference_path = std::getenv("KIDI_QWEN3_5_REFERENCE");
+    if (!checkpoint || !reference_path) GTEST_SKIP() << "set KIDI_QWEN3_5_CHECKPOINT and KIDI_QWEN3_5_REFERENCE";
+    const std::filesystem::path directory(checkpoint);
+    const auto reference = load_reference(reference_path);
+    const auto root = YAML::LoadFile((directory / "config.json").string());
+    auto config = YAML::Clone(root["text_config"]);
+    config["type"] = "qwen3_5";
+    config["unpadded_vocab_size"] = reference.logits.size() / reference.tokens.size();
+    const kidi::ModuleScope scope{kidi::tensor::DType::BF16, true, kidi::tensor::Device::cpu()};
+    auto model = require(kidi::model::Qwen3_5Impl::create(config));
+    const auto weights = require(kidi::checkpoint::Weights::load(directory / "model.safetensors.index.json"));
+    require(model->set_checkpoint(weights));
+    auto state = require(model->create_state(reference.tokens.size()));
+    if (const auto image = require(kidi::checkpoint::Weights::load(reference_path)).tensor("image")) {
+        const kidi::ModuleScope vision_scope{kidi::tensor::DType::F32, false, kidi::tensor::Device::cpu()};
+        auto vision = kidi::model::Qwen3_5Vision(root["vision_config"]);
+        require(vision->set_checkpoint(weights));
+        auto span = require(vision->encode_image(values_of<std::uint8_t>(*image), {}));
+        span.position = static_cast<std::size_t>(
+            std::ranges::find(reference.tokens, root["image_token_id"].as<std::int32_t>()) - reference.tokens.begin());
+        ASSERT_EQ(std::ranges::count(reference.tokens, root["image_token_id"].as<std::int32_t>()),
+                  span.embeddings.size(1));
+        require(state->attach_embeddings({span}));
+    }
+    const auto logits = values_of<float>(require(model->forward(reference.tokens, *state, true)));
+    ASSERT_EQ(logits.size(), reference.logits.size());
+    const auto vocabulary = static_cast<std::size_t>(model->vocabulary_size());
+    std::size_t agreed = 0;
+    for (std::size_t token = 0; token < reference.tokens.size(); ++token) {
+        const auto actual = std::span(logits).subspan(token * vocabulary, vocabulary);
+        const auto expected = std::span(reference.logits).subspan(token * vocabulary, vocabulary);
+        agreed +=
+            std::ranges::max_element(actual) - actual.begin() == std::ranges::max_element(expected) - expected.begin();
+    }
+    const auto last = max_difference(std::span(logits).last(vocabulary), std::span(reference.logits).last(vocabulary));
+    RecordProperty("greedy_agreement", std::to_string(agreed) + "/" + std::to_string(reference.tokens.size()));
+    RecordProperty("last_token_max_difference", std::to_string(last));
+    EXPECT_GE(agreed * 10, reference.tokens.size() * 9)
+        << "greedy agreement " << agreed << "/" << reference.tokens.size();
+    EXPECT_LT(last, 0.5F);
+}
+
+} // namespace

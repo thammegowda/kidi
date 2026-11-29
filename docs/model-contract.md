@@ -48,7 +48,8 @@ Every model directory (local or `<hub_cache>/<owner>/<repo>/`) stores `config.js
 
 | Task (`model::Task`) | `model.type` | Implementation | Companion Files in Directory | Fused Projections |
 |---|---|---|---|---|
-| `TEXT_GENERATION` | `gemma4_text` (or HF `gemma4`) | `Gemma4Impl` (+ optional `Gemma4VisionImpl`, `Gemma4AssistantImpl`) | `config.json`, `model.safetensors`, `tokenizer.json`, optional `lm_head.hnsw` | `kv_proj`, `gate_up_proj` (`q_proj` separate for QAT scales & shared KV) |
+| `TEXT_GENERATION` | `gemma4` (HF `gemma4` or `gemma4_text`) | `Gemma4Impl` (+ optional `Gemma4VisionImpl`, `Gemma4AssistantImpl`) | `config.json`, `model.safetensors`, `tokenizer.json`, optional `lm_head.hnsw` | `kv_proj`, `gate_up_proj` (`q_proj` separate for QAT scales & shared KV) |
+| `TEXT_GENERATION` | `qwen3_5` (HF `qwen3_5` or `qwen3_5_text`) | `Qwen3_5Impl` (CPU; hybrid Gated DeltaNet + gated full attention, M-RoPE) + optional `Qwen3_5VisionImpl` (images) | `config.json`, `model.safetensors.index.json` + shards, `tokenizer.json`, `chat_template.jinja` | `in_proj` (GDN qkv/z/b/a), `qkv_proj`, `gate_up_proj` |
 | *(Backbone LLM)* | `qwen3` | `Qwen3Impl` | Embedded under `llm_config` or standalone `config.json` + `model.safetensors` | `qkv_proj`, `gate_up_proj` |
 | `TRANSLATION` | `rtg_transformer_nmt` | `TransformerImpl` | `config.json`, `model.safetensors`, `tokenizer.src.json`, `tokenizer.tgt.json` | `qkv` (self-attn), `source` (`kv` cross-attn) |
 | `SPEECH_RECOGNITION` | `whisper` | `WhisperImpl` | `config.json`, `model.safetensors` (or GGML `.bin`), `tokenizer.json`, `preprocessor_config.json`, `generation_config.json` | `qkv_proj` (self-attn), `kv_proj` (cross-attn) |
@@ -56,6 +57,15 @@ Every model directory (local or `<hub_cache>/<owner>/<repo>/`) stores `config.js
 | `TTS` | `kokoro` | `KokoroImpl` | `config.json`, `model.safetensors`, `lexicon-us.tsv` | Conv / LSTM / AdaIN blocks |
 
 `checkpoint::load_config(directory)` reads `config.json`, normalizes Hugging Face `model_type` / `architectures` into `config["model"]["type"]`, and resolves companion file paths (`weights_file`, `tokenizer_file`, etc.).
+
+Qwen3 and Qwen3.5 share dimension parsing/validation, projection mapping rules, and device-targeted rotary
+tables through `model/qwen_utils.h`, with common layer dimensions in `layers/qwen3.h`. Their attention and
+request lifecycles remain separate: Qwen3 is an INT8 backbone with bidirectional/segmented attention;
+Qwen3.5 is a causal decoder with KV and recurrent state. Qwen3.5 currently runs text and images on CPU; fast
+inference across backends and video input are follow-up goals, not permanent restrictions. The Qwen3.5-4B
+checkpoint has a vision encoder but no native audio encoder. Image soft tokens use interleaved M-RoPE positions
+(`qwen_mrope_positions`/`qwen_mrope_tables`); a request's `image_tokens` (default 280) caps the resized image at
+`image_tokens * 32 * 32` pixels (minimum 65,536), a tighter bound than Transformers' 16.7M-pixel default.
 
 Generation uses each checkpoint's chat template rather than model-specific prompt markup. Stop, padding and BOS
 token IDs come from `generation_config.json`, then the root/text `config.json`, then the tokenizer's configured

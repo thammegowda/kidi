@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -17,9 +18,6 @@
 
 namespace kidi::audio {
 struct WhisperFeatures;
-}
-namespace kidi::image {
-struct Gemma4Image;
 }
 namespace kidi::inference {
 struct InferenceStats;
@@ -78,7 +76,15 @@ protected:
 struct EmbeddingSpan {
     std::size_t position = 0;
     tensor::Tensor embeddings; // [1, span_tokens, hidden_size]
+    /// Merged (time, height, width) token grid for models with multi-axis positions (Qwen M-RoPE); zero otherwise.
+    std::array<std::int32_t, 3> grid{};
 };
+
+auto zero_embedding_tokens(std::span<const std::int32_t> tokens, std::span<const EmbeddingSpan> spans,
+                           std::size_t position, std::int32_t placeholder) -> std::vector<std::int32_t>;
+auto apply_embedding_spans(ops::Context& context, tensor::Tensor& target, std::span<const EmbeddingSpan> spans,
+                           std::size_t position, std::int32_t hidden_size, std::int64_t sequence_axis = 1,
+                           std::optional<tensor::DType> expected_dtype = std::nullopt) -> void;
 
 /// Request-scoped autoregressive state allocated once per sequence.
 struct LanguageModelState {
@@ -236,8 +242,15 @@ public:
 
 class VisionModel : public ModalityEncoder {
 public:
+    static constexpr std::int32_t DEFAULT_IMAGE_TOKENS = 280;
     auto kind() const noexcept -> ModelKind final { return ModelKind::VISION_ENCODER; }
-    virtual auto encode_image(const image::Gemma4Image& image) -> Result<tensor::Tensor> = 0;
+    struct ImageRequest {
+        std::int32_t tokens = DEFAULT_IMAGE_TOKENS; // model-specific soft-token budget
+        std::size_t max_pixels = 0;                 // resize limit
+    };
+    /// Decodes and preprocesses encoded PNG/JPEG/PPM bytes, then encodes them into a span at position 0.
+    virtual auto encode_image(std::span<const std::uint8_t> encoded, const ImageRequest& request)
+        -> Result<EmbeddingSpan> = 0;
 };
 
 /// Text-to-speech (`TTS`) -> driven by `inference::Synthesizer`.

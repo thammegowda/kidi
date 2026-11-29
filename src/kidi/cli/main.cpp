@@ -129,7 +129,7 @@ auto inspect(const std::filesystem::path& directory) -> int {
                   << "execution device: cpu\n";
         return 0;
     }
-    if (type == "gemma4_text") {
+    if (type == "gemma4") {
         auto weights = kidi::checkpoint::Weights::load((*document)["weights_file"].as<std::string>());
         if (!weights) {
             kidi::cli::log::error("{}", weights.error().message);
@@ -143,7 +143,7 @@ auto inspect(const std::filesystem::path& directory) -> int {
             return 1;
         }
         std::cout << "format: " << (*document)["format_version"].as<int>() << '\n'
-                  << "model: gemma4_text\n"
+                  << "model: gemma4\n"
                   << "weights: " << (*document)["weights_file"].as<std::string>() << '\n'
                   << "checkpoint tensors (including unused modalities): " << weights->size() << '\n'
                   << "weight dtype: " << kidi::tensor::to_string(embedding->dtype()) << '\n'

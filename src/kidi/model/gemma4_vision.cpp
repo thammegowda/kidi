@@ -311,12 +311,21 @@ struct Gemma4VisionImpl::State {
     }
 };
 
+auto Gemma4VisionImpl::validate_config(const YAML::Node& config) -> Result<void> {
+    try {
+        if (config["patch_size"].as<int>() != 16 || config["pooling_kernel_size"].as<int>() != 3 ||
+            config["standardize"].as<bool>(false) || config["use_clipped_linears"].as<bool>(false) ||
+            config["head_dim"].as<int>() % 4 ||
+            config["num_key_value_heads"].as<int>() != config["num_attention_heads"].as<int>())
+            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "unsupported Gemma vision architecture"});
+        return {};
+    } catch (const std::exception& error) {
+        return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, error.what()});
+    }
+}
+
 Gemma4VisionImpl::Gemma4VisionImpl(const YAML::Node& config, std::int32_t text_width, bool quantized) {
-    if (config["patch_size"].as<int>() != 16 ||
-        config["pooling_kernel_size"].as<int>() != 3 || config["standardize"].as<bool>(false) ||
-        config["use_clipped_linears"].as<bool>(false) || config["head_dim"].as<int>() % 4 ||
-        config["num_key_value_heads"].as<int>() != config["num_attention_heads"].as<int>())
-        throw ops::Failure({ErrorCode::UNSUPPORTED, "unsupported Gemma vision architecture"});
+    if (auto valid = validate_config(config); !valid) throw ops::Failure(valid.error());
     impl_ = std::make_unique<State>(config, text_width, quantized);
     register_module("vision_tower", impl_->tower);
     register_module("embed_vision", impl_->projection);
@@ -359,6 +368,15 @@ auto Gemma4VisionImpl::state_mapping_specs() const -> std::vector<checkpoint::St
          .destination = "vision_tower.encoder.layers.$1.self_attn.kv_proj.$2",
          .op = StateMappingOp::IDENTICAL},
     };
+}
+
+auto Gemma4VisionImpl::encode_image(std::span<const std::uint8_t> encoded, const ImageRequest& request)
+    -> Result<EmbeddingSpan> {
+    const auto pixels = image::prepare_gemma4(encoded, request.tokens, request.max_pixels);
+    if (!pixels) return std::unexpected(pixels.error());
+    auto embeddings = forward(*pixels);
+    if (!embeddings) return std::unexpected(std::move(embeddings.error()));
+    return EmbeddingSpan{.embeddings = std::move(*embeddings)};
 }
 
 auto Gemma4VisionImpl::forward(const image::Gemma4Image& image) -> Result<Tensor> {

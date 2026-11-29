@@ -59,8 +59,8 @@ TEST_F(ChatTest, StreamsHeartbeatWhileModelHasNoText) {
     auto created = liteapp::HttpServer::create();
     ASSERT_TRUE(created);
     auto server = std::move(*created);
-    kidi::server::mount_chat_routes(server, engine, {.model_name = "test",
-                                                     .defaults = {.maximum_new_tokens = 1, .context_size = 16}});
+    kidi::server::mount_chat_routes(server, engine,
+                                    {.model_name = "test", .defaults = {.maximum_new_tokens = 1, .context_size = 16}});
     const auto bound = server.bind();
     ASSERT_TRUE(bound);
     std::jthread listener([&] { (void)server.listen_after_bind(); });
@@ -79,12 +79,14 @@ TEST_F(ChatTest, StreamsHeartbeatWhileModelHasNoText) {
     httplib::Client client("127.0.0.1", *bound);
     client.set_read_timeout(std::chrono::seconds(3));
     std::string wire;
-    const auto response = client.Post("/v1/chat/completions", {},
-                                      R"({"messages":[{"role":"user","content":"t1"}],"stream":true})",
-                                      "application/json", [&](const char* chunk, std::size_t bytes) {
-                                          wire.append(chunk, bytes);
-                                          return wire.find(": keep-alive\n\n") == std::string::npos;
-                                      }, {});
+    const auto response =
+        client.Post("/v1/chat/completions", {}, R"({"messages":[{"role":"user","content":"t1"}],"stream":true})",
+                    "application/json",
+                    [&](const char* chunk, std::size_t bytes) {
+                        wire.append(chunk, bytes);
+                        return wire.find(": keep-alive\n\n") == std::string::npos;
+                    },
+                    {});
     release.set_value();
     EXPECT_FALSE(blocked.get());
     server.stop();
@@ -163,6 +165,9 @@ TEST_F(ChatTest, PromptsAndStopTokens) {
     auto image = Json::parse(R"([{"role":"user","content":[{"type":"image_url","image_url":"x"}]}])");
     EXPECT_FALSE(generator.chat_prompt_tokens(image)) << "structured generation accepted an image without embeddings";
     EXPECT_FALSE(generator.enqueue_chat(image)) << "structured generation accepted an image without embeddings";
+    const auto empty_image = Json::parse(R"([{"role":"user","content":[{"type":"image"}]}])");
+    EXPECT_FALSE(generator.chat_prompt_tokens(empty_image)) << "structured generation accepted an image without data";
+    EXPECT_FALSE(generator.enqueue_chat(empty_image)) << "structured generation accepted an image without data";
     image[0]["content"][0]["image_url"] = {{"url", "data:image/png;base64,iVBORw0KGgo="}};
     const auto blind = generator.enqueue_chat(image);
     ASSERT_FALSE(blind);
@@ -177,10 +182,25 @@ TEST_F(ChatTest, PromptsAndStopTokens) {
         requests << Json{{"messages", messages}, {"template_args", args}, {"max_tokens", 2}}.dump() << '\n';
         requests << R"({"messages":[{"role":"user","content":"alpha"}],"max_tokens":2})" << '\n';
     }
-    const std::vector<std::string> command{"kidi", "generate", "--model", root.string(), "--backend", "ynnpack",
-                                           "--context-size", "16", "--cache-tokens", "16",
-                                           "--max-active", "1", "--prefill-chunk-size", "2", "--ignore-eos",
-                                           "--in", input.string(), "--out", output.string()};
+    const std::vector<std::string> command{"kidi",
+                                           "generate",
+                                           "--model",
+                                           root.string(),
+                                           "--backend",
+                                           "ynnpack",
+                                           "--context-size",
+                                           "16",
+                                           "--cache-tokens",
+                                           "16",
+                                           "--max-active",
+                                           "1",
+                                           "--prefill-chunk-size",
+                                           "2",
+                                           "--ignore-eos",
+                                           "--in",
+                                           input.string(),
+                                           "--out",
+                                           output.string()};
     ASSERT_EQ(run_cli(command), 0) << "structured JSONL request failed";
     std::ifstream records(output);
     Json response;
@@ -197,7 +217,8 @@ TEST_F(ChatTest, PromptsAndStopTokens) {
     std::cerr << "ChatTest: checking template defaults\n";
     const auto simple = require(generator.generate("alpha", options));
     const auto template_default = require(generator.generate("alpha theta eta", raw_options));
-    EXPECT_EQ(simple.stats.prompt_tokens, 3) << "plain generation bypassed the checkpoint chat template or its defaults";
+    EXPECT_EQ(simple.stats.prompt_tokens, 3)
+        << "plain generation bypassed the checkpoint chat template or its defaults";
     EXPECT_EQ(simple.generation.token_ids, template_default.generation.token_ids)
         << "plain generation bypassed the checkpoint chat template or its defaults";
     const std::array prompts{std::string("alpha")};
@@ -249,8 +270,8 @@ TEST_F(ChatTest, PromptsAndStopTokens) {
     EXPECT_EQ(require(multiple_stops.generate("alpha", options)).generation.token_ids, expected.generation.token_ids)
         << "ignore_eos did not bypass the checkpoint stop list";
     std::cerr << "ChatTest: checking invalid metadata\n";
-    for (const auto* invalid : {R"({"eos_token_id":[]})", R"({"eos_token_id":16})",
-                               R"({"eos_token_id":-1})", R"({"eos_token_id":[1],"pad_token_id":[0]})"}) {
+    for (const auto* invalid : {R"({"eos_token_id":[]})", R"({"eos_token_id":16})", R"({"eos_token_id":-1})",
+                                R"({"eos_token_id":[1],"pad_token_id":[0]})"}) {
         std::ofstream(root / "generation_config.json") << invalid;
         EXPECT_FALSE(kidi::inference::Generator::load(root, kidi::tensor::Device::cpu()))
             << "invalid generation token metadata was accepted: " << invalid;
@@ -270,9 +291,9 @@ TEST_F(ChatTest, PromptsAndStopTokens) {
     std::cerr << "ChatTest: checking missing template\n";
     auto without_template = require(kidi::inference::Generator::load(root, kidi::tensor::Device::cpu()));
     EXPECT_FALSE(without_template.generate("alpha", options)) << "chat without a checkpoint template was accepted";
-    EXPECT_EQ(require(without_template.generate("alpha gamma beta delta alpha theta eta", raw_options))
-                  .generation.token_ids,
-              raw.generation.token_ids)
+    EXPECT_EQ(
+        require(without_template.generate("alpha gamma beta delta alpha theta eta", raw_options)).generation.token_ids,
+        raw.generation.token_ids)
         << "raw generation requires a chat template";
 
     std::cerr << "ChatTest: checking context limits\n";
@@ -281,7 +302,8 @@ TEST_F(ChatTest, PromptsAndStopTokens) {
     clamped.maximum_new_tokens = 20;
     require(multiple_stops.enqueue("alpha theta eta", clamped));
     const auto clamped_out = complete(multiple_stops);
-    EXPECT_LE(clamped_out.generation.token_ids.size(), 13U) << "serving enqueue should clamp generation to remaining context";
+    EXPECT_LE(clamped_out.generation.token_ids.size(), 13U)
+        << "serving enqueue should clamp generation to remaining context";
     EXPECT_FALSE(multiple_stops.enqueue("a b c d e f g h i j k l m n o p", clamped))
         << "prompt at or beyond context capacity must still be rejected";
 }

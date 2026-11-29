@@ -261,7 +261,9 @@ Template options and tool-call argument formats are model-specific; Inkling expe
 JSON-encoded string. The structured path uses the template's own thinking default unless explicitly overridden.
 Requests without `template_args` retain the existing simple-chat behavior. User messages may also carry OpenAI
 `image_url` parts with base64 `data:image/...` URLs when the checkpoint has a supported vision tower (Gemma 4 E2B
-QAT); `kidi serve` reports this as `capabilities.vision` in `/v1/models`. `generate` responses contain raw assistant text; use `serve` for
+QAT, Qwen3.5 and Inkling-2 on CPU); `kidi serve` reports this as `capabilities.vision` in `/v1/models`. Inkling-2
+encodes images at native resolution, one token per 40x40 block, downscaling only images above the per-image token budget
+(280 by default) or the pixel limit. `generate` responses contain raw assistant text; use `serve` for
 parsed reasoning and tool calls.
 
 Add `--assistant-model` (with `@owner/model` or a local directory) to enable Gemma CPU speculative decoding in
@@ -380,7 +382,7 @@ kidi inspect \
   --model @google/gemma-4-E2B-it-qat-mobile-transformers@dd693ff40353f057ca5f07e945ad867f4afbf2ec
 ```
 
-Inspection should include `model: gemma4_text` and `native mobile QAT: yes`.
+Inspection should include `model: gemma4` and `native mobile QAT: yes`.
 Once a model is cached locally, `@owner/model` (or passing the cached directory
 directly) runs offline without invoking `hf`.
 

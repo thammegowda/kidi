@@ -40,8 +40,11 @@ struct Inkling2State : LanguageModelState {
     /// rewinding to any position in [verify_position, verify_end].
     std::vector<tensor::Tensor> verify_convs;
     std::size_t verify_position = 0, verify_end = 0;
+    /// Image soft tokens that replace normalized token embeddings at their positions.
+    std::vector<EmbeddingSpan> images;
 
     auto sequence_position() const noexcept -> std::size_t override { return position; }
+    auto attach_embeddings(std::vector<EmbeddingSpan> spans) -> Result<void> override;
     auto sequence_capacity() const noexcept -> std::size_t override { return capacity; }
     auto cache_bytes() const noexcept -> std::size_t override;
 };
