@@ -33,8 +33,11 @@ under `.cache/tools/`, verifying its SHA-256 checksum. Make targets use
 these local tools. For direct shell commands, run
 `export PATH="$PWD/.cache/tools/bin:$PATH"`. `make setup-test` installs the
 Python test/build tools and browser test tools without APT or Homebrew.
+It also downloads Inkling-2-Mini and Gemma 4 E2B test checkpoints into
+`KIDI_HUB` (default: `~/.cache/kidi/model-hub`), using the test environment's `hf`.
+Gemma requires Hugging Face access approval and login; download failures stop setup.
 `make test-all` and `make test-all-cuda` prepare their test tools automatically.
-Model fixtures are acquired only by the test goals that need them.
+Repeated setup reuses downloaded files; the RTG regression acquires its own pinned fixture.
 
 C/C++ dependencies are pinned submodules under `third_party/`.
 [ynnpack-dev](https://github.com/thammegowda/ynnpack-dev) owns nested Slinky,
@@ -618,8 +621,11 @@ make test-all
 installed Debug wheel, and runs the 50-sentence RTG regression through one CTest
 invocation. It never uses the Release binary. The pinned public model downloads
 on the first CPU regression run; no Hub login is required. It also runs the CPU INT8
-Inkling-2 regression when `@thinkingmachines/Inkling-2-Mini` is cached; that check builds a
+Inkling-2 regression; test setup caches `@thinkingmachines/Inkling-2-Mini`, and that check builds a
 ~26 GB INT8 cache and skips on hosts with less than 64 GiB of RAM.
+Inkling-2 `vq3d-hybrid` also executes on CPU using packed VQ experts and CPU routing.
+CUDA does not support this VQ format; use CPU for numerical screening and Metal
+on the target Mac for speed and peak-memory measurements.
 Browser and extension suites remain separate. Individual targets are
 `python-test`, `web-test`, and `regression-test`. See
 [tests/data/README.md](tests/data/README.md) for fixtures and numerical contracts.
@@ -642,8 +648,11 @@ The Inkling2 model tests (~35 s on an H100 with cached files) and Gemma tokenize
 `@thinkingmachines/Inkling-2-Mini` and `@google/gemma-4-E2B-it` locally from
 the default hub (`KIDI_HUB`, or `~/.cache/kidi/model-hub`) and skip if missing;
 tests never download models. This also applies to `make test-cuda`.
-To populate the cache explicitly before test setup, run
-`bash scripts/download-test-models.sh` (requires `hf` and access to the gated Gemma model).
+To populate the cache before the native CUDA tests, run
+`make setup-test TEST_PRESET=debug-cuda`. This installs `hf` in the CUDA test
+environment and downloads both checkpoints. For gated Gemma access, first obtain
+approval on Hugging Face and run `.cache/test-venv-cuda/bin/hf auth login`, then rerun setup.
+Downloads run even when the Python test environment is already prepared.
 Set `KIDI_HUB=/path/to/test-cache` for an isolated cache; CLI `--cache` still overrides it.
 Production code and tests share the same local-only API, for example
 `checkpoint::Hub{}.resolve("@google/gemma-4-E2B-it/tokenizer.json")`.
