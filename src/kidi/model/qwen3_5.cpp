@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <utility>
 
 namespace kidi::model {
@@ -113,8 +114,6 @@ Qwen3_5Impl::Qwen3_5Impl(const YAML::Node& config)
       norm_(hidden_, shape_.common.epsilon),
       lm_head_(hidden_, vocabulary_, true, false),
       context_(std::make_unique<ops::Context>(device())) {
-    if (device().kind != tensor::DeviceKind::CPU)
-        throw ops::Failure({ErrorCode::UNSUPPORTED, "Qwen3.5 is currently implemented only on CPU"});
     for (std::int32_t layer = 0; layer < layer_count_; ++layer)
         blocks_->push_back(layers::Qwen3_5Block(shape_, linear_layer(config, layer)));
     register_module("embed_tokens", tokens_);
@@ -182,23 +181,28 @@ auto Qwen3_5Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQuan
         state.insert_or_assign("lm_head.weight", require(head.narrow(0, 0, vocabulary_)));
         for (auto& [name, value] : state) {
             if (!zero_centered_norm(name)) continue;
-            const auto source = require(std::as_const(value).data<float>());
-            std::vector<float> shifted(source.begin(), source.end());
+            if (value.dtype() != DType::F32)
+                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Qwen3.5 norm weights must be F32: " + name});
+            const auto bytes = require(value.copy_to_host());
+            std::vector<float> shifted(bytes.size() / sizeof(float));
+            std::memcpy(shifted.data(), bytes.data(), bytes.size());
             for (auto& weight : shifted) weight += 1.F;
             value = require(Tensor::from_host({value.shape().begin(), value.shape().end()},
                                               std::span<const float>(shifted), value.device()));
         }
         require(set_state(state));
-        context_ =
-            std::make_unique<ops::Context>(device(), quantization.packed_prefill, std::nullopt, parameter_dtype_);
+        const bool low_bit = quantization.precision == core::InferencePrecision::Q4 ||
+                             quantization.precision == core::InferencePrecision::Q8;
+        const bool packed_prefill = low_bit || quantization.packed_prefill;
+        context_ = std::make_unique<ops::Context>(device(), packed_prefill, std::nullopt, parameter_dtype_);
         if (bits)
             for (const auto& [name, weight] : state_dict())
                 if (weight.dimensions() == 2 && name != "embed_tokens.weight") {
                     const bool grouped = bits == 4 && weight.size(1) % quantization.group_size == 0;
                     context_->prepare_linear_weights(
                         weight, grouped ? 4 : 8,
-                        grouped ? quantization.group_size : static_cast<std::int32_t>(weight.size(1)),
-                        quantization.packed_prefill);
+                        grouped ? quantization.group_size : static_cast<std::int32_t>(weight.size(1)), packed_prefill,
+                        low_bit);
                 }
         return {};
     } catch (const ops::Failure& error) {
@@ -225,8 +229,8 @@ auto Qwen3_5Impl::create_state(std::size_t capacity) -> Result<std::unique_ptr<L
             } else {
                 const std::vector<std::int64_t> shape{1, static_cast<std::int64_t>(capacity),
                                                       key_value_heads_ * head_width_};
-                layer.cache.key = require(Tensor::zeros(shape, DType::F32, device()));
-                layer.cache.value = require(Tensor::zeros(shape, DType::F32, device()));
+                layer.cache.key = require(Tensor::zeros(shape, context_->activation_dtype(), device()));
+                layer.cache.value = require(Tensor::zeros(shape, context_->activation_dtype(), device()));
             }
         }
         return std::unique_ptr<LanguageModelState>(std::move(state));
@@ -250,6 +254,8 @@ auto Qwen3_5Impl::rewind(LanguageModelState& state, std::size_t position) -> Res
     if (!qwen || position > qwen->position)
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 rewind"});
     if (position == qwen->position) return {};
+    // Pending kernels may still update the recurrent states.
+    context_->synchronize();
     const auto states = linear_states(*qwen);
     if (position == 0) {
         for (auto* value : states) require(value->zero_());
@@ -272,6 +278,7 @@ auto Qwen3_5Impl::rewind(LanguageModelState& state, std::size_t position) -> Res
 auto Qwen3_5Impl::mark_rewind_point(LanguageModelState& state) -> Result<void> {
     auto* qwen = dynamic_cast<Qwen3_5State*>(&state);
     if (!qwen) return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 state"});
+    context_->synchronize();
     const auto states = linear_states(*qwen);
     qwen->rewind_states.resize(states.size());
     for (std::size_t index = 0; index < states.size(); ++index) {
@@ -279,7 +286,7 @@ auto Qwen3_5Impl::mark_rewind_point(LanguageModelState& state) -> Result<void> {
         auto& saved = qwen->rewind_states[index];
         if (!saved.defined() || !std::ranges::equal(saved.shape(), source.shape()))
             saved = require(Tensor::empty({source.shape().begin(), source.shape().end()}, DType::F32));
-        require(saved.copy_from_host(require(source.host_bytes())));
+        require(saved.copy_from_host(require(source.copy_to_host())));
     }
     qwen->rewind_position = qwen->position;
     return {};

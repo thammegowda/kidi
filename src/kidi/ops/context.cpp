@@ -979,7 +979,7 @@ auto Context::linear(const Tensor& input, const Tensor& weight, const Tensor& bi
     return impl_->run({Operation::LINEAR, attributes, dtype}, {&activation, &weight, &bias});
 }
 auto Context::prepare_linear_weights(const Tensor& weight, std::int32_t bits, std::int32_t group_size,
-                                     bool packed_prefill) -> void {
+                                     bool packed_prefill, bool eager) -> void {
     if (!weight.defined() || weight.dimensions() != 2 || !weight.is_contiguous() ||
         (weight.dtype() != tensor::DType::F16 && weight.dtype() != tensor::DType::BF16 &&
          weight.dtype() != tensor::DType::F32) ||
@@ -994,7 +994,7 @@ auto Context::prepare_linear_weights(const Tensor& weight, std::int32_t bits, st
             throw Failure({ErrorCode::INVALID_ARGUMENT, "weight already packed with a different layout"});
         return;
     }
-    if (device().kind == tensor::DeviceKind::CPU && weight.nbytes() >= (std::size_t{1} << 20) &&
+    if (!eager && device().kind == tensor::DeviceKind::CPU && weight.nbytes() >= (std::size_t{1} << 20) &&
         weight.nbytes() < (std::size_t{256} << 20)) {
         impl_->packed_weights.emplace(address,
                                       Impl::PackedBinding{weight, {}, bits, group_size, packed_prefill, false});
@@ -1218,8 +1218,11 @@ auto Context::sigmoid_multiply(const Tensor& gate, const Tensor& value) -> Tenso
     if (!gate.defined() || !value.defined() || !std::ranges::equal(gate.shape(), value.shape()) ||
         gate.device() != device() || value.device() != device())
         throw Failure({ErrorCode::INVALID_ARGUMENT, "sigmoid multiply requires same-shaped operands"});
-    if (device().kind != tensor::DeviceKind::CPU)
-        throw Failure({ErrorCode::UNSUPPORTED, "sigmoid multiply is implemented only on CPU"});
+    if (device().kind != tensor::DeviceKind::CPU) {
+        if (gate.dtype() != value.dtype())
+            throw Failure({ErrorCode::INVALID_ARGUMENT, "sigmoid multiply requires matching dtypes"});
+        return impl_->run({Operation::SIGMOID_MULTIPLY, {}, gate.dtype()}, {&gate, &value});
+    }
     const auto gates = cpu_floats(*this, gate);
     const auto values = cpu_floats(*this, value);
     const auto count = static_cast<std::int64_t>(value.numel());
@@ -1238,7 +1241,7 @@ auto Context::causal_convolution_silu(const Tensor& input, const Tensor& weight,
         input.device() != device() || state.device() != device())
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid causal convolution operands"});
     if (device().kind != tensor::DeviceKind::CPU)
-        throw Failure({ErrorCode::UNSUPPORTED, "causal convolution is implemented only on CPU"});
+        return impl_->run({Operation::CAUSAL_CONVOLUTION, {}, tensor::DType::F32}, {&input, &weight, &state});
     const auto values = cpu_floats(*this, input);
     const auto weights = cpu_floats(*this, weight);
     const auto channels = static_cast<std::int64_t>(input.size(-1));
@@ -1263,8 +1266,11 @@ auto Context::gated_delta_rule(const Tensor& mixed, const Tensor& a, const Tenso
         b.numel() != a.numel() || a_log.numel() != static_cast<std::size_t>(value_heads) ||
         dt_bias.numel() != a_log.numel())
         throw Failure({ErrorCode::INVALID_ARGUMENT, "gated delta rule operand shapes do not match its state"});
-    if (device().kind != tensor::DeviceKind::CPU)
-        throw Failure({ErrorCode::UNSUPPORTED, "gated delta rule is implemented only on CPU"});
+    if (device().kind != tensor::DeviceKind::CPU) {
+        const std::array<std::int64_t, 1> attributes{key_heads};
+        return impl_->run({Operation::GATED_DELTA_RULE, attributes, tensor::DType::F32},
+                          {&mixed, &a, &b, &a_log, &dt_bias, &state});
+    }
     const auto mixed_values = cpu_floats(*this, mixed);
     const auto a_values = cpu_floats(*this, a);
     const auto b_values = cpu_floats(*this, b);

@@ -202,7 +202,7 @@ kidi_add_test(kidi_rtg_attention_test tests/kidi/layers/attention_test.cpp)
 kidi_add_test(kidi_rtg_precision_test tests/kidi/layers/precision_test.cpp)
 kidi_add_test(kidi_rtg_int8_precision_test tests/kidi/layers/int8_precision_test.cpp)
 kidi_add_test(kidi_qwen3_test tests/kidi/model/qwen3_test.cpp)
-kidi_add_test(kidi_qwen3_5_test tests/kidi/model/qwen3_5_test.cpp)
+kidi_add_test(kidi_qwen3_5_test tests/kidi/model/qwen3_5_test.cpp LABELS ${gemma4_test_labels})
 target_compile_definitions(kidi_qwen3_5_test PRIVATE KIDI_QWEN3_5_FIXTURE="${PROJECT_SOURCE_DIR}/tests/data/qwen3_5"
                                                      KIDI_QWEN3_5_VISION_FIXTURE="${PROJECT_SOURCE_DIR}/tests/data/qwen3_5_vision")
 kidi_add_test(kidi_inkling2_vision_test tests/kidi/model/inkling2_vision_test.cpp)

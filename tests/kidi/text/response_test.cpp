@@ -81,6 +81,17 @@ TEST(ResponseTest, MalformedInputStaysVisible) {
     EXPECT_EQ(literal.content, "a <|not a marker") << "non-marker text is emitted";
 }
 
+TEST(ResponseTest, QwenPaddingIsTrimmed) {
+    const std::string text = "<think>\nread it\n</think>\n\nLet me read.\n\n<tool_call>\n"
+                             "<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>\n"
+                             "</tool_call>\n";
+    const auto response = parse_assistant_response(text);
+    EXPECT_EQ(response.reasoning, "read it");
+    EXPECT_EQ(response.content, "Let me read.");
+    EXPECT_EQ(response.tool_calls.size(), 1U);
+    EXPECT_TRUE(grows_monotonically(text));
+}
+
 TEST(ResponseTest, StreamingMonotonic) {
     EXPECT_TRUE(grows_monotonically(INKLING_THINKING + INKLING_CALLS))
         << "Inkling streaming parses grow monotonically";
@@ -119,8 +130,8 @@ TEST(ResponseTest, ResponseStreamDeltas) {
 
     // Trailing partial marker withheld during streaming is flushed on finish.
     kidi::text::AssistantResponseStream trailing;
-    EXPECT_EQ(trailing.append("hello <").content, "hello ");
-    EXPECT_EQ(trailing.finish("hello <").content, "<");
+    EXPECT_EQ(trailing.append("hello <").content, "hello");
+    EXPECT_EQ(trailing.finish("hello <").content, " <");
     EXPECT_EQ(trailing.response().content, "hello <");
 }
 

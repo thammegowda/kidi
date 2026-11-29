@@ -69,7 +69,10 @@ auto operation_name(Operation operation) -> std::string_view {
                                "scatter_kv",
                                "quantize_cache",
                                "blend_prologue",
-                               "blend_epilogue"};
+                               "blend_epilogue",
+                               "sigmoid_multiply",
+                               "causal_convolution",
+                               "gated_delta_rule"};
     return names.at(static_cast<std::size_t>(operation));
 }
 

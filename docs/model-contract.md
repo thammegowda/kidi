@@ -67,11 +67,17 @@ checkpoint has a vision encoder but no native audio encoder. Image soft tokens u
 (`qwen_mrope_positions`/`qwen_mrope_tables`); a request's `image_tokens` (default 280) caps the resized image at
 `image_tokens * 32 * 32` pixels (minimum 65,536), a tighter bound than Transformers' 16.7M-pixel default.
 
+For Qwen3.5 CPU inference, `--precision q8` or `--precision q4` quantizes projections and the output head
+in memory at load time, using the configured worker pool. These explicit low-bit modes use packed operators
+for both prefill and decode without requiring `--packed-prefill`; embeddings and recurrent state stay floating
+point. The source checkpoint is unchanged, and quantization is repeated on each process start.
+
 Generation uses each checkpoint's chat template rather than model-specific prompt markup. Stop, padding and BOS
-token IDs come from `generation_config.json`, then the root/text `config.json`, then the tokenizer's configured
-special tokens. EOS may be a single ID or a list; absent padding/BOS IDs use the first EOS ID. Raw prompts do not
-require a chat template. Parameter dtype comes from `dtype`/`torch_dtype`; older exports without either use the
-largest uncompressed floating tensor. Quantization metadata remains available to the model; only
+token IDs come from the root/text `config.json`, then the tokenizer's configured special tokens;
+`generation_config.json` is not read. The tokenizer EOS and any `stop_tokens` named in the package spec
+(Gemma's `<|tool_response>`) are added as stops. EOS may be a single ID or a list; absent padding/BOS IDs use
+the first EOS ID. Raw prompts do not require a chat template. Parameter dtype comes from `dtype`/`torch_dtype`;
+older exports without either use the largest uncompressed floating tensor. Quantization metadata remains available to the model; only
 `quant_method: gemma` selects the native Gemma QAT execution policy. Padded embeddings are supported when the
 model exposes tokenizer-sized output logits.
 

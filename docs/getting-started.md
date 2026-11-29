@@ -243,6 +243,21 @@ That assistant now also uses the adaptive budget.
 
 ## Scripted Generation and the Server API
 
+For Qwen3.5 CPU chat, use load-time Q4 quantization and a bounded context:
+
+```bash
+CUDA_VISIBLE_DEVICES= ./build-release/kidi agent --restart \
+  -m @Qwen/Qwen3.5-4B --backend ynnpack -j 12 \
+  --precision q4 --context-size 4096 --workspace tools/
+```
+
+Q4 and Q8 quantize weights in memory at startup and use packed CPU projections for prefill and decode.
+Use `--precision q8` for less weight-quantization error; neither mode modifies the original checkpoint.
+Runtime operator preparation can still make the first request slower. When benchmarking with
+`kidi generate --profile`, warm up first and measure the phases separately: prefill throughput is
+`prompt_tokens * 1e9 / prefill_ns`, and decode throughput is `decode_tokens * 1e9 / decode_ns`.
+Do not include model loading or queued-request waiting time in either rate.
+
 For scripted pipelines, `kidi generate` streams JSONL requests to JSONL responses:
 
 ```bash
@@ -385,6 +400,12 @@ kidi inspect \
 Inspection should include `model: gemma4` and `native mobile QAT: yes`.
 Once a model is cached locally, `@owner/model` (or passing the cached directory
 directly) runs offline without invoking `hf`.
+Chat models read only `config.json`, weights, `tokenizer.json` and
+`tokenizer_config.json`; `generation_config.json` is neither downloaded nor read.
+`chat_template.jinja` (for repos without a template in `tokenizer_config.json`,
+such as Gemma and Inkling) is fetched along with a download when the repo has
+it, but never triggers one. Kidi invokes `hf` only for missing required files
+or an explicitly requested revision.
 
 Use the same `--cache` when using a custom location. Missing files in a partial
 cache produce an error; rerun online to complete the download. A local path such

@@ -248,8 +248,9 @@ TEST_F(ChatTest, PromptsAndStopTokens) {
     ASSERT_FALSE(expected.generation.token_ids.empty()) << "missing fixture output for stop-token test";
     const auto stop = expected.generation.token_ids.front();
     std::cerr << "ChatTest: checking stop tokens\n";
-    std::ofstream(root / "generation_config.json")
-        << Json{{"eos_token_id", {(stop + 1) % 16, stop, stop}}, {"pad_token_id", 0}};
+    config["eos_token_id"] = std::vector<int>{(stop + 1) % 16, stop, stop};
+    config["pad_token_id"] = 0;
+    std::ofstream(root / "config.json") << config;
     auto multiple_stops = require(kidi::inference::Generator::load(root, kidi::tensor::Device::cpu()));
     auto stop_options = options;
     stop_options.ignore_eos = false;
@@ -269,14 +270,40 @@ TEST_F(ChatTest, PromptsAndStopTokens) {
     EXPECT_EQ(serving_stopped.generation.decoder_steps, 1) << "serving ignored an additional EOS token";
     EXPECT_EQ(require(multiple_stops.generate("alpha", options)).generation.token_ids, expected.generation.token_ids)
         << "ignore_eos did not bypass the checkpoint stop list";
+    std::cerr << "ChatTest: checking package stop tokens\n";
+    config.remove("eos_token_id");
+    std::ofstream(root / "config.json") << config;
+    // Rename the first generated token and spell the raw prompt with the new name so prompt IDs are unchanged.
+    auto tokenizer_json = Json::parse(std::ifstream(root / "tokenizer.json"));
+    auto& vocab = tokenizer_json["model"]["vocab"];
+    std::string stop_name;
+    for (const auto& [name, id] : vocab.items())
+        if (id == stop) stop_name = name;
+    vocab.erase(stop_name);
+    vocab["<|tool_response>"] = stop;
+    std::ofstream(root / "tokenizer.json") << tokenizer_json;
+    std::string raw_prompt;
+    for (const std::string word : {"alpha", "theta", "eta"})
+        raw_prompt += (raw_prompt.empty() ? "" : " ") + (word == stop_name ? std::string("<|tool_response>") : word);
+    auto package_stop = require(kidi::inference::Generator::load(root, kidi::tensor::Device::cpu()));
+    auto raw_stop_options = raw_options;
+    raw_stop_options.ignore_eos = false;
+    EXPECT_TRUE(require(package_stop.generate(raw_prompt, raw_stop_options)).generation.token_ids.empty())
+        << "gemma4 package stop token <|tool_response> was ignored without generation_config.json";
+    vocab.erase("<|tool_response>");
+    vocab[stop_name] = stop;
+    std::ofstream(root / "tokenizer.json") << tokenizer_json;
     std::cerr << "ChatTest: checking invalid metadata\n";
     for (const auto* invalid : {R"({"eos_token_id":[]})", R"({"eos_token_id":16})", R"({"eos_token_id":-1})",
                                 R"({"eos_token_id":[1],"pad_token_id":[0]})"}) {
-        std::ofstream(root / "generation_config.json") << invalid;
+        auto bad = YAML::Clone(config);
+        for (const auto& entry : YAML::Load(invalid)) bad[entry.first.as<std::string>()] = entry.second;
+        std::ofstream(root / "config.json") << bad;
         EXPECT_FALSE(kidi::inference::Generator::load(root, kidi::tensor::Device::cpu()))
             << "invalid generation token metadata was accepted: " << invalid;
     }
-    std::filesystem::remove(root / "generation_config.json");
+    config.remove("eos_token_id");
+    config.remove("pad_token_id");
     config["dtype"] = "not-a-dtype";
     std::ofstream(root / "config.json") << config;
     EXPECT_FALSE(kidi::inference::Generator::load(root, kidi::tensor::Device::cpu()))

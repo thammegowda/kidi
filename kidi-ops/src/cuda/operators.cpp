@@ -30,6 +30,7 @@ static_assert(static_cast<int>(Operation::RELATIVE_ATTENTION) ==
               static_cast<int>(kidi::cuda::Op::RELATIVE_ATTENTION));
 static_assert(static_cast<int>(Operation::BLEND_PROLOGUE) == static_cast<int>(kidi::cuda::Op::BLEND_PROLOGUE));
 static_assert(static_cast<int>(Operation::BLEND_EPILOGUE) == static_cast<int>(kidi::cuda::Op::BLEND_EPILOGUE));
+static_assert(static_cast<int>(Operation::GATED_DELTA_RULE) == static_cast<int>(kidi::cuda::Op::GATED_DELTA_RULE));
 static_assert(static_cast<int>(tensor::DType::E5M2) == static_cast<int>(kidi::cuda::Type::E5M2));
 
 auto view(const Tensor& tensor, bool bind = true) -> kidi::cuda::Tensor {
@@ -705,6 +706,9 @@ public:
                  node.sources[node.input_count].kind != graph::Source::Kind::INPUT))
                 return nullptr;
             if (node.operation == Operation::GREEDY_TOKEN && index + 1 != source.nodes().size()) return nullptr;
+            // These update their recurrent state input in place, which graph input bindings would not preserve.
+            if (node.operation == Operation::CAUSAL_CONVOLUTION || node.operation == Operation::GATED_DELTA_RULE)
+                return nullptr;
         }
         for (const auto& output : source.outputs())
             if (output.device() != device_ &&

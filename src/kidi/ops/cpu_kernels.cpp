@@ -414,7 +414,7 @@ KIDI_CPU_CLONES auto causal_convolution_channels(const float* input, std::int64_
                 const auto value = source < 0 ? state[(history + source) * channels + c] : input[source * channels + c];
                 sum += weight[c * kernel + j] * value;
             }
-            output[t * channels + c] = sum / (1.F + std::exp(-sum));
+            output[t * channels + c] = sum * fast_sigmoid(sum);
         }
     }
     // Keep the last `history` input rows, oldest first.
@@ -427,8 +427,7 @@ KIDI_CPU_CLONES auto causal_convolution_channels(const float* input, std::int64_
 }
 
 KIDI_CPU_INLINE auto l2_normalize(const float* input, std::int64_t width, float scale, float* output) -> void {
-    float sum = 0;
-    for (std::int64_t i = 0; i < width; ++i) sum += input[i] * input[i];
+    const auto sum = sum_lanes(width, [&](std::int64_t i) { return input[i] * input[i]; });
     const auto inverse = scale / std::sqrt(sum + 1e-6F);
     for (std::int64_t i = 0; i < width; ++i) output[i] = input[i] * inverse;
 }

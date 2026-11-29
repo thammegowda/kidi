@@ -43,7 +43,7 @@ auto Qwen3_5GatedDeltaNetImpl::forward(ops::Context& context, const Tensor& inpu
     const auto convolved = context.causal_convolution_silu(mixed, weight, state.convolution);
     const auto core = context.gated_delta_rule(convolved, a, b, a_log_, dt_bias_, state.recurrent, key_heads_);
     const std::vector<std::int64_t> heads{batch, tokens, value_heads_, value_width_};
-    const auto normed = norm_->forward(context, context.reshape(core, heads));
+    const auto normed = norm_->forward(context, context.reshape(context.cast(core, gate.dtype()), heads));
     const auto gated = context.silu_multiply(context.reshape(gate, heads), normed);
     return output_->forward(context, context.reshape(gated, {batch, tokens, value_dim_}));
 }

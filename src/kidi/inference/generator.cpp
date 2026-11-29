@@ -442,6 +442,10 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         // The tokenizer's EOS often ends a chat turn (e.g. Qwen's <|im_end|>) when the config lists another.
         if (tokenizer_tokens.eos && !std::ranges::contains(stops, *tokenizer_tokens.eos))
             stops.push_back(*tokenizer_tokens.eos);
+        // Package-declared chat-format stops (e.g. Gemma's <|tool_response>); absent vocabulary entries are skipped.
+        for (const auto& name : generation["stop_tokens"])
+            if (const auto id = tokenizer.token_id(name.as<std::string>()); id && !std::ranges::contains(stops, *id))
+                stops.push_back(*id);
         const auto token_or = [&](const char* key, std::optional<std::int32_t> fallback) {
             const auto value = generation[key];
             return value && !value.IsNull() ? checked_id(value) : fallback.value_or(stops.front());

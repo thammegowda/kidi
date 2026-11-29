@@ -130,6 +130,7 @@ auto pack_weight(const tensor::Tensor& weight, std::int32_t bits, std::int32_t g
             weight.size(1) % group_size || !weight.size(0) || !weight.size(1))
             throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid packed weight dimensions, precision or group size"});
         const auto rows = weight.size(0), width = weight.size(1), groups = width / group_size;
+        if (bits == 8 && group_size == width) return pack_rows_int8(weight);
         if (bits == 8) {
             auto values = require(tensor::Tensor::empty(
                 {static_cast<std::int64_t>(rows), static_cast<std::int64_t>(width)}, tensor::DType::U8));
@@ -138,9 +139,14 @@ auto pack_weight(const tensor::Tensor& weight, std::int32_t bits, std::int32_t g
             const auto bytes = require(weight.host_bytes());
             auto packed = require(values.data<std::uint8_t>());
             auto scale_values = require(scales.data<float>());
-            if (!cpu::pack_int8_rows({bytes.data(), pack_storage(weight.dtype()), group_size},
-                                     static_cast<std::int64_t>(rows * groups), packed.data(), scale_values.data()))
-                throw Failure({ErrorCode::INVALID_ARGUMENT, "non-finite weight or quantization scale underflow"});
+            const auto storage = pack_storage(weight.dtype());
+            const auto element_bytes = tensor::element_size(weight.dtype());
+            require(runtime::ynn::parallel_ranges(rows, 32, [&](std::size_t begin, std::size_t end) {
+                if (!cpu::pack_int8_rows({bytes.data() + begin * width * element_bytes, storage, group_size},
+                                         static_cast<std::int64_t>((end - begin) * groups),
+                                         packed.data() + begin * width, scale_values.data() + begin * groups))
+                    throw Failure({ErrorCode::INVALID_ARGUMENT, "non-finite weight or quantization scale underflow"});
+            }));
             return PackedWeight{std::move(values), std::move(scales), {}, 8, group_size};
         }
         auto values = require(tensor::Tensor::zeros(
@@ -160,26 +166,29 @@ auto pack_weight(const tensor::Tensor& weight, std::int32_t bits, std::int32_t g
             return static_cast<int>(std::clamp(rounded, -float(limit), float(limit)));
         };
         const auto pack = [&](auto read) {
-            for (std::size_t row = 0; row < rows; ++row)
-                for (std::size_t group = 0; group < groups; ++group) {
-                    const auto begin = row * width + group * group_size;
-                    float maximum = 0.F;
-                    bool finite = true;
-                    for (std::int32_t channel = 0; channel < group_size; ++channel) {
-                        const auto value = read(begin + channel);
-                        finite &= std::isfinite(value);
-                        maximum = std::max(maximum, std::abs(value));
+            require(runtime::ynn::parallel_ranges(rows, 32, [&](std::size_t first, std::size_t last) {
+                for (std::size_t row = first; row < last; ++row)
+                    for (std::size_t group = 0; group < groups; ++group) {
+                        const auto begin = row * width + group * group_size;
+                        float maximum = 0.F;
+                        bool finite = true;
+                        for (std::int32_t channel = 0; channel < group_size; ++channel) {
+                            const auto value = read(begin + channel);
+                            finite &= std::isfinite(value);
+                            maximum = std::max(maximum, std::abs(value));
+                        }
+                        if (!finite)
+                            throw Failure({ErrorCode::INVALID_ARGUMENT, "non-finite weight cannot be quantized"});
+                        const auto scale = maximum == 0.F ? 1.F : maximum / limit;
+                        if (scale == 0.F) throw Failure({ErrorCode::INVALID_ARGUMENT, "quantization scale underflow"});
+                        scale_values[row * groups + group] = scale;
+                        for (std::int32_t channel = 0; channel < group_size; ++channel) {
+                            const auto offset = begin + channel;
+                            packed[offset / (8 / bits)] |= (quantize(read(offset), scale) & ((1 << bits) - 1))
+                                                           << ((offset % (8 / bits)) * bits);
+                        }
                     }
-                    if (!finite) throw Failure({ErrorCode::INVALID_ARGUMENT, "non-finite weight cannot be quantized"});
-                    const auto scale = maximum == 0.F ? 1.F : maximum / limit;
-                    if (scale == 0.F) throw Failure({ErrorCode::INVALID_ARGUMENT, "quantization scale underflow"});
-                    scale_values[row * groups + group] = scale;
-                    for (std::int32_t channel = 0; channel < group_size; ++channel) {
-                        const auto offset = begin + channel;
-                        packed[offset / (8 / bits)] |= (quantize(read(offset), scale) & ((1 << bits) - 1))
-                                                       << ((offset % (8 / bits)) * bits);
-                    }
-                }
+            }));
         };
         if (weight.dtype() == tensor::DType::F32) {
             const auto* source = reinterpret_cast<const float*>(bytes.data());

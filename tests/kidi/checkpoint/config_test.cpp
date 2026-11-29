@@ -97,7 +97,8 @@ TEST_F(ConfigTest, RejectsInvalidManifestPaths) {
             write(directory / "invalid.json", YAML::Dump(invalid));
             auto result = kidi::checkpoint::load_config(directory / "invalid.json");
             ASSERT_FALSE(result);
-            EXPECT_EQ(result.error().code, kidi::ErrorCode::INVALID_MANIFEST);
+            EXPECT_EQ(result.error().code, std::string_view(bad_path) == "missing" ? kidi::ErrorCode::IO
+                                                                                 : kidi::ErrorCode::INVALID_MANIFEST);
         }
     }
 }
@@ -178,6 +179,10 @@ TEST_F(ConfigTest, LegacyOmniVoice) {
     EXPECT_EQ((*legacy_config)["model"]["type"].as<std::string>(), "omnivoice");
     EXPECT_EQ((*legacy_config)["tokenizer_file"].as<std::string>(), (legacy_dir / "tokenizer.json.gz").string());
     EXPECT_EQ((*legacy_config)["synthesis"]["steps"].as<int>(), 32);
+    std::filesystem::remove(legacy_dir / "model.yaml");
+    const auto missing_fallback = kidi::checkpoint::load_config(legacy_dir);
+    ASSERT_FALSE(missing_fallback);
+    EXPECT_EQ(missing_fallback.error().code, kidi::ErrorCode::IO);
 }
 
 TEST_F(ConfigTest, LoadsKokoroManifest) {
@@ -242,25 +247,17 @@ TEST_F(ConfigTest, ImportsInklingHubConfig) {
       "text_config":{"model_max_length":1048576,"eos_token_id":1,"torch_dtype":"bfloat16"}
     })");
     write(directory / "model-00001-of-00001.safetensors");
-    write(directory / "generation_config.json", R"({"eos_token_id":[200006,200007],"pad_token_id":199999})");
+    write(directory / "generation_config.json", "[]");
     auto inkling = kidi::checkpoint::load_config(directory);
     ASSERT_TRUE(inkling.has_value()) << inkling.error().message;
     EXPECT_EQ((*inkling)["model"]["dtype"].as<std::string>(), "bfloat16");
     EXPECT_EQ((*inkling)["model"]["max_position_embeddings"].as<int>(), 1048576);
     EXPECT_EQ((*inkling)["model"]["quantization_config"]["quant_algo"].as<std::string>(), "NVFP4");
     EXPECT_FALSE(kidi::checkpoint::native_qat((*inkling)["model"]));
-    EXPECT_EQ((*inkling)["generation"]["eos_token_id"].as<std::vector<int>>(), (std::vector<int>{200006, 200007}));
-    EXPECT_EQ((*inkling)["generation"]["pad_token_id"].as<int>(), 199999);
+    EXPECT_EQ((*inkling)["generation"]["eos_token_id"].as<int>(), 200006) << "generation_config.json must be ignored";
+    EXPECT_FALSE((*inkling)["generation"]["stop_tokens"]);
     EXPECT_FALSE((*inkling)["special_tokens"]);
     EXPECT_FALSE((*inkling)["parameter_tensor"]);
-    std::filesystem::remove(directory / "generation_config.json");
-    inkling = kidi::checkpoint::load_config(directory);
-    ASSERT_TRUE(inkling.has_value()) << inkling.error().message;
-    EXPECT_EQ((*inkling)["generation"]["eos_token_id"].as<int>(), 200006);
-    write(directory / "generation_config.json", "[]");
-    const auto malformed_generation = kidi::checkpoint::load_config(directory);
-    ASSERT_FALSE(malformed_generation);
-    EXPECT_EQ(malformed_generation.error().code, kidi::ErrorCode::INVALID_MANIFEST);
 }
 
 TEST_F(ConfigTest, ImportsGemmaConfig) {
@@ -275,15 +272,17 @@ TEST_F(ConfigTest, ImportsGemmaConfig) {
     EXPECT_TRUE(kidi::checkpoint::native_qat((*gemma_generation)["model"]));
     EXPECT_EQ((*gemma_generation)["model"]["dtype"].as<std::string>(), "bfloat16");
     EXPECT_EQ((*gemma_generation)["generation"]["eos_token_id"].as<std::vector<int>>(), (std::vector<int>{1, 106}));
+    EXPECT_EQ((*gemma_generation)["generation"]["stop_tokens"].as<std::vector<std::string>>(),
+              (std::vector<std::string>{"<|tool_response>"}));
     const auto chat_files = kidi::checkpoint::hub_files(YAML::LoadFile((directory / "config.json").string()));
     ASSERT_TRUE(chat_files.has_value()) << chat_files.error().message;
-    EXPECT_TRUE(std::ranges::contains(*chat_files, "generation_config.json"));
+    EXPECT_TRUE(std::ranges::contains(*chat_files, "tokenizer_config.json"));
+    EXPECT_FALSE(std::ranges::contains(*chat_files, "generation_config.json"));
+    EXPECT_FALSE(std::ranges::contains(*chat_files, "chat_template.jinja"));
     auto relocated_tokenizer = YAML::LoadFile((directory / "config.json").string());
     relocated_tokenizer["tokenizer_file"] = "text/tokenizer.json";
     const auto relocated_files = kidi::checkpoint::hub_files(relocated_tokenizer);
     ASSERT_TRUE(relocated_files.has_value()) << relocated_files.error().message;
-    EXPECT_TRUE(std::ranges::contains(*relocated_files, "generation_config.json"));
-    EXPECT_FALSE(std::ranges::contains(*relocated_files, "text/generation_config.json"));
     EXPECT_TRUE(std::ranges::contains(*relocated_files, "text/tokenizer_config.json"));
 }
 
