@@ -204,6 +204,10 @@ auto Inkling2Impl::project_bf16(const Tensor& input, const std::string& name) ->
                                           reinterpret_cast<std::uint16_t*>(require(output.host_bytes()).data())));
             return output;
         }
+        if (device().kind == tensor::DeviceKind::CUDA && activation_ == DType::BF16) {
+            const auto x = input.dtype() == DType::BF16 ? input : context_->cast(input, DType::BF16);
+            return context_->packed_linear(x, found->second.values, found->second.scales, 8, found->second.group_size);
+        }
         const auto x = input.dtype() == DType::F32 ? input : context_->cast(input, DType::F32);
         const auto y =
             context_->packed_linear(x, found->second.values, found->second.scales, 8, found->second.group_size);
@@ -1327,7 +1331,8 @@ auto Inkling2Impl::visit(std::int32_t layer, Stream stream, Inkling2Visit& cache
 
 auto Inkling2Impl::execute_step(const Tensor& ids, const Tensor& positions, const Tensor& local_positions,
                                 const Tensor& conv_slot, const Tensor& tail_slots, Inkling2State& state, std::int64_t T,
-                                bool all_logits, std::optional<ops::TokenOutput> select, Tensor* hidden) -> Tensor {
+                                bool all_logits, std::optional<ops::TokenOutput> select, Tensor* hidden,
+                                bool need_logits) -> Tensor {
     auto& context = *context_;
     const auto& embedding = weight("embed.weight");
     auto embedded = [&] {
@@ -1368,6 +1373,8 @@ auto Inkling2Impl::execute_step(const Tensor& ids, const Tensor& positions, cons
         stream = visit(layer, std::move(stream), state.visits[visit_index++], positions, local_positions, conv_slot,
                        tail_slots, nullptr);
 
+    if (!need_logits && !hidden) return {};
+
     auto sources = stream.blocks;
     sources.push_back(stream.partial);
     const auto rows = all_logits ? T : 1;
@@ -1379,14 +1386,7 @@ auto Inkling2Impl::execute_step(const Tensor& ids, const Tensor& positions, cons
     if (hidden) *hidden = normalized;
     auto logits = project_bf16(normalized, "unembed.weight");
     if (logits.dtype() != DType::F32) logits = context.cast(logits, DType::F32);
-    if (T > 1) {
-        context.multiply_(logits, weight("inverse_logit_cap"));
-        logits = context.tanh(logits);
-        context.multiply_(logits, weight("logit_cap"));
-    } else {
-        logits = context.multiply(context.tanh(context.multiply(logits, weight("inverse_logit_cap"))),
-                                  weight("logit_cap"));
-    }
+    logits = context.multiply(context.tanh(context.multiply(logits, weight("inverse_logit_cap"))), weight("logit_cap"));
     Tensor trimmed;
     if (rows == 1) {
         trimmed = require(require(require(logits.reshape({padded_vocabulary_})).narrow(0, 0, vocabulary_))
@@ -1400,21 +1400,28 @@ auto Inkling2Impl::execute_step(const Tensor& ids, const Tensor& positions, cons
 
 auto Inkling2Impl::run_forward(const Tensor& ids, const Tensor& positions, const Tensor& local_positions,
                                const Tensor& conv_slot, const Tensor& tail_slots, Inkling2State& state, std::int64_t T,
-                               bool all_logits, std::optional<ops::TokenOutput> select, Tensor* hidden) -> Tensor {
+                               bool all_logits, std::optional<ops::TokenOutput> select, Tensor* hidden,
+                               bool need_logits) -> Tensor {
     auto& context = *context_;
-    // T == 1 native decode runs inside a single captured CUDA graph across all sequence positions.
-    if (T == 1 && !stacked_experts_.empty() && context.replay_enabled()) {
-        // Ring caches add the local write slot as a step input, after ids, positions and conv_slot. Each visit
-        // passes its caches, plus their scales when INT8, so every request's state binds to the captured step.
+    const bool replay_prefill = device().kind == tensor::DeviceKind::CUDA && !need_logits && T >= 128 &&
+                                std::has_single_bit(static_cast<std::size_t>(T)) && !all_logits && !hidden;
+    // Native decode (T == 1) and power-of-two CUDA prefill chunks run inside captured CUDA graphs across positions.
+    if ((T == 1 || replay_prefill) && !stacked_experts_.empty() && context.replay_enabled()) {
+        // Ring caches add the local write slot as a step input, after ids, positions, conv_slot (and tail_slots for
+        // T > 1). Each visit passes its caches, plus their scales when INT8, so every request binds to the graph.
         const bool ring = local_positions.defined();
+        const bool has_tail = T > 1;
         const bool scaled = state.visits.front().key_scales.defined();
-        const std::size_t first_visit = ring ? 4 : 3, per_visit = scaled ? 8 : 6;
+        const std::size_t tail_index = 3;
+        const std::size_t local_index = has_tail ? 4 : 3;
+        const std::size_t first_visit = local_index + (ring ? 1 : 0), per_visit = scaled ? 8 : 6;
         auto& step = state.replay_inputs;
         step.clear();
         step.reserve(first_visit + state.visits.size() * per_visit);
         step.push_back(ids);
         step.push_back(positions);
         step.push_back(conv_slot);
+        if (has_tail) step.push_back(tail_slots);
         if (ring) step.push_back(local_positions);
         for (const auto& visit : state.visits) {
             step.push_back(visit.key);
@@ -1428,50 +1435,66 @@ auto Inkling2Impl::run_forward(const Tensor& ids, const Tensor& positions, const
                 step.push_back(visit.value_scales);
             }
         }
-        std::string key = "inkling2_decode:" + std::to_string(state.capacity) + (ring ? ":ring" : "") +
-                          (scaled ? ":int8" : "");
-        if (!select)
+        std::string key = (T == 1 ? "inkling2_decode:" : "inkling2_prefill:" + std::to_string(T) + ":") +
+                          std::to_string(state.capacity) + (ring ? ":ring" : "") + (scaled ? ":int8" : "");
+        if (!need_logits)
+            key += ":prefill";
+        else if (!select)
             key += ":logits";
         else if (*select == ops::TokenOutput::DEVICE)
             key += ":token_device";
         else
             key += ":token_host";
         if (hidden) key += ":hidden";
-        const auto outputs = context.replay(key, step, [&](std::span<const Tensor> operands) {
-            for (std::size_t index = 0; index < state.visits.size(); ++index) {
-                const auto base = first_visit + index * per_visit;
-                auto& visit = state.visits[index];
-                visit.key = operands[base];
-                visit.value = operands[base + 1];
-                visit.key_conv = operands[base + 2];
-                visit.value_conv = operands[base + 3];
-                visit.attention_conv = operands[base + 4];
-                visit.mlp_conv = operands[base + 5];
-                if (scaled) {
-                    visit.key_scales = operands[base + 6];
-                    visit.value_scales = operands[base + 7];
+        // Prefill chunks key every structural parameter (T, capacity, ring, scaled, output mode), so compile on the
+        // first capture before intervening tail lengths can evict eager operators from the context cache.
+        const auto outputs = context.replay(
+            key, step,
+            [&](std::span<const Tensor> operands) {
+                for (std::size_t index = 0; index < state.visits.size(); ++index) {
+                    const auto base = first_visit + index * per_visit;
+                    auto& visit = state.visits[index];
+                    visit.key = operands[base];
+                    visit.value = operands[base + 1];
+                    visit.key_conv = operands[base + 2];
+                    visit.value_conv = operands[base + 3];
+                    visit.attention_conv = operands[base + 4];
+                    visit.mlp_conv = operands[base + 5];
+                    if (scaled) {
+                        visit.key_scales = operands[base + 6];
+                        visit.value_scales = operands[base + 7];
+                    }
                 }
-            }
-            Tensor captured_hidden;
-            auto result = execute_step(operands[0], operands[1], ring ? operands[3] : Tensor{}, operands[2], {}, state,
-                                       1, false, select, hidden ? &captured_hidden : nullptr);
-            if (hidden) return std::vector{std::move(result), std::move(captured_hidden)};
-            return std::vector{std::move(result)};
-        });
+                Tensor captured_hidden;
+                auto result = execute_step(operands[0], operands[1], ring ? operands[local_index] : Tensor{},
+                                           operands[2], has_tail ? operands[tail_index] : Tensor{}, state, T, false,
+                                           select, hidden ? &captured_hidden : nullptr, need_logits);
+                if (!need_logits && !hidden) return std::vector<Tensor>{};
+                if (hidden) return std::vector{std::move(result), std::move(captured_hidden)};
+                return std::vector{std::move(result)};
+            },
+            T == 1);
+        if (!need_logits && !hidden) return {};
         if (hidden) *hidden = outputs[1];
         return outputs[0];
     }
-    return execute_step(ids, positions, local_positions, conv_slot, tail_slots, state, T, all_logits, select, hidden);
+    return execute_step(ids, positions, local_positions, conv_slot, tail_slots, state, T, all_logits, select, hidden,
+                        need_logits);
 }
 
 auto Inkling2Impl::prefill(std::span<const std::int32_t> tokens, LanguageModelState& state) -> Result<void> {
-    auto logits = forward(tokens, state);
-    if (!logits) return std::unexpected(std::move(logits.error()));
-    return {};
+    try {
+        auto result = stage_host_step(tokens, dynamic_cast<Inkling2State&>(state), false, std::nullopt, nullptr, false);
+        if (!result) return std::unexpected(std::move(result.error()));
+        return {};
+    } catch (const std::bad_cast&) {
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Inkling-2 state"});
+    }
 }
 
 auto Inkling2Impl::stage_host_step(std::span<const std::int32_t> tokens, Inkling2State& state, bool all_logits,
-                                   std::optional<ops::TokenOutput> select, Tensor* hidden) -> Result<Tensor> {
+                                   std::optional<ops::TokenOutput> select, Tensor* hidden,
+                                   bool need_logits) -> Result<Tensor> {
     try {
         if (tokens.empty() || state.position + tokens.size() > state.capacity)
             return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "Inkling-2 input exceeds state capacity"});
@@ -1495,19 +1518,22 @@ auto Inkling2Impl::stage_host_step(std::span<const std::int32_t> tokens, Inkling
                 count = step_length(tokens.size() - offset);
                 const bool last = offset + count == tokens.size();
                 Tensor chunk_hidden;
+                const bool chunk_logits = all_logits || (last && need_logits);
                 auto chunk_out = stage_host_step(tokens.subspan(offset, count), state, all_logits,
-                                                 last ? select : std::nullopt, hidden ? &chunk_hidden : nullptr);
+                                                 last ? select : std::nullopt, hidden ? &chunk_hidden : nullptr,
+                                                 chunk_logits);
                 if (!chunk_out) return chunk_out;
-                if (all_logits || last) outputs.push_back(std::move(*chunk_out));
+                if (chunk_logits) outputs.push_back(std::move(*chunk_out));
                 if (hidden && (all_logits || last)) hiddens.push_back(std::move(chunk_hidden));
             }
             if (hidden) {
                 *hidden = hiddens.size() == 1 ? std::move(hiddens.front()) : context_->concat(hiddens, 0);
-                context_->synchronize();
+                if (device().kind != tensor::DeviceKind::CUDA) context_->synchronize();
             }
+            if (!need_logits) return Tensor{};
             if (outputs.size() == 1) return std::move(outputs.front());
             auto joined = context_->concat(outputs, 0);
-            context_->synchronize();
+            if (device().kind != tensor::DeviceKind::CUDA) context_->synchronize();
             return joined;
         }
         auto& context = *context_;
@@ -1547,9 +1573,9 @@ auto Inkling2Impl::stage_host_step(std::span<const std::int32_t> tokens, Inkling
         const auto staged = context.stage_inputs(to_stage);
         const Tensor tail_arg = T > 1 ? staged[3] : Tensor{};
         const Tensor local_pos_arg = ring_local ? staged.back() : Tensor{};
-        auto output =
-            run_forward(staged[0], staged[1], local_pos_arg, staged[2], tail_arg, state, T, all_logits, select, hidden);
-        context.synchronize();
+        auto output = run_forward(staged[0], staged[1], local_pos_arg, staged[2], tail_arg, state, T, all_logits,
+                                  select, hidden, need_logits);
+        if (device().kind != tensor::DeviceKind::CUDA) context.synchronize();
         state.position += tokens.size();
         if (record_rewind) state.verify_end = state.position;
         return output;

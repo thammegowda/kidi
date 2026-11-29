@@ -779,7 +779,9 @@ auto Context::replay(std::string_view key, std::span<const Tensor> inputs, const
     auto& impl = *impl_;
     const auto started = impl.profiling ? Clock::now() : Clock::time_point{};
     const auto result = impl.replays.replay(key, inputs, step, validate_structure, [&] {
-        if (impl.device.policy().replay.region_layers) trim_workspaces();
+        // Release one-time eager operator pools once a compiled graph owns its planned intermediate buffers.
+        if (impl.device.policy().replay.region_layers || impl.device.kind == tensor::DeviceKind::CUDA)
+            trim_workspaces();
     });
     if (impl.profiling && result.mode != graph::ReplayMode::EAGER) {
         static constexpr std::array MODES{"eager", "capture", "replay", "accelerated"};
@@ -1073,8 +1075,9 @@ auto Context::packed_linear(const Tensor& input, const Tensor& weight, const Ten
         weight.device() == device() && scales.device() == device() &&
         (scales.dtype() == tensor::DType::F32 || scales.dtype() == tensor::DType::F16))
         return block_scaled_linear(input, {BlockScaledFormat::INT4, weight, scales, {}, group_size});
-    if (device().kind == tensor::DeviceKind::CUDA && impl_->precision == core::InferencePrecision::Q8 && bits == 8 &&
-        (!bound_zero || !bound_zero->defined())) {
+    if (device().kind == tensor::DeviceKind::CUDA && bits == 8 && (!bound_zero || !bound_zero->defined()) &&
+        (impl_->precision == core::InferencePrecision::Q8 ||
+         (input.dtype() == tensor::DType::BF16 && input_scale == 0.F && output_scale == 0.F))) {
         const auto activation = input.dtype() == tensor::DType::BF16 ? input : cast(input, tensor::DType::BF16);
         const std::array<std::int64_t, 3> attributes{bits, group_size, 0};
         return impl_->run({Operation::PACKED_LINEAR, attributes, tensor::DType::BF16, 0.F},
@@ -1270,8 +1273,9 @@ auto Context::block_scaled_silu(const Tensor& input, const BlockScaledWeight& we
 }
 
 auto Context::route_experts(const Tensor& logits, const Tensor& bias, std::int32_t top, float scale) -> Tensor {
-    if (device().kind != tensor::DeviceKind::CUDA && device().kind != tensor::DeviceKind::A_GPU)
-        throw Failure({ErrorCode::UNSUPPORTED, "expert routing requires CUDA or Metal"});
+    if (device().kind != tensor::DeviceKind::CPU && device().kind != tensor::DeviceKind::CUDA &&
+        device().kind != tensor::DeviceKind::A_GPU)
+        throw Failure({ErrorCode::UNSUPPORTED, "expert routing requires CPU, CUDA or Metal"});
     const std::array<std::int64_t, 2> attributes{top, std::bit_cast<std::int32_t>(scale)};
     return impl_->run({Operation::ROUTE_EXPERTS, attributes, tensor::DType::F32}, {&logits, &bias});
 }

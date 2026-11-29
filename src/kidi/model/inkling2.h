@@ -130,15 +130,16 @@ private:
     auto save_convolution_input(tensor::Tensor& saved, const tensor::Tensor& input) -> void;
     auto snapshot_verification(Inkling2State& state) -> void;
     auto stage_host_step(std::span<const std::int32_t> tokens, Inkling2State& state, bool all_logits,
-                         std::optional<ops::TokenOutput> select, tensor::Tensor* hidden) -> Result<tensor::Tensor>;
+                         std::optional<ops::TokenOutput> select, tensor::Tensor* hidden,
+                         bool need_logits = true) -> Result<tensor::Tensor>;
     auto run_forward(const tensor::Tensor& ids, const tensor::Tensor& positions, const tensor::Tensor& local_positions,
                      const tensor::Tensor& conv_slot, const tensor::Tensor& tail_slots, Inkling2State& state,
-                     std::int64_t T, bool all_logits, std::optional<ops::TokenOutput> select, tensor::Tensor* hidden)
-        -> tensor::Tensor;
+                     std::int64_t T, bool all_logits, std::optional<ops::TokenOutput> select, tensor::Tensor* hidden,
+                     bool need_logits = true) -> tensor::Tensor;
     auto execute_step(const tensor::Tensor& ids, const tensor::Tensor& positions, const tensor::Tensor& local_positions,
                       const tensor::Tensor& conv_slot, const tensor::Tensor& tail_slots, Inkling2State& state,
-                      std::int64_t T, bool all_logits, std::optional<ops::TokenOutput> select, tensor::Tensor* hidden)
-        -> tensor::Tensor;
+                      std::int64_t T, bool all_logits, std::optional<ops::TokenOutput> select, tensor::Tensor* hidden,
+                      bool need_logits = true) -> tensor::Tensor;
     auto local(std::int32_t layer) const -> bool;
     auto schedule() const -> std::vector<std::int32_t>;
     auto cache_capacities(std::size_t capacity) const -> std::pair<std::size_t, std::size_t>;

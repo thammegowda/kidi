@@ -74,6 +74,15 @@ __pycache__/
 /benchmarks/android/*.json
 /benchmarks/android/JOURNAL.md
 
+# Local ad-hoc benchmark/debug scripts and profiler captures.
+/benchmarks/local/
+/tests/local/
+/scripts/local/
+*.nsys-rep
+*.ncu-rep
+*.qdstrm
+*.sqlite
+
 # Local model directory.
 /models/
 **/.kidi-cache/

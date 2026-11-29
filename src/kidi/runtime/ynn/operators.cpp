@@ -2693,6 +2693,69 @@ private:
     OutputPool pool_;
 };
 
+class RouteExperts final : public Operator {
+public:
+    RouteExperts(const OperatorSpec& spec, TensorInputs inputs, tensor::Arena& arena) : pool_(&arena) {
+        if (inputs.size() != 2 || spec.attributes.size() != 2 || inputs[0].dimensions() != 2 ||
+            (inputs[0].dtype() != DType::F32 && inputs[0].dtype() != DType::BF16) || !inputs[0].is_contiguous() ||
+            inputs[1].dtype() != DType::F32 || !inputs[1].is_contiguous() || inputs[1].numel() != inputs[0].size(1) ||
+            spec.attributes[0] <= 0 || static_cast<std::size_t>(spec.attributes[0]) > inputs[0].size(1))
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid CPU expert routing geometry"});
+        top_ = spec.attributes[0];
+        scale_ = std::bit_cast<float>(static_cast<std::int32_t>(spec.attributes[1]));
+        shape_ = {static_cast<std::int64_t>(inputs[0].size(0)), top_, 2};
+        scores_.resize(inputs[0].size(1));
+        biased_.resize(scores_.size());
+    }
+    auto run(TensorInputs inputs) -> Tensor override {
+        auto output = pool_.acquire(shape_, DType::F32, tensor::Device::cpu());
+        apply(inputs, output);
+        return output;
+    }
+    auto run_(TensorInputs, Tensor&) -> Tensor override {
+        throw ops::Failure({ErrorCode::UNSUPPORTED, "expert routing is not an in-place operation"});
+    }
+    auto run_into(TensorInputs inputs, std::span<Tensor> outputs) -> void override { apply(inputs, outputs[0]); }
+    auto allocations() const -> AllocationStats override { return pool_.allocations(); }
+
+private:
+    auto apply(TensorInputs inputs, Tensor& output) -> void {
+        const auto* logits = require(inputs[0].host_bytes()).data();
+        const auto bias = require(inputs[1].data<float>());
+        auto routes = require(output.data<float>());
+        const auto experts = scores_.size();
+        for (std::size_t token = 0; token < inputs[0].size(0); ++token) {
+            for (std::size_t expert = 0; expert < experts; ++expert) {
+                const auto index = token * experts + expert;
+                const float value =
+                    inputs[0].dtype() == DType::F32
+                        ? reinterpret_cast<const float*>(logits)[index]
+                        : std::bit_cast<float>(
+                              static_cast<std::uint32_t>(reinterpret_cast<const std::uint16_t*>(logits)[index]) << 16);
+                scores_[expert] = 1.F / (1.F + std::exp(-value));
+                biased_[expert] = scores_[expert] + bias[expert];
+            }
+            float total = 0;
+            for (std::int64_t slot = 0; slot < top_; ++slot) {
+                const auto best = std::max_element(biased_.begin(), biased_.end()) - biased_.begin();
+                const auto index = (token * top_ + slot) * 2;
+                routes[index] = static_cast<float>(best);
+                routes[index + 1] = scores_[best];
+                total += scores_[best];
+                biased_[best] = -std::numeric_limits<float>::infinity();
+            }
+            for (std::int64_t slot = 0; slot < top_; ++slot)
+                routes[(token * top_ + slot) * 2 + 1] *= scale_ / (total + 1e-20F);
+        }
+    }
+
+    std::int64_t top_ = 0;
+    float scale_ = 0;
+    std::vector<std::int64_t> shape_;
+    std::vector<float> scores_, biased_;
+    OutputPool pool_;
+};
+
 class VqExpertOp final : public Operator {
 public:
     VqExpertOp(const OperatorSpec& spec, TensorInputs inputs, tensor::Arena& arena)
@@ -2703,6 +2766,9 @@ public:
           dim_(format_ == ops::BlockScaledFormat::VQ3D ? 3 : 4),
           out_dtype_(spec.dtype),
           pool_(&arena) {
+        if ((inputs[0].dtype() != DType::F32 && inputs[0].dtype() != DType::BF16) ||
+            (out_dtype_ != DType::F32 && out_dtype_ != DType::BF16))
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "CPU VQ experts require F32 or BF16 activations"});
         const auto& routes = inputs[4];
         const auto tokens = static_cast<std::int64_t>(routes.size(0));
         const auto top = static_cast<std::int64_t>(routes.size(1));
@@ -2711,6 +2777,8 @@ public:
             shape_ = {tokens, top, rows / 2};
         else
             shape_ = {tokens, rows};
+        if (out_dtype_ == DType::BF16)
+            output_f32_.resize(static_cast<std::size_t>(tokens * (gated_ ? top * rows / 2 : rows)));
     }
     auto run(TensorInputs inputs) -> Tensor override {
         auto output = pool_.acquire(shape_, out_dtype_, tensor::Device::cpu());
@@ -2724,7 +2792,7 @@ public:
     auto allocations() const -> AllocationStats override { return pool_.allocations(); }
 
 private:
-    auto apply(TensorInputs inputs, Tensor& output) const -> void {
+    auto apply(TensorInputs inputs, Tensor& output) -> void {
         const auto& routes = inputs[4];
         const auto tokens = static_cast<std::size_t>(routes.size(0));
         const auto top = static_cast<std::size_t>(routes.size(1));
@@ -2736,17 +2804,23 @@ private:
         const auto row_codes = static_cast<std::size_t>(inputs[1].size(2));
         const auto row_groups = static_cast<std::size_t>(inputs[2].size(2));
 
-        const auto in_f32 = require(inputs[0].data<float>());
+        const auto in_raw = require(inputs[0].host_bytes());
         const auto values = require(inputs[1].data<std::uint8_t>());
         const auto scales = require(inputs[2].data<std::uint8_t>());
         const auto global = require(inputs[3].data<float>());
         const auto route_vals = require(routes.data<float>());
-        auto out_f32 = require(output.data<float>());
+        auto out_raw = require(output.host_bytes());
+        auto* out_f32 = out_dtype_ == DType::F32 ? reinterpret_cast<float*>(out_raw.data()) : output_f32_.data();
 
         const auto in_rows = gated_ ? tokens : (tokens * top);
         std::vector<float> x_rot(in_rows * k_pad, 0.0F);
         for (std::size_t r = 0; r < in_rows; ++r) {
-            std::memcpy(x_rot.data() + r * k_pad, in_f32.data() + r * cols, cols * sizeof(float));
+            if (inputs[0].dtype() == DType::F32)
+                std::memcpy(x_rot.data() + r * k_pad, in_raw.data() + r * cols * sizeof(float), cols * sizeof(float));
+            else
+                ::ynn::convert_bf16_to_f32_rows(1, cols,
+                                                reinterpret_cast<const std::uint16_t*>(in_raw.data()) + r * cols, cols,
+                                                x_rot.data() + r * k_pad, k_pad, 0, 1);
             if (had_col) ::ynn::hadamard_transform_rows_f32(x_rot.data() + r * k_pad, 1, cols, had_col);
         }
 
@@ -2768,7 +2842,7 @@ private:
                     const float weight = route_vals[p * 2 + 1];
                     run_expert_matvec(expert, x_rot.data() + t * k_pad, y_tmp.data());
                     if (had_row) ::ynn::hadamard_transform_rows_f32(y_tmp.data(), 1, rows, had_row);
-                    float* dst = out_f32.data() + p * hidden;
+                    float* dst = out_f32 + p * hidden;
                     for (std::size_t i = 0; i < hidden; ++i) {
                         const float g = y_tmp[i];
                         const float u = y_tmp[hidden + i];
@@ -2782,7 +2856,7 @@ private:
             require(ynn::parallel_ranges(tokens, 1, [&](std::size_t t0, std::size_t t1) {
                 std::vector<float> y_tmp(rows);
                 for (std::size_t t = t0; t < t1; ++t) {
-                    float* acc = out_f32.data() + t * rows;
+                    float* acc = out_f32 + t * rows;
                     std::fill(acc, acc + rows, 0.0F);
                     for (std::size_t slot = 0; slot < top; ++slot) {
                         const auto p = t * top + slot;
@@ -2795,6 +2869,9 @@ private:
                 }
             }));
         }
+        if (out_dtype_ == DType::BF16)
+            ::ynn::convert_f32_to_bf16_rows(1, output.numel(), out_f32, output.numel(),
+                                            reinterpret_cast<std::uint16_t*>(out_raw.data()), output.numel(), 0, 1);
     }
 
     bool gated_;
@@ -2803,6 +2880,7 @@ private:
     std::int32_t dim_;
     DType out_dtype_;
     std::vector<std::int64_t> shape_;
+    std::vector<float> output_f32_;
     OutputPool pool_;
 };
 
@@ -3021,6 +3099,7 @@ public:
         }
         if (spec.operation == Operation::BLOCK_SCALED_LINEAR)
             return std::make_unique<BlockScaledLinear>(spec, inputs, arena_);
+        if (spec.operation == Operation::ROUTE_EXPERTS) return std::make_unique<RouteExperts>(spec, inputs, arena_);
         if (spec.operation == Operation::EXPERT_LINEAR && spec.attributes.size() >= 4 &&
             (spec.attributes[3] == static_cast<std::int64_t>(ops::BlockScaledFormat::VQ3D) ||
              spec.attributes[3] == static_cast<std::int64_t>(ops::BlockScaledFormat::VQ4D)))

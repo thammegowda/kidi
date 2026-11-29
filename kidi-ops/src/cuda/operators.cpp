@@ -4,6 +4,7 @@
 #include "kidi/ops/context.h"
 #include "cuda/storage.h"
 #include "cuda/runtime.h"
+#include "ynnpack/composites/vq_linear.h"
 #include <cuda_runtime_api.h>
 #include <bit>
 #include <chrono>
@@ -295,8 +296,12 @@ public:
         check_cuda(cudaStreamWaitEvent(resources_->stream, resources_->before, 0));
         const kidi::cuda::StreamScope stream(resources_->stream);
         copy_inputs(source.inputs());
-        execute_nodes();
-        check_cuda(cudaStreamSynchronize(resources_->stream));
+        // Warmup runs newly fused projection groups before capture; when none were fused, every node just ran during
+        // capture recording, and re-running would mutate direct convolution ring buffers a second time for T > 1.
+        if (!projections_.empty()) {
+            execute_nodes();
+            check_cuda(cudaStreamSynchronize(resources_->stream));
+        }
         check_cuda(cudaStreamBeginCapture(resources_->stream, cudaStreamCaptureModeThreadLocal));
         try {
             execute_nodes();
@@ -732,7 +737,6 @@ public:
                          node.operation != Operation::SHORT_CONVOLUTION &&
                          node.operation != Operation::QUANTIZE_CACHE) ||
                         (node.operation == Operation::ATTENTION && node.inputs()[0].size(1) != 1) ||
-                        (node.operation == Operation::RELATIVE_ATTENTION && node.inputs()[0].size(0) != 1) ||
                         (node.operation == Operation::SHORT_CONVOLUTION &&
                          (node.attributes.size() < 2 || operand != 1)))
                         supported = false;
@@ -783,7 +787,9 @@ private:
 
 class CudaBackend final : public OperatorBackend {
 public:
-    explicit CudaBackend(Device device) : device_(device), compiler_(std::make_shared<CudaCompiler>(device)) {}
+    explicit CudaBackend(Device device) : device_(device), compiler_(std::make_shared<CudaCompiler>(device)) {
+        kidi::cuda::set_vq_codebooks(::ynn::vq3d_codebook(), ::ynn::vq4d_codebook());
+    }
     auto supports_replay() const noexcept -> bool override { return true; }
     auto graph_compiler() -> std::shared_ptr<graph::Compiler> override { return compiler_; }
     auto stage_inputs(std::span<const Tensor> inputs, Device device) -> std::vector<Tensor> override {

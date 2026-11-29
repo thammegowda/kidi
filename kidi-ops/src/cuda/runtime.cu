@@ -6,6 +6,7 @@
 #include "cuda/projection.h"
 #include "cuda/dense_gemm.h"
 #include "cuda/int8_gemm.h"
+#include "cuda/vq_experts.h"
 
 #include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
@@ -244,6 +245,10 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
             output.type = Type::BF16;
             break;
         case Op::EXPERT_LINEAR: {
+            if (descriptor.attribute_count == 7 && vq_format(descriptor.attributes[3])) {
+                infer_vq_experts(descriptor, requested_type);
+                break;
+            }
             const auto& values = descriptor.inputs[1];
             const auto& scales = descriptor.inputs[2];
             const auto& routes = descriptor.inputs[count - 1];
@@ -1091,6 +1096,7 @@ struct Program::Impl {
     std::unique_ptr<void, decltype(&release)> accumulators{nullptr, release};
     std::unique_ptr<void, decltype(&release)> attention_partials{nullptr, release};
     std::unique_ptr<void, decltype(&release)> token_candidates{nullptr, release};
+    const float* vq_codebook = nullptr;
     std::shared_ptr<PreparedProjection> prepared;
     std::shared_ptr<void> shared_workspace;
     const void* prepared_weight = nullptr;
@@ -1211,6 +1217,13 @@ struct Program::Impl {
             } else if (tensor_projection && !vector_projection) {
                 accumulators.reset(allocate(descriptor.output.elements() * sizeof(int), device));
             }
+        } else if (operation == Op::EXPERT_LINEAR && vq_format(descriptor.attributes[3])) {
+            vq_codebook = vq_device_codebook(device);
+            const auto bytes = vq_expert_workspace_bytes(descriptor);
+            if (descriptor.projection_cache)
+                shared_workspace = descriptor.projection_cache->workspace(device, bytes);
+            else
+                scratch.reset(allocate(bytes, device));
         } else if (operation == Op::EXPERT_LINEAR) {
             const auto& values = descriptor.inputs[1];
             const auto& routes = descriptor.inputs[descriptor.input_count - 1];
@@ -1348,8 +1361,7 @@ void Program::run(const Tensor* inputs, int count, void* output) {
         std::any_of(launch.inputs, launch.inputs + count, [](const View& tensor) { return tensor.binding != nullptr; });
     if (relocated && operation != Op::SCATTER && operation != Op::SCATTER_KV &&
         !(operation == Op::ATTENTION && descriptor.inputs[0].shape[1] == 1) &&
-        !(operation == Op::RELATIVE_ATTENTION && descriptor.inputs[0].shape[0] == 1) &&
-        operation != Op::QUANTIZE_CACHE &&
+        operation != Op::RELATIVE_ATTENTION && operation != Op::QUANTIZE_CACHE &&
         !(operation == Op::SHORT_CONVOLUTION && descriptor.attribute_count >= 2))
         throw std::runtime_error("CUDA: relocated operands are only supported by scatter and single-query attention");
     if (operation == Op::CONV1D || operation == Op::SNAKE_CONV1D || operation == Op::SNAKE_QUANTIZED_LINEAR) {
@@ -1490,6 +1502,10 @@ void Program::run(const Tensor* inputs, int count, void* output) {
                operation == Op::BLOCK_SCALED_LINEAR || operation == Op::ROUTE_EXPERTS ||
                operation == Op::BLEND_PROLOGUE || operation == Op::BLEND_EPILOGUE) {
         fused_operation(launch, operation, execution_stream);
+    } else if (operation == Op::EXPERT_LINEAR && vq_format(descriptor.attributes[3])) {
+        vq_expert_linear(launch, impl_->vq_codebook,
+                         impl_->shared_workspace ? impl_->shared_workspace.get() : impl_->scratch.get(),
+                         execution_stream);
     } else if (operation == Op::EXPERT_LINEAR) {
         expert_linear(launch, impl_->shared_workspace ? impl_->shared_workspace.get() : impl_->scratch.get(),
                       execution_stream);

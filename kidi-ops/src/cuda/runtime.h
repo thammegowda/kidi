@@ -118,6 +118,8 @@ void clear(void* pointer, std::size_t bytes, int device = 0);
 void synchronize(int device = 0);
 void start_profiler();
 void stop_profiler();
+/// Registers the 128-centroid VQ3D and VQ4D codebooks (four floats per centroid) read by VQ expert projections.
+void set_vq_codebooks(const float (*vq3d)[4], const float (*vq4d)[4]);
 std::size_t allocated_bytes(int device = -1) noexcept;
 std::size_t peak_allocated_bytes(int device = -1) noexcept;
 

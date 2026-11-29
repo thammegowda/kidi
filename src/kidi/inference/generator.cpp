@@ -193,7 +193,15 @@ auto expand_image_parts(nlohmann::ordered_json messages, Placeholders&& placehol
 auto format_text_chat(const text::Tokenizer& tokenizer, const nlohmann::ordered_json& messages,
                       const nlohmann::ordered_json& template_args) -> Result<std::string> {
     if (auto valid = validate_text_chat(messages); !valid) return std::unexpected(std::move(valid.error()));
-    return tokenizer.format_chat(messages, template_args);
+    // assistant_prefix is text forced after the generation prompt (assistant prefill), not a template variable.
+    if (!template_args.contains("assistant_prefix")) return tokenizer.format_chat(messages, template_args);
+    if (!template_args["assistant_prefix"].is_string())
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "assistant_prefix must be a string"});
+    auto args = template_args;
+    args.erase("assistant_prefix");
+    auto prompt = tokenizer.format_chat(messages, args);
+    if (prompt) *prompt += template_args["assistant_prefix"].get<std::string>();
+    return prompt;
 }
 
 auto sampled(const GenerationOptions& options) -> bool { return options.temperature > 0; }
@@ -394,7 +402,8 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
             throw ops::Failure({ErrorCode::UNSUPPORTED, "qat-fp32 requires a native QAT checkpoint"});
         if (precision != core::InferencePrecision::CHECKPOINT && !checkpoint_bf16 && !cuda_w8a16 &&
             !(vq_mode &&
-              (options.device.kind == tensor::DeviceKind::CPU || options.device.kind == tensor::DeviceKind::A_GPU)) &&
+              (options.device.kind == tensor::DeviceKind::CPU || options.device.kind == tensor::DeviceKind::CUDA ||
+               options.device.kind == tensor::DeviceKind::A_GPU)) &&
             !options.device.capabilities().compute.host())
             throw ops::Failure(
                 {ErrorCode::UNSUPPORTED, "selected precision is currently implemented only by the CPU backend"});

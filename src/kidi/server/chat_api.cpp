@@ -75,6 +75,10 @@ auto prepare_chat_request(const ChatJson& body, GenerationOptions defaults) -> R
         if (!body["tools"].is_array()) return invalid("tools must be an array");
         if (!body["tools"].empty()) request.template_args["tools"] = body["tools"];
     }
+    if (body.contains("assistant_prefix")) {
+        if (!body["assistant_prefix"].is_string()) return invalid("assistant_prefix must be a string");
+        request.template_args["assistant_prefix"] = body["assistant_prefix"];
+    }
     if (body.contains("reasoning_effort") && !request.template_args.contains("reasoning_effort"))
         request.template_args["reasoning_effort"] = body["reasoning_effort"];
 

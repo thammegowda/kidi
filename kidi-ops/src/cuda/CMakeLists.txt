@@ -28,6 +28,7 @@ add_library(kidi_ops_cuda_runtime STATIC
     int8_gemm.cu
     dense_gemm.cu
     flash_attention.cu
+    vq_experts.cu
 )
 add_library(kidi_ops::cuda_runtime ALIAS kidi_ops_cuda_runtime)
 target_include_directories(kidi_ops_cuda_runtime PUBLIC "${kidi_ops_SOURCE_DIR}/src")
@@ -59,7 +60,7 @@ target_link_libraries(kidi_ops_cuda_runtime PRIVATE CUDA::cudart_static)
 
 if(TARGET kidi)
     kidi_ops_add_backend(cuda operators.cpp storage.cpp)
-    target_link_libraries(kidi_ops_cuda_backend PUBLIC kidi_ops::cuda_runtime PRIVATE CUDA::cudart_static)
+    target_link_libraries(kidi_ops_cuda_backend PUBLIC kidi_ops::cuda_runtime PRIVATE CUDA::cudart_static ynnpack ynnpack_composites)
     target_compile_definitions(kidi PUBLIC KIDI_HAS_CUDA=1)
 endif()
 
