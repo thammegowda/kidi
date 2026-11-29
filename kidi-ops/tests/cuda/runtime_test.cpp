@@ -1312,17 +1312,37 @@ TEST_F(CudaRuntimeTest, RefusedSharedMemoryLeavesNoPendingError) {
     });
 }
 
-TEST_F(CudaRuntimeTest, BfloatBias) { on_each_device(check_bfloat_bias); }
+TEST_F(CudaRuntimeTest, Elementwise) {
+    on_each_device([](int device) {
+        {
+            SCOPED_TRACE("BF16 bias");
+            ASSERT_NO_FATAL_FAILURE(check_bfloat_bias(device));
+        }
+        {
+            SCOPED_TRACE("GELU");
+            ASSERT_NO_FATAL_FAILURE(check_gelu(device));
+        }
+    });
+}
 
-TEST_F(CudaRuntimeTest, IntegerLayout) { on_each_device(check_integer_layout); }
-
-TEST_F(CudaRuntimeTest, Gelu) { on_each_device(check_gelu); }
-
-TEST_F(CudaRuntimeTest, ScalarAndEmpty) { on_each_device(check_scalar_and_empty); }
+TEST_F(CudaRuntimeTest, LayoutAndBounds) {
+    on_each_device([](int device) {
+        {
+            SCOPED_TRACE("integer layout");
+            ASSERT_NO_FATAL_FAILURE(check_integer_layout(device));
+        }
+        {
+            SCOPED_TRACE("scalar and empty tensors");
+            ASSERT_NO_FATAL_FAILURE(check_scalar_and_empty(device));
+        }
+        {
+            SCOPED_TRACE("slice");
+            ASSERT_NO_FATAL_FAILURE(check_slice(device));
+        }
+    });
+}
 
 TEST_F(CudaRuntimeTest, GreedySelection) { on_each_device(check_greedy_selection); }
-
-TEST_F(CudaRuntimeTest, Slice) { on_each_device(check_slice); }
 
 TEST_F(CudaRuntimeTest, Attention) {
     on_each_device([](int device) {
@@ -1374,7 +1394,18 @@ TEST_F(CudaRuntimeTest, StructuredPrefill) {
 
 TEST_F(CudaRuntimeTest, GqaPrefillAttention) { on_each_device(check_gqa_prefill_attention); }
 
-TEST_F(CudaRuntimeTest, SparseScatter) { on_each_device(check_sparse_scatter); }
+TEST_F(CudaRuntimeTest, ScatterUpdates) {
+    on_each_device([](int device) {
+        {
+            SCOPED_TRACE("sparse scatter");
+            ASSERT_NO_FATAL_FAILURE(check_sparse_scatter(device));
+        }
+        {
+            SCOPED_TRACE("relocated scatter");
+            ASSERT_NO_FATAL_FAILURE(check_relocated_scatter(device));
+        }
+    });
+}
 
 TEST_F(CudaRuntimeTest, BfloatMatrix) {
     on_each_device([](int device) {
@@ -1394,9 +1425,18 @@ TEST_F(CudaRuntimeTest, BfloatMatrix) {
     });
 }
 
-TEST_F(CudaRuntimeTest, W8A16Projection) { on_each_device(check_w8a16_projection); }
-
-TEST_F(CudaRuntimeTest, W8A8Projection) { on_each_device(check_w8a8_projection); }
+TEST_F(CudaRuntimeTest, QuantizedProjection) {
+    on_each_device([](int device) {
+        {
+            SCOPED_TRACE("W8A16");
+            ASSERT_NO_FATAL_FAILURE(check_w8a16_projection(device));
+        }
+        {
+            SCOPED_TRACE("W8A8");
+            ASSERT_NO_FATAL_FAILURE(check_w8a8_projection(device));
+        }
+    });
+}
 
 TEST_F(CudaRuntimeTest, FloatMatrix) {
     on_each_device([](int device) {
@@ -1430,8 +1470,6 @@ TEST_F(CudaRuntimeTest, ProjectionRebinding) { on_each_device(check_projection_r
 TEST_F(CudaRuntimeTest, SplitFloatProjection) { on_each_device(check_split_float_projection); }
 
 TEST_F(CudaRuntimeTest, DescriptorValidation) { on_each_device(check_descriptor_validation); }
-
-TEST_F(CudaRuntimeTest, RelocatedScatter) { on_each_device(check_relocated_scatter); }
 
 TEST_F(CudaRuntimeTest, RelocatedAttention) { on_each_device(check_relocated_attention); }
 

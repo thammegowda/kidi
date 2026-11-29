@@ -590,6 +590,10 @@ make test
 
 This builds the `debug` preset with integration tests disabled and runs CTest in
 parallel: at most 12 jobs (`TEST_JOBS` can lower this but is clamped to 12).
+CTest reports one entry per functional native binary, rather than hundreds of individual
+cases. GoogleTest still runs the cases inside each binary and prints their names,
+assertions, and scoped variant traces when a group fails. See the
+[native test inventory](tests/README.md) for the groups and consolidation decisions.
 The CPU preset runs the fixture-based Gemma model checks without requiring CUDA; real-checkpoint Inkling checks
 are registered only in CUDA builds and, for the CPU INT8 path, in `make test-all`. In CUDA builds, at most one
 `cuda`-labelled GPU test runs per GPU (max 8). Before GPU tests run, the
@@ -634,7 +638,7 @@ make test-all-cuda KIDI_CUTLASS_ROOT=/path/to/cutlass
 Both configure the `debug-cuda` preset (`build-debug-cuda/`, Debug with
 `KIDI_ENABLE_CUDA=ON`). `make test-cuda` runs native tests only;
 `make test-all-cuda` also runs Python tests against a CUDA-enabled Debug wheel.
-The Inkling2 model tests (~80 s) and Gemma tokenizer check resolve
+The Inkling2 model tests (~35 s on an H100 with cached files) and Gemma tokenizer check resolve
 `@thinkingmachines/Inkling-2-Mini` and `@google/gemma-4-E2B-it` locally from
 the default hub (`KIDI_HUB`, or `~/.cache/kidi/model-hub`) and skip if missing;
 tests never download models. This also applies to `make test-cuda`.
@@ -656,12 +660,13 @@ Run only the GPU tests (kernels plus CUDA model checks) with
 `ctest --preset debug-cuda -L cuda`.
 
 Native tests are GoogleTest binaries (GoogleTest comes from the `ynnpack-dev`
-submodule). CTest lists each case separately as `<Suite>.<Name>`, so select a
-suite or one case with `-R`, or run a binary directly with `--gtest_filter`:
+submodule). CTest lists functional groups as `Native.<target stem>`. Select a
+group with `-R`, or run a binary directly with `--gtest_filter` for one suite or case:
 
 ```bash
-ctest --test-dir build-debug -R '^ChatTest\.' --output-on-failure
+ctest --test-dir build-debug -R '^Native.chat$' --output-on-failure
 ./build-debug/tests/kidi_chat_test --gtest_filter='ChatTest.*'
+./build-debug-cuda/tests/kidi_gemma4_test --gtest_filter='Gemma4RefTest.ReferenceLogits/qat'
 ```
 
 To check long-file Whisper processing with a local checkpoint and a short English

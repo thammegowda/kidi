@@ -1,11 +1,9 @@
 #include <array>
 #include <bit>
 #include <cmath>
-#include <cstdlib>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <optional>
 #include <string>
 #include <vector>
@@ -148,21 +146,6 @@ auto overwrite(const std::filesystem::path& path, std::streamoff offset, auto va
     std::fstream stream(path, std::ios::binary | std::ios::in | std::ios::out);
     stream.seekp(offset);
     stream.write(reinterpret_cast<const char*>(&value), sizeof(value));
-}
-
-// Diagnostic: set KIDI_TEST_WEIGHTS_FILE (checkpoint path) and KIDI_TEST_WEIGHTS_TENSOR (tensor name) to dump a tensor.
-TEST(WeightsTest, DumpsTensorFromEnvironment) {
-    const char* file = std::getenv("KIDI_TEST_WEIGHTS_FILE");
-    const char* name = std::getenv("KIDI_TEST_WEIGHTS_TENSOR");
-    if (!file || !name) GTEST_SKIP() << "KIDI_TEST_WEIGHTS_FILE and KIDI_TEST_WEIGHTS_TENSOR are not set";
-    const auto weights = kidi::checkpoint::Weights::load(file);
-    ASSERT_TRUE(weights.has_value()) << weights.error().message;
-    const auto value = weights->tensor(name);
-    ASSERT_TRUE(value.has_value()) << value.error().message;
-    std::cout << "tensors=" << weights->size() << " values=" << value->numel() << '\n';
-    for (const auto sample : value->data<float>()->first(std::min<std::size_t>(32, value->numel())))
-        std::cout << sample << ' ';
-    std::cout << '\n';
 }
 
 TEST(WeightsTest, ImportsGgmlAndGguf) {

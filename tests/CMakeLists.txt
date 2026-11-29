@@ -10,7 +10,6 @@ if(NOT TARGET gtest)
         EXCLUDE_FROM_ALL
     )
 endif()
-include(GoogleTest)
 
 set(KIDI_GPU_LAUNCHER sh "${PROJECT_SOURCE_DIR}/cmake/gpu-launch.sh")
 # CTest 3.28+ runs this first and schedules GPU tests from the pool it writes, sized to the
@@ -22,21 +21,20 @@ set_tests_properties(GpuPool PROPERTIES
     FIXTURES_SETUP gpu_pool
     GENERATED_RESOURCE_SPEC_FILE "${KIDI_GPU_POOL}")
 
-# Registers every TEST() in an existing GoogleTest executable with CTest as `<Suite>.<Name>`.
-# Names stay short so CTest status lines fit one terminal row; select a binary by suite, e.g.
-# `ctest -R '^Gemma4'`. Keep suite names unique across binaries and full names <= 40 chars.
-function(kidi_discover_tests target)
+# One CTest entry per functional binary; GoogleTest retains case-level failure diagnostics.
+function(kidi_register_tests target)
     cmake_parse_arguments(TEST "" "COST;RESOURCE_LOCK;TIMEOUT" "LABELS" ${ARGN})
     if(NOT TEST_LABELS)
         set(TEST_LABELS native)
     endif()
-    list(JOIN TEST_LABELS "\\\\;" labels)
-    set(properties LABELS "${labels}")
+    string(REGEX REPLACE "^kidi_(.*)_test$" "Native.\\1" name "${target}")
+    add_test(NAME "${name}" COMMAND ${KIDI_GPU_LAUNCHER} $<TARGET_FILE:${target}>)
+    set_tests_properties("${name}" PROPERTIES LABELS "${TEST_LABELS}")
+    set(properties)
     # `cuda` tests each take one GPU from the `gpus` pool written by GpuPool, and
     # cmake/gpu-launch.sh pins the test to it, so concurrent GPU tests land on different GPUs.
     if("cuda" IN_LIST TEST_LABELS)
         list(APPEND properties RESOURCE_GROUPS gpus:1 FIXTURES_REQUIRED gpu_pool)
-        set_property(TARGET ${target} PROPERTY TEST_LAUNCHER ${KIDI_GPU_LAUNCHER})
     endif()
     if(TEST_COST)
         list(APPEND properties COST ${TEST_COST})
@@ -47,11 +45,9 @@ function(kidi_discover_tests target)
     if(TEST_TIMEOUT)
         list(APPEND properties TIMEOUT ${TEST_TIMEOUT})
     endif()
-    # Parameter generators already name cases (e.g. `/qat`); skip CMake's `# GetParam() = ...` suffix.
-    gtest_discover_tests(${target}
-        NO_PRETTY_TYPES NO_PRETTY_VALUES
-        DISCOVERY_MODE PRE_TEST
-        PROPERTIES ${properties})
+    if(properties)
+        set_tests_properties("${name}" PROPERTIES ${properties})
+    endif()
 endfunction()
 
 # kidi_add_test(<target> <source> [STANDALONE] [LINK libs...] [LABELS labels...] [COST n] [TIMEOUT seconds])
@@ -77,7 +73,7 @@ function(kidi_add_test target source)
     if(TEST_TIMEOUT)
         list(APPEND discover_args TIMEOUT ${TEST_TIMEOUT})
     endif()
-    kidi_discover_tests(${target} ${discover_args})
+    kidi_register_tests(${target} ${discover_args})
 endfunction()
 
 kidi_add_test(kidi_argparse_test tests/kidi/cli/argparse_test.cpp STANDALONE LINK kidi::argparse)
@@ -166,12 +162,17 @@ if(TARGET kidi_ops::cuda_runtime)
         EXCLUDE_FROM_ALL OFF
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
     target_link_libraries(kidi_ops_cuda_test PRIVATE GTest::gtest_main)
-    kidi_discover_tests(kidi_ops_cuda_test LABELS native cuda)
-    # Per-case tests are pinned to one GPU; these runs keep two GPUs visible to cover
+    kidi_register_tests(kidi_ops_cuda_test LABELS native cuda)
+    # Native entries are pinned to one GPU; these runs keep two GPUs visible to cover
     # per-device state such as kernel attributes and cross-device routing.
     foreach(binary kidi_cuda_test kidi_ops_cuda_test)
         string(REGEX REPLACE "^kidi_(.*)_test$" "MultiGpu.\\1" name ${binary})
-        add_test(NAME ${name} COMMAND ${KIDI_GPU_LAUNCHER} $<TARGET_FILE:${binary}>)
+        set(filter "*")
+        if(binary STREQUAL "kidi_cuda_test")
+            # Only SelectedDevices exercises more than the default device in this binary.
+            set(filter "CudaOpsTest.SelectedDevices")
+        endif()
+        add_test(NAME ${name} COMMAND ${KIDI_GPU_LAUNCHER} $<TARGET_FILE:${binary}> "--gtest_filter=${filter}")
         set_tests_properties(${name} PROPERTIES LABELS "native;cuda" RESOURCE_GROUPS "2,gpus:1" FIXTURES_REQUIRED gpu_pool)
     endforeach()
 endif()

@@ -986,12 +986,14 @@ TEST_P(Gemma4RefTest, ReplayedDecode) {
 
 TEST_P(Gemma4RefTest, CapturedPrefill) {
     const kidi::ModuleScope construction(kidi::tensor::DType::F32, false, kidi::tensor::Device::cpu());
-    check_captured_prefill(fixture->config, *fixture->checkpoint, fixture->tokens);
-}
-
-TEST_P(Gemma4RefTest, ImagePrefill) {
-    const kidi::ModuleScope construction(kidi::tensor::DType::F32, false, kidi::tensor::Device::cpu());
-    check_image_prefill_rebinding(fixture->config, *fixture->checkpoint, fixture->tokens);
+    {
+        SCOPED_TRACE("text prefill and decode");
+        ASSERT_NO_FATAL_FAILURE(check_captured_prefill(fixture->config, *fixture->checkpoint, fixture->tokens));
+    }
+    {
+        SCOPED_TRACE("image prefill rebinding");
+        ASSERT_NO_FATAL_FAILURE(check_image_prefill_rebinding(fixture->config, *fixture->checkpoint, fixture->tokens));
+    }
 }
 
 TEST_P(Gemma4RefTest, BatchedDecode) {
