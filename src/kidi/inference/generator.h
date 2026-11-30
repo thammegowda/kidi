@@ -230,6 +230,7 @@ private:
         std::optional<DeviceDecode> decode;
         bool completion_emitted = false;
         tensor::Tensor draft_hidden;
+        std::size_t last_rewind_mark = 0;
         std::mt19937_64 random{};
     };
     auto retain_serving_prefix(QueuedGeneration& request) -> void;

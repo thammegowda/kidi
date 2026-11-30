@@ -378,6 +378,82 @@ log_scaling_n_floor: 0
     }
 }
 
+TEST(Inkling2MetalTest, SparseRewindRetainsMultiplePoints) {
+    const auto config = YAML::Load(R"(
+type: inkling2
+model_type: inkling2_loop_text
+hidden_size: 64
+num_hidden_layers: 2
+num_attention_heads: 1
+num_key_value_heads: 1
+head_dim: 64
+vocab_size: 64
+n_routed_experts: 4
+num_experts_per_tok: 2
+intermediate_size: 64
+n_layers_per_attn_res_block: 1
+sliding_window_size: 64
+local_layer_ids: [0]
+rel_extent: 64
+model_max_length: 8192
+sconv_kernel_size: 4
+use_value_norm_no_gamma: true
+attn_res_normalize_values: true
+q_bias: false
+o_bias: false
+route_scale: 1
+mlp_gate_softcap: 4
+mlp_up_softcap: 25
+final_logit_softcapping: 30
+qk_l2_clip_threshold: 1
+rel_l2_clip_threshold: 1
+log_scaling_alpha: 0
+log_scaling_n_floor: 0
+)");
+    auto network = require(model::create_model_as<model::CausalLanguageModel>(config, {.device = Device::apple_gpu()}));
+    ASSERT_TRUE(network->supports_sparse_rewind());
+    auto state = require(network->create_state(8192));
+    auto& cache = dynamic_cast<model::Inkling2State&>(*state);
+
+    const auto fill_conv = [&](std::byte marker) {
+        std::ranges::fill(require(cache.visits.front().key_conv.host_bytes()), marker);
+    };
+    cache.position = 2;
+    fill_conv(std::byte{0x11});
+    require(network->mark_rewind_point(cache));
+    cache.position = 5;
+    fill_conv(std::byte{0x22});
+    require(network->mark_rewind_point(cache));
+    cache.position = 8;
+    fill_conv(std::byte{0x33});
+    require(network->mark_rewind_point(cache));
+    cache.position = 10;
+    fill_conv(std::byte{0x44});
+
+    EXPECT_EQ(network->rewind_floor(cache, 9), 8U);
+    EXPECT_EQ(network->rewind_floor(cache, 7), 5U);
+    EXPECT_EQ(network->rewind_floor(cache, 4), 2U);
+    EXPECT_EQ(network->rewind_floor(cache, 1), 0U);
+
+    require(network->rewind(cache, 5));
+    EXPECT_EQ(cache.sequence_position(), 5U);
+    EXPECT_EQ(require(cache.visits.front().key_conv.host_bytes()).front(), std::byte{0x22});
+    EXPECT_EQ(network->rewind_floor(cache, 4), 2U);
+    EXPECT_FALSE(network->rewind(cache, 8));
+
+    // When the ring advances past local_capacity, expired earlier marks drop while recent marks stay usable.
+    for (std::size_t step = 0; step < 9; ++step) {
+        cache.position = 4100 + step * 64;
+        fill_conv(static_cast<std::byte>(0x50 + step));
+        require(network->mark_rewind_point(cache));
+    }
+    cache.position = 4100 + 8 * 64 + 16;
+    EXPECT_EQ(network->rewind_floor(cache, 4099), 0U);
+    EXPECT_EQ(network->rewind_floor(cache, cache.position - 1), 4100U + 8 * 64);
+    require(network->rewind(cache, 4100U + 8 * 64));
+    EXPECT_EQ(require(cache.visits.front().key_conv.host_bytes()).front(), std::byte{0x58});
+}
+
 TEST_F(FusedMetalTest, VqPrefillReportsInvalidExpertId) {
     constexpr std::int64_t TOKENS = 16, EXPERTS = 2, ROWS = 8, WIDTH = 1024;
     const auto device = Device::apple_gpu();

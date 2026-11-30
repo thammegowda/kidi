@@ -98,7 +98,8 @@ auto Inkling2State::cache_bytes() const noexcept -> std::size_t {
         for (const auto& tensor : visit.rewind_inputs)
             if (tensor.defined()) total += tensor.nbytes();
     }
-    for (const auto& tensor : rewind_convs) total += tensor.nbytes();
+    for (const auto& point : rewind_points)
+        for (const auto& tensor : point.convs) total += tensor.nbytes();
     for (const auto& tensor : verify_convs) total += tensor.nbytes();
     return total;
 }
@@ -494,12 +495,17 @@ auto Inkling2Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQua
                 {ErrorCode::INVALID_ARGUMENT, "BF16 or VQ precision cannot be combined with weight packing"});
         const bool cpu = device().kind == tensor::DeviceKind::CPU;
         const bool metal = device().kind == tensor::DeviceKind::A_GPU;
+        if (weights.contains("kidi.vq.version")) {
+            if (quantization.weight_bits || (quantization.precision != core::InferencePrecision::CHECKPOINT && !vq))
+                throw ops::Failure({ErrorCode::INVALID_ARGUMENT,
+                                    "prepared Inkling-2 VQ checkpoints require checkpoint or vq3d-hybrid precision"});
+            return load_prepared_vq_checkpoint(weights);
+        }
         if (cpu && quantization.precision == core::InferencePrecision::BF16)
             throw ops::Failure({ErrorCode::UNSUPPORTED, "Inkling-2 CPU inference requires INT8 or VQ expert weights"});
         const bool packed =
             !vq && (cpu || quantization.weight_bits == 8 || quantization.precision == core::InferencePrecision::Q8);
         const bool native = !vq && quantization.precision == core::InferencePrecision::CHECKPOINT && !packed;
-        if (vq && weights.contains("kidi.vq.version")) return load_prepared_vq_checkpoint(weights);
         if (cpu && !vq && weights.contains("kidi.cpu.version")) return load_prepared_checkpoint(weights);
         decltype(weights_) staged_weights;
         std::vector<Tensor> host_sources;
@@ -510,9 +516,10 @@ auto Inkling2Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQua
             host_sources.push_back(std::move(host));
             return index;
         };
-        const auto queue_floats = [&](std::vector<std::int64_t> shape, const std::vector<float>& values) -> std::size_t {
-            return queue_host(require(Tensor::from_host(std::move(shape), std::span<const float>(values),
-                                                        tensor::Device::cpu())));
+        const auto queue_floats = [&](std::vector<std::int64_t> shape,
+                                      const std::vector<float>& values) -> std::size_t {
+            return queue_host(
+                require(Tensor::from_host(std::move(shape), std::span<const float>(values), tensor::Device::cpu())));
         };
         const auto D = static_cast<std::int64_t>(hidden_);
         // Small tensors that kernels read as FP32, with load-time layout changes.
@@ -864,7 +871,8 @@ auto Inkling2Impl::create_state(std::size_t capacity) -> Result<std::unique_ptr<
 }
 
 auto Inkling2Impl::grow_state(LanguageModelState& base, std::size_t capacity) -> Result<void> {
-    if (device().kind != tensor::DeviceKind::A_GPU) return CausalLanguageModel::grow_state(base, capacity);
+    if (device().kind != tensor::DeviceKind::A_GPU && device().kind != tensor::DeviceKind::CPU)
+        return CausalLanguageModel::grow_state(base, capacity);
     auto* state = dynamic_cast<Inkling2State*>(&base);
     if (!state || !state->capacity || state->position > state->capacity || capacity < state->capacity ||
         capacity > max_positions_)
@@ -928,23 +936,28 @@ auto Inkling2Impl::rewind(LanguageModelState& base, std::size_t position) -> Res
     if (position == state->position) return {};
     if (!retains_local_history(*state, position, window_))
         return std::unexpected(Error{ErrorCode::UNSUPPORTED, "Inkling-2 rewind would need overwritten local KV"});
-    const bool marked = position != 0 && position == state->rewind_position && !state->rewind_convs.empty();
-    const bool verified = position != 0 && !marked && !state->verify_convs.empty() &&
+    const auto conv_count = state->visits.size() * 4;
+    const auto marked = std::ranges::find_if(state->rewind_points, [&](const auto& point) {
+        return point.position == position && point.convs.size() == conv_count;
+    });
+    const bool has_marked = position != 0 && marked != state->rewind_points.end();
+    const bool verified = position != 0 && !has_marked && !state->verify_convs.empty() &&
                           position >= state->verify_position && position <= state->verify_end;
-    if (position != 0 && !marked && !verified)
+    if (position != 0 && !has_marked && !verified)
         return std::unexpected(Error{ErrorCode::UNSUPPORTED,
                                      "Inkling-2 rewinds only to the initial state, its marked rewind point or "
                                      "inside the last CPU verification block"});
     try {
         // Required KV rows are still resident; only the short-convolution rings need restoring.
+        if (position == 0) context_->synchronize();
         std::size_t index = 0;
         for (auto& visit : state->visits) {
             std::size_t slot = 0;
             for (auto* cache : {&visit.key_conv, &visit.value_conv, &visit.attention_conv, &visit.mlp_conv}) {
                 if (position == 0) {
                     require(cache->zero_());
-                } else if (marked) {
-                    context_->copy_slice_(*cache, state->rewind_convs[index], 1, 0);
+                } else if (has_marked) {
+                    context_->copy_slice_(*cache, marked->convs[index], 1, 0);
                 } else {
                     // Rings hold raw convolution inputs at slot position % W: restore the block-start ring, then
                     // write back the last accepted inputs recorded during verification.
@@ -962,10 +975,8 @@ auto Inkling2Impl::rewind(LanguageModelState& base, std::size_t position) -> Res
                 ++slot;
             }
         }
-        if (position == 0) {
-            state->rewind_convs.clear();
-            state->rewind_position = 0;
-        }
+        if (has_marked) context_->synchronize();
+        std::erase_if(state->rewind_points, [&](const auto& point) { return point.position > position; });
         // Later steps overwrite rows after `position`; only the accepted part of the block stays valid.
         if (position < state->verify_position) state->verify_convs.clear();
         state->verify_end = std::min(state->verify_end, position);
@@ -982,18 +993,42 @@ auto Inkling2Impl::rewind(LanguageModelState& base, std::size_t position) -> Res
 auto Inkling2Impl::mark_rewind_point(LanguageModelState& base) -> Result<void> {
     auto* state = dynamic_cast<Inkling2State*>(&base);
     if (!state) return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Inkling-2 state"});
+    if (!state->position) return {};
     try {
-        const bool allocate = state->rewind_convs.empty();
+        auto found = std::ranges::find_if(state->rewind_points,
+                                          [&](const auto& point) { return point.position == state->position; });
+        Inkling2State::RewindPoint* target = nullptr;
+        if (found != state->rewind_points.end()) {
+            target = &*found;
+        } else {
+            constexpr std::size_t MAX_REWIND_POINTS = 8;
+            if (state->rewind_points.size() >= MAX_REWIND_POINTS) {
+                auto victim = std::ranges::find_if(state->rewind_points, [&](const auto& point) {
+                    return !retains_local_history(*state, point.position, window_);
+                });
+                if (victim == state->rewind_points.end()) victim = state->rewind_points.begin();
+                auto recycled = std::move(*victim);
+                state->rewind_points.erase(victim);
+                state->rewind_points.push_back(std::move(recycled));
+            } else {
+                state->rewind_points.emplace_back();
+            }
+            target = &state->rewind_points.back();
+            target->position = state->position;
+        }
+        target->convs.resize(state->visits.size() * 4);
         std::size_t index = 0;
         for (auto& visit : state->visits)
             for (auto* cache : {&visit.key_conv, &visit.value_conv, &visit.attention_conv, &visit.mlp_conv}) {
-                if (allocate)
-                    state->rewind_convs.push_back(require(Tensor::zeros(
-                        std::vector<std::int64_t>(cache->shape().begin(), cache->shape().end()), cache->dtype(),
-                        device())));
-                context_->copy_slice_(state->rewind_convs[index++], *cache, 1, 0);
+                auto& saved = target->convs[index++];
+                if (!saved.defined() || !std::ranges::equal(saved.shape(), cache->shape()) ||
+                    saved.dtype() != cache->dtype() || saved.device() != device())
+                    saved =
+                        require(Tensor::zeros(std::vector<std::int64_t>(cache->shape().begin(), cache->shape().end()),
+                                              cache->dtype(), device()));
+                context_->copy_slice_(saved, *cache, 1, 0);
             }
-        state->rewind_position = state->position;
+        if (device().kind != tensor::DeviceKind::CUDA) context_->synchronize();
         return {};
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
@@ -1005,9 +1040,11 @@ auto Inkling2Impl::rewind_floor(const LanguageModelState& base, std::size_t posi
     if (!state || position >= state->position) return position;
     if (!state->verify_convs.empty() && position >= state->verify_position && position <= state->verify_end)
         return position;
-    return state->rewind_position <= position && retains_local_history(*state, state->rewind_position, window_)
-               ? state->rewind_position
-               : 0;
+    std::size_t best = 0;
+    for (const auto& point : state->rewind_points)
+        if (point.position <= position && point.position > best && retains_local_history(*state, point.position, window_))
+            best = point.position;
+    return best;
 }
 
 auto Inkling2Impl::snapshot_verification(Inkling2State& state) -> void {

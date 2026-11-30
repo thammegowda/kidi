@@ -455,16 +455,23 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         const auto pad = token_or("pad_token_id", tokenizer_tokens.pad);
         const auto warmup = token_or("bos_token_id", tokenizer_tokens.bos);
         auto weights_path = std::filesystem::path(config["weights_file"].as<std::string>());
+        auto loaded_weights = std::optional(require(checkpoint::Weights::load(weights_path)));
 #if !defined(__EMSCRIPTEN__)
-        if (vq_mode && model_type == "inkling2") {
+        if (vq_mode && model_type == "inkling2" && !loaded_weights->contains("kidi.vq.version")) {
+            loaded_weights.reset();
             weights_path =
                 require(checkpoint::prepare(directory, model::Inkling2Impl::vq_preparation)) / "model.safetensors";
+            loaded_weights.emplace(require(checkpoint::Weights::load(weights_path)));
         } else if (options.device.kind == tensor::DeviceKind::CPU && model_type == "inkling2" &&
-                   precision == core::InferencePrecision::CHECKPOINT && (weight_bits == 0 || weight_bits == 8))
+                   precision == core::InferencePrecision::CHECKPOINT && (weight_bits == 0 || weight_bits == 8) &&
+                   !loaded_weights->contains("kidi.cpu.version") && !loaded_weights->contains("kidi.vq.version")) {
+            loaded_weights.reset();
             weights_path =
                 require(checkpoint::prepare(directory, model::Inkling2Impl::int8_preparation)) / "model.safetensors";
+            loaded_weights.emplace(require(checkpoint::Weights::load(weights_path)));
+        }
 #endif
-        auto weights = require(checkpoint::Weights::load(weights_path));
+        auto weights = std::move(*loaded_weights);
         for (const auto& declared : config["external_tensors"]) {
             if (!external)
                 throw ops::Failure({ErrorCode::UNSUPPORTED, "model declares external tensors but none were provided"});
@@ -1259,6 +1266,11 @@ auto Generator::retain_serving_prefix(QueuedGeneration& request) -> void {
     const auto max_entries = std::max<std::size_t>(1, serving_ ? serving_->maximum_active : 1);
     if (max_entries == 1) serving_prefixes_.clear();
     if (!request.options.prefix_cache_bytes || !request.state || !request.state->sequence_position()) return;
+    if (!request.decode && model_->supports_sparse_rewind() &&
+        request.state->sequence_position() > request.last_rewind_mark) {
+        if (model_->mark_rewind_point(*request.state))
+            request.last_rewind_mark = request.state->sequence_position();
+    }
     const auto bytes = request.state->cache_bytes();
     if (bytes > request.options.prefix_cache_bytes) return;
     const auto position = request.state->sequence_position();
@@ -1413,6 +1425,7 @@ auto Generator::step() -> Result<GenerationStep> {
                         }
                         if (rewound) {
                             request.stats.reused_prompt_tokens = common;
+                            request.last_rewind_mark = common;
                             request.capacity = cached.sequence_capacity();
                             request.state = std::move(entry.state);
                             serving_prefixes_.erase(serving_prefixes_.begin() +
@@ -1482,6 +1495,13 @@ auto Generator::step() -> Result<GenerationStep> {
                        request.search.result().token_ids, request.search.finished());
         };
         const auto accept = [&](QueuedGeneration& request, std::int32_t token) {
+            constexpr std::size_t DECODE_REWIND_INTERVAL = 512;
+            if (!request.decode && request.state && request.options.prefix_cache_bytes &&
+                model_->supports_sparse_rewind() &&
+                request.state->sequence_position() >= request.last_rewind_mark + DECODE_REWIND_INTERVAL) {
+                require(model_->mark_rewind_point(*request.state));
+                request.last_rewind_mark = request.state->sequence_position();
+            }
             accept_scores(request, TokenScores{{}, ScoreKind::LOGITS, token});
         };
         admit();
@@ -1705,7 +1725,10 @@ auto Generator::step() -> Result<GenerationStep> {
                 if (execution_length > length) require(model_->rewind(*request.state, start_position + length));
             } else
                 require(model_->prefill(input, *request.state));
-            if (final_chunk && request.options.prefix_cache_bytes) require(model_->mark_rewind_point(*request.state));
+            if (final_chunk && request.options.prefix_cache_bytes) {
+                require(model_->mark_rewind_point(*request.state));
+                request.last_rewind_mark = request.state->sequence_position();
+            }
             result.prefill_ns = elapsed(started);
             if (!deferred) request.stats.prefill_ns += result.prefill_ns;
             request.stats.preparation_ns += model_->preparation_ns() - prepared;

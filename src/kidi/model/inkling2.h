@@ -36,9 +36,12 @@ struct Inkling2State : LanguageModelState {
     std::vector<tensor::Tensor> replay_inputs;
     StepInputs decode_step, prefill_step;
     std::size_t position = 0, capacity = 0, local_capacity = 0;
-    /// Convolution rings saved at `rewind_position` (0: none), so a prompt boundary can be restored.
-    std::vector<tensor::Tensor> rewind_convs;
-    std::size_t rewind_position = 0;
+    struct RewindPoint {
+        std::size_t position = 0;
+        std::vector<tensor::Tensor> convs;
+    };
+    /// Convolution rings saved at sparse rewind points (prompt boundaries and periodic decode checkpoints).
+    std::vector<RewindPoint> rewind_points;
     /// CPU speculative verification: rings at `verify_position` plus each visit's `rewind_inputs` allow
     /// rewinding to any position in [verify_position, verify_end].
     std::vector<tensor::Tensor> verify_convs;
@@ -99,6 +102,7 @@ public:
     auto rewind(LanguageModelState& state, std::size_t position) -> Result<void> override;
     auto mark_rewind_point(LanguageModelState& state) -> Result<void> override;
     auto rewind_floor(const LanguageModelState& state, std::size_t position) const -> std::size_t override;
+    auto supports_sparse_rewind() const noexcept -> bool override { return true; }
     auto prefill(std::span<const std::int32_t> tokens, LanguageModelState& state) -> Result<void> override;
     auto forward(std::span<const std::int32_t> tokens, LanguageModelState& state, bool all_logits = false,
                  tensor::Tensor* hidden = nullptr) -> Result<tensor::Tensor> override;
