@@ -48,7 +48,8 @@ Every model directory (local or `<hub_cache>/<owner>/<repo>/`) stores `config.js
 
 | Task (`model::Task`) | `model.type` | Implementation | Companion Files in Directory | Fused Projections |
 |---|---|---|---|---|
-| `TEXT_GENERATION` | `gemma4_text` (or HF `gemma4`) | `Gemma4Impl` (+ optional `Gemma4VisionImpl`, `Gemma4AssistantImpl`) | `config.json`, `model.safetensors`, `tokenizer.json`, optional `lm_head.hnsw` | `kv_proj`, `gate_up_proj` (`q_proj` separate for QAT scales & shared KV) |
+| `TEXT_GENERATION` | `gemma4` (HF `gemma4` or `gemma4_text`) | `Gemma4Impl` (+ optional `Gemma4VisionImpl`, `Gemma4AssistantImpl`) | `config.json`, `model.safetensors`, `tokenizer.json`, optional `lm_head.hnsw` | `kv_proj`, `gate_up_proj` (`q_proj` separate for QAT scales & shared KV) |
+| `TEXT_GENERATION` | `qwen3_5` (HF `qwen3_5` or `qwen3_5_text`) | `Qwen3_5Impl` (CPU, CUDA, Metal; hybrid Gated DeltaNet + gated full attention, M-RoPE) + optional `Qwen3_5VisionImpl` (images) | `config.json`, `model.safetensors` or `model.safetensors.index.json` + shards, `tokenizer.json`, `tokenizer_config.json` | `in_proj` (GDN qkv/z/b/a), `qkv_proj`, `gate_up_proj` |
 | *(Backbone LLM)* | `qwen3` | `Qwen3Impl` | Embedded under `llm_config` or standalone `config.json` + `model.safetensors` | `qkv_proj`, `gate_up_proj` |
 | `TRANSLATION` | `rtg_transformer_nmt` | `TransformerImpl` | `config.json`, `model.safetensors`, `tokenizer.src.json`, `tokenizer.tgt.json` | `qkv` (self-attn), `source` (`kv` cross-attn) |
 | `SPEECH_RECOGNITION` | `whisper` | `WhisperImpl` | `config.json`, `model.safetensors` (or GGML `.bin`), `tokenizer.json`, `preprocessor_config.json`, `generation_config.json` | `qkv_proj` (self-attn), `kv_proj` (cross-attn) |
@@ -57,11 +58,29 @@ Every model directory (local or `<hub_cache>/<owner>/<repo>/`) stores `config.js
 
 `checkpoint::load_config(directory)` reads `config.json`, normalizes Hugging Face `model_type` / `architectures` into `config["model"]["type"]`, and resolves companion file paths (`weights_file`, `tokenizer_file`, etc.).
 
+Qwen3 and Qwen3.5 share dimension parsing/validation, projection mapping rules, and device-targeted rotary
+tables through `model/qwen_utils.h`, with common layer dimensions in `layers/qwen3.h`. Their attention and
+request lifecycles remain separate: Qwen3 is an INT8 backbone with bidirectional/segmented attention;
+Qwen3.5 is a causal decoder with KV and recurrent state. Qwen3.5 runs text on CPU, CUDA and Metal and images on
+CPU; video input is a follow-up goal, not a permanent restriction. The Qwen3.5-4B
+checkpoint has a vision encoder but no native audio encoder. Image soft tokens use interleaved M-RoPE positions
+(`qwen_mrope_positions`/`qwen_mrope_tables`); a request's `image_tokens` (default 280) caps the resized image at
+`image_tokens * 32 * 32` pixels, a tighter bound than Transformers' 16.7M-pixel default. The 65,536-pixel minimum
+is a target, but the token cap takes priority when the budget is small or rounding prevents satisfying both.
+
+For Qwen3.5 CPU inference, `--precision q8` or `--precision q4` quantizes projections and the output head
+in memory at load time, using the configured worker pool. These explicit low-bit modes use packed operators
+for both prefill and decode without requiring `--packed-prefill`; embeddings and recurrent state stay floating
+point. The source checkpoint is unchanged, and quantization is repeated on each process start. On Metal
+(`--backend mps`), the same modes pack projections and the output head from the host checkpoint and bind only
+the packed weights on the GPU, so full-precision projection copies never occupy unified memory.
+
 Generation uses each checkpoint's chat template rather than model-specific prompt markup. Stop, padding and BOS
-token IDs come from `generation_config.json`, then the root/text `config.json`, then the tokenizer's configured
-special tokens. EOS may be a single ID or a list; absent padding/BOS IDs use the first EOS ID. Raw prompts do not
-require a chat template. Parameter dtype comes from `dtype`/`torch_dtype`; older exports without either use the
-largest uncompressed floating tensor. Quantization metadata remains available to the model; only
+token IDs come from the root/text `config.json`, then the tokenizer's configured special tokens;
+`generation_config.json` is not read. The tokenizer EOS and any `stop_tokens` named in the package spec
+(Gemma's `<|tool_response>`) are added as stops. EOS may be a single ID or a list; absent padding/BOS IDs use
+the first EOS ID. Raw prompts do not require a chat template. Parameter dtype comes from `dtype`/`torch_dtype`;
+older exports without either use the largest uncompressed floating tensor. Quantization metadata remains available to the model; only
 `quant_method: gemma` selects the native Gemma QAT execution policy. Padded embeddings are supported when the
 model exposes tokenizer-sized output logits.
 

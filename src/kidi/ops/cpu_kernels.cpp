@@ -401,6 +401,102 @@ auto short_convolution(const float* const* sources, const float* current, const 
 
 namespace {
 
+// Depthwise causal convolution with SiLU over channels [begin, end).
+KIDI_CPU_CLONES auto causal_convolution_channels(const float* input, std::int64_t tokens, std::int64_t channels,
+                                                 const float* weight, std::int64_t kernel, float* state,
+                                                 std::int64_t begin, std::int64_t end, float* output) -> void {
+    const auto history = kernel - 1;
+    for (std::int64_t t = 0; t < tokens; ++t) {
+        for (std::int64_t c = begin; c < end; ++c) {
+            float sum = 0;
+            for (std::int64_t j = 0; j < kernel; ++j) {
+                const auto source = t - history + j;
+                const auto value = source < 0 ? state[(history + source) * channels + c] : input[source * channels + c];
+                sum += weight[c * kernel + j] * value;
+            }
+            output[t * channels + c] = sum * fast_sigmoid(sum);
+        }
+    }
+    // Keep the last `history` input rows, oldest first.
+    for (std::int64_t row = 0; row < history; ++row) {
+        const auto source = tokens - history + row;
+        for (std::int64_t c = begin; c < end; ++c)
+            state[row * channels + c] =
+                source < 0 ? state[(history + source) * channels + c] : input[source * channels + c];
+    }
+}
+
+KIDI_CPU_INLINE auto l2_normalize(const float* input, std::int64_t width, float scale, float* output) -> void {
+    const auto sum = sum_lanes(width, [&](std::int64_t i) { return input[i] * input[i]; });
+    const auto inverse = scale / std::sqrt(sum + 1e-6F);
+    for (std::int64_t i = 0; i < width; ++i) output[i] = input[i] * inverse;
+}
+
+KIDI_CPU_CLONES auto gated_delta_head(const float* mixed, const float* a, const float* b, float a_log, float dt_bias,
+                                      const GatedDeltaShape& shape, std::int64_t head, float* state, float* output)
+    -> void {
+    const auto key_dim = shape.key_heads * shape.key_width;
+    const auto stride = 2 * key_dim + shape.value_heads * shape.value_width;
+    const auto key_head = head / (shape.value_heads / shape.key_heads);
+    const auto kw = shape.key_width, vw = shape.value_width;
+    const auto rate = std::exp(a_log);
+    std::vector<float> query(static_cast<std::size_t>(kw)), key(static_cast<std::size_t>(kw)),
+        delta(static_cast<std::size_t>(vw));
+    for (std::int64_t t = 0; t < shape.tokens; ++t) {
+        const auto* row = mixed + t * stride;
+        l2_normalize(row + key_head * kw, kw, 1.F / std::sqrt(static_cast<float>(kw)), query.data());
+        l2_normalize(row + key_dim + key_head * kw, kw, 1.F, key.data());
+        const auto* value = row + 2 * key_dim + head * vw;
+        const auto x = a[t * shape.value_heads + head] + dt_bias;
+        const auto softplus = x > 20.F ? x : std::log1p(std::exp(x));
+        const auto decay = std::exp(-rate * softplus);
+        const auto beta = 1.F / (1.F + std::exp(-b[t * shape.value_heads + head]));
+        std::fill(delta.begin(), delta.end(), 0.F);
+        for (std::int64_t i = 0; i < kw; ++i) {
+            const auto* s = state + i * vw;
+            const auto k = key[static_cast<std::size_t>(i)];
+            for (std::int64_t j = 0; j < vw; ++j) delta[static_cast<std::size_t>(j)] += s[j] * k;
+        }
+        for (std::int64_t j = 0; j < vw; ++j)
+            delta[static_cast<std::size_t>(j)] = (value[j] - decay * delta[static_cast<std::size_t>(j)]) * beta;
+        auto* out = output + t * shape.value_heads * vw + head * vw;
+        std::fill_n(out, vw, 0.F);
+        for (std::int64_t i = 0; i < kw; ++i) {
+            auto* s = state + i * vw;
+            const auto k = key[static_cast<std::size_t>(i)], q = query[static_cast<std::size_t>(i)];
+            for (std::int64_t j = 0; j < vw; ++j) {
+                s[j] = s[j] * decay + k * delta[static_cast<std::size_t>(j)];
+                out[j] += s[j] * q;
+            }
+        }
+    }
+}
+
+} // namespace
+
+auto causal_convolution_silu(const float* input, std::int64_t tokens, std::int64_t channels, const float* weight,
+                             std::int64_t kernel, float* state, float* output) -> Result<void> {
+    if (!input || !weight || !output || tokens <= 0 || channels <= 0 || kernel <= 0 || (kernel > 1 && !state))
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid causal convolution operands"});
+    return for_rows(channels, tokens * kernel, [&](std::int64_t begin, std::int64_t end) {
+        causal_convolution_channels(input, tokens, channels, weight, kernel, state, begin, end, output);
+    });
+}
+
+auto gated_delta_rule(const float* mixed, const float* a, const float* b, const float* a_log, const float* dt_bias,
+                      const GatedDeltaShape& shape, float* state, float* output) -> Result<void> {
+    if (!mixed || !a || !b || !a_log || !dt_bias || !state || !output || shape.tokens <= 0 || shape.key_heads <= 0 ||
+        shape.value_heads <= 0 || shape.value_heads % shape.key_heads || shape.key_width <= 0 || shape.value_width <= 0)
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid gated delta rule operands"});
+    const auto head_state = shape.key_width * shape.value_width;
+    return for_rows(shape.value_heads, shape.tokens * head_state, [&](std::int64_t begin, std::int64_t end) {
+        for (auto head = begin; head < end; ++head)
+            gated_delta_head(mixed, a, b, a_log[head], dt_bias[head], shape, head, state + head * head_state, output);
+    });
+}
+
+namespace {
+
 // Symmetric per-vector INT8 quantization; returns the scale.
 KIDI_CPU_CLONES auto quantize_vector(const float* input, std::int64_t count, std::int8_t* output) -> float {
     float maximum = 0;

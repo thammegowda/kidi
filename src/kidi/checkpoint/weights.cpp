@@ -201,21 +201,68 @@ auto Weights::save(const std::filesystem::path& path, const StateDict& state) ->
     }
 }
 
+auto is_shard_index(const std::filesystem::path& path) -> bool {
+    return path.filename().string().ends_with(".safetensors.index.json");
+}
+
+auto shard_files(const std::filesystem::path& index) -> Result<std::vector<std::string>> {
+    try {
+        std::ifstream stream(index);
+        if (!stream) return std::unexpected(Error{ErrorCode::IO, "cannot open shard index " + index.string()});
+        const auto document = nlohmann::json::parse(stream);
+        const auto map = document.find("weight_map");
+        if (map == document.end() || !map->is_object() || map->empty())
+            return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "shard index requires a weight_map"});
+        std::vector<std::string> files;
+        for (const auto& [unused, value] : map->items()) {
+            const auto name = value.get<std::string>();
+            const auto relative = std::filesystem::path(name);
+            if (name.empty() || relative.is_absolute() || relative.has_parent_path() || !name.ends_with(".safetensors"))
+                return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "invalid shard file name: " + name});
+            files.push_back(name);
+        }
+        std::ranges::sort(files);
+        files.erase(std::unique(files.begin(), files.end()), files.end());
+        return files;
+    } catch (const std::exception& error) {
+        return std::unexpected(
+            Error{ErrorCode::INVALID_MANIFEST, "invalid shard index " + index.string() + ": " + error.what()});
+    }
+}
+
+namespace {
+
+auto shard_paths(const std::filesystem::path& path) -> std::vector<std::filesystem::path> {
+    if (!is_shard_index(path)) return {path};
+    std::vector<std::filesystem::path> paths;
+    for (const auto& name : ops::require(shard_files(path))) paths.push_back(path.parent_path() / name);
+    return paths;
+}
+
+} // namespace
+
 struct Weights::Impl {
-    explicit Impl(const std::filesystem::path& path) : storage(std::make_shared<const FileStorage>(path)) {
-        if (storage->imported) {
-            for (const auto& [name, unused] : storage->imported->tensors())
-                entries.emplace(name, Entry{.kind = Entry::Kind::GGML, .ggml_name = name});
-        } else {
-            for (const auto& [name, tensor] : storage->checkpoint->tensors()) {
-                entries.emplace(name, Entry{
-                                          .kind = Entry::Kind::VIEW,
-                                          .dtype = parse_data_type(tensor.dtype),
-                                          .raw_dtype = tensor.dtype,
-                                          .shape = tensor.shape,
-                                          .bytes = tensor.bytes(),
-                                          .owner = storage,
-                                      });
+    explicit Impl(const std::filesystem::path& path) {
+        const auto shards = shard_paths(path);
+        for (const auto& shard : shards) {
+            auto file = std::make_shared<const FileStorage>(shard);
+            if (!storage) storage = file;
+            if (file->imported) {
+                if (shards.size() > 1) throw std::invalid_argument("sharded checkpoints must use Safetensors");
+                for (const auto& [name, unused] : file->imported->tensors())
+                    entries.emplace(name, Entry{.kind = Entry::Kind::GGML, .ggml_name = name});
+                continue;
+            }
+            for (const auto& [name, tensor] : file->checkpoint->tensors()) {
+                const auto [unused, inserted] = entries.emplace(name, Entry{
+                                                                          .kind = Entry::Kind::VIEW,
+                                                                          .dtype = parse_data_type(tensor.dtype),
+                                                                          .raw_dtype = tensor.dtype,
+                                                                          .shape = tensor.shape,
+                                                                          .bytes = tensor.bytes(),
+                                                                          .owner = file,
+                                                                      });
+                if (!inserted) throw std::invalid_argument("tensor appears in several shards: " + name);
             }
         }
     }
@@ -539,14 +586,15 @@ auto Weights::tensor(std::string_view name, tensor::Device device) const -> Resu
     if (device == tensor::Device::apple_gpu()) {
         const auto& entry = impl_->entries.at(std::string(name));
         const auto address = reinterpret_cast<std::uintptr_t>(entry.bytes.data());
-        if (entry.kind == Entry::Kind::VIEW && entry.owner == impl_->storage && !entry.bytes.empty() &&
-            address % 4 == 0) {
+        if (entry.kind == Entry::Kind::VIEW && entry.owner && !entry.bytes.empty() && address % 4 == 0) {
+            // VIEW entries are always owned by a Safetensors shard.
+            const auto file_storage = std::static_pointer_cast<const FileStorage>(entry.owner);
             const auto page = static_cast<std::size_t>(::getpagesize());
             const auto offset = address % page;
             const auto length = (offset + entry.bytes.size() + page - 1) / page * page;
             const auto element = data_type_size(value->dtype());
             // Metal requires whole pages. Expose only the validated tensor within the mapped range.
-            const auto file = impl_->storage->checkpoint->owner();
+            const auto file = file_storage->checkpoint->owner();
             std::shared_ptr<const std::byte> mapping;
             try {
                 const auto file_base = reinterpret_cast<std::uintptr_t>(file->data());

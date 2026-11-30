@@ -62,6 +62,13 @@ function packageFiles(config, specs) {
         metadata = metadata.map(name => name === 'tokenizer.json.gz' ? 'tokenizer.json' : name);
     return {spec, weights, metadata};
 }
+
+function hasDefaultChatTemplate(config) {
+    const template = config?.chat_template;
+    return typeof template === 'string' ? template.length > 0 :
+        Array.isArray(template) && template.some(entry => entry.name === 'default' &&
+            typeof entry.template === 'string' && entry.template.length > 0);
+}
 // After the first load the cache keeps the INT8 checkpoint the runtime converted from the GGML weights, so reloads skip
 // the conversion. The name changes with the GGML source and the conversion format.
 const convertedSpeech = configUrl => new URL(`kidi-int8-v1-${WHISPER_GGML_REVISION.slice(0, 12)}.safetensors`, configUrl);
@@ -299,9 +306,15 @@ export async function isModelCached(source) {
             const response = await cache.match(url.href);
             const config = await response.json();
             const specs = await loadPackageSpecs();
-            const {weights: weightsName, metadata: required} = packageFiles(config, specs);
+            const {spec, weights: weightsName, metadata: required} = packageFiles(config, specs);
             for (const name of required)
                 if (!keys.has(new URL(name, url).href)) return false;
+            if (spec?.task === 'chat') {
+                const tokenizerUrl = new URL(required.find(name => name.endsWith('tokenizer_config.json')), url);
+                const tokenizerConfig = await (await cache.match(tokenizerUrl.href)).json();
+                if (!hasDefaultChatTemplate(tokenizerConfig) && !keys.has(new URL('chat_template.jinja', tokenizerUrl).href))
+                    return false;
+            }
             const complete = async file => {
                 const key = new URL(file);
                 key.searchParams.set('kidi_range', `0-${CHUNK_BYTES - 1}`);
@@ -625,10 +638,11 @@ async function loadHubModel(module, source, progress, cache, warning, cacheOnly,
     const specs = await loadPackageSpecs();
     const configData = await get(configUrl);
     const config = JSON.parse(new TextDecoder().decode(configData.bytes));
-    const {weights: packageWeights, metadata: packageMetadata} = packageFiles(config, specs);
+    const {spec, weights: packageWeights, metadata: packageMetadata} = packageFiles(config, specs);
     const writeMetadata = async names => {
         module.FS.writeFile('/model/config.json', new Uint8Array(configData.bytes));
-        for (const name of names) {
+        const pending = [...names];
+        for (const name of pending) {
             const file = await get(new URL(name, configUrl));
             const path = `/model/${name}`;
             const directory = path.slice(0, path.lastIndexOf('/'));
@@ -637,6 +651,11 @@ async function loadHubModel(module, source, progress, cache, warning, cacheOnly,
             metrics.totalBytes += file.bytes.byteLength;
             metrics.loadedBytes += file.bytes.byteLength;
             report(name);
+            if (spec?.task === 'chat' && name.endsWith('tokenizer_config.json') &&
+                !hasDefaultChatTemplate(JSON.parse(new TextDecoder().decode(file.bytes)))) {
+                const template = name.replace(/tokenizer_config\.json$/, 'chat_template.jinja');
+                if (!pending.includes(template)) pending.push(template);
+            }
         }
     };
     if (isKidiOmniVoice(config)) {

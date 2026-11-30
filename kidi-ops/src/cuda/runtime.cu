@@ -110,9 +110,14 @@ int minimum_inputs(const Descriptor& descriptor) {
         case Op::RMS_NORM:
         case Op::GELU_MULTIPLY:
         case Op::SILU_MULTIPLY:
+        case Op::SIGMOID_MULTIPLY:
         case Op::SNAKE:
         case Op::CONV_TRANSPOSE_FOLD:
             return 2;
+        case Op::CAUSAL_CONVOLUTION:
+            return 3;
+        case Op::GATED_DELTA_RULE:
+            return 6;
         case Op::LAYER_NORM:
         case Op::RMS_NORM_RESIDUAL:
         case Op::ROTARY:
@@ -377,6 +382,35 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
             output.shape[0] = input.shape[0] - width + 1;
             break;
         }
+        case Op::CAUSAL_CONVOLUTION: {
+            const auto& weight = descriptor.inputs[1];
+            const auto& state = descriptor.inputs[2];
+            const auto channels = input.shape[input.rank - 1];
+            fail(count != 3 || input.rank < 2 || weight.rank != 2 || weight.shape[0] != channels ||
+                     weight.shape[1] < 2 || state.rank != 2 || state.type != Type::F32 ||
+                     state.shape[0] != weight.shape[1] - 1 || state.shape[1] != channels,
+                 "causal convolution geometry");
+            output.type = Type::F32;
+            break;
+        }
+        case Op::GATED_DELTA_RULE: {
+            const auto& state = descriptor.inputs[5];
+            const auto key_heads = descriptor.attribute_count == 1 ? descriptor.attributes[0] : 0;
+            const auto value_heads = state.shape[0], key_width = state.shape[1], value_width = state.shape[2];
+            const auto tokens = input.rank ? static_cast<std::int64_t>(input.elements() / input.shape[input.rank - 1]) : 0;
+            fail(count != 6 || input.rank < 2 || state.rank != 3 || state.type != Type::F32 || key_heads <= 0 ||
+                     value_heads % key_heads || key_width > 256 ||
+                     input.shape[input.rank - 1] != 2 * key_heads * key_width + value_heads * value_width ||
+                     static_cast<std::int64_t>(descriptor.inputs[1].elements()) != tokens * value_heads ||
+                     descriptor.inputs[2].elements() != descriptor.inputs[1].elements() ||
+                     static_cast<std::int64_t>(descriptor.inputs[3].elements()) != value_heads ||
+                     descriptor.inputs[4].elements() != descriptor.inputs[3].elements(),
+                 "gated delta rule geometry");
+            output.rank = 3;
+            output.shape = {1, tokens, value_heads * value_width};
+            output.type = Type::F32;
+            break;
+        }
         case Op::L2_CLIP: {
             const auto width = input.shape[input.rank - 1];
             fail(count > 2 || !input.rank || width <= 0 ||
@@ -540,6 +574,7 @@ void infer(Descriptor& descriptor) {
         case Op::ROTARY:
         case Op::GELU_MULTIPLY:
         case Op::SILU_MULTIPLY:
+        case Op::SIGMOID_MULTIPLY:
         case Op::SNAKE:
             break;
         case Op::ATTENTION:
@@ -673,6 +708,8 @@ void infer(Descriptor& descriptor) {
             break;
         case Op::RESIDUAL_MIX:
         case Op::SHORT_CONVOLUTION:
+        case Op::CAUSAL_CONVOLUTION:
+        case Op::GATED_DELTA_RULE:
         case Op::L2_CLIP:
         case Op::RELATIVE_ATTENTION:
         case Op::QUANTIZE_CACHE:
@@ -1485,6 +1522,7 @@ void Program::run(const Tensor* inputs, int count, void* output) {
     } else if (operation == Op::DIFFUSION_UPDATE) {
         diffusion_update(launch, static_cast<float*>(impl_->scratch.get()), execution_stream);
     } else if (operation == Op::RESIDUAL_MIX || operation == Op::SHORT_CONVOLUTION || operation == Op::L2_CLIP ||
+               operation == Op::CAUSAL_CONVOLUTION || operation == Op::GATED_DELTA_RULE ||
                operation == Op::RELATIVE_ATTENTION || operation == Op::QUANTIZE_CACHE ||
                operation == Op::DEQUANTIZE_EXPERTS ||
                operation == Op::BLOCK_SCALED_LINEAR || operation == Op::ROUTE_EXPERTS ||

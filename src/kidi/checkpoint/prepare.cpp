@@ -43,12 +43,14 @@ auto prepare(const std::filesystem::path& path, PreparationHook customize) -> Re
             try {
                 std::ifstream stream(destination / "quantization.json");
                 const auto metadata = nlohmann::json::parse(stream);
-                return metadata.value("format", "") == policy.format &&
-                       metadata.at("source_bytes") == source_size && metadata.at("source_mtime") == source_time &&
+                return metadata.value("format", "") == policy.format && metadata.at("source_bytes") == source_size &&
+                       metadata.at("source_mtime") == source_time &&
                        metadata.at("model_bytes") == std::filesystem::file_size(destination / "model.safetensors") &&
-                       std::ranges::all_of(policy.metadata, [&](const auto& item) {
-                           return metadata.contains(item.first) && metadata.at(item.first) == item.second;
-                       }) &&
+                       std::ranges::all_of(policy.metadata,
+                                           [&](const auto& item) {
+                                               return metadata.contains(item.first) &&
+                                                      metadata.at(item.first) == item.second;
+                                           }) &&
                        std::ranges::all_of(policy.files, [&](const auto& name) {
                            return std::filesystem::is_regular_file(destination / name);
                        });

@@ -1,11 +1,14 @@
 #include "kidi/checkpoint/hub.h"
 #include "kidi/checkpoint/config.h"
+#include "kidi/checkpoint/weights.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <vector>
 
@@ -51,6 +54,28 @@ auto non_empty_file(const std::filesystem::path& path) -> bool {
            !error;
 }
 
+// Appends the shards named by any downloaded `*.safetensors.index.json` in `files`.
+auto with_shards(const std::filesystem::path& directory, std::vector<std::string> files)
+    -> Result<std::vector<std::string>> {
+    const auto count = files.size();
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto path = std::filesystem::path(files[index]);
+        if (!is_shard_index(path) || !non_empty_file(directory / path)) continue;
+        auto shards = shard_files(directory / path);
+        if (!shards) return std::unexpected(shards.error());
+        for (const auto& shard : *shards) files.push_back((path.parent_path() / shard).generic_string());
+    }
+    return files;
+}
+
+// Repos without a template in tokenizer_config.json ship chat_template.jinja: fetched when present, never required.
+auto optional_files(const std::vector<std::string>& files) -> std::vector<std::string> {
+    for (const auto& name : files)
+        if (std::filesystem::path(name).filename() == "tokenizer_config.json")
+            return {(std::filesystem::path(name).parent_path() / "chat_template.jinja").generic_string()};
+    return {};
+}
+
 auto validate_downloaded_package(const std::filesystem::path& directory, std::string_view reference) -> Result<void> {
     if (!non_empty_file(directory / "config.json"))
         return std::unexpected(
@@ -61,30 +86,29 @@ auto validate_downloaded_package(const std::filesystem::path& directory, std::st
     } catch (const YAML::Exception& error) {
         return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "invalid config.json: " + std::string(error.what())});
     }
-    auto expected = hub_files(raw);
-    if (!expected) return std::unexpected(expected.error());
     auto config = load_config(directory);
     if (!config) return std::unexpected(config.error());
+    std::error_code root_error;
+    const auto root = std::filesystem::absolute(directory, root_error).lexically_normal();
+    if (root_error)
+        return std::unexpected(Error{ErrorCode::IO, "cannot inspect model directory: " + root_error.message()});
+    const auto weights = std::filesystem::path((*config)["weights_file"].as<std::string>()).lexically_relative(root);
+    if (weights.empty())
+        return std::unexpected(
+            Error{ErrorCode::INVALID_MANIFEST, "checkpoint weights must be inside the model directory"});
+    // Validate the weight candidate the loader selected, not just the first download candidate.
+    auto cached = YAML::Clone(raw);
+    cached["weights_file"] = weights.generic_string();
+    auto expected = hub_files(cached);
+    if (!expected) return std::unexpected(expected.error());
+    expected = with_shards(directory, std::move(*expected));
+    if (!expected) return std::unexpected(expected.error());
     for (const auto& name : *expected) {
-        if (std::filesystem::path(name).filename() == "chat_template.jinja" && !non_empty_file(directory / name)) {
-            const auto tok_cfg_path = (directory / name).parent_path() / "tokenizer_config.json";
-            if (non_empty_file(tok_cfg_path)) {
-                try {
-                    const auto tok_cfg = YAML::LoadFile(tok_cfg_path.string());
-                    if (tok_cfg.IsMap() && tok_cfg["chat_template"] && tok_cfg["chat_template"].IsScalar() &&
-                        !tok_cfg["chat_template"].as<std::string>("").empty())
-                        continue;
-                } catch (const YAML::Exception& error) {
-                    return std::unexpected(Error{ErrorCode::INVALID_MANIFEST,
-                                                 "invalid tokenizer_config.json: " + std::string(error.what())});
-                }
-            }
-        }
         if (!non_empty_file(directory / name))
             return std::unexpected(
                 Error{ErrorCode::IO, "Missing " + name + " in @" + std::string(reference) +
-                                         "; retry online to complete the download. Sharded and non-Safetensors "
-                                         "checkpoints are not supported."});
+                                         "; retry online to complete the download. Non-Safetensors checkpoints "
+                                         "are not supported."});
     }
     return {};
 }
@@ -282,7 +306,11 @@ auto Hub::download(std::string_view reference) const -> Result<std::filesystem::
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Hub model revision"});
     auto directory = repository(model_id);
     if (!directory) return std::unexpected(directory.error());
-    if (revision.empty() && validate_downloaded_package(*directory, reference)) return *directory;
+    if (revision.empty()) {
+        const auto status = validate_downloaded_package(*directory, reference);
+        if (status) return *directory;
+        if (status.error().code != ErrorCode::IO) return std::unexpected(status.error());
+    }
 
     std::cerr << "[kidi] Resolving @" << reference << " in " << local_.string() << '\n' << std::flush;
     std::vector<std::string> metadata_cmd{"hf",          "download",    std::string(model_id),
@@ -301,21 +329,49 @@ auto Hub::download(std::string_view reference) const -> Result<std::filesystem::
     }
     auto files = hub_files(raw);
     if (!files) return std::unexpected(files.error());
+    auto candidates = hub_files(raw, true);
+    if (!candidates) return std::unexpected(candidates.error());
 
-    std::vector<std::string> payload_cmd{"hf", "download", std::string(model_id), "--local-dir", directory->string()};
-    if (!revision.empty()) {
-        payload_cmd.emplace_back("--revision");
-        payload_cmd.emplace_back(revision);
-    }
-    bool has_payload = false;
-    for (const auto& file : *files) {
-        if (file == "config.json") continue;
-        payload_cmd.emplace_back("--include");
-        payload_cmd.emplace_back(file);
-        has_payload = true;
-    }
-    if (has_payload) {
-        if (auto status = run_hf(std::move(payload_cmd), reference); !status) return std::unexpected(status.error());
+    const auto download_command = [&](std::span<const std::string> includes) {
+        std::vector<std::string> command{"hf", "download", std::string(model_id), "--local-dir", directory->string()};
+        if (!revision.empty()) {
+            command.emplace_back("--revision");
+            command.emplace_back(revision);
+        }
+        for (const auto& file : includes) {
+            command.emplace_back("--include");
+            command.emplace_back(file);
+        }
+        return command;
+    };
+    std::vector<std::string> payload_files;
+    for (const auto& file : *files)
+        if (file != "config.json") payload_files.push_back(file);
+    if (!payload_files.empty()) {
+        std::ranges::move(optional_files(*files), std::back_inserter(payload_files));
+        if (auto status = run_hf(download_command(payload_files), reference); !status)
+            return std::unexpected(status.error());
+        const auto preferred = std::ranges::find_if(*files, is_weight_file);
+        if (preferred != files->end() && !non_empty_file(*directory / *preferred)) {
+            for (const auto& candidate : *candidates) {
+                if (std::ranges::contains(*files, candidate)) continue;
+                const std::array includes{candidate};
+                if (auto status = run_hf(download_command(includes), reference); !status)
+                    return std::unexpected(status.error());
+                if (non_empty_file(*directory / candidate)) {
+                    files->push_back(candidate);
+                    break;
+                }
+            }
+        }
+        // Shard names are only known once the index has been downloaded.
+        auto all = with_shards(*directory, *files);
+        if (!all) return std::unexpected(all.error());
+        std::vector<std::string> follow_up(all->begin() + static_cast<std::ptrdiff_t>(files->size()), all->end());
+        if (!follow_up.empty()) {
+            if (auto status = run_hf(download_command(follow_up), reference); !status)
+                return std::unexpected(status.error());
+        }
     }
     if (auto valid = validate_downloaded_package(*directory, reference); !valid) return std::unexpected(valid.error());
     std::cerr << "[kidi] Model ready: " << directory->string() << '\n' << std::flush;

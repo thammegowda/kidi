@@ -1829,6 +1829,102 @@ __global__ void __launch_bounds__(BLEND_THREADS) blend_epilogue(const __grid_con
     }
 }
 
+/// Depthwise causal convolution with SiLU over input [..., tokens, channels] and weight [channels, kernel]; rows
+/// before token 0 come from the F32 `state` [kernel - 1, channels], oldest first.
+__global__ void causal_convolution(const __grid_constant__ Launch plan) {
+    const std::size_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= plan.elements) return;
+    const auto channels = plan.inputs[2].shape[1], kernel = plan.inputs[1].shape[1], history = kernel - 1;
+    const auto token = static_cast<std::int64_t>(index / channels), channel = static_cast<std::int64_t>(index % channels);
+    const auto* state = static_cast<const float*>(address(plan.inputs[2]));
+    float sum = 0;
+    for (std::int64_t tap = 0; tap < kernel; ++tap) {
+        const auto source = token - history + tap;
+        const float value = source < 0 ? state[(history + source) * channels + channel]
+                                       : read(plan.inputs[0], source * channels + channel);
+        sum += read(plan.inputs[1], channel * kernel + tap) * value;
+    }
+    write(plan.output, index, sum / (1.F + expf(-sum)));
+}
+
+/// Keeps the last kernel - 1 convolution inputs in `state`; runs after causal_convolution has read it.
+__global__ void causal_convolution_state(const __grid_constant__ Launch plan) {
+    const auto channels = plan.inputs[2].shape[1], history = plan.inputs[2].shape[0];
+    const auto channel = static_cast<std::int64_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (channel >= channels) return;
+    const auto tokens = static_cast<std::int64_t>(plan.elements) / channels;
+    auto* state = static_cast<float*>(address(plan.inputs[2]));
+    // Ascending rows only read later rows, which are still unmodified.
+    for (std::int64_t row = 0; row < history; ++row) {
+        const auto source = tokens - history + row;
+        state[row * channels + channel] = source < 0 ? state[(history + source) * channels + channel]
+                                                     : read(plan.inputs[0], source * channels + channel);
+    }
+}
+
+/// Gated DeltaNet recurrence (see cpu::gated_delta_rule). Each warp owns 32 value columns of one value head and
+/// keeps their state columns in registers across tokens; columns update independently.
+template <int MAX_KEY_WIDTH>
+__global__ void __launch_bounds__(32) gated_delta_rule(const __grid_constant__ Launch plan) {
+    __shared__ float query[MAX_KEY_WIDTH], key[MAX_KEY_WIDTH];
+    const auto& state_view = plan.inputs[5];
+    const auto value_heads = state_view.shape[0], key_width = state_view.shape[1], value_width = state_view.shape[2];
+    const auto key_heads = plan.attributes[0];
+    const auto head = static_cast<std::int64_t>(blockIdx.x);
+    const auto lane = static_cast<std::int64_t>(threadIdx.x);
+    const auto column = static_cast<std::int64_t>(blockIdx.y) * 32 + lane;
+    const bool active = column < value_width;
+    const auto key_dim = key_heads * key_width, stride = 2 * key_dim + value_heads * value_width;
+    const auto key_offset = head / (value_heads / key_heads) * key_width;
+    const auto tokens = plan.output.shape[1];
+    auto* state = static_cast<float*>(address(state_view)) + head * key_width * value_width;
+    float s[MAX_KEY_WIDTH];
+#pragma unroll
+    for (int i = 0; i < MAX_KEY_WIDTH; ++i) s[i] = active && i < key_width ? state[i * value_width + column] : 0.F;
+    const float rate = expf(read(plan.inputs[3], head)), bias = read(plan.inputs[4], head);
+    const float query_scale = rsqrtf(static_cast<float>(key_width));
+    for (std::int64_t token = 0; token < tokens; ++token) {
+        const auto row = token * stride;
+        float query_sum = 0, key_sum = 0;
+        for (auto i = lane; i < key_width; i += 32) {
+            const float q = read(plan.inputs[0], row + key_offset + i);
+            const float k = read(plan.inputs[0], row + key_dim + key_offset + i);
+            query[i] = q;
+            key[i] = k;
+            query_sum += q * q;
+            key_sum += k * k;
+        }
+        query_sum = warp_sum(query_sum);
+        key_sum = warp_sum(key_sum);
+        __syncwarp();
+        const float query_norm = query_scale * rsqrtf(query_sum + 1e-6F), key_norm = rsqrtf(key_sum + 1e-6F);
+        const float x = read(plan.inputs[1], token * value_heads + head) + bias;
+        const float decay = expf(-rate * (x > 20.F ? x : log1pf(expf(x))));
+        const float beta = 1.F / (1.F + expf(-read(plan.inputs[2], token * value_heads + head)));
+        if (active) {
+            float delta = 0;
+#pragma unroll
+            for (int i = 0; i < MAX_KEY_WIDTH; ++i)
+                if (i < key_width) delta += s[i] * key[i];
+            delta = (read(plan.inputs[0], row + 2 * key_dim + head * value_width + column) - decay * delta * key_norm) *
+                    beta * key_norm;
+            float out = 0;
+#pragma unroll
+            for (int i = 0; i < MAX_KEY_WIDTH; ++i)
+                if (i < key_width) {
+                    s[i] = s[i] * decay + key[i] * delta;
+                    out += s[i] * query[i];
+                }
+            write(plan.output, (token * value_heads + head) * value_width + column, out * query_norm);
+        }
+        __syncwarp();
+    }
+    if (active)
+#pragma unroll
+        for (int i = 0; i < MAX_KEY_WIDTH; ++i)
+            if (i < key_width) state[i * value_width + column] = s[i];
+}
+
 } // namespace kernel
 
 auto blocks(std::size_t elements, int threads) -> unsigned { return static_cast<unsigned>((elements + threads - 1) / threads); }
@@ -2209,6 +2305,24 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream) -> v
         case Op::SILU_GATE:
             kernel::softcapped_silu_gate<<<blocks(plan.elements, 256), 256, 0, stream>>>(plan);
             break;
+        case Op::CAUSAL_CONVOLUTION:
+            kernel::causal_convolution<<<blocks(plan.elements, 256), 256, 0, stream>>>(plan);
+            kernel::causal_convolution_state<<<blocks(plan.inputs[2].shape[1], 256), 256, 0, stream>>>(plan);
+            break;
+        case Op::GATED_DELTA_RULE: {
+            const auto key_width = plan.inputs[5].shape[1];
+            const dim3 grid(static_cast<unsigned>(plan.inputs[5].shape[0]),
+                            static_cast<unsigned>((plan.inputs[5].shape[2] + 31) / 32));
+            if (key_width <= 32)
+                kernel::gated_delta_rule<32><<<grid, 32, 0, stream>>>(plan);
+            else if (key_width <= 64)
+                kernel::gated_delta_rule<64><<<grid, 32, 0, stream>>>(plan);
+            else if (key_width <= 128)
+                kernel::gated_delta_rule<128><<<grid, 32, 0, stream>>>(plan);
+            else
+                kernel::gated_delta_rule<256><<<grid, 32, 0, stream>>>(plan);
+            break;
+        }
         case Op::BLEND_PROLOGUE:
             kernel::blend_prologue<<<static_cast<unsigned>(plan.inputs[0].shape[0]), kernel::BLEND_THREADS, 0,
                                      stream>>>(plan);

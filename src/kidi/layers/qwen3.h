@@ -2,9 +2,11 @@
 
 #include "kidi/layers/gemma4.h"
 
+#include <cstdint>
+
 namespace kidi::layers {
 
-struct Qwen3Shape {
+struct QwenShape {
     std::int32_t hidden;
     std::int32_t intermediate;
     std::int32_t heads;
@@ -13,6 +15,8 @@ struct Qwen3Shape {
     std::int32_t packed_bits = 0;
     float epsilon;
 };
+
+using Qwen3Shape = QwenShape;
 
 struct Qwen3AttentionSegment {
     std::size_t offset;

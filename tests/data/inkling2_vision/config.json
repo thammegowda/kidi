@@ -1,0 +1,17 @@
+{
+    "vision_config": {
+        "hidden_size": 32,
+        "intermediate_size": 48,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "layer_norm_eps": 1e-05,
+        "mlp_ratio": 1.5,
+        "posemb_grid_size": 4,
+        "projection_hidden_dim": 24,
+        "projector_bias": false,
+        "text_hidden_size": 16,
+        "model_type": "inkling2_vision",
+        "native_patch_size": 4,
+        "adapter_merge_size": 2
+    }
+}

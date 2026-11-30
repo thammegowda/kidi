@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -17,9 +18,6 @@
 
 namespace kidi::audio {
 struct WhisperFeatures;
-}
-namespace kidi::image {
-struct Gemma4Image;
 }
 namespace kidi::inference {
 struct InferenceStats;
@@ -78,7 +76,15 @@ protected:
 struct EmbeddingSpan {
     std::size_t position = 0;
     tensor::Tensor embeddings; // [1, span_tokens, hidden_size]
+    /// Merged (time, height, width) token grid for models with multi-axis positions (Qwen M-RoPE); zero otherwise.
+    std::array<std::int32_t, 3> grid{};
 };
+
+auto zero_embedding_tokens(std::span<const std::int32_t> tokens, std::span<const EmbeddingSpan> spans,
+                           std::size_t position, std::int32_t placeholder) -> std::vector<std::int32_t>;
+auto apply_embedding_spans(ops::Context& context, tensor::Tensor& target, std::span<const EmbeddingSpan> spans,
+                           std::size_t position, std::int32_t hidden_size, std::int64_t sequence_axis = 1,
+                           std::optional<tensor::DType> expected_dtype = std::nullopt) -> void;
 
 /// Request-scoped autoregressive state allocated once per sequence.
 struct LanguageModelState {
@@ -102,17 +108,34 @@ public:
         return std::unexpected(Error{ErrorCode::UNSUPPORTED, "model does not support external lm_head index"});
     }
     virtual auto set_precision(core::InferencePrecision) noexcept -> void {}
-    virtual auto set_kv_cache_precision(core::KVCachePrecision) noexcept -> void {}
+    virtual auto validate_precision(core::InferencePrecision precision) const -> Result<void> {
+        if (precision == core::InferencePrecision::VQ3D_HYBRID)
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "selected precision is not implemented for this model"});
+        return {};
+    }
+    virtual auto set_kv_cache_precision(core::KVCachePrecision precision) noexcept -> void {
+        kv_cache_precision_ = precision;
+    }
     /// Storage dtype `create_state(capacity)` would allocate for the selected KV-cache precision.
-    virtual auto kv_cache_dtype(std::size_t) const -> Result<tensor::DType> { return tensor::DType::F32; }
+    virtual auto kv_cache_dtype(std::size_t) const -> Result<tensor::DType> {
+        if (kv_cache_precision_ == core::KVCachePrecision::AUTO || kv_cache_precision_ == core::KVCachePrecision::FP32)
+            return tensor::DType::F32;
+        return std::unexpected(
+            Error{ErrorCode::UNSUPPORTED, "selected KV-cache precision is not implemented for this model"});
+    }
     /// Whether a completed request state can be reset and reused for a new request.
     virtual auto supports_state_recycling() const noexcept -> bool { return false; }
+    virtual auto supports_prompt_lookup() const noexcept -> bool { return false; }
+    virtual auto supports_assistant_model() const noexcept -> bool { return false; }
 
     virtual auto rewind(LanguageModelState& state, std::size_t position) -> Result<void>;
     /// Records the state's current position as a rewind target (for models whose rewind is otherwise limited).
     virtual auto mark_rewind_point(LanguageModelState&) -> Result<void> { return {}; }
     /// Largest position <= `position` that `rewind` accepts for this state.
     virtual auto rewind_floor(const LanguageModelState&, std::size_t position) const -> std::size_t { return position; }
+    /// Whether non-zero rewind requires an explicit marked point (e.g. recurrent linear-attention states).
+    virtual auto supports_sparse_rewind() const noexcept -> bool { return false; }
     virtual auto prefill(std::span<const std::int32_t> tokens, LanguageModelState& state) -> Result<void>;
     virtual auto forward(std::span<const std::int32_t> tokens, LanguageModelState& state, bool all_logits = false,
                          tensor::Tensor* hidden = nullptr) -> Result<tensor::Tensor> = 0;
@@ -123,6 +146,9 @@ public:
 
     auto forward_token(std::span<const std::int32_t> tokens, LanguageModelState& state,
                        tensor::Tensor* hidden = nullptr) -> Result<std::int32_t>;
+
+private:
+    core::KVCachePrecision kv_cache_precision_ = core::KVCachePrecision::AUTO;
 };
 
 /// Decoder-only (and multimodal soft-token) causal language models -> driven by `inference::Generator`.
@@ -236,8 +262,15 @@ public:
 
 class VisionModel : public ModalityEncoder {
 public:
+    static constexpr std::int32_t DEFAULT_IMAGE_TOKENS = 280;
     auto kind() const noexcept -> ModelKind final { return ModelKind::VISION_ENCODER; }
-    virtual auto encode_image(const image::Gemma4Image& image) -> Result<tensor::Tensor> = 0;
+    struct ImageRequest {
+        std::int32_t tokens = DEFAULT_IMAGE_TOKENS; // model-specific soft-token budget
+        std::size_t max_pixels = 0;                 // resize limit
+    };
+    /// Decodes and preprocesses encoded PNG/JPEG/PPM bytes, then encodes them into a span at position 0.
+    virtual auto encode_image(std::span<const std::uint8_t> encoded, const ImageRequest& request)
+        -> Result<EmbeddingSpan> = 0;
 };
 
 /// Text-to-speech (`TTS`) -> driven by `inference::Synthesizer`.

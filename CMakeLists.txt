@@ -103,6 +103,9 @@ add_library(kidi
     src/kidi/graph/graph.cpp
     src/kidi/graph/session.cpp
     src/kidi/image/gemma4.cpp
+    src/kidi/image/qwen3_5.cpp
+    src/kidi/image/inkling2.cpp
+    src/kidi/image/resize.cpp
     src/kidi/inference/decoder.cpp
     src/kidi/inference/generator.cpp
     src/kidi/inference/synthesizer.cpp
@@ -114,6 +117,7 @@ add_library(kidi
     src/kidi/layers/higgs_audio.cpp
     src/kidi/layers/linear.cpp
     src/kidi/layers/qwen3.cpp
+    src/kidi/layers/qwen3_5.cpp
     src/kidi/layers/transformer.cpp
     src/kidi/layers/whisper.cpp
     src/kidi/model/gemma4.cpp
@@ -124,6 +128,10 @@ add_library(kidi
     src/kidi/model/model.cpp
     src/kidi/model/omnivoice.cpp
     src/kidi/model/qwen3.cpp
+    src/kidi/model/qwen3_5.cpp
+    src/kidi/model/inkling2_vision.cpp
+    src/kidi/model/qwen3_5_vision.cpp
+    src/kidi/model/qwen_utils.cpp
     src/kidi/model/registry.cpp
     src/kidi/model/transformer.cpp
     src/kidi/model/whisper.cpp

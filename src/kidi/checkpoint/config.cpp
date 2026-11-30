@@ -23,6 +23,8 @@ struct PackageSpec {
     std::vector<std::string> copy_keys;
     std::vector<std::string> files;
     std::vector<std::string> sidecars;
+    std::vector<std::string> stop_tokens;
+    std::vector<std::string> examples;
 };
 
 auto string_list(const YAML::Node& node) -> std::vector<std::string> {
@@ -51,6 +53,8 @@ auto package_specs() -> const std::vector<PackageSpec>& {
             spec.copy_keys = string_list(node["copy"]);
             spec.files = string_list(node["files"]);
             spec.sidecars = string_list(node["sidecars"]);
+            spec.stop_tokens = string_list(node["stop_tokens"]);
+            spec.examples = string_list(node["examples"]);
             parsed.push_back(std::move(spec));
         }
         return parsed;
@@ -63,8 +67,6 @@ auto find_package_spec(std::string_view type) -> const PackageSpec* {
         if (spec.model_type == type) return &spec;
     return nullptr;
 }
-
-auto is_weight_file(std::string_view name) -> bool { return name.ends_with(".safetensors") || name.ends_with(".bin"); }
 
 auto config_key_for(std::string_view filename) -> std::string {
     const auto base = std::filesystem::path(filename).filename().string();
@@ -92,7 +94,7 @@ auto resolve_file(const std::filesystem::path& directory, std::string_view name,
     if (relative.empty() || *relative.begin() == "..")
         return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "file path escapes the model package"});
     if (required && !std::filesystem::is_regular_file(resolved))
-        return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "package file does not exist: " + resolved.string()});
+        return std::unexpected(Error{ErrorCode::IO, "package file does not exist: " + resolved.string()});
     return resolved;
 }
 
@@ -125,8 +127,7 @@ auto resolve_weights(const std::filesystem::path& directory, const std::filesyst
         }
     }
     if (source.empty() || !std::filesystem::is_regular_file(source))
-        return std::unexpected(
-            Error{ErrorCode::INVALID_MANIFEST, "checkpoint weights not found in " + directory.string()});
+        return std::unexpected(Error{ErrorCode::IO, "checkpoint weights not found in " + directory.string()});
     YAML::Node result;
     result["path"] = source.string();
     std::ifstream stream(source, std::ios::binary);
@@ -167,12 +168,32 @@ auto check_required(const PackageSpec& spec, const YAML::Node& manifest) -> Resu
 
 } // namespace
 
+auto is_weight_file(std::string_view name) -> bool {
+    return name.ends_with(".safetensors") || name.ends_with(".bin") || name.ends_with(".safetensors.index.json");
+}
+
 auto native_qat(const YAML::Node& model_config) -> bool {
     const auto quantization = model_config["quantization_config"];
     return quantization && quantization.IsMap() && quantization["quant_method"].as<std::string>("") == "gemma";
 }
 
-auto hub_files(const YAML::Node& document) -> Result<std::vector<std::string>> {
+auto package_examples(std::string_view task) -> std::vector<PackageExample> {
+    std::vector<PackageExample> result;
+    for (const auto& spec : package_specs()) {
+        if (spec.examples.empty()) continue;
+        if (!task.empty() && spec.task != task) continue;
+        auto found = std::ranges::find(result, spec.type, &PackageExample::type);
+        if (found == result.end()) {
+            result.push_back({spec.type, spec.task, spec.examples});
+        } else {
+            for (const auto& example : spec.examples)
+                if (!std::ranges::contains(found->examples, example)) found->examples.push_back(example);
+        }
+    }
+    return result;
+}
+
+auto hub_files(const YAML::Node& document, bool all_weights) -> Result<std::vector<std::string>> {
     try {
         if (!document.IsMap())
             return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "config.json must contain a JSON object"});
@@ -187,8 +208,9 @@ auto hub_files(const YAML::Node& document) -> Result<std::vector<std::string>> {
         }
 
         std::vector<std::string> files{"config.json"};
+        const bool explicit_weights = document["weights_file"] && !document["weights_file"].IsNull();
         bool added_weights = false;
-        if (document["weights_file"] && !document["weights_file"].IsNull()) {
+        if (explicit_weights) {
             auto value = required_string(document, "weights_file");
             if (!value) return std::unexpected(value.error());
             if (auto ok = push_checked(files, *value); !ok) return std::unexpected(ok.error());
@@ -197,7 +219,7 @@ auto hub_files(const YAML::Node& document) -> Result<std::vector<std::string>> {
         std::filesystem::path tokenizer_parent;
         for (const auto& entry : spec->files) {
             if (is_weight_file(entry)) {
-                if (added_weights) continue;
+                if (added_weights && (explicit_weights || !all_weights)) continue;
                 added_weights = true;
             }
             const auto key = config_key_for(entry);
@@ -213,9 +235,6 @@ auto hub_files(const YAML::Node& document) -> Result<std::vector<std::string>> {
         for (const auto& sidecar : spec->sidecars) {
             const auto rel = (tokenizer_parent / sidecar).generic_string();
             if (auto ok = push_checked(files, rel); !ok) return std::unexpected(ok.error());
-        }
-        if (spec->task == "chat") {
-            if (auto ok = push_checked(files, "generation_config.json"); !ok) return std::unexpected(ok.error());
         }
         if (document["tokenizers"] && document["tokenizers"].IsMap()) {
             for (const auto& entry : document["tokenizers"]) {
@@ -272,8 +291,10 @@ auto load_config(const std::filesystem::path& path) -> Result<YAML::Node> {
             return std::unexpected(Error{ErrorCode::UNSUPPORTED, type.empty() ? "config.json requires model_type"
                                                                               : "unsupported model_type: " + type});
 
-        const bool use_fallback = !spec->fallback.empty() && missing_required(*spec, document) &&
-                                  std::filesystem::is_regular_file(directory / spec->fallback);
+        const bool use_fallback = !spec->fallback.empty() && missing_required(*spec, document);
+        if (use_fallback && !std::filesystem::is_regular_file(directory / spec->fallback))
+            return std::unexpected(
+                Error{ErrorCode::IO, "package file does not exist: " + (directory / spec->fallback).string()});
         const auto manifest = use_fallback ? YAML::LoadFile((directory / spec->fallback).string()) : document;
         if (!manifest.IsMap())
             return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, spec->fallback + " must contain a mapping"});
@@ -283,10 +304,7 @@ auto load_config(const std::filesystem::path& path) -> Result<YAML::Node> {
         config["format_version"] = 1;
         if (!spec->task.empty()) config["task"] = spec->task;
         if (document["external_tensors"]) config["external_tensors"] = YAML::Clone(document["external_tensors"]);
-        if (manifest["vision_config"]) {
-            config["vision"] = YAML::Clone(manifest["vision_config"]);
-            if (manifest["image_token_id"]) config["image_token_id"] = manifest["image_token_id"];
-        }
+        if (manifest["vision_config"]) config["vision"] = YAML::Clone(manifest["vision_config"]);
 
         const auto model_node = !spec->model_key.empty() ? manifest[spec->model_key] : manifest["model"];
         config["model"] = YAML::Clone(model_node && model_node.IsMap() ? model_node : manifest);
@@ -299,8 +317,7 @@ auto load_config(const std::filesystem::path& path) -> Result<YAML::Node> {
                 (!config["model"]["quantization_config"] || config["model"]["quantization_config"].IsNull()))
                 config["model"]["quantization_config"] = YAML::Clone(quantization);
         }
-        if (const auto model_quant = config["model"]["quantization_config"];
-            model_quant && model_quant.IsNull())
+        if (const auto model_quant = config["model"]["quantization_config"]; model_quant && model_quant.IsNull())
             config["model"].remove("quantization_config");
         if (spec->task == "chat") {
             config["generation"] = YAML::Node(YAML::NodeType::Map);
@@ -308,16 +325,7 @@ auto load_config(const std::filesystem::path& path) -> Result<YAML::Node> {
                 const auto value = manifest[key] && !manifest[key].IsNull() ? manifest[key] : config["model"][key];
                 if (value && !value.IsNull()) config["generation"][key] = YAML::Clone(value);
             }
-            const auto generation_path = directory / "generation_config.json";
-            if (std::filesystem::is_regular_file(generation_path)) {
-                const auto generation = YAML::LoadFile(generation_path.string());
-                if (!generation.IsMap())
-                    return std::unexpected(
-                        Error{ErrorCode::INVALID_MANIFEST, "generation_config.json must contain a mapping"});
-                for (const auto& entry : generation)
-                    if (!entry.second.IsNull())
-                        config["generation"][entry.first.as<std::string>()] = YAML::Clone(entry.second);
-            }
+            for (const auto& token : spec->stop_tokens) config["generation"]["stop_tokens"].push_back(token);
         }
         if (!config["model"]["max_position_embeddings"] && config["model"]["model_max_length"])
             config["model"]["max_position_embeddings"] = YAML::Clone(config["model"]["model_max_length"]);

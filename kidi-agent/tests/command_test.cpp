@@ -356,7 +356,9 @@ TEST_F(AgentTerminal, SessionGrants) {
     ASSERT_TRUE(wait_approval(from));
     from = output_text_.size();
     send("y");
-    ASSERT_TRUE(wait_approval(from));
+    // The first prompt keeps redrawing until "y" is read; wait for the second call before answering it.
+    ASSERT_TRUE(wait_for("$ printf second", from));
+    ASSERT_TRUE(wait_approval(output_text_.find("$ printf second", from)));
     send("n");
     ASSERT_TRUE(wait_task("approval denied: run_command", from));
     send("/exit\r");

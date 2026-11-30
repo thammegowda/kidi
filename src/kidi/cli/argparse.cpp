@@ -182,6 +182,11 @@ auto ArgumentParser::description(std::string value) -> ArgumentParser& {
     return *this;
 }
 
+auto ArgumentParser::epilog(std::string value) -> ArgumentParser& {
+    epilog_ = std::move(value);
+    return *this;
+}
+
 auto ArgumentParser::version(std::string value) -> ArgumentParser& {
     version_ = std::move(value);
     return *this;
@@ -330,6 +335,10 @@ auto ArgumentParser::format_help() const -> std::string {
         command_rows.reserve(subparsers_->entries_.size());
         for (const auto& entry : subparsers_->entries_) command_rows.emplace_back(entry.name, entry.help);
         append_rows(result, "commands", command_rows);
+    }
+    if (!epilog_.empty()) {
+        result += "\n" + epilog_;
+        if (result.back() != '\n') result += '\n';
     }
     return result;
 }

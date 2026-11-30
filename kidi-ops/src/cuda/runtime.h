@@ -60,7 +60,10 @@ enum class Op {
     SCATTER_KV,
     QUANTIZE_CACHE,
     BLEND_PROLOGUE,
-    BLEND_EPILOGUE
+    BLEND_EPILOGUE,
+    SIGMOID_MULTIPLY,
+    CAUSAL_CONVOLUTION,
+    GATED_DELTA_RULE
 };
 
 // Optional work a PACKED_LINEAR applies to its input inside the activation quantization (attributes[3]).

@@ -1,5 +1,8 @@
 #include "kidi/checkpoint/hub.h"
+#include "kidi/text/tokenizer.h"
 
+#include <array>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <optional>
@@ -50,6 +53,95 @@ TEST(HubTest, ResolvesLocalModels) {
     }
     fs::remove_all(root, error);
 }
+
+TEST(HubTest, ResolvesCompleteChatCacheOffline) {
+    const auto root = fs::temp_directory_path() / "kidi-hub-cached-chat-test";
+    const auto* original = std::getenv("PATH");
+    struct Cleanup {
+        fs::path root;
+        std::optional<std::string> path;
+        ~Cleanup() {
+#if defined(_WIN32)
+            _putenv_s("PATH", path ? path->c_str() : "");
+#else
+            if (path)
+                setenv("PATH", path->c_str(), 1);
+            else
+                unsetenv("PATH");
+#endif
+            std::error_code error;
+            fs::remove_all(root, error);
+        }
+    } cleanup{root, original ? std::optional<std::string>(original) : std::nullopt};
+    fs::remove_all(root);
+    const auto model = root / "owner/model";
+    fs::create_directories(model);
+    std::ofstream(model / "config.json") << R"({"model_type":"qwen3_5","text_config":{"eos_token_id":248044}})";
+    std::ofstream(model / "model.safetensors.index.json")
+        << R"({"weight_map":{"a":"a.safetensors","b":"b.safetensors"}})";
+    for (const auto* name : {"a.safetensors", "b.safetensors", "model.safetensors"})
+        std::ofstream(model / name) << "{}";
+    std::ofstream(model / "tokenizer.json")
+        << R"({"version":"1.0","pre_tokenizer":{"type":"WhitespaceSplit"},)"
+           R"("model":{"type":"WordLevel","unk_token":"[UNK]","vocab":{"[UNK]":0,"hello":1}}})";
+    std::ofstream(model / "tokenizer_config.json")
+        << R"({"chat_template":[{"name":"default","template":"{{ messages[0].role }}:{{ messages[0].content }}"}]})";
+    std::ofstream(model / "generation_config.json") << "[]";
+#if defined(_WIN32)
+    ASSERT_EQ(_putenv_s("PATH", root.string().c_str()), 0);
+#else
+    ASSERT_EQ(setenv("PATH", root.c_str(), 1), 0);
+#endif
+
+    const kidi::checkpoint::Hub hub{"https://huggingface.co", root.lexically_relative(fs::current_path())};
+    const auto cached = hub.download("owner/model");
+    ASSERT_TRUE(cached) << cached.error().message;
+    EXPECT_TRUE(fs::equivalent(*cached, model));
+    auto tokenizer = kidi::text::Tokenizer::load(*cached / "tokenizer.json");
+    ASSERT_TRUE(tokenizer) << tokenizer.error().message;
+    const std::array messages{kidi::text::ChatMessage{"user", "hello"}};
+    const auto rendered = tokenizer->format_chat(messages);
+    ASSERT_TRUE(rendered) << rendered.error().message;
+    EXPECT_EQ(*rendered, "user:hello");
+
+    fs::remove(model / "b.safetensors");
+    const auto incomplete = hub.download("owner/model");
+    ASSERT_FALSE(incomplete);
+#if !defined(__EMSCRIPTEN__)
+    EXPECT_NE(incomplete.error().message.find("'hf' was not found in PATH"), std::string::npos);
+#endif
+    fs::remove(model / "model.safetensors.index.json");
+    EXPECT_TRUE(hub.download("owner/model")) << "the selected single-file checkpoint is complete";
+    fs::remove(model / "model.safetensors");
+    const auto missing_weights = hub.download("owner/model");
+    ASSERT_FALSE(missing_weights);
+#if !defined(__EMSCRIPTEN__)
+    EXPECT_NE(missing_weights.error().message.find("'hf' was not found in PATH"), std::string::npos);
+#endif
+}
+
+#if !defined(__EMSCRIPTEN__)
+TEST(HubTest, DownloadsSingleFileCheckpoint) {
+    const auto root = fs::temp_directory_path() /
+                      ("kidi-hub-download-test-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ASSERT_TRUE(fs::create_directory(root));
+    struct Cleanup {
+        fs::path root;
+        ~Cleanup() {
+            std::error_code error;
+            fs::remove_all(root, error);
+        }
+    } cleanup{root};
+
+    const kidi::checkpoint::Hub hub{"https://huggingface.co", root};
+    const auto result = hub.download("tiny-random/qwen3.5@07ad2f323e908adc8d023136610ded7656a40ff0");
+    if (!result && result.error().message.starts_with("'hf' was not found")) GTEST_SKIP() << result.error().message;
+    ASSERT_TRUE(result) << result.error().message;
+    EXPECT_TRUE(fs::exists(*result / "model.safetensors"));
+    EXPECT_FALSE(fs::exists(*result / "model.safetensors.index.json"));
+}
+#endif
 
 TEST(HubTest, DefaultCacheOverride) {
     const auto* original = std::getenv("KIDI_HUB");

@@ -1,5 +1,6 @@
 #include "kidi/ops/context.h"
 #include "kidi/ops/quantization.h"
+#include "kidi/runtime/ynn/graph.h"
 #include "kidi/tensor/arena.h"
 #include <algorithm>
 #include <array>
@@ -371,6 +372,46 @@ TEST_P(EagerTest, PackedWeightBits) {
                     << "row " << row << " column " << column;
             }
     }
+}
+
+TEST(EagerCpuTest, ParallelWeightPackingMatchesSerial) {
+    struct RestoreThreads {
+        std::size_t count = runtime::ynn::thread_count();
+        ~RestoreThreads() { runtime::ynn::set_thread_count(count); }
+    } restore;
+    constexpr std::int64_t ROWS = 129, WIDTH = 256;
+    std::vector<float> weights(ROWS * WIDTH);
+    for (std::size_t index = 0; index < weights.size(); ++index)
+        weights[index] = std::sin(static_cast<float>(index) * 0.17F);
+    auto source = ops::require(tensor::Tensor::from_host({ROWS, WIDTH}, std::span<const float>(weights)));
+    for (const auto bits : {2, 4, 8}) {
+        for (const auto group : {128, 256}) {
+            runtime::ynn::set_thread_count(1);
+            const auto serial = ops::require(ops::pack_weight(source, bits, group));
+            runtime::ynn::set_thread_count(4);
+            const auto parallel = ops::require(ops::pack_weight(source, bits, group));
+            EXPECT_EQ(ops::require(serial.values.copy_to_host()), ops::require(parallel.values.copy_to_host()));
+            EXPECT_EQ(ops::require(serial.scales.copy_to_host()), ops::require(parallel.scales.copy_to_host()));
+        }
+    }
+    weights.back() = std::numeric_limits<float>::infinity();
+    ops::require(source.copy_from_host(std::as_bytes(std::span(weights))));
+    for (const auto bits : {2, 4, 8}) EXPECT_FALSE(ops::pack_weight(source, bits, 128));
+}
+
+TEST_P(EagerTest, EagerPackingPreparesLargeWeightsBeforeFirstUse) {
+    if (device.kind != tensor::DeviceKind::CPU) GTEST_SKIP() << "CPU lazy-packing regression";
+    constexpr std::int64_t WIDTH = 512;
+    std::vector<float> weights(WIDTH * WIDTH, 1.F);
+    auto original = ops::require(tensor::Tensor::from_host({WIDTH, WIDTH}, std::span<const float>(weights)));
+    context.prepare_linear_weights(original, 8, WIDTH, true, true);
+    std::fill(weights.begin(), weights.end(), 0.F);
+    ops::require(original.copy_from_host(std::as_bytes(std::span(weights))));
+    const std::vector<float> inputs(2 * WIDTH, 1.F);
+    auto input = ops::require(tensor::Tensor::from_host({2, WIDTH}, std::span<const float>(inputs), device));
+    auto output = context.linear(input, original, {}, true);
+    context.synchronize();
+    for (const auto value : ops::require(output.data<float>())) EXPECT_NEAR(value, WIDTH, 1e-3F);
 }
 
 TEST_P(EagerTest, PackedLinear4BitWide) {

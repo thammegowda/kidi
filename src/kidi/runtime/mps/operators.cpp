@@ -272,6 +272,9 @@ public:
             const auto rows = inputs[0].numel() / inputs[0].size(-1);
             const bool integer_w8 = !prefill_executable && !vector_projection && rows >= 4 && packed_bits == 8 &&
                                     packed_group == inputs[0].size(-1) && packed_input_scale > 0;
+            const bool mpp_f16_i8 = !prefill_executable && !vector_projection && rows >= 4 && packed_bits == 8 &&
+                                    packed_group == inputs[0].size(-1) && packed_input_scale == 0.F &&
+                                    inputs[0].dtype() == DType::F32 && mps::supports_mpp();
             Tensor calibrated_input;
             if (integer_w8) {
                 auto [packed, reusable] = stream.packed_input(inputs[0], packed_input_scale);
@@ -279,6 +282,12 @@ public:
                 if (!reusable)
                     require(
                         mps::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0], calibrated_input));
+            } else if (mpp_f16_i8) {
+                auto [half, reusable] = stream.half_input(inputs[0]);
+                calibrated_input = std::move(half);
+                if (!reusable)
+                    require(
+                        mps::encode_eager(stream.commands(), Operation::CAST, 0.F, inputs.first(1), calibrated_input));
             } else if (packed_input_scale > 0) {
                 calibrated_input = stream.acquire(inputs[0].shape(), prefill_executable ? DType::F16 : DType::F32);
                 require(mps::encode_eager(stream.commands(), Operation::STATIC_ROUND, packed_input_scale,
@@ -365,10 +374,14 @@ public:
         const bool vq = operation == Operation::EXPERT_LINEAR && spec.attributes.size() == 7 &&
                         (spec.attributes[3] == static_cast<std::int64_t>(ops::BlockScaledFormat::VQ3D) ||
                          spec.attributes[3] == static_cast<std::int64_t>(ops::BlockScaledFormat::VQ4D));
+        const bool dynamic_i8_attention =
+            operation == Operation::ATTENTION && inputs.size() == 6 && inputs[1].dtype() == DType::I8;
         const bool fused = operation == Operation::ROUTE_EXPERTS || operation == Operation::RESIDUAL_MIX ||
                            operation == Operation::SHORT_CONVOLUTION || operation == Operation::L2_CLIP ||
                            operation == Operation::RELATIVE_ATTENTION || operation == Operation::QUANTIZE_CACHE ||
-                           operation == Operation::BLEND_PROLOGUE || operation == Operation::BLEND_EPILOGUE;
+                           operation == Operation::BLEND_PROLOGUE || operation == Operation::BLEND_EPILOGUE ||
+                           operation == Operation::CAUSAL_CONVOLUTION || operation == Operation::GATED_DELTA_RULE ||
+                           dynamic_i8_attention;
         if (!vq && !fused) return nullptr;
         const auto invalid = [](bool condition, const char* message) {
             if (condition) throw ops::Failure({ErrorCode::INVALID_ARGUMENT, message});
@@ -387,7 +400,8 @@ public:
                     (operation == Operation::SHORT_CONVOLUTION && spec.attributes.size() > 1 && index == 3) ||
                     (operation == Operation::RELATIVE_ATTENTION && index == 6) ||
                     (operation == Operation::QUANTIZE_CACHE && index == 1);
-                const bool kv_cache = operation == Operation::RELATIVE_ATTENTION && (index == 1 || index == 2);
+                const bool kv_cache =
+                    (operation == Operation::RELATIVE_ATTENTION || dynamic_i8_attention) && (index == 1 || index == 2);
                 const bool qcache_dst = operation == Operation::QUANTIZE_CACHE && index == 2;
                 if (kv_cache) {
                     invalid(inputs[index].dtype() != DType::F32 && inputs[index].dtype() != DType::BF16 &&
@@ -478,6 +492,10 @@ public:
             case Operation::QUANTIZE_CACHE:
                 shape = {1};
                 break;
+            case Operation::GATED_DELTA_RULE:
+                shape = {1, static_cast<std::int64_t>(input.numel() / input.size(-1)),
+                         static_cast<std::int64_t>(inputs[5].size(0) * inputs[5].size(2))};
+                break;
             default:
                 break;
         }
@@ -556,12 +574,13 @@ public:
             (spec.operation == Operation::ADD || spec.operation == Operation::MULTIPLY) &&
             (std::ranges::equal(inputs[0].shape(), inputs[1].shape()) || inputs[1].numel() == 1 ||
              (inputs[0].dimensions() > 0 && inputs[1].dimensions() == 1 && inputs[1].size(0) == inputs[0].size(-1)));
-        if (device_fp32 && (spec.operation == Operation::RMS_NORM || spec.operation == Operation::RMS_NORM_RESIDUAL ||
-                            spec.operation == Operation::RMS_ROTARY || spec.operation == Operation::ROTARY ||
-                            spec.operation == Operation::GELU_MULTIPLY || spec.operation == Operation::SILU_MULTIPLY ||
-                            spec.operation == Operation::SILU_GATE || spec.operation == Operation::TANH ||
-                            spec.operation == Operation::STATIC_ROUND ||
-                            (spec.operation == Operation::GELU && spec.attributes[0]) || simple_binary)) {
+        if (device_fp32 &&
+            (spec.operation == Operation::RMS_NORM || spec.operation == Operation::RMS_NORM_RESIDUAL ||
+             spec.operation == Operation::RMS_ROTARY || spec.operation == Operation::ROTARY ||
+             spec.operation == Operation::GELU_MULTIPLY || spec.operation == Operation::SILU_MULTIPLY ||
+             spec.operation == Operation::SILU_GATE || spec.operation == Operation::TANH ||
+             spec.operation == Operation::SIGMOID_MULTIPLY || spec.operation == Operation::STATIC_ROUND ||
+             (spec.operation == Operation::GELU && spec.attributes[0]) || simple_binary)) {
             result->eager = true;
             result->operation = spec.operation;
             result->epsilon = spec.epsilon;

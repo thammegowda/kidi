@@ -327,9 +327,7 @@ auto partial_marker(std::string_view value) -> bool {
     });
 }
 
-} // namespace
-
-auto parse_assistant_response(std::string_view text, bool complete) -> AssistantResponse {
+auto parse_response(std::string_view text, bool complete) -> AssistantResponse {
     if (text.find("<|message_model|>") != std::string_view::npos ||
         (!complete && text.starts_with("<|") && std::string_view("<|message_model|>").starts_with(text)))
         return parse_message_blocks(text, complete);
@@ -428,6 +426,17 @@ auto parse_assistant_response(std::string_view text, bool complete) -> Assistant
     if (block == Block::TOOL) {
         if (complete) finish_tool();
     }
+    return response;
+}
+
+} // namespace
+
+auto parse_assistant_response(std::string_view text, bool complete) -> AssistantResponse {
+    // Models pad text around think and tool blocks with newlines. Trimming keeps streamed text a growing prefix:
+    // trailing whitespace is withheld until more text follows it.
+    auto response = parse_response(text, complete);
+    response.content = trim(response.content);
+    response.reasoning = trim(response.reasoning);
     return response;
 }
 
