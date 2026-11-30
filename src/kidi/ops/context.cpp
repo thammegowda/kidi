@@ -1517,10 +1517,9 @@ auto Context::short_convolution(const Tensor& input, const Tensor& state, const 
     if (taps.defined() && (taps.dimensions() != 2 || taps.size(0) != static_cast<std::size_t>(rows) || !taps.size(1) ||
                            taps.size(1) % width || channels % (taps.size(1) / width)))
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid short convolution dynamic taps"});
-    if (residual.defined() &&
-        (residual.dimensions() != 2 || residual.size(0) != static_cast<std::size_t>(rows) ||
-         residual.size(1) != static_cast<std::size_t>(channels) ||
-         (residual.dtype() != tensor::DType::BF16 && residual.dtype() != tensor::DType::F32)))
+    if (residual.defined() && (residual.dimensions() != 2 || residual.size(0) != static_cast<std::size_t>(rows) ||
+                               residual.size(1) != static_cast<std::size_t>(channels) ||
+                               (residual.dtype() != tensor::DType::BF16 && residual.dtype() != tensor::DType::F32)))
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid short convolution residual tensor"});
     const auto out_dtype = output_dtype.value_or(input.dtype());
     if (device().kind == tensor::DeviceKind::CPU) {
@@ -1699,7 +1698,8 @@ auto Context::relative_attention(const Tensor& query, const Tensor& key, const T
     return impl_->run({Operation::RELATIVE_ATTENTION, attr_span, query.dtype()},
                       {&query, &key, &value, &relative, &sink, &gate});
 }
-auto Context::quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input, const Tensor& positions) -> void {
+auto Context::quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input, const Tensor& positions,
+                              CacheNorm norm, float norm_param) -> void {
     if (device().kind == tensor::DeviceKind::A_GPU || device().kind == tensor::DeviceKind::CUDA) {
         // U64 cache/scales are per-request pointer tables (batched CUDA decode), validated by the CUDA runtime.
         const bool batched = device().kind == tensor::DeviceKind::CUDA && cache.dtype() == tensor::DType::U64;
@@ -1714,6 +1714,16 @@ auto Context::quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input
               scales.dtype() != tensor::DType::F32 || positions.dtype() != tensor::DType::I32 ||
               positions.dimensions() != 1 || positions.size(0) != input.size(0))))
             throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid GPU INT8 cache update"});
+        if (device().kind == tensor::DeviceKind::A_GPU && norm != CacheNorm::NONE) {
+            auto flat = require(input.reshape(
+                {static_cast<std::int64_t>(input.size(0)), static_cast<std::int64_t>(input.numel() / input.size(0))}));
+            const std::array<std::int64_t, 3> attributes{static_cast<std::int64_t>(norm),
+                                                         static_cast<std::int64_t>(input.size(2)),
+                                                         std::bit_cast<std::int32_t>(norm_param)};
+            impl_->run({Operation::QUANTIZE_CACHE, attributes, tensor::DType::F32},
+                       {&flat, &positions, &cache, &scales});
+            return;
+        }
         auto flat = require(input.reshape(
             {static_cast<std::int64_t>(input.size(0)), static_cast<std::int64_t>(input.numel() / input.size(0))}));
         impl_->run({Operation::QUANTIZE_CACHE, {}, tensor::DType::F32}, {&flat, &positions, &cache, &scales});

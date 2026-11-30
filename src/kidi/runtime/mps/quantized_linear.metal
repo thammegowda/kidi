@@ -208,11 +208,22 @@ kernel void packed_gemv(device const float* input [[buffer(0)]],
                 sum += (dot(first, float4(lower)) + dot(second, float4(upper))) * scale;
             }
         } else if (WEIGHT_BITS == 8 && WEIGHT_GROUP % 4 == 0) {
-            device const char4* packed = (device const char4*)(weights + column * geometry.width);
-            for (uint channel = lane.x * 4; channel < geometry.width; channel += 128) {
-                float4 activation = *(device const float4*)(input + group.y * geometry.width + channel);
-                float scale = scales[column * (geometry.width / WEIGHT_GROUP) + channel / WEIGHT_GROUP];
-                sum += dot(activation, float4(packed[channel / 4])) * scale;
+            device const char4* packed = (device const char4*)(weights + ulong(column) * geometry.width);
+            device const float4* act4 = (device const float4*)(input + ulong(group.y) * geometry.width);
+            if (WEIGHT_GROUP == geometry.width && (geometry.width & 15u) == 0u) {
+                float partial = 0.0f;
+                for (uint c4 = lane.x * 4; c4 < geometry.width / 4; c4 += 128) {
+                    partial += dot(act4[c4], float4(packed[c4]));
+                    partial += dot(act4[c4 + 1], float4(packed[c4 + 1]));
+                    partial += dot(act4[c4 + 2], float4(packed[c4 + 2]));
+                    partial += dot(act4[c4 + 3], float4(packed[c4 + 3]));
+                }
+                sum = partial * scales[column];
+            } else {
+                for (uint channel = lane.x * 4; channel < geometry.width; channel += 128) {
+                    float scale = scales[ulong(column) * (geometry.width / WEIGHT_GROUP) + channel / WEIGHT_GROUP];
+                    sum += dot(act4[channel / 4], float4(packed[channel / 4])) * scale;
+                }
             }
         } else {
             for (uint channel = lane.x; channel < geometry.width; channel += 32) {

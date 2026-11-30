@@ -33,23 +33,30 @@ auto input_major_weight(const Tensor& weight) -> Tensor {
 struct Stream {
     std::optional<mps::CommandBatch> batch;
     std::vector<Tensor> pending;
+    std::vector<const void*> pool_storages;
+    std::vector<const void*> retained_storages;
     OutputPool outputs;
     AllocationStats output_allocations;
-    std::unordered_set<void*> output_buffers;
     std::vector<Tensor> packed_inputs;
     std::vector<Tensor> packed_intermediates;
     std::vector<Tensor> half_inputs;
-    void* packed_input_source = nullptr;
+    const void* packed_input_source = nullptr;
     std::size_t packed_input_source_offset = 0;
+    std::size_t packed_input_nbytes = 0;
     float packed_input_scale = 0;
-    void* half_input_source = nullptr;
+    const void* half_input_source = nullptr;
     std::size_t half_input_source_offset = 0;
+    std::size_t half_input_nbytes = 0;
     std::size_t half_input_numel = 0;
     std::size_t prefill_cache_limit = ops::metal_prefill_cache_bytes();
     bool profile_memory = ops::profile_options().mode != ops::ProfileMode::OFF;
     std::size_t observed_device_bytes = 0, recommended_working_set_bytes = 0;
     std::size_t peak_pending = 0, expanded_bytes = 0;
-    Stream() { pending.reserve(512); }
+    Stream() {
+        pending.reserve(256);
+        pool_storages.reserve(128);
+        retained_storages.reserve(256);
+    }
     ~Stream() {
         if (profile_memory)
             std::cerr << "kidi_metal_memory|prefill_cache_limit=" << prefill_cache_limit
@@ -59,19 +66,37 @@ struct Stream {
                       << "|observed_peak_device_bytes=" << observed_device_bytes
                       << "|recommended_working_set_bytes=" << recommended_working_set_bytes << '\n';
     }
+    static auto byte_offset(const Tensor& tensor) noexcept -> std::size_t {
+        return static_cast<std::size_t>(tensor.storage_offset()) * tensor::element_size(tensor.dtype());
+    }
+    static auto overlaps(std::size_t a_off, std::size_t a_len, std::size_t b_off, std::size_t b_len) noexcept -> bool {
+        return a_off < b_off + b_len && b_off < a_off + a_len;
+    }
+    auto invalidate_cached_source(const Tensor& tensor) noexcept -> void {
+        if (!packed_input_source && !half_input_source) return;
+        const auto* id = tensor.storage_identity();
+        const auto off = byte_offset(tensor), len = tensor.nbytes();
+        if (id == packed_input_source && overlaps(off, len, packed_input_source_offset, packed_input_nbytes))
+            packed_input_source = nullptr;
+        if (id == half_input_source && overlaps(off, len, half_input_source_offset, half_input_nbytes))
+            half_input_source = nullptr;
+    }
     auto acquire(std::span<const std::int64_t> shape, DType dtype) -> Tensor {
         const auto before = outputs.allocations();
         auto output = outputs.acquire(shape, dtype, tensor::Device::apple_gpu());
-        output_allocations.count += outputs.allocations().count - before.count;
-        output_allocations.bytes += outputs.allocations().bytes - before.bytes;
-        const auto handle = require(tensor::metal_buffer(output)).handle;
-        if (handle == packed_input_source) packed_input_source = nullptr;
-        if (handle == half_input_source) half_input_source = nullptr;
-        output_buffers.insert(handle);
+        if (outputs.allocations().count != before.count) {
+            output_allocations.count += outputs.allocations().count - before.count;
+            output_allocations.bytes += outputs.allocations().bytes - before.bytes;
+            pool_storages.push_back(output.storage_identity());
+        }
+        invalidate_cached_source(output);
         return output;
     }
     auto retain(const Tensor& tensor) -> void {
-        if (output_buffers.contains(require(tensor::metal_buffer(tensor)).handle)) return;
+        const auto* id = tensor.storage_identity();
+        if (!id || std::ranges::contains(pool_storages, id)) return;
+        if (std::ranges::contains(retained_storages, id)) return;
+        retained_storages.push_back(id);
         pending.push_back(tensor);
         peak_pending = std::max(peak_pending, pending.size());
     }
@@ -85,13 +110,16 @@ struct Stream {
         } else {
             packed_inputs.push_back(
                 require(Tensor::empty({shape.begin(), shape.end()}, DType::I8, tensor::Device::apple_gpu())));
+            pool_storages.push_back(packed_inputs.back().storage_identity());
             output = packed_inputs.back();
         }
-        const auto source_buffer = require(tensor::metal_buffer(input));
-        const bool reusable = packed_input_source == source_buffer.handle &&
-                              packed_input_source_offset == source_buffer.offset_bytes && packed_input_scale == scale;
-        packed_input_source = source_buffer.handle;
-        packed_input_source_offset = source_buffer.offset_bytes;
+        const auto* id = input.storage_identity();
+        const auto off = byte_offset(input);
+        const bool reusable =
+            packed_input_source == id && packed_input_source_offset == off && packed_input_scale == scale;
+        packed_input_source = id;
+        packed_input_source_offset = off;
+        packed_input_nbytes = input.nbytes();
         packed_input_scale = scale;
         return {std::move(output), reusable};
     }
@@ -101,6 +129,7 @@ struct Stream {
         if (found != packed_intermediates.end()) return *found;
         packed_intermediates.push_back(
             require(Tensor::empty({shape.begin(), shape.end()}, DType::I8, tensor::Device::apple_gpu())));
+        pool_storages.push_back(packed_intermediates.back().storage_identity());
         return packed_intermediates.back();
     }
     auto half_input(const Tensor& input) -> std::pair<Tensor, bool> {
@@ -113,23 +142,20 @@ struct Stream {
         } else {
             half_inputs.push_back(
                 require(Tensor::empty({shape.begin(), shape.end()}, DType::F16, tensor::Device::apple_gpu())));
+            pool_storages.push_back(half_inputs.back().storage_identity());
             output = half_inputs.back();
         }
-        const auto source_buffer = require(tensor::metal_buffer(input));
-        const bool reusable = half_input_source == source_buffer.handle &&
-                              half_input_source_offset == source_buffer.offset_bytes &&
-                              half_input_numel == input.numel();
-        half_input_source = source_buffer.handle;
-        half_input_source_offset = source_buffer.offset_bytes;
+        const auto* id = input.storage_identity();
+        const auto off = byte_offset(input);
+        const bool reusable =
+            half_input_source == id && half_input_source_offset == off && half_input_numel == input.numel();
+        half_input_source = id;
+        half_input_source_offset = off;
+        half_input_nbytes = input.nbytes();
         half_input_numel = input.numel();
         return {std::move(output), reusable};
     }
-    auto invalidate_packed_input(const Tensor& tensor) -> void {
-        if (!packed_input_source && !half_input_source) return;
-        const auto buffer = require(tensor::metal_buffer(tensor));
-        if (buffer.handle == packed_input_source) packed_input_source = nullptr;
-        if (buffer.handle == half_input_source) half_input_source = nullptr;
-    }
+    auto invalidate_packed_input(const Tensor& tensor) -> void { invalidate_cached_source(tensor); }
     auto commands() -> mps::CommandBatch& {
         if (!batch)
             batch = require(mps::CommandBatch::create());
@@ -145,6 +171,7 @@ struct Stream {
             recommended_working_set_bytes = memory.recommended_working_set_bytes;
         }
         pending.clear();
+        retained_storages.clear();
         packed_input_source = nullptr;
         half_input_source = nullptr;
     }
@@ -217,12 +244,14 @@ public:
             if (operation == Operation::QUANTIZE_CACHE) {
                 auto cache = inputs[2];
                 auto scales = inputs[3];
-                require(mps::encode_quantize_cache_i8(stream.commands(), inputs[0], inputs[1], cache, scales));
+                require(
+                    mps::encode_quantize_cache_i8(stream.commands(), inputs[0], inputs[1], cache, scales, attributes));
             } else {
                 require(mps::encode_fused(stream.commands(), operation, attributes, epsilon, inputs, output));
             }
         } else if (vq != VqMode::NONE) {
             const bool gated = vq == VqMode::EXPERT_GATE;
+            const bool tiled = inputs[1].dimensions() == 4;
             const auto& routes = inputs[4];
             const auto tokens = static_cast<std::size_t>(routes.size(0));
             const auto top = static_cast<std::size_t>(routes.size(1));
@@ -233,23 +262,39 @@ public:
             const std::array x_shape{static_cast<std::int64_t>(in_rows), static_cast<std::int64_t>(k_pad)};
             auto x_rot = stream.acquire(x_shape, DType::F32);
             Tensor route_scratch, pair_scratch, interleaved;
-            const auto rows = inputs[1].size(1);
-            if (k_pad >= 1024 && inputs[1].storage_offset() % 16 == 0) {
-                const auto packed_width = k_pad / group * 64;
-                constexpr std::size_t MAX_PREFILL_FLOATS = (32 << 20) / sizeof(float);
-                if (in_rows <= MAX_PREFILL_FLOATS / packed_width && tokens * top <= MAX_PREFILL_FLOATS / rows) {
+            const auto rows = tiled ? inputs[1].size(1) * 64 : inputs[1].size(1);
+            if (tiled) {
+                constexpr std::size_t MAX_PREFILL_FLOATS = (64 << 20) / sizeof(float);
+                if (tokens >= 16 && mps::supports_mpp() && inputs[1].storage_offset() % 16 == 0 &&
+                    (gated || tokens * top <= MAX_PREFILL_FLOATS / rows)) {
                     const auto route_words = mps::vq_expert_route_words(tokens, top, inputs[1].size(0));
                     if (route_words) {
                         route_scratch = stream.acquire(std::array{route_words}, DType::I32);
-                        interleaved =
-                            stream.acquire(std::array{x_shape[0], static_cast<std::int64_t>(packed_width)}, DType::F32);
+                        if (!gated) {
+                            const std::array projection_shape{static_cast<std::int64_t>(tokens * top),
+                                                              static_cast<std::int64_t>(rows)};
+                            pair_scratch = stream.acquire(projection_shape, DType::F32);
+                        }
                     }
                 }
-            }
-            if (gated || interleaved.defined()) {
-                const std::array projection_shape{static_cast<std::int64_t>(tokens * top),
-                                                  static_cast<std::int64_t>(rows)};
-                pair_scratch = stream.acquire(projection_shape, DType::F32);
+            } else {
+                if (k_pad >= 1024 && inputs[1].storage_offset() % 16 == 0) {
+                    const auto packed_width = k_pad / group * 64;
+                    constexpr std::size_t MAX_PREFILL_FLOATS = (64 << 20) / sizeof(float);
+                    if (in_rows <= MAX_PREFILL_FLOATS / packed_width && tokens * top <= MAX_PREFILL_FLOATS / rows) {
+                        const auto route_words = mps::vq_expert_route_words(tokens, top, inputs[1].size(0));
+                        if (route_words) {
+                            route_scratch = stream.acquire(std::array{route_words}, DType::I32);
+                            interleaved = stream.acquire(
+                                std::array{x_shape[0], static_cast<std::int64_t>(packed_width)}, DType::F32);
+                        }
+                    }
+                }
+                if (gated || interleaved.defined()) {
+                    const std::array projection_shape{static_cast<std::int64_t>(tokens * top),
+                                                      static_cast<std::int64_t>(rows)};
+                    pair_scratch = stream.acquire(projection_shape, DType::F32);
+                }
             }
             require(mps::encode_vq_experts(stream.commands(), inputs[0], inputs[1], inputs[2], inputs[3], routes, x_rot,
                                            interleaved, pair_scratch, route_scratch, output, vq_dim, gated, gate_cap,
@@ -351,11 +396,12 @@ class MetalBackend final : public OperatorBackend {
 public:
     auto synchronize() -> void override { stream_.synchronize(); }
     auto release_cached_buffers() -> void override {
-        stream_.outputs = OutputPool{};
-        stream_.output_buffers.clear();
         stream_.packed_inputs.clear();
         stream_.packed_intermediates.clear();
         stream_.half_inputs.clear();
+        stream_.outputs = OutputPool{};
+        stream_.pool_storages.clear();
+        stream_.retained_storages.clear();
         stream_.packed_input_source = nullptr;
         stream_.half_input_source = nullptr;
         prefill_programs_.clear();
@@ -428,18 +474,35 @@ public:
             const bool gated = spec.attributes[0] != 0;
             const std::int32_t dim =
                 static_cast<ops::BlockScaledFormat>(spec.attributes[3]) == ops::BlockScaledFormat::VQ3D ? 3 : 4;
+            const bool tiled = inputs.size() == 5 && inputs[1].dimensions() == 4 && inputs[2].dimensions() == 4;
             invalid(inputs.size() != 5 || inputs[1].dtype() != DType::U8 || inputs[2].dtype() != DType::U8 ||
-                        inputs[3].dtype() != DType::F32 || inputs[1].dimensions() != 3 || inputs[2].dimensions() != 3 ||
+                        inputs[3].dtype() != DType::F32 ||
+                        (!tiled && (inputs[1].dimensions() != 3 || inputs[2].dimensions() != 3)) ||
                         input.dimensions() != (gated ? 2U : 3U) || routes.dimensions() != 3 ||
                         routes.dtype() != DType::F32,
                     "invalid Metal VQ expert operands");
-            const auto width = input.size(-1), rows = inputs[1].size(1), experts = inputs[1].size(0);
+            const auto width = input.size(-1), experts = inputs[1].size(0);
             const std::size_t groups = (width + (dim == 3 ? 47 : 63)) / (dim == 3 ? 48 : 64);
-            invalid(routes.size(2) != 2 || routes.size(1) > experts || input.size(0) != routes.size(0) ||
-                        inputs[1].size(2) != groups * 16 || inputs[2].size(0) != experts || inputs[2].size(1) != rows ||
-                        inputs[2].size(2) != groups || inputs[3].numel() != experts * rows ||
-                        (gated ? rows % 2 != 0 : input.size(1) != routes.size(1)),
-                    "invalid Metal VQ expert geometry");
+            std::size_t rows = 0;
+            if (tiled) {
+                const auto blocks = inputs[1].size(1);
+                rows = blocks * 64;
+                invalid(blocks == 0 || routes.size(2) != 2 || routes.size(1) > experts ||
+                            input.size(0) != routes.size(0) || inputs[1].size(2) != groups ||
+                            inputs[1].size(3) != 1024 || inputs[2].size(0) != experts || inputs[2].size(1) != blocks ||
+                            inputs[2].size(2) != groups || inputs[2].size(3) != 64 ||
+                            inputs[3].numel() != experts * rows ||
+                            (gated ? blocks % 2 != 0 : input.size(1) != routes.size(1)),
+                        "invalid Metal VQ expert geometry");
+            } else {
+                rows = inputs[1].size(1);
+                invalid(routes.size(2) != 2 || routes.size(1) > experts || input.size(0) != routes.size(0) ||
+                            inputs[1].size(2) != groups * 16 || inputs[2].size(0) != experts ||
+                            inputs[2].size(1) != rows || inputs[2].size(2) != groups ||
+                            inputs[3].numel() != experts * rows ||
+                            (gated ? rows % 2 != 0 : input.size(1) != routes.size(1)),
+                        "invalid Metal VQ expert geometry");
+            }
             result->vq_dim = dim;
             if (gated) {
                 result->vq = MetalOperator::VqMode::EXPERT_GATE;

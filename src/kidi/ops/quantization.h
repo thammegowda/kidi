@@ -27,4 +27,6 @@ auto pack_vq_expert_weights(const tensor::Tensor& values, const tensor::Tensor& 
                             bool interleaved, BlockScaledFormat format) -> Result<BlockScaledWeight>;
 /// Packs a floating host tensor [rows, cols] or [experts, rows, cols] into VQ3D or VQ4D.
 auto pack_vq_weight(const tensor::Tensor& weight, BlockScaledFormat format) -> Result<BlockScaledWeight>;
+/// Repacks a 3D VQ3D/VQ4D expert bank into 4D 64-row hardware tiles (interleaving Gate_64 and Up_64 blocks when gated).
+auto pack_vq_experts_tiled(const BlockScaledWeight& weight, bool gated) -> Result<BlockScaledWeight>;
 } // namespace kidi::ops

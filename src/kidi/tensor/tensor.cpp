@@ -47,22 +47,24 @@ auto contiguous_strides(std::span<const std::int64_t> shape) -> detail::Dimensio
 } // namespace
 
 auto Arena::reserve(std::size_t bytes) -> Result<void> {
-    bytes = std::max<std::size_t>(bytes, 256);
+    constexpr std::size_t GRANULARITY = 256;
+    bytes = std::max<std::size_t>((bytes + GRANULARITY - 1) & ~(GRANULARITY - 1), GRANULARITY);
     if (bytes > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()) ||
         bytes > std::numeric_limits<std::size_t>::max() - reserved_bytes_)
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "arena size overflow"});
-    auto storage = Tensor::empty({static_cast<std::int64_t>(bytes)}, DType::U8, Device::cpu());
+    auto storage = Tensor::empty({static_cast<std::int64_t>(bytes)}, DType::U8, device_);
     if (!storage) return std::unexpected(std::move(storage.error()));
     slabs_.push_back({std::move(*storage), 0});
     reserved_bytes_ += bytes;
     return {};
 }
-auto Arena::allocate(std::vector<std::int64_t> shape, DType dtype) -> Result<Tensor> {
+auto Arena::allocate(std::span<const std::int64_t> shape, DType dtype) -> Result<Tensor> {
     auto bytes = checked_nbytes(shape, dtype);
     if (!bytes) return std::unexpected(std::move(bytes.error()));
-    if (*bytes > std::numeric_limits<std::size_t>::max() - 255)
+    constexpr std::size_t GRANULARITY = 256;
+    if (*bytes > std::numeric_limits<std::size_t>::max() - (GRANULARITY - 1))
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "arena allocation overflow"});
-    const auto aligned = std::max<std::size_t>(256, (*bytes + 255) & ~std::size_t{255});
+    const auto aligned = std::max<std::size_t>(GRANULARITY, (*bytes + GRANULARITY - 1) & ~(GRANULARITY - 1));
     if (slabs_.empty() || aligned > slabs_.back().storage.nbytes() - slabs_.back().used) {
         auto status = reserve(std::max(slab_bytes_, aligned));
         if (!status) return std::unexpected(std::move(status.error()));
@@ -71,7 +73,7 @@ auto Arena::allocate(std::vector<std::int64_t> shape, DType dtype) -> Result<Ten
     auto owner = std::make_shared<std::shared_ptr<Storage>>(slab.storage.storage_);
     std::shared_ptr<Storage> slot(owner, slab.storage.storage_.get());
     auto strides = contiguous_strides(shape);
-    Tensor result(slab.storage.backend_, std::move(slot), dtype, std::move(shape), std::move(strides),
+    Tensor result(slab.storage.backend_, std::move(slot), dtype, detail::Dimensions(shape), std::move(strides),
                   static_cast<std::int64_t>(slab.used / element_size(dtype)));
     slab.used += aligned;
     return result;
@@ -254,7 +256,8 @@ auto Tensor::to_batch(std::span<const Tensor> sources, Device target) -> Result<
         if (!bytes->empty()) transfers.push_back({storage->get(), 0, *bytes});
         auto shape = source.shape_;
         auto strides = contiguous_strides(shape);
-        results.push_back(Tensor(*backend, std::move(*storage), source.dtype_, std::move(shape), std::move(strides), 0));
+        results.push_back(
+            Tensor(*backend, std::move(*storage), source.dtype_, std::move(shape), std::move(strides), 0));
     }
     if (!transfers.empty()) {
         if (auto status = (*backend)->copy_batch_from_host(target, transfers); !status)
@@ -263,7 +266,7 @@ auto Tensor::to_batch(std::span<const Tensor> sources, Device target) -> Result<
     return results;
 }
 
-auto Tensor::reshape(std::vector<std::int64_t> shape) const -> Result<Tensor> {
+auto Tensor::reshape(std::span<const std::int64_t> shape) const -> Result<Tensor> {
     if (!defined()) {
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "cannot reshape an undefined tensor"});
     }
@@ -276,7 +279,7 @@ auto Tensor::reshape(std::vector<std::int64_t> shape) const -> Result<Tensor> {
         return std::unexpected(Error{ErrorCode::UNSUPPORTED, "reshape requires a contiguous tensor"});
     }
     auto strides = contiguous_strides(shape);
-    return Tensor(backend_, storage_, dtype_, std::move(shape), std::move(strides), storage_offset_);
+    return Tensor(backend_, storage_, dtype_, detail::Dimensions(shape), std::move(strides), storage_offset_);
 }
 
 auto Tensor::narrow(std::int64_t axis, std::int64_t start, std::int64_t length) const -> Result<Tensor> {

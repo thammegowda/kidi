@@ -30,9 +30,9 @@ auto pack_expert_weights(const tensor::Tensor& values, const tensor::Tensor& sca
     try {
         const bool nvfp4 = values.dtype() == DType::U8;
         if (values.dimensions() != 3 || scales.dimensions() != 3 || !values.is_contiguous() ||
-            !scales.is_contiguous() || (!nvfp4 && values.dtype() != DType::E4M3) ||
-            !values.size(0) || !values.size(1) || !values.size(2) ||
-            scales.size(0) != values.size(0) || scales.size(1) != values.size(1) ||
+            !scales.is_contiguous() || (!nvfp4 && values.dtype() != DType::E4M3) || !values.size(0) ||
+            !values.size(1) || !values.size(2) || scales.size(0) != values.size(0) ||
+            scales.size(1) != values.size(1) ||
             (scales.dtype() != DType::U8 && !(nvfp4 && scales.dtype() == DType::E4M3)) ||
             (interleaved && values.size(1) % 2))
             throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid expert weight format or dimensions"});
@@ -58,8 +58,8 @@ auto pack_expert_weights(const tensor::Tensor& values, const tensor::Tensor& sca
         for (std::size_t byte = 0; byte < decoded.size(); ++byte) {
             decoded[byte] = e4m3(static_cast<std::uint8_t>(byte));
             block_scales[byte] = nvfp4 ? decoded[byte]
-                                      : (byte == 255 ? std::numeric_limits<float>::quiet_NaN()
-                                                     : std::ldexp(1.F, static_cast<int>(byte) - 127));
+                                       : (byte == 255 ? std::numeric_limits<float>::quiet_NaN()
+                                                      : std::ldexp(1.F, static_cast<int>(byte) - 127));
         }
         constexpr std::array<float, 16> E2M1{0, .5F, 1, 1.5F, 2, 3, 4, 6, -0.F, -.5F, -1, -1.5F, -2, -3, -4, -6};
         auto packed = require(Tensor::empty({experts, rows, width}, DType::U8));
@@ -372,6 +372,78 @@ auto pack_vq_weight(const tensor::Tensor& weight, BlockScaledFormat format) -> R
                 }
             }));
         return BlockScaledWeight{format, std::move(values), std::move(scales), std::move(global), group};
+    } catch (const Failure& error) {
+        return std::unexpected(error.error());
+    }
+}
+
+auto pack_vq_experts_tiled(const BlockScaledWeight& weight, bool gated) -> Result<BlockScaledWeight> {
+    using tensor::DType;
+    using tensor::Tensor;
+    try {
+        const auto is_cpu_tensor = [](const Tensor& t) {
+            return t.defined() && t.is_contiguous() && t.is_host_accessible() &&
+                   t.device().kind == tensor::DeviceKind::CPU;
+        };
+        if (weight.format != BlockScaledFormat::VQ3D && weight.format != BlockScaledFormat::VQ4D)
+            throw Failure({ErrorCode::INVALID_ARGUMENT, "pack_vq_experts_tiled requires VQ3D or VQ4D format"});
+        if (!is_cpu_tensor(weight.values) || !is_cpu_tensor(weight.scales) || !is_cpu_tensor(weight.global) ||
+            weight.values.dtype() != DType::U8 || weight.scales.dtype() != DType::U8 ||
+            weight.global.dtype() != DType::F32 || weight.values.dimensions() != 3 || weight.scales.dimensions() != 3 ||
+            weight.global.dimensions() != 2)
+            throw Failure({ErrorCode::INVALID_ARGUMENT, "pack_vq_experts_tiled requires contiguous host VQ tensors"});
+        const auto experts = static_cast<std::int64_t>(weight.values.size(0));
+        const auto rows = static_cast<std::int64_t>(weight.values.size(1));
+        const auto n_groups = static_cast<std::int64_t>(weight.scales.size(2));
+        if (experts <= 0 || rows <= 0 || n_groups <= 0 || rows % 64 != 0 || (gated && (rows / 2) % 64 != 0) ||
+            static_cast<std::int64_t>(weight.values.size(2)) != n_groups * 16 ||
+            static_cast<std::int64_t>(weight.scales.size(0)) != experts ||
+            static_cast<std::int64_t>(weight.scales.size(1)) != rows ||
+            static_cast<std::int64_t>(weight.global.size(0)) != experts ||
+            static_cast<std::int64_t>(weight.global.size(1)) != rows)
+            throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid VQ expert dimensions for 64-row tiling"});
+
+        const auto blocks = static_cast<std::int64_t>(rows / 64);
+        auto out_values = require(Tensor::empty({experts, blocks, n_groups, 1024}, DType::U8));
+        auto out_scales = require(Tensor::empty({experts, blocks, n_groups, 64}, DType::U8));
+        auto out_global = require(Tensor::empty({experts, rows}, DType::F32));
+
+        const auto src_values = require(weight.values.data<std::uint8_t>());
+        const auto src_scales = require(weight.scales.data<std::uint8_t>());
+        const auto src_global = require(weight.global.data<float>());
+        const auto dst_values = require(out_values.data<std::uint8_t>());
+        const auto dst_scales = require(out_scales.data<std::uint8_t>());
+        const auto dst_global = require(out_global.data<float>());
+
+        const auto row_codes = n_groups * 16;
+        const auto total_blocks = static_cast<std::size_t>(experts * blocks);
+        require(runtime::ynn::parallel_ranges(total_blocks, 1, [&](std::size_t b_begin, std::size_t b_end) {
+            for (std::size_t item = b_begin; item < b_end; ++item) {
+                const auto expert = static_cast<std::int64_t>(item) / blocks;
+                const auto blk = static_cast<std::int64_t>(item) % blocks;
+                const auto pair_b = blk / 2;
+                const auto src_row_base = gated ? ((blk & 1) == 0 ? pair_b * 64 : (rows / 2) + pair_b * 64) : blk * 64;
+                auto* out_val_blk = dst_values.data() + item * static_cast<std::size_t>(n_groups * 1024);
+                auto* out_scl_blk = dst_scales.data() + item * static_cast<std::size_t>(n_groups * 64);
+                auto* out_glb_blk = dst_global.data() + static_cast<std::size_t>(expert * rows + blk * 64);
+                for (std::int64_t r = 0; r < 64; ++r) {
+                    const auto src_row = src_row_base + r;
+                    const auto src_idx = static_cast<std::size_t>(expert * rows + src_row);
+                    out_glb_blk[r] = src_global[src_idx];
+                    const auto* sv = src_values.data() + src_idx * static_cast<std::size_t>(row_codes);
+                    const auto* ss = src_scales.data() + src_idx * static_cast<std::size_t>(n_groups);
+                    for (std::int64_t g = 0; g < n_groups; ++g) {
+                        std::memcpy(out_val_blk + static_cast<std::size_t>(g * 1024 + r * 16), sv + g * 16, 16);
+                        out_scl_blk[g * 64 + r] = ss[g];
+                    }
+                }
+            }
+        }));
+
+        const std::int32_t group_size =
+            weight.group_size ? weight.group_size : (weight.format == BlockScaledFormat::VQ3D ? 48 : 64);
+        return BlockScaledWeight{weight.format, std::move(out_values), std::move(out_scales), std::move(out_global),
+                                 group_size};
     } catch (const Failure& error) {
         return std::unexpected(error.error());
     }

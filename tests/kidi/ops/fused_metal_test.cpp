@@ -263,6 +263,70 @@ TEST_F(FusedMetalTest, VqExpertsMatchCpu) {
     }
 }
 
+TEST_F(FusedMetalTest, TiledVqExpertsMatchCpu) {
+    constexpr std::int64_t EXPERTS = 4, TOP = 2, WIDTH = 192, HIDDEN = 128;
+    constexpr float GATE_CAP = 4.F, UP_CAP = 25.F;
+    const auto to_gpu = [](const ops::BlockScaledWeight& src) {
+        return ops::BlockScaledWeight{src.format, require(src.values.to(Device::apple_gpu())),
+                                      require(src.scales.to(Device::apple_gpu())),
+                                      require(src.global.to(Device::apple_gpu())), src.group_size};
+    };
+    for (const auto [gate_fmt, down_fmt] : {std::pair{ops::BlockScaledFormat::VQ3D, ops::BlockScaledFormat::VQ3D},
+                                            std::pair{ops::BlockScaledFormat::VQ4D, ops::BlockScaledFormat::VQ3D}}) {
+        const auto gate_w =
+            host({EXPERTS, 2 * HIDDEN, WIDTH}, random_values(EXPERTS * 2 * HIDDEN * WIDTH, random, 0.3F));
+        const auto down_w = host({EXPERTS, WIDTH, HIDDEN}, random_values(EXPERTS * WIDTH * HIDDEN, random, 0.3F));
+        const auto gate_cpu = require(ops::pack_vq_weight(gate_w, gate_fmt));
+        const auto down_cpu = require(ops::pack_vq_weight(down_w, down_fmt));
+        const auto gate_gpu = to_gpu(require(ops::pack_vq_experts_tiled(gate_cpu, true)));
+        const auto down_gpu = to_gpu(require(ops::pack_vq_experts_tiled(down_cpu, false)));
+        EXPECT_EQ(gate_gpu.values.dimensions(), 4U);
+        EXPECT_EQ(down_gpu.values.dimensions(), 4U);
+        for (const std::int64_t tokens : {1, 5, 16, 37, 128}) {
+            SCOPED_TRACE(tokens);
+            std::vector<float> routes;
+            for (std::int64_t token = 0; token < tokens; ++token) {
+                const float other = 1.F + static_cast<float>(token % 3);
+                const float weight = 0.25F + 0.05F * static_cast<float>(token % 5);
+                if (token % 2 == 0)
+                    routes.insert(routes.end(), {other, weight, 0.F, 1.F - weight});
+                else
+                    routes.insert(routes.end(), {0.F, 1.F - weight, other, weight});
+            }
+            const auto routes_cpu = host({tokens, TOP, 2}, routes);
+            const auto routes_gpu = require(routes_cpu.to(Device::apple_gpu()));
+            const auto [x_cpu, x_gpu] = pair({tokens, WIDTH});
+            const auto h_cpu = cpu.expert_silu(x_cpu, gate_cpu, routes_cpu, GATE_CAP, UP_CAP);
+            const auto h_gpu = gpu.expert_silu(x_gpu, gate_gpu, routes_gpu, GATE_CAP, UP_CAP);
+            const auto y_cpu = cpu.expert_linear(h_cpu, down_cpu, routes_cpu);
+            const auto y_gpu = gpu.expert_linear(h_gpu, down_gpu, routes_gpu);
+            const float tol = tokens >= 16 ? 3e-2F : 5e-4F;
+            expect_close(h_gpu, h_cpu, tol);
+            expect_close(y_gpu, y_cpu, tokens >= 16 ? 5e-2F : 5e-4F);
+        }
+    }
+
+    // Verify invalid expert ID reporting on both tiled decode (T=1) and tiled MPP prefill (T=16).
+    const auto zero_cpu = require(ops::pack_vq_weight(
+        require(Tensor::zeros({EXPERTS, 2 * HIDDEN, WIDTH}, DType::F32, Device::cpu())), ops::BlockScaledFormat::VQ4D));
+    const auto zero_gpu = to_gpu(require(ops::pack_vq_experts_tiled(zero_cpu, true)));
+    for (const std::int64_t tokens : {1, 16}) {
+        ops::Context bad_gpu(Device::apple_gpu(), false, false, DType::F32);
+        std::vector<float> bad_routes(static_cast<std::size_t>(tokens * 2), 0.F);
+        bad_routes[(tokens - 1) * 2] = static_cast<float>(EXPERTS);
+        const auto routed = require(host({tokens, 1, 2}, bad_routes).to(Device::apple_gpu()));
+        const auto input = require(Tensor::zeros({tokens, WIDTH}, DType::F32, Device::apple_gpu()));
+        bad_gpu.expert_silu(input, zero_gpu, routed, GATE_CAP, UP_CAP);
+        try {
+            bad_gpu.synchronize();
+            FAIL() << "out-of-range tiled expert ID was accepted for tokens=" << tokens;
+        } catch (const ops::Failure& failure) {
+            EXPECT_EQ(failure.error().code, ErrorCode::INVALID_ARGUMENT);
+            EXPECT_EQ(failure.error().message, "Metal expert ID out of bounds");
+        }
+    }
+}
+
 TEST_F(FusedMetalTest, VqExpertPrefillMatchesSingleTokenArithmetic) {
     constexpr std::int64_t TOKENS = 17, TOP = 2, EXPERTS = 3, WIDTH = 1088;
     const auto device = Device::apple_gpu();
