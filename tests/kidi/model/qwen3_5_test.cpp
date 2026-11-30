@@ -46,6 +46,7 @@ protected:
     void SetUp() override {
         const std::filesystem::path directory(KIDI_QWEN3_5_FIXTURE);
         const auto config = YAML::LoadFile((directory / "config.json").string());
+        const kidi::ModuleScope scope(kidi::tensor::DType::F32, false, kidi::tensor::Device::cpu());
         model = require(kidi::model::Qwen3_5Impl::create(config));
         require(model->set_checkpoint(require(kidi::checkpoint::Weights::load(directory / "model.safetensors"))));
         reference = load_reference(directory / "reference.safetensors");
@@ -176,6 +177,7 @@ protected:
         return span;
     }
     auto text_model() -> kidi::model::Qwen3_5 {
+        const kidi::ModuleScope scope(kidi::tensor::DType::F32, false, kidi::tensor::Device::cpu());
         auto text = YAML::Clone(config["text_config"]);
         text["type"] = "qwen3_5";
         auto model = require(kidi::model::Qwen3_5Impl::create(text));
