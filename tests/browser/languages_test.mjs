@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {activeLanguages, parseLanguages, resolveLanguage, resolveLanguages} from '../../web/ui/languages.js';
+import {activeLanguages, parseLanguages, resolveLanguage, resolveLanguages} from '../../kidi-ui/ui/languages.js';
 
-const table = parseLanguages(await readFile(new URL('../../web/ui/languages.tsv', import.meta.url), 'utf8'));
+const table = parseLanguages(await readFile(new URL('../../kidi-ui/ui/languages.tsv', import.meta.url), 'utf8'));
 
 test('language table resolves codes, names, ISO aliases, and native names', () => {
   assert.equal(resolveLanguage('Kannada', table.aliases), 'kn');

@@ -399,12 +399,12 @@ exactly. The 512-key prefill/decode contexts are 319/804 MiB, compile in about
 
 ### Kidi HTP op package (fused RMSNorm and GELU*up)
 
-`src/kidi/runtime/qnn/htp/KidiOpsPackage` builds the custom HTP operators that
+`kidi/runtime/qnn/htp/KidiOpsPackage` builds the custom HTP operators that
 keep Kidi's CPU fusions on the NPU. The DSP library needs the Hexagon SDK 6.3
 toolchain (x86-64 Linux); the host library uses the NDK:
 
 ```sh
-cd src/kidi/runtime/qnn/htp/KidiOpsPackage
+cd kidi/runtime/qnn/htp/KidiOpsPackage
 make all sim-fused-test   # build/hexagon-v79/libQnnKidiOpsHtp.so + V79 simulator checks
 make aarch64              # build/aarch64-android/libQnnKidiOps.so
 ```

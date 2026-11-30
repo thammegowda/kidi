@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Kidi WebGPU Checks</title>
-    <link rel="stylesheet" href="../../web/ui/style.css">
+    <link rel="stylesheet" href="../../kidi-ui/ui/style.css">
     <style>
         body { display: block; overflow: auto; }
         main { max-width: 960px; margin: 0 auto; padding: 24px; }
@@ -36,8 +36,8 @@
             let gpu;
             try {
                 const {default:create}=await import('../../build-webgpu/kidi_webgpu_test.mjs?run='+Date.now());
-                const {createWebGpu}=await import('../../web/hosts/wasm/webgpu.mjs');
-                const {makeProgram}=await import('../../web/hosts/wasm/webgpu-kernels.mjs');
+                const {createWebGpu}=await import('../../kidi-ui/hosts/wasm/webgpu.mjs');
+                const {makeProgram}=await import('../../kidi-ui/hosts/wasm/webgpu-kernels.mjs');
                 for (const spec of [
                     {operation:'add',dtype:10,epsilon:0,attributes:[],inputs:[{shape:[4],dtype:10},{shape:[4],dtype:10}]},
                     {operation:'packed_linear',dtype:11,epsilon:0.25,attributes:[2,32,0],
@@ -129,7 +129,7 @@
             status.textContent='Benchmarking real projection geometries';
             let gpu;
             try{
-                const {createWebGpu}=await import('../../web/hosts/wasm/webgpu.mjs');
+                const {createWebGpu}=await import('../../kidi-ui/hosts/wasm/webgpu.mjs');
                 gpu=await createWebGpu({HEAPU8:new Uint8Array(4)},{profile:true});
                 if(!gpu.stats.gpuMilliseconds)throw new Error('GPU timestamp queries unavailable');
                 const measurements=[];
@@ -165,7 +165,7 @@
             globalThis.ffnMeasurements=[];
             let gpu;
             try{
-                const {createWebGpu}=await import('../../web/hosts/wasm/webgpu.mjs');
+                const {createWebGpu}=await import('../../kidi-ui/hosts/wasm/webgpu.mjs');
                 const module={HEAPU8:new Uint8Array(32*1536*8)};
                 gpu=await createWebGpu(module,{profile:true});
                 const floatBits=value=>new Uint32Array(new Float32Array([value]).buffer)[0];

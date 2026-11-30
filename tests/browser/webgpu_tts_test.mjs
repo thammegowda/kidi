@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {makeProgram} from '../../web/hosts/wasm/webgpu-kernels.mjs';
+import {makeProgram} from '../../kidi-ui/hosts/wasm/webgpu-kernels.mjs';
 
 const f32 = shape => ({shape, dtype: 11});
 

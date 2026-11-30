@@ -145,12 +145,12 @@ def main():
     report["gpu_inventory"] = None if cpu else subprocess.check_output(["nvidia-smi", "--query-gpu=index,name,driver_version,memory.total,compute_cap", "--format=csv"], text=True)
     report["cuda_visible_devices"] = os.environ.get("CUDA_VISIBLE_DEVICES")
     report["source"] = {"kidi_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-                         "ynnpack_commit": subprocess.check_output(["git", "-C", "third_party/ynnpack-dev", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()}
+                         "ynnpack_commit": subprocess.check_output(["git", "-C", "kidi-libs/ynnpack-dev", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()}
     paths = [ROOT / "CMakeLists.txt", Path(__file__).resolve(), ROOT / "benchmarks/android/baseline.cpp", ROOT / "benchmarks/tts/synthesis.cpp"]
     paths.extend((ROOT / "src/kidi").rglob("*.cpp"))
     paths.extend((ROOT / "src/kidi").rglob("*.h"))
     paths.extend(path for path in (ROOT / "kidi-ops/src/cuda").rglob("*") if path.is_file())
-    paths.append(ROOT / "third_party/ynnpack-dev/ynnpack/kernels/dot/dot.cc")
+    paths.append(ROOT / "kidi-libs/ynnpack-dev/ynnpack/kernels/dot/dot.cc")
     report["source"]["file_sha256"] = {str(path.relative_to(ROOT)): digest(path) for path in sorted(set(paths))}
     report["source"]["binary_sha256"] = {name: digest(ROOT / "build-release" / name) for name in ("kidi", "kidi_android_baseline", "kidi_tts_bench")}
     report["memory_note"] = "GPU peaks include runtime-owned allocations only, excluding driver/context allocations."

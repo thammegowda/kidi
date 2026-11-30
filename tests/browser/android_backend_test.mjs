@@ -44,13 +44,13 @@ test('Android adapter uses LiteApp requests, native binary streams, and browser 
         const transportSource =
             'export async function connectAndroid(){return globalThis.__kidiAndroidTestTransport;}';
         const module = value => `data:text/javascript;base64,${Buffer.from(value).toString('base64')}`;
-        const source = (await readFile(new URL('../../web/hosts/android/backend.js', import.meta.url), 'utf8'))
+        const source = (await readFile(new URL('../../kidi-ui/hosts/android/backend.js', import.meta.url), 'utf8'))
             .replace("from './images.js'", `from '${module(imageSource)}'`)
             .replace("from './browser-epub.js'", `from '${module(epubSource)}'`)
             .replace("from './channel.mjs'",
-                `from '${new URL('../../third_party/liteapp/web/transport/channel.mjs', import.meta.url).href}'`)
+                `from '${new URL('../../kidi-libs/liteapp/web/transport/channel.mjs', import.meta.url).href}'`)
             .replace("from './event-client.mjs'",
-                `from '${new URL('../../third_party/liteapp/web/host/event-client.mjs', import.meta.url).href}'`)
+                `from '${new URL('../../kidi-libs/liteapp/web/host/event-client.mjs', import.meta.url).href}'`)
             .replace("from './android-transport.mjs'", `from '${module(transportSource)}'`);
         const {backend} = await import(`data:text/javascript,${encodeURIComponent(source)}#${Date.now()}`);
 

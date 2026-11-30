@@ -2,7 +2,7 @@
 
 > **Superseded.** The native desktop host (`desktop/`, `kidi-app`) was removed. The native UI is now
 > `kidi agent --web` ([guide](../kidi-agent/README.md#web-ui)), built on LiteApp's workspace services and IDE kit;
-> this plan remains as history for the WebAssembly app in `web/ui/` and `web/hosts/wasm/`.
+> this plan remains as history for the WebAssembly app in `kidi-ui/ui/` and `kidi-ui/hosts/wasm/`.
 
 ## Objective
 
@@ -31,12 +31,12 @@ inherently platform-specific.
 ## Current-State Review
 
 - [x] Identify the two independent UI implementations.
-  - Shared Kidi UI: [`web/ui/`](../web/ui/)
-  - Desktop host: [`web/hosts/desktop/`](../web/hosts/desktop/)
-  - WASM host: [`web/hosts/wasm/`](../web/hosts/wasm/)
+  - Shared Kidi UI: [`kidi-ui/ui/`](../kidi-ui/ui/)
+  - Desktop host: [`kidi-ui/hosts/desktop/`](../kidi-ui/hosts/desktop/)
+  - WASM host: [`kidi-ui/hosts/wasm/`](../kidi-ui/hosts/wasm/)
 - [x] Confirm that both applications already share the native inference core.
 - [x] Confirm that both build paths use vendored browser libraries from
-  [`web/libs/`](../web/libs/).
+  [`kidi-ui/libs/`](../kidi-ui/libs/).
 - [x] Identify duplicated UI responsibilities:
   - Conversation storage
   - History navigation
@@ -194,7 +194,7 @@ context without converting the operation into a fake user chat message.
 ## Target Architecture
 
 ```text
-third_party/liteapp/
+kidi-libs/liteapp/
 ├── web/
 │   ├── core/
 │   │   ├── application.mjs
@@ -542,7 +542,7 @@ framework before moving Kidi product code onto it.
 
 **Goal:** Establish one visual source of truth without changing backend logic.
 
-- [x] Create [`web/ui/`](../web/ui/).
+- [x] Create [`kidi-ui/ui/`](../kidi-ui/ui/).
 - [ ] Build the Kidi UI from LiteApp primitives without placing Kidi styles in
   LiteApp.
 - [x] Move shared color, typography, spacing, radius, and elevation tokens into
@@ -718,7 +718,7 @@ Kidi shell and mount Chat as its first feature view.
 **Goal:** Provide the same read-aloud model and voice behavior in the browser.
 
 - [x] Confirm OmniVoice dependencies compile under Emscripten.
-- [x] Add TTS bindings to [`src/kidi/platform/wasm/bindings.cpp`](../src/kidi/platform/wasm/bindings.cpp).
+- [x] Add TTS bindings to [`kidi/platform/wasm/bindings.cpp`](../kidi/platform/wasm/bindings.cpp).
 - [x] Add a dedicated TTS worker.
 - [x] Add OmniVoice package download and cache support.
 - [ ] Display model size, license notice, download progress, and cache state.
@@ -786,7 +786,7 @@ Kidi shell and mount Chat as its first feature view.
 - [ ] Replace Kidi-specific static staging with LiteApp's static-web packaging.
 - [x] Update [`CMakeLists.txt`](../CMakeLists.txt) to configure the Kidi desktop
   application through LiteApp.
-- [x] Update [`web/tools/build.mjs`](../web/tools/build.mjs) to configure the Kidi WASM
+- [x] Update [`kidi-ui/tools/build.mjs`](../kidi-ui/tools/build.mjs) to configure the Kidi WASM
   application through LiteApp.
 - [x] Keep public commands in [`Makefile`](../Makefile):
   - `make app`
@@ -830,7 +830,7 @@ Kidi shell and mount Chat as its first feature view.
 
 ### Milestone 10 acceptance
 
-- [x] Visible UI behavior comes exclusively from [`web/ui/`](../web/ui/).
+- [x] Visible UI behavior comes exclusively from [`kidi-ui/ui/`](../kidi-ui/ui/).
 - [x] Desktop-specific browser code contains transport/runtime logic only.
 - [x] WASM-specific browser code contains worker/runtime logic only.
 - [ ] No known feature or visual parity gaps remain.

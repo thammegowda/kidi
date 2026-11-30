@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp, mkdir, open, readFile, rm, stat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {packageModel} from '../../web/tools/package-model.mjs';
+import {packageModel} from '../../kidi-ui/tools/package-model.mjs';
 
 test('model packaging splits weights at 256 MiB and retains small support files', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'kidi-package-test-'));

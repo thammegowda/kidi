@@ -1,6 +1,6 @@
 # Model & Checkpoint Loading Specification
 
-This document describes Kidi's model hierarchy, task interfaces, checkpoint mapping engine, and manifest contract as implemented across [core/](../src/kidi/core), [checkpoint/](../src/kidi/checkpoint), [model/](../src/kidi/model), and [inference/](../src/kidi/inference).
+This document describes Kidi's model hierarchy, task interfaces, checkpoint mapping engine, and manifest contract as implemented across [core/](../kidi/core), [checkpoint/](../kidi/checkpoint), [model/](../kidi/model), and [inference/](../kidi/inference).
 
 ---
 
@@ -35,7 +35,7 @@ This document describes Kidi's model hierarchy, task interfaces, checkpoint mapp
 2. **Fused projections in `layers/`**:
    - Self-attention uses fused `qkv_proj` (or `q_proj` + `kv_proj` when QAT calibration scales, bit-widths, or KV-sharing differ between Q and KV); cross-attention uses `q_proj` + `kv_proj`; gated MLPs use `gate_up_proj`.
 3. **Model-owned rules, general loader**:
-   - [checkpoint/](../src/kidi/checkpoint) has zero dependencies on [model/](../src/kidi/model). Each model declares its own `state_mapping_specs()`; `Weights::mapped(...)` handles renaming, concatenation, scalar equality checks, and unused-key filtering uniformly for unfused, pre-fused, and pre-bound GPU checkpoints.
+   - [checkpoint/](../kidi/checkpoint) has zero dependencies on [model/](../kidi/model). Each model declares its own `state_mapping_specs()`; `Weights::mapped(...)` handles renaming, concatenation, scalar equality checks, and unused-key filtering uniformly for unfused, pre-fused, and pre-bound GPU checkpoints.
 4. **Straight-line checkpoint preparation**:
    - `Module::set_state(...)` binds exact, already-mapped `StateDict` tensors to registered parameter slots.
    - `Model::set_checkpoint(...)` calls the non-virtual helper `prepare_checkpoint(weights)` and runs any model-specific quantization or validation in straight top-to-bottom code.
@@ -88,7 +88,7 @@ model exposes tokenizer-sized output logits.
 
 ## 3. Checkpoint State Mapping (`checkpoint::Weights`)
 
-Declared in [weights.h](../src/kidi/checkpoint/weights.h):
+Declared in [weights.h](../kidi/checkpoint/weights.h):
 
 ```cpp
 namespace kidi::checkpoint {
@@ -168,7 +168,7 @@ Internal submodules composed inside a parent model (such as `Qwen3Impl` used as 
 
 ### 5.1 `core::Module`
 
-Declared in [module.h](../src/kidi/core/module.h). Layers and models register parameters and child modules during construction under a `ModuleScope`, and bind exact `StateDict` tensors afterward:
+Declared in [module.h](../kidi/core/module.h). Layers and models register parameters and child modules during construction under a `ModuleScope`, and bind exact `StateDict` tensors afterward:
 
 ```cpp
 namespace kidi::core {
@@ -206,7 +206,7 @@ protected:
 
 ### 5.2 `model::Model`
 
-Declared in [model.h](../src/kidi/model/model.h):
+Declared in [model.h](../kidi/model/model.h):
 
 ```cpp
 namespace kidi::model {
@@ -257,7 +257,7 @@ How concrete models load checkpoints using `Model`:
 
 ---
 
-## 6. Task Interfaces ([model.h](../src/kidi/model/model.h))
+## 6. Task Interfaces ([model.h](../kidi/model/model.h))
 
 ### 6.1 `LanguageModel` & `CausalLanguageModel` (`CAUSAL_LM`)
 
@@ -286,7 +286,7 @@ How concrete models load checkpoints using `Model`:
 
 ---
 
-## 7. Model Registry ([registry.h](../src/kidi/model/registry.h))
+## 7. Model Registry ([registry.h](../kidi/model/registry.h))
 
 Every top-level model type in `config["model"]["type"]` is registered in `MODELS` with its `Task` list, `ModelKind`, `validate_config`, and factory:
 
@@ -328,8 +328,8 @@ require(model->set_checkpoint(weights));
 
 ## 8. Checklist for Adding a New Model
 
-1. **Layers**: Build with fused projections (`qkv_proj` or `q_proj` + `kv_proj`, and `gate_up_proj`) in [layers/](../src/kidi/layers).
-2. **Model class**: Inherit the matching task base (`CausalLanguageModel`, `Seq2SeqModel`, `SpeechRecognitionModel`, `VisionModel`, `DraftLanguageModel`, or `SpeechSynthesisModel`) in [model/](../src/kidi/model).
+1. **Layers**: Build with fused projections (`qkv_proj` or `q_proj` + `kv_proj`, and `gate_up_proj`) in [layers/](../kidi/layers).
+2. **Model class**: Inherit the matching task base (`CausalLanguageModel`, `Seq2SeqModel`, `SpeechRecognitionModel`, `VisionModel`, `DraftLanguageModel`, or `SpeechSynthesisModel`) in [model/](../kidi/model).
 3. **Checkpoint mapping**: Override `state_mapping_specs() const` to map external checkpoint names and fuse split projections while passing pre-fused checkpoints through unchanged. Inherit `Model::set_checkpoint` unless custom quantization or parameter validation is needed.
-4. **Registration**: Register `validate_config` and `create` in [registry.cpp](../src/kidi/model/registry.cpp) and add `config.json` handling in [checkpoint/config.cpp](../src/kidi/checkpoint/config.cpp).
+4. **Registration**: Register `validate_config` and `create` in [registry.cpp](../kidi/model/registry.cpp) and add `config.json` handling in [checkpoint/config.cpp](../kidi/checkpoint/config.cpp).
 

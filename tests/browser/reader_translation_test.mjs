@@ -5,7 +5,7 @@ import {
   readerTranslationAttentionLimit,
   readerTranslationAttentionWindow,
   splitReaderTranslationText,
-} from '../../web/ui/reader-translation.js';
+} from '../../kidi-ui/ui/reader-translation.js';
 
 test('reader translation stops three paragraphs beyond the visible range', () => {
   const rows = Array.from({length: 12}, (_, index) => ({

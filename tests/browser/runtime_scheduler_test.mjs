@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {awaitWithSignal, RuntimeScheduler} from '../../web/hosts/wasm/runtime-scheduler.mjs';
+import {awaitWithSignal, RuntimeScheduler} from '../../kidi-ui/hosts/wasm/runtime-scheduler.mjs';
 
 test('GPU regions serialize and speech priority applies between regions', async () => {
     const scheduler = new RuntimeScheduler();

@@ -46,8 +46,8 @@ do not edit vendored dependencies as part of unrelated application changes.
 
 Desktop, Android, and browser frontend builds also require **Node.js 24+ and npm**.
 Compact libraries and selected icons are vendored. The larger Mermaid and PDF.js
-distributions are acquired from `web/package-lock.json` and staged as ignored
-local assets; see [web dependency policy](web/libs/README.md).
+distributions are acquired from `kidi-ui/package-lock.json` and staged as ignored
+local assets; see [web dependency policy](kidi-ui/libs/README.md).
 CLI-only and Python wheel targets do not acquire web packages or require Node.js.
 
 The [Kidi agent](kidi-agent/README.md), a local shell for chat and workspace tasks, is enabled by
@@ -214,13 +214,13 @@ Requirements: Node.js 24+, npm, JDK 17, SDK Platform 36, Build Tools 36.0.0, NDK
 and Android CMake 3.31.6. The app ID is `ai.gowda.kidi`, minimum API is 29,
 target API is 36, and the current build packages ARM64 only.
 
-The production activity packages `web/ui/` with the Android host adapter from
-`web/hosts/android/`, serves it through `WebViewAssetLoader`, and connects it to
+The production activity packages `kidi-ui/ui/` with the Android host adapter from
+`kidi-ui/hosts/android/`, serves it through `WebViewAssetLoader`, and connects it to
 the JNI runtime with LiteApp WebMessage envelopes. Android microphone capture
 and TTS playback stay native through `AudioRecord` and `AudioTrack`; binary
 WebMessages remain available for bounded image uploads.
 `android/assets.txt` is the explicit host-asset mapping; Gradle combines it with
-`web/ui/assets.txt` and fails on missing or duplicate destinations. The
+`kidi-ui/ui/assets.txt` and fails on missing or duplicate destinations. The
 developer build additionally contains the separate Compose accessory and
 benchmark activities.
 
@@ -405,7 +405,7 @@ Open **http://localhost:8080/**. Override server settings with
 build-time dependencies; the generated app needs only static hosting. No npm
 install is required. Deploy generated assets, not build scripts.
 
-The [browser developer guide](web/README-dev.md) covers execution modes, caches, browser
+The [browser developer guide](kidi-ui/README-dev.md) covers execution modes, caches, browser
 requirements, and deployment. Model weights are downloaded by the browser and
 are not embedded in the site artifact. Browser caches are separate from native
 and Android model storage.
@@ -505,7 +505,7 @@ count/search effort. Add `--dense-lm-head` to disable it for a paired control.
 CUDA and attached accelerators ignore automatic HNSW discovery and retain their
 device-native dense head.
 
-[`Linear`](src/kidi/layers/linear.h) owns the high-level API: `bind_hnsw` attaches
+[`Linear`](kidi/layers/linear.h) owns the high-level API: `bind_hnsw` attaches
 an index to a transposed, bias-free CPU projection; `select` returns I32 `[rows]`
 token IDs for an input shaped `[..., input_size]`. `forward` still returns full
 dense logits. Workspaces are reused after warmup. Floating-point candidates are
@@ -578,7 +578,7 @@ converting in its in-memory file system on first load and then keeping the
 converted checkpoint in Cache Storage instead of the GGML file; the Python Hub
 path remains unchanged.
 
-The small adapted [reference codec](src/kidi/checkpoint/ggml/dequantize.h)
+The small adapted [reference codec](kidi/checkpoint/ggml/dequantize.h)
 contains upstream credits, revision and MIT terms. No GGML runtime, backend,
 submodule or build system is linked. Keep packaged license notices intact.
 Smaller downloads come from quantization, not from container overhead alone.
@@ -701,7 +701,7 @@ make web-test
 For production-like browser startup validation of a built artifact, run
 `make web-smoke-test WEB_DIR=build-pages` after installing the browser test tools
 and building the site as described in the
-[browser guide](web/README-dev.md#deployment-regression-tests).
+[browser guide](kidi-ui/README-dev.md#deployment-regression-tests).
 The Pages workflow requires this check before uploading the artifact.
 
 Android model-download contracts run locally without installing over a phone app:
@@ -832,6 +832,6 @@ fail. It does not block Pages deployment. Configure branch protection or a
 ruleset to require all three native matrix jobs before merging; defining the workflow
 alone does not make these checks mandatory.
 
-See [GitHub Pages setup](web/README-dev.md#github-pages) for one-time configuration.
+See [GitHub Pages setup](kidi-ui/README-dev.md#github-pages) for one-time configuration.
 The generated browser directory is self-contained for static hosting; model
 weights are downloaded at runtime, not committed or shipped in site artifacts.

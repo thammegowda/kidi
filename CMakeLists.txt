@@ -85,97 +85,97 @@ if(EMSCRIPTEN)
     unset(_KIDI_PROJECT_COMPILE_OPTIONS)
 endif()
 
-add_library(kidi_argparse src/kidi/cli/argparse.cpp)
+add_library(kidi_argparse kidi/cli/argparse.cpp)
 add_library(kidi::argparse ALIAS kidi_argparse)
-target_include_directories(kidi_argparse PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>)
+target_include_directories(kidi_argparse PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
 target_compile_features(kidi_argparse PUBLIC cxx_std_23)
 
 add_library(kidi
-    src/kidi/app/editor.cpp
-    src/kidi/app/prompts.cpp
-    src/kidi/app/document.cpp
-    src/kidi/audio/duration.cpp
-    src/kidi/audio/wav.cpp
-    src/kidi/audio/whisper.cpp
-    src/kidi/checkpoint/config.cpp
-    src/kidi/checkpoint/hub.cpp
-    src/kidi/checkpoint/ggml/reader.cpp
-    src/kidi/checkpoint/package.cpp
-    src/kidi/checkpoint/prepare.cpp
-    src/kidi/checkpoint/weights.cpp
-    src/kidi/core/memory.cpp
-    src/kidi/core/module.cpp
-    src/kidi/core/version.cpp
-    src/kidi/graph/compiler.cpp
-    src/kidi/graph/graph.cpp
-    src/kidi/graph/session.cpp
-    src/kidi/image/gemma4.cpp
-    src/kidi/image/qwen3_5.cpp
-    src/kidi/image/inkling2.cpp
-    src/kidi/image/resize.cpp
-    src/kidi/inference/decoder.cpp
-    src/kidi/inference/generator.cpp
-    src/kidi/inference/synthesizer.cpp
-    src/kidi/inference/transcriber.cpp
-    src/kidi/inference/translator.cpp
-    src/kidi/layers/position_encoding.cpp
-    src/kidi/layers/audio.cpp
-    src/kidi/layers/gemma4.cpp
-    src/kidi/layers/higgs_audio.cpp
-    src/kidi/layers/linear.cpp
-    src/kidi/layers/qwen3.cpp
-    src/kidi/layers/qwen3_5.cpp
-    src/kidi/layers/transformer.cpp
-    src/kidi/layers/whisper.cpp
-    src/kidi/model/gemma4.cpp
-    src/kidi/model/gemma4_assistant.cpp
-    src/kidi/model/gemma4_vision.cpp
-    src/kidi/model/inkling2.cpp
-    src/kidi/model/kokoro.cpp
-    src/kidi/model/model.cpp
-    src/kidi/model/omnivoice.cpp
-    src/kidi/model/qwen3.cpp
-    src/kidi/model/qwen3_5.cpp
-    src/kidi/model/inkling2_vision.cpp
-    src/kidi/model/qwen3_5_vision.cpp
-    src/kidi/model/qwen_utils.cpp
-    src/kidi/model/registry.cpp
-    src/kidi/model/transformer.cpp
-    src/kidi/model/whisper.cpp
-    src/kidi/ops/context.cpp
-    src/kidi/ops/cpu_kernels.cpp
-    src/kidi/ops/quantization.cpp
-    src/kidi/runtime/operator.cpp
-    src/kidi/runtime/parity_math.cpp
-    src/kidi/runtime/ynn/feed_forward_cache.cpp
-    src/kidi/runtime/ynn/operators.cpp
-    src/kidi/runtime/ynn/graph.cpp
-    src/kidi/search/hnsw.cpp
-    src/kidi/tensor/backend.cpp
-    src/kidi/tensor/cpu_backend.cpp
-    src/kidi/tensor/external.cpp
-    src/kidi/tensor/tensor.cpp
-    src/kidi/text/phonemizer.cpp
-    src/kidi/text/sentence.cpp
-    src/kidi/text/tokenizer.cpp
-    src/kidi/text/response.cpp
+    kidi/app/editor.cpp
+    kidi/app/prompts.cpp
+    kidi/app/document.cpp
+    kidi/audio/duration.cpp
+    kidi/audio/wav.cpp
+    kidi/audio/whisper.cpp
+    kidi/checkpoint/config.cpp
+    kidi/checkpoint/hub.cpp
+    kidi/checkpoint/ggml/reader.cpp
+    kidi/checkpoint/package.cpp
+    kidi/checkpoint/prepare.cpp
+    kidi/checkpoint/weights.cpp
+    kidi/core/memory.cpp
+    kidi/core/module.cpp
+    kidi/core/version.cpp
+    kidi/graph/compiler.cpp
+    kidi/graph/graph.cpp
+    kidi/graph/session.cpp
+    kidi/image/gemma4.cpp
+    kidi/image/qwen3_5.cpp
+    kidi/image/inkling2.cpp
+    kidi/image/resize.cpp
+    kidi/inference/decoder.cpp
+    kidi/inference/generator.cpp
+    kidi/inference/synthesizer.cpp
+    kidi/inference/transcriber.cpp
+    kidi/inference/translator.cpp
+    kidi/layers/position_encoding.cpp
+    kidi/layers/audio.cpp
+    kidi/layers/gemma4.cpp
+    kidi/layers/higgs_audio.cpp
+    kidi/layers/linear.cpp
+    kidi/layers/qwen3.cpp
+    kidi/layers/qwen3_5.cpp
+    kidi/layers/transformer.cpp
+    kidi/layers/whisper.cpp
+    kidi/model/gemma4.cpp
+    kidi/model/gemma4_assistant.cpp
+    kidi/model/gemma4_vision.cpp
+    kidi/model/inkling2.cpp
+    kidi/model/kokoro.cpp
+    kidi/model/model.cpp
+    kidi/model/omnivoice.cpp
+    kidi/model/qwen3.cpp
+    kidi/model/qwen3_5.cpp
+    kidi/model/inkling2_vision.cpp
+    kidi/model/qwen3_5_vision.cpp
+    kidi/model/qwen_utils.cpp
+    kidi/model/registry.cpp
+    kidi/model/transformer.cpp
+    kidi/model/whisper.cpp
+    kidi/ops/context.cpp
+    kidi/ops/cpu_kernels.cpp
+    kidi/ops/quantization.cpp
+    kidi/runtime/operator.cpp
+    kidi/runtime/parity_math.cpp
+    kidi/runtime/ynn/feed_forward_cache.cpp
+    kidi/runtime/ynn/operators.cpp
+    kidi/runtime/ynn/graph.cpp
+    kidi/search/hnsw.cpp
+    kidi/tensor/backend.cpp
+    kidi/tensor/cpu_backend.cpp
+    kidi/tensor/external.cpp
+    kidi/tensor/tensor.cpp
+    kidi/text/phonemizer.cpp
+    kidi/text/sentence.cpp
+    kidi/text/tokenizer.cpp
+    kidi/text/response.cpp
 )
 add_library(kidi::kidi ALIAS kidi)
 
 # Cross-process file locks and atomic file replacement, shared by the engine and kidi-agent.
-add_library(kidi_files STATIC src/kidi/core/files.cpp)
+add_library(kidi_files STATIC kidi/core/files.cpp)
 add_library(kidi::files ALIAS kidi_files)
-target_include_directories(kidi_files PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(kidi_files PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(kidi_files PUBLIC cxx_std_23)
 target_link_libraries(kidi PRIVATE kidi::files)
 
 if(EMSCRIPTEN)
     if(KIDI_WASM_WEBGPU)
-        target_sources(kidi PRIVATE src/kidi/tensor/web_gpu_backend.cpp src/kidi/runtime/webgpu/operators.cpp)
+        target_sources(kidi PRIVATE kidi/tensor/web_gpu_backend.cpp kidi/runtime/webgpu/operators.cpp)
         target_link_libraries(kidi PRIVATE nlohmann_json::nlohmann_json)
         target_compile_definitions(kidi PUBLIC KIDI_HAS_WEBGPU=1)
     endif()
-    add_executable(kidi_wasm src/kidi/platform/wasm/bindings.cpp)
+    add_executable(kidi_wasm kidi/platform/wasm/bindings.cpp)
     target_link_libraries(kidi_wasm PRIVATE kidi::kidi nlohmann_json::nlohmann_json)
     set_target_properties(kidi_wasm PROPERTIES OUTPUT_NAME kidi SUFFIX .mjs)
     target_link_options(kidi_wasm PRIVATE
@@ -198,6 +198,14 @@ endif()
 option(KIDI_ENABLE_VULKAN "Build the Vulkan GPU backend" ${ANDROID})
 option(KIDI_ENABLE_QNN "Build the Qualcomm NPU step compiler (loads QNN at runtime)" ${ANDROID})
 set(KIDI_QNN_SDK "" CACHE PATH "QAIRT SDK root providing QNN headers for the NPU backend and benchmarks")
+
+function(kidi_embed_text input output symbol)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${input}")
+    file(READ "${input}" KIDI_EMBEDDED_TEXT)
+    set(KIDI_EMBEDDED_SYMBOL "${symbol}")
+    configure_file("${kidi_SOURCE_DIR}/cmake/embed_text.h.in" "${output}" @ONLY)
+endfunction()
+
 add_subdirectory(kidi-ops)
 if(KIDI_ENABLE_VULKAN)
     include(cmake/vulkan.cmake)
@@ -305,24 +313,17 @@ if(KIDI_BUILD_BENCHMARKS)
     endif()
 endif()
 
-function(kidi_embed_text input output symbol)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${input}")
-    file(READ "${input}" KIDI_EMBEDDED_TEXT)
-    set(KIDI_EMBEDDED_SYMBOL "${symbol}")
-    configure_file(cmake/embed_text.h.in "${output}" @ONLY)
-endfunction()
-
 set(KIDI_CHECKPOINT_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/generated/checkpoint")
 file(MAKE_DIRECTORY "${KIDI_CHECKPOINT_GENERATED}")
 kidi_embed_text(
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/kidi/checkpoint/packages.jsonl"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kidi/checkpoint/packages.jsonl"
     "${KIDI_CHECKPOINT_GENERATED}/packages_jsonl.h"
     KIDI_PACKAGE_SPECS_JSONL
 )
 
 target_include_directories(kidi
     PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<INSTALL_INTERFACE:include>
     PRIVATE
         "${KIDI_CHECKPOINT_GENERATED}"
@@ -343,112 +344,23 @@ target_link_libraries(kidi
         ${CMAKE_DL_LIBS}
 )
 
-if(APPLE)
-    enable_language(OBJCXX)
-    find_library(KIDI_FOUNDATION_FRAMEWORK Foundation REQUIRED)
-    find_library(KIDI_METAL_FRAMEWORK Metal REQUIRED)
-    find_library(KIDI_MPS_FRAMEWORK MetalPerformanceShaders REQUIRED)
-    find_library(KIDI_MPSGRAPH_FRAMEWORK MetalPerformanceShadersGraph REQUIRED)
-    find_library(KIDI_ACCELERATE_FRAMEWORK Accelerate REQUIRED)
-    set(KIDI_MPS_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/generated/mps")
-    file(MAKE_DIRECTORY "${KIDI_MPS_GENERATED}")
-    set(KIDI_MPS_METAL_SOURCES
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/kidi/runtime/mps/command_batch.metal"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/kidi/runtime/mps/eager_kernels.metal"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/kidi/runtime/mps/quantized_linear.metal"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/kidi/runtime/mps/vq_kernels.metal"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/kidi/runtime/mps/mpp_kernels.metal"
-    )
-    kidi_embed_text(
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/kidi/runtime/mps/command_batch.metal"
-        "${KIDI_MPS_GENERATED}/command_batch_metal_source.h"
-        KIDI_COMMAND_BATCH_METAL_SOURCE
-    )
-    kidi_embed_text(
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/kidi/runtime/mps/eager_kernels.metal"
-        "${KIDI_MPS_GENERATED}/eager_kernels_metal_source.h"
-        KIDI_EAGER_KERNELS_METAL_SOURCE
-    )
-    kidi_embed_text(
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/kidi/runtime/mps/quantized_linear.metal"
-        "${KIDI_MPS_GENERATED}/quantized_linear_metal_source.h"
-        KIDI_QUANTIZED_LINEAR_METAL_SOURCE
-    )
-    kidi_embed_text(
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/kidi/runtime/mps/vq_kernels.metal"
-        "${KIDI_MPS_GENERATED}/vq_kernels_metal_source.h"
-        KIDI_VQ_KERNELS_METAL_SOURCE
-    )
-    kidi_embed_text(
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/kidi/runtime/mps/mpp_kernels.metal"
-        "${KIDI_MPS_GENERATED}/mpp_kernels_metal_source.h"
-        KIDI_MPP_KERNELS_METAL_SOURCE
-    )
-    target_sources(kidi
-        PRIVATE
-            src/kidi/runtime/mps/command_batch.mm
-            src/kidi/runtime/mps/graph.mm
-            src/kidi/runtime/mps/operators.cpp
-            ${KIDI_MPS_METAL_SOURCES}
-            src/kidi/runtime/mps/quantized_linear.mm
-            src/kidi/runtime/mps/eager_kernels.mm
-            src/kidi/tensor/metal_backend.mm
-    )
-    set_source_files_properties(${KIDI_MPS_METAL_SOURCES} PROPERTIES HEADER_FILE_ONLY TRUE)
-    target_include_directories(kidi PRIVATE "${KIDI_MPS_GENERATED}")
-    set_source_files_properties(
-        src/kidi/runtime/mps/graph.mm
-        src/kidi/runtime/mps/command_batch.mm
-        src/kidi/runtime/mps/quantized_linear.mm
-        src/kidi/runtime/mps/eager_kernels.mm
-        src/kidi/tensor/metal_backend.mm
-        PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
-    )
-    target_compile_definitions(kidi PRIVATE KIDI_HAS_METAL=1)
-    target_link_libraries(kidi
-        PRIVATE
-            ${KIDI_FOUNDATION_FRAMEWORK}
-            ${KIDI_METAL_FRAMEWORK}
-            ${KIDI_MPS_FRAMEWORK}
-            ${KIDI_MPSGRAPH_FRAMEWORK}
-            ${KIDI_ACCELERATE_FRAMEWORK}
-    )
-
-    if(KIDI_BUILD_BENCHMARKS)
-        add_executable(kidi_metal_packed_bench benchmarks/metal/packed_linear_bench.mm)
-        set_source_files_properties(benchmarks/metal/packed_linear_bench.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-        target_link_libraries(kidi_metal_packed_bench PRIVATE kidi::kidi ${KIDI_METAL_FRAMEWORK} ${KIDI_MPS_FRAMEWORK})
-        add_executable(kidi_metal_int8_bench benchmarks/metal/int8_linear_bench.cpp)
-        target_link_libraries(kidi_metal_int8_bench PRIVATE kidi::kidi)
-        add_executable(kidi_metal_lowering_bench benchmarks/metal/lowering_bench.mm)
-        set_source_files_properties(benchmarks/metal/lowering_bench.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-        target_link_libraries(kidi_metal_lowering_bench
-            PRIVATE
-                kidi::kidi
-                ${KIDI_FOUNDATION_FRAMEWORK}
-                ${KIDI_METAL_FRAMEWORK}
-                ${KIDI_MPSGRAPH_FRAMEWORK}
-        )
-    endif()
-endif()
-
 if(NOT EMSCRIPTEN)
     set(LITEAPP_BUILD_TESTS OFF CACHE BOOL "Build LiteApp's GoogleTest suite" FORCE)
-    add_subdirectory(third_party/liteapp EXCLUDE_FROM_ALL)
+    add_subdirectory(kidi-libs/liteapp EXCLUDE_FROM_ALL)
 
     # kidi's single HTTP API (OpenAI-compatible chat), hosted by `kidi serve` and the background server of `kidi agent`.
     add_library(kidi_server STATIC
-        src/kidi/server/engine.cpp
-        src/kidi/server/chat_api.cpp
-        src/kidi/server/routes.cpp
+        kidi/server/engine.cpp
+        kidi/server/chat_api.cpp
+        kidi/server/routes.cpp
     )
     target_link_libraries(kidi_server PUBLIC kidi::kidi liteapp::http nlohmann_json::nlohmann_json)
 
     add_library(kidi_cli_main STATIC
-        src/kidi/cli/index.cpp
-        src/kidi/cli/log.cpp
-        src/kidi/cli/main.cpp
-        src/kidi/cli/serve.cpp
+        kidi/cli/index.cpp
+        kidi/cli/log.cpp
+        kidi/cli/main.cpp
+        kidi/cli/serve.cpp
     )
     target_link_libraries(kidi_cli_main PUBLIC kidi::argparse kidi::kidi nlohmann_json::nlohmann_json PRIVATE kidi_server)
     if(KIDI_ENABLE_CUDA)
@@ -460,7 +372,7 @@ if(NOT EMSCRIPTEN)
         set(KIDI_AGENT_BUILD_CLI ON)
         add_subdirectory(kidi-agent agent)
         if(KIDI_AGENT_PLATFORM)
-            target_sources(kidi_cli_main PRIVATE src/kidi/cli/agent_speech.cpp src/kidi/cli/managed_serve.cpp)
+            target_sources(kidi_cli_main PRIVATE kidi/cli/agent_speech.cpp kidi/cli/managed_serve.cpp)
             target_link_libraries(kidi_cli_main PRIVATE kidi_agent_command kidi::agent_http liteapp::httplib)
             target_compile_definitions(kidi_cli_main PRIVATE KIDI_HAS_AGENT=1)
         endif()
@@ -469,7 +381,7 @@ if(NOT EMSCRIPTEN)
         add_dependencies(kidi_cli_main kidi_index_cuda_helper)
     endif()
 
-    add_executable(kidi_cli src/kidi/cli/entrypoint.cpp)
+    add_executable(kidi_cli kidi/cli/entrypoint.cpp)
     set_target_properties(kidi_cli PROPERTIES OUTPUT_NAME kidi)
     target_link_libraries(kidi_cli PRIVATE kidi_cli_main)
     kidi_optimize_executable(kidi_cli)
@@ -478,7 +390,7 @@ if(NOT EMSCRIPTEN)
         target_link_options(kidi_cli PRIVATE -static-libstdc++ -static-libgcc)
         add_custom_command(TARGET kidi_cli POST_BUILD
             COMMAND "${CMAKE_COMMAND}" "-DREADELF=${CMAKE_READELF}" "-DBINARY=$<TARGET_FILE:kidi_cli>"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/third_party/liteapp/cmake/VerifyPortableElf.cmake"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/kidi-libs/liteapp/cmake/VerifyPortableElf.cmake"
             VERBATIM)
     endif()
 
@@ -503,11 +415,11 @@ if(KIDI_BUILD_PYTHON)
         COMMAND_ERROR_IS_FATAL ANY
     )
     install(FILES "${KIDI_NANOBIND_LICENSE}" DESTINATION kidi/licenses/nanobind COMPONENT python)
-    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/kidi/checkpoint/ggml/LICENSE"
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/kidi/checkpoint/ggml/LICENSE"
         DESTINATION kidi/licenses/ggml RENAME LICENSE COMPONENT python)
-    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/PYTORCH_LICENSE.txt"
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/kidi-libs/PYTORCH_LICENSE.txt"
         DESTINATION kidi/licenses RENAME PYTORCH_LICENSE.txt COMPONENT python)
-    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/SLEEF_LICENSE.txt"
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/kidi-libs/SLEEF_LICENSE.txt"
         DESTINATION kidi/licenses RENAME SLEEF_LICENSE.txt COMPONENT python)
 endif()
 

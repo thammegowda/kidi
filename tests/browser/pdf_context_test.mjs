@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {extractPdf} from '../../web/extension/pdf.mjs';
+import {extractPdf} from '../../kidi-ui/extension/pdf.mjs';
 
 const url = 'https://example.org/document.pdf';
 const maximumBytes = 32 * 1024 * 1024;

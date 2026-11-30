@@ -4,9 +4,9 @@ import {access, mkdtemp, mkdir, readFile, readdir, rm, writeFile} from 'node:fs/
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {parse} from '../../web/libs/acorn/acorn.mjs';
-import {full} from '../../web/libs/acorn-walk/walk.mjs';
-import {packageSite} from '../../web/tools/package-site.mjs';
+import {parse} from '../../kidi-ui/libs/acorn/acorn.mjs';
+import {full} from '../../kidi-ui/libs/acorn-walk/walk.mjs';
+import {packageSite} from '../../kidi-ui/tools/package-site.mjs';
 
 async function verifyModuleAssets(directory) {
     for (const entry of await readdir(directory, {withFileTypes: true})) {

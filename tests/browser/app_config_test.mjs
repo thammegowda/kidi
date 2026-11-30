@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {load} from '../../web/libs/js-yaml/js-yaml.mjs';
-import {loadAppConfig, resolveRuntimeConfig} from '../../web/hosts/wasm/app-config.mjs';
+import {load} from '../../kidi-ui/libs/js-yaml/js-yaml.mjs';
+import {loadAppConfig, resolveRuntimeConfig} from '../../kidi-ui/hosts/wasm/app-config.mjs';
 
 test('browser consumes the canonical desktop YAML configuration', async () => {
   const source = await readFile(new URL('../../examples/kidi-app.yaml', import.meta.url), 'utf8');
@@ -109,8 +109,8 @@ test('browser validates unified prompts and rejects model-local definitions', as
 });
 
 test('first-run browser UI requests model loading and exposes progress', async () => {
-  const html = await readFile(new URL('../../web/ui/index.html', import.meta.url), 'utf8');
-  const app = await readFile(new URL('../../web/ui/app.js', import.meta.url), 'utf8');
+  const html = await readFile(new URL('../../kidi-ui/ui/index.html', import.meta.url), 'utf8');
+  const app = await readFile(new URL('../../kidi-ui/ui/app.js', import.meta.url), 'utf8');
   for (const id of [
     'model-onboarding', 'onboarding-load-model', 'onboarding-model-loading',
     'onboarding-model-loading-progress', 'onboarding-model-loading-bytes', 'onboarding-load-asr',
@@ -152,9 +152,9 @@ test('first-run browser UI requests model loading and exposes progress', async (
 });
 
 test('browser branding uses the square Kidi icon', async () => {
-  const html = await readFile(new URL('../../web/ui/index.html', import.meta.url), 'utf8');
-  const assets = await readFile(new URL('../../web/ui/assets.txt', import.meta.url), 'utf8');
-  const icon = await readFile(new URL('../../web/ui/icons/kidi-logo.png', import.meta.url));
+  const html = await readFile(new URL('../../kidi-ui/ui/index.html', import.meta.url), 'utf8');
+  const assets = await readFile(new URL('../../kidi-ui/ui/assets.txt', import.meta.url), 'utf8');
+  const icon = await readFile(new URL('../../kidi-ui/ui/icons/kidi-logo.png', import.meta.url));
   assert.match(html, /rel="icon"[^>]+icons\/kidi-logo\.png/);
   assert.match(html, /class="brand-mark"[^>]+icons\/kidi-logo\.png/);
   assert.match(assets, /^icons\/kidi-logo\.png$/m);

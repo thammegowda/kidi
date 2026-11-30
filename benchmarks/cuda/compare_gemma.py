@@ -99,7 +99,7 @@ def main():
                         "driver_sha256": digest(__file__),
                         "vllm_driver_sha256": digest(ROOT / "benchmarks/cuda/vllm_reference.py"),
                         "kidi_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-                        "ynnpack_commit": subprocess.check_output(["git", "-C", "third_party/ynnpack-dev", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()}
+                        "ynnpack_commit": subprocess.check_output(["git", "-C", "kidi-libs/ynnpack-dev", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()}
     arguments.output.parent.mkdir(parents=True, exist_ok=True)
 
     def save():

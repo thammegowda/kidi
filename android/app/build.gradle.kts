@@ -131,18 +131,18 @@ val visionNotices by tasks.registering(Sync::class) {
         "libs/libjpeg-turbo/README.ijg" to "vision_ijg_license.txt",
     )
     notices.forEach { (source, target) ->
-        from(rootProject.file("../third_party/tahoma-vision/$source")) { rename { target } }
+        from(rootProject.file("../kidi-libs/tahoma-vision/$source")) { rename { target } }
     }
-    from(rootProject.file("../src/kidi/checkpoint/ggml/LICENSE")) { rename { "ggml_license.txt" } }
-    from(rootProject.file("../third_party/PYTORCH_LICENSE.txt")) { rename { "pytorch_license.txt" } }
-    from(rootProject.file("../third_party/SLEEF_LICENSE.txt")) { rename { "sleef_license.txt" } }
+    from(rootProject.file("../kidi/checkpoint/ggml/LICENSE")) { rename { "ggml_license.txt" } }
+    from(rootProject.file("../kidi-libs/PYTORCH_LICENSE.txt")) { rename { "pytorch_license.txt" } }
+    from(rootProject.file("../kidi-libs/SLEEF_LICENSE.txt")) { rename { "sleef_license.txt" } }
 }
 val legalDocuments by tasks.registering(Sync::class) {
     from(rootProject.file("PRIVACY.md"), rootProject.file("TERMS.md"))
     into(layout.buildDirectory.dir("generated/legalDocuments/legal"))
 }
 
-val sharedWebFiles = rootProject.file("../web/ui/assets.txt").readLines()
+val sharedWebFiles = rootProject.file("../kidi-ui/ui/assets.txt").readLines()
     .map(String::trim).filter(String::isNotEmpty)
 val androidWebMappings = rootProject.file("assets.txt").readLines()
     .map(String::trim).filter(String::isNotEmpty).associate { line ->
@@ -155,11 +155,11 @@ require(webDestinations.size == webDestinations.toSet().size) { "Duplicate Andro
 
 val prepareWebLibraries by tasks.registering(Exec::class) {
     workingDir(rootProject.file(".."))
-    commandLine("node", "web/tools/prepare-libs.mjs")
-    inputs.files(rootProject.file("../web/package.json"), rootProject.file("../web/package-lock.json"),
-        rootProject.file("../web/tools/prepare-libs.mjs"))
-    outputs.file(rootProject.file("../web/libs/.stamp"))
-    outputs.files(androidWebMappings.values.filter { it.startsWith("web/libs/mermaid/") }
+    commandLine("node", "kidi-ui/tools/prepare-libs.mjs")
+    inputs.files(rootProject.file("../kidi-ui/package.json"), rootProject.file("../kidi-ui/package-lock.json"),
+        rootProject.file("../kidi-ui/tools/prepare-libs.mjs"))
+    outputs.file(rootProject.file("../kidi-ui/libs/.stamp"))
+    outputs.files(androidWebMappings.values.filter { it.startsWith("kidi-ui/libs/mermaid/") }
         .map { rootProject.file("../$it") })
 }
 
@@ -167,7 +167,7 @@ val webAssets by tasks.registering(Sync::class) {
     dependsOn(prepareWebLibraries)
     into(layout.buildDirectory.dir("generated/webAssets"))
     sharedWebFiles.forEach { relative ->
-        from(rootProject.file("../web/ui/$relative")) {
+        from(rootProject.file("../kidi-ui/ui/$relative")) {
             into(relative.substringBeforeLast('/', ""))
             rename { relative.substringAfterLast('/') }
         }

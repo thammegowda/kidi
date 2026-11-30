@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {selectRealtimeProfile} from '../../web/ui/realtime-profile.js';
+import {selectRealtimeProfile} from '../../kidi-ui/ui/realtime-profile.js';
 
 test('native GPU preserves the intelligible TTS step floor', () => {
   assert.deepEqual(selectRealtimeProfile({

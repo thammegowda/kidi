@@ -28,7 +28,7 @@ add_subdirectory("${EXECUTORCH_SOURCE_DIR}" executorch EXCLUDE_FROM_ALL)
 
 add_executable(arm_gemma4_bench executorch_bench.cpp)
 target_include_directories(arm_gemma4_bench PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/nlohmann-json/include")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../../kidi-libs/nlohmann-json/include")
 target_link_libraries(arm_gemma4_bench PRIVATE
     executorch
     executorch::backends
@@ -48,7 +48,7 @@ if(EXISTS "${LLAMACPP_SOURCE_DIR}/include/llama.h" AND EXISTS "${LLAMACPP_BUILD_
     target_include_directories(llamacpp_gemma4_bench PRIVATE
         "${LLAMACPP_SOURCE_DIR}/include"
         "${LLAMACPP_SOURCE_DIR}/ggml/include"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/nlohmann-json/include")
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../kidi-libs/nlohmann-json/include")
     target_link_directories(llamacpp_gemma4_bench PRIVATE "${LLAMACPP_BUILD_DIR}/bin")
     target_link_libraries(llamacpp_gemma4_bench PRIVATE llama ggml ggml-base ggml-cpu)
     set_target_properties(llamacpp_gemma4_bench PROPERTIES

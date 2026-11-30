@@ -4,7 +4,7 @@ import {access, mkdtemp, mkdir, readFile, rm, writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
-import {packageExtensions} from '../../web/tools/package-extension.mjs';
+import {packageExtensions} from '../../kidi-ui/tools/package-extension.mjs';
 
 test('packages Chromium and Firefox extensions without hosted-page isolation scripts', async t => {
     const directory = await mkdtemp(join(tmpdir(), 'kidi-extension-test-'));

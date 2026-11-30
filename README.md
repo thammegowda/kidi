@@ -175,7 +175,7 @@ The server listens on `127.0.0.1` and has no API keys or TLS; use it only with t
   ([guide](docs/getting-started.md#text-to-speech)).
 - **Translation:** 500 languages to English with the [RTG 500 model](https://huggingface.co/thammegowda/rtg-500eng-v1)
   and `kidi translate` ([guide](docs/getting-started.md#rtg-translation-from-hugging-face)).
-- **Apps:** `kidi agent --web` (local web studio), a [WebAssembly/WebGPU browser app](web/README.md) and an
+- **Apps:** `kidi agent --web` (local web studio), a [WebAssembly/WebGPU browser app](kidi-ui/README.md) and an
   [Android app](android/README.md). Features vary by app and include streaming chat, voice dictation and read-aloud,
   camera/photo Q&A, and a bilingual EPUB reader.
 

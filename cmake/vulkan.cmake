@@ -2,8 +2,8 @@
 find_program(KIDI_VULKAN_GLSLC glslc HINTS "${ANDROID_NDK}/shader-tools/${ANDROID_NDK_HOST_SYSTEM_NAME}" REQUIRED)
 set(KIDI_VULKAN_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/generated/vulkan")
 file(MAKE_DIRECTORY "${KIDI_VULKAN_GENERATED}")
-set(KIDI_VULKAN_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/src/kidi/runtime/vulkan/packed_linear.comp")
-set(KIDI_VULKAN_GELU_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/src/kidi/runtime/vulkan/gelu_multiply.comp")
+set(KIDI_VULKAN_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/kidi/runtime/vulkan/packed_linear.comp")
+set(KIDI_VULKAN_GELU_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/kidi/runtime/vulkan/gelu_multiply.comp")
 set(KIDI_VULKAN_SPIRV_INCS)
 foreach(kind IN ITEMS gemv gemm)
     foreach(bits IN ITEMS 2 4 8)
@@ -39,8 +39,8 @@ add_custom_command(
 list(APPEND KIDI_VULKAN_SPIRV_INCS "${gelu_output}")
 
 target_sources(kidi PRIVATE
-    src/kidi/tensor/vulkan_backend.cpp
-    src/kidi/runtime/vulkan/operators.cpp
+    kidi/tensor/vulkan_backend.cpp
+    kidi/runtime/vulkan/operators.cpp
     ${KIDI_VULKAN_SPIRV_INCS}
 )
 target_include_directories(kidi PRIVATE "${KIDI_VULKAN_GENERATED}")

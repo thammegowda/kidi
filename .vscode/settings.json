@@ -4,28 +4,28 @@
         "**/build/**": true,
         "**/build-*/**": true,
         "**/__pycache__/**": true,
-        "**/third_party/nlohmann-json/**": true,
-        "**/third_party/tokenizerspp/**": true,
-        "**/third_party/uni-algo/**": true,
-        "**/third_party/yaml-cpp/**": true,
-        "**/third_party/ynnpack-dev/third_party/**": true
+        "**/kidi-libs/nlohmann-json/**": true,
+        "**/kidi-libs/tokenizerspp/**": true,
+        "**/kidi-libs/uni-algo/**": true,
+        "**/kidi-libs/yaml-cpp/**": true,
+        "**/kidi-libs/ynnpack-dev/kidi-libs/**": true
     },
     "search.exclude": {
         "**/.cache/**": true,
         "**/build/**": true,
         "**/build-*/**": true,
         "**/__pycache__/**": true,
-        "**/third_party/ynnpack-dev/third_party/**": true
+        "**/kidi-libs/ynnpack-dev/kidi-libs/**": true
     },
     "python.analysis.exclude": [
         ".cache/**",
         "build/**",
         "build-*/**",
-        "third_party/nlohmann-json/**",
-        "third_party/tokenizerspp/**",
-        "third_party/uni-algo/**",
-        "third_party/yaml-cpp/**",
-        "third_party/ynnpack-dev/third_party/**"
+        "kidi-libs/nlohmann-json/**",
+        "kidi-libs/tokenizerspp/**",
+        "kidi-libs/uni-algo/**",
+        "kidi-libs/yaml-cpp/**",
+        "kidi-libs/ynnpack-dev/kidi-libs/**"
     ],
     "js/ts.tsserver.automaticTypeAcquisition.enabled": false,
     "js/ts.tsserver.maxMemory": 768,

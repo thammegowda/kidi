@@ -1,4 +1,4 @@
-import {createGpuWorker} from '../../web/hosts/wasm/runtime-client.mjs';
+import {createGpuWorker} from '../../kidi-ui/hosts/wasm/runtime-client.mjs';
 
 function session(kind) {
     const worker = createGpuWorker(kind), pending = new Set(), events = [], errors = [];

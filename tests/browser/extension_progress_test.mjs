@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import {formatBytes, modelProgressDetails, runtimeDiagnostics} from '../../web/extension/progress.mjs';
+import {formatBytes, modelProgressDetails, runtimeDiagnostics} from '../../kidi-ui/extension/progress.mjs';
 
 test('extension model progress reports real byte totals and network/cache sources', () => {
     const details = modelProgressDetails({

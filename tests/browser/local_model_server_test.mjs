@@ -4,7 +4,7 @@ import {mkdir, mkdtemp, realpath, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
-import {createModelCacheServer} from '../../web/tools/serve-model-cache.mjs';
+import {createModelCacheServer} from '../../kidi-ui/tools/serve-model-cache.mjs';
 
 test('loopback model bridge exposes only cached Hub directories with byte ranges', async t => {
   const root = await mkdtemp(join(tmpdir(), 'kidi-model-bridge-test-'));

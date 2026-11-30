@@ -79,7 +79,7 @@ to kidi-owned C++ code. Code under `third_party/` follows its upstream project.
 
 - Co-locate each `.h` and `.cpp` pair at the same directory level.
 - Directory structure mirrors namespaces. For example,
-  `src/kidi/runtime/ynn/graph.h` declares names in `kidi::runtime::ynn`.
+  `kidi/runtime/ynn/graph.h` declares names in `kidi::runtime::ynn`.
 - Use the module ownership rules in [ARCHITECTURE.md](ARCHITECTURE.md): tensor
   storage, checkpoint I/O, eager ops, shared layers, model topology, inference
   policy, and backend runtime are distinct concerns. Put format readers,

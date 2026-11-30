@@ -20,7 +20,7 @@ get_filename_component(KIDI_AGENT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE
 if(NOT TARGET nlohmann_json::nlohmann_json)
     set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
     set(JSON_Install OFF CACHE BOOL "" FORCE)
-    add_subdirectory("${KIDI_AGENT_ROOT}/third_party/nlohmann-json" "${CMAKE_CURRENT_BINARY_DIR}/json" EXCLUDE_FROM_ALL)
+    add_subdirectory("${KIDI_AGENT_ROOT}/kidi-libs/nlohmann-json" "${CMAKE_CURRENT_BINARY_DIR}/json" EXCLUDE_FROM_ALL)
 endif()
 
 if(NOT TARGET yaml-cpp::yaml-cpp)
@@ -28,7 +28,7 @@ if(NOT TARGET yaml-cpp::yaml-cpp)
     set(YAML_CPP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(YAML_CPP_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
     set(YAML_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-    add_subdirectory("${KIDI_AGENT_ROOT}/third_party/yaml-cpp" "${CMAKE_CURRENT_BINARY_DIR}/yaml-cpp" EXCLUDE_FROM_ALL)
+    add_subdirectory("${KIDI_AGENT_ROOT}/kidi-libs/yaml-cpp" "${CMAKE_CURRENT_BINARY_DIR}/yaml-cpp" EXCLUDE_FROM_ALL)
 endif()
 
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/agent.yaml")
@@ -38,14 +38,14 @@ configure_file(src/kidi/agent/default_config.h.in generated/default_config.h @ON
 # The workspace tools are built on LiteApp's root-confined workspace (also used by the web UI's file services).
 if(NOT TARGET liteapp::workspace)
     set(LITEAPP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    add_subdirectory("${KIDI_AGENT_ROOT}/third_party/liteapp" "${CMAKE_CURRENT_BINARY_DIR}/liteapp" EXCLUDE_FROM_ALL)
+    add_subdirectory("${KIDI_AGENT_ROOT}/kidi-libs/liteapp" "${CMAKE_CURRENT_BINARY_DIR}/liteapp" EXCLUDE_FROM_ALL)
 endif()
 
 # Built by Kidi's own CMakeLists when the agent is part of the Kidi build.
 if(NOT TARGET kidi::files)
-    add_library(kidi_files STATIC "${KIDI_AGENT_ROOT}/src/kidi/core/files.cpp")
+    add_library(kidi_files STATIC "${KIDI_AGENT_ROOT}/kidi/core/files.cpp")
     add_library(kidi::files ALIAS kidi_files)
-    target_include_directories(kidi_files PUBLIC "${KIDI_AGENT_ROOT}/src")
+    target_include_directories(kidi_files PUBLIC "${KIDI_AGENT_ROOT}")
     target_compile_features(kidi_files PUBLIC cxx_std_23)
 endif()
 
@@ -64,7 +64,7 @@ add_library(kidi_agent
 )
 add_library(kidi::agent ALIAS kidi_agent)
 target_compile_features(kidi_agent PUBLIC cxx_std_23)
-target_include_directories(kidi_agent PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" "${KIDI_AGENT_ROOT}/src")
+target_include_directories(kidi_agent PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" "${KIDI_AGENT_ROOT}")
 target_include_directories(kidi_agent PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(kidi_agent PUBLIC nlohmann_json::nlohmann_json PRIVATE yaml-cpp::yaml-cpp liteapp::workspace kidi::files)
 
@@ -74,10 +74,10 @@ target_link_libraries(kidi_agent_http PUBLIC kidi::agent PRIVATE liteapp::httpli
 
 if(TARGET kidi_cli_main OR KIDI_AGENT_BUILD_CLI)
     if(NOT TARGET kidi::argparse)
-        add_library(kidi_agent_argparse "${KIDI_AGENT_ROOT}/src/kidi/cli/argparse.cpp")
+        add_library(kidi_agent_argparse "${KIDI_AGENT_ROOT}/kidi/cli/argparse.cpp")
         add_library(kidi::argparse ALIAS kidi_agent_argparse)
         target_compile_features(kidi_agent_argparse PUBLIC cxx_std_23)
-        target_include_directories(kidi_agent_argparse PUBLIC "${KIDI_AGENT_ROOT}/src")
+        target_include_directories(kidi_agent_argparse PUBLIC "${KIDI_AGENT_ROOT}")
     endif()
     add_library(kidi_agent_command src/kidi/agent/command.cpp src/kidi/agent/ui/markdown.cpp src/kidi/agent/session.cpp
         src/kidi/agent/ui/terminal.cpp src/kidi/agent/transcript.cpp)
@@ -114,7 +114,7 @@ endif()
 if(KIDI_AGENT_STANDALONE AND BUILD_TESTING)
     set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
     set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
-    add_subdirectory("${KIDI_AGENT_ROOT}/third_party/ynnpack-dev/third_party/googletest"
+    add_subdirectory("${KIDI_AGENT_ROOT}/kidi-libs/ynnpack-dev/third_party/googletest"
         "${CMAKE_CURRENT_BINARY_DIR}/googletest" EXCLUDE_FROM_ALL)
     include(GoogleTest)
     add_executable(kidi_agent_test tests/agent_test.cpp tests/config_test.cpp tests/net/mcp_test.cpp

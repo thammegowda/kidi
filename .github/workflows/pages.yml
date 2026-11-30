@@ -9,9 +9,9 @@ on:
       - 'CMakeLists.txt'
       - 'Makefile'
       - 'cmake/**'
-      - 'src/**'
-      - 'third_party/**'
-      - 'web/**'
+      - 'kidi/**'
+      - 'kidi-libs/**'
+      - 'kidi-ui/**'
       - 'tests/browser/**'
       - 'docs/kidi-logo-small.png'
       - 'examples/kidi-app.yaml'
@@ -23,9 +23,9 @@ on:
       - 'CMakeLists.txt'
       - 'Makefile'
       - 'cmake/**'
-      - 'src/**'
-      - 'third_party/**'
-      - 'web/**'
+      - 'kidi/**'
+      - 'kidi-libs/**'
+      - 'kidi-ui/**'
       - 'tests/browser/**'
       - 'docs/kidi-logo-small.png'
       - 'examples/kidi-app.yaml'
@@ -64,7 +64,7 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: kidi-ui/package-lock.json
 
       - name: Install build tools
         run: |
@@ -128,12 +128,12 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-v2-${{ runner.os }}-${{ runner.arch }}-ubuntu24-${{ hashFiles('web/package-lock.json') }}
+          key: playwright-v2-${{ runner.os }}-${{ runner.arch }}-ubuntu24-${{ hashFiles('kidi-ui/package-lock.json') }}
 
       - name: Ensure the pinned Chromium smoke test browser is installed
         run: |
           make web-test-deps
-          npm --prefix web exec --no -- playwright install --only-shell chromium
+          npm --prefix kidi-ui exec --no -- playwright install --only-shell chromium
 
       - name: Test packaged Pages app in Chromium
         run: make web-smoke-test WEB_DIR=build-pages

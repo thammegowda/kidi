@@ -17,7 +17,7 @@ async function waitFor(predicate) {
   throw new Error('Timed out waiting for extension state');
 }
 async function background() {
-  const source = await readFile(new URL('../../web/extension/background.mjs', import.meta.url), 'utf8');
+  const source = await readFile(new URL('../../kidi-ui/extension/background.mjs', import.meta.url), 'utf8');
   const storage = {}, registered = new Map(), notifications = [], injections = [], sent = [], steps = [], probes = [];
   const tabs = new Map([
     [5, {id: 5, windowId: 7, url: 'https://mail.google.com/mail/u/0/#inbox/thread-one', title: 'First Gmail'}],

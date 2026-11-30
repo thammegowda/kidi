@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {evictionCandidate, modelIdentity, protectedRepresentationOwners, synthesisGpuReserve} from '../../web/hosts/wasm/model-residency.mjs';
+import {evictionCandidate, modelIdentity, protectedRepresentationOwners, synthesisGpuReserve} from '../../kidi-ui/hosts/wasm/model-residency.mjs';
 
 const model = (key, lastUsed, extra = {}) => ({key, lastUsed, pins: 0, clients: new Set(), ...extra});
 

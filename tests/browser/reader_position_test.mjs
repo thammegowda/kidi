@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
     READER_BLOCK_BREAK, normalizeReaderSpeechText, normalizeReaderText, readerProgressLabel, readerSpeechSlice,
 }
-    from '../../web/ui/reader-position.js';
+    from '../../kidi-ui/ui/reader-position.js';
 
 test('reader narration positions normalize text and snap to word starts', () => {
     assert.equal(normalizeReaderText('  First\n\nsecond\tword. '), 'First second word.');

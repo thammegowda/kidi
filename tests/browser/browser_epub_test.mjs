@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {deflateRawSync} from 'node:zlib';
-import {openBrowserEpub} from '../../web/hosts/wasm/browser-epub.js';
+import {openBrowserEpub} from '../../kidi-ui/hosts/wasm/browser-epub.js';
 
 const encoder = new TextEncoder();
 

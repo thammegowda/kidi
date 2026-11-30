@@ -11,11 +11,11 @@ inference::{Decoder, Transcriber, Synthesizer} -> model::{Transformer, Gemma4, W
 
 ## Application hosts
 
-`web/ui/` is Kidi's shared application interface. Host adapters implement one
+`kidi-ui/ui/` is Kidi's shared application interface. Host adapters implement one
 backend contract without duplicating UI behavior:
 
-- `web/hosts/wasm/` runs the native ABI in browser workers; and
-- `web/hosts/android/` uses an origin-scoped Android WebMessage port and invokes
+- `kidi-ui/hosts/wasm/` runs the native ABI in browser workers; and
+- `kidi-ui/hosts/android/` uses an origin-scoped Android WebMessage port and invokes
   the JNI runtime in the app process.
 
 Both use LiteApp's versioned request/event/cancellation envelopes. Android
@@ -26,7 +26,7 @@ ArrayBuffer messages carry bounded image uploads. Android microphone capture
 and TTS playback stay native through `AudioRecord` and `AudioTrack`, so audio
 samples never enter JavaScript.
 
-The browser extension has a compact chat UI under `web/extension/` and reuses
+The browser extension has a compact chat UI under `kidi-ui/extension/` and reuses
 the Wasm backend. Its Gmail bridge is browser integration only: optional-origin
 permission and explicit read-only DOM capture. Generated drafts and replies are
 copied by the user; Kidi never mutates Gmail's private editor DOM.
@@ -85,7 +85,7 @@ operations; Android Gmail or webpage integration is not introduced here.
 | `inference` | Generic generation/search, translation and synthesis applications, profiling |
 | `app` | Typed assistant actions, request validation, and prompt/message policy |
 | `runtime/ynn` | Private prepared CPU operators and YNNPACK ownership |
-| `runtime/mps` | Private prepared Metal operators, command batches, INT8 kernels |
+| `kidi-ops/src/metal` | Metal storage, prepared operators, command batches, and kernels |
 | `kidi-ops/src/cuda` | CUDA storage, prepared operators, replay, and kernels |
 | `kidi-ops/src/qnn` | QNN host step compiler and standalone HTP op package |
 | `text`, `cli` | Tokenization and command/input/output policy |

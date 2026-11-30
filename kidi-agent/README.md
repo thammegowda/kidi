@@ -102,7 +102,7 @@ The server listens on 127.0.0.1 only and admits the browser that opened the link
 `--web-assets kidi-agent/web` serves the UI from a checkout instead of the embedded copy, so edits need only a reload.
 
 The file tree, editor, diffs, terminal, themes and the workspace sandbox behind them (shared with the agent's file
-and command tools) come from LiteApp's IDE components (`third_party/liteapp`: `liteapp::workspace` and `web/ide`).
+and command tools) come from LiteApp's IDE components (`kidi-libs/liteapp`: `liteapp::workspace` and `web/ide`).
 Kidi adds the conversation, approvals, images, speech and settings in [`web/`](web/) and
 [`ui/web.cpp`](src/kidi/agent/ui/web.cpp); generic UI building blocks belong in LiteApp.
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {resampleAudio} from '../../web/hosts/wasm/speech.mjs';
+import {resampleAudio} from '../../kidi-ui/hosts/wasm/speech.mjs';
 
 test('captured speech resamples to 16 kHz and respects the duration cap', () => {
     const input = Float32Array.from({length: 48000}, (_, index) => index / 48000);

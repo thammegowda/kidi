@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {SPEECH_BLOCK_PAUSE_MS, SpeechController} from '../../web/ui/speech-controller.js';
-import {READER_BLOCK_BREAK} from '../../web/ui/reader-position.js';
+import {SPEECH_BLOCK_PAUSE_MS, SpeechController} from '../../kidi-ui/ui/speech-controller.js';
+import {READER_BLOCK_BREAK} from '../../kidi-ui/ui/reader-position.js';
 
 function harness({blockFirstDelivery = false, failStart = false} = {}) {
   const sent = [], segments = [], pcm = [], completed = [], cancelled = [], errors = [];

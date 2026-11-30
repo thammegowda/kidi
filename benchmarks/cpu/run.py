@@ -261,7 +261,7 @@ def main(argv=None):
                           "load_average": os.getloadavg() if hasattr(os, "getloadavg") else None}
         report["source"] = {
             "kidi_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-            "ynnpack_commit": subprocess.check_output(["git", "-C", "third_party/ynnpack-dev", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+            "ynnpack_commit": subprocess.check_output(["git", "-C", "kidi-libs/ynnpack-dev", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
             "diff_sha256": hashlib.sha256(subprocess.check_output(["git", "diff", "HEAD"], cwd=ROOT)).hexdigest(),
             "binary": str(binary), "binary_sha256": digest(binary), "harness_sha256": digest(Path(__file__)),
         }
