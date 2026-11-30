@@ -1,5 +1,12 @@
 cmake_minimum_required(VERSION 3.25)
 
+if(POLICY CMP0156)
+    cmake_policy(SET CMP0156 NEW)
+endif()
+if(POLICY CMP0179)
+    cmake_policy(SET CMP0179 NEW)
+endif()
+
 set(KIDI_AGENT_STANDALONE OFF)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(KIDI_AGENT_STANDALONE ON)
