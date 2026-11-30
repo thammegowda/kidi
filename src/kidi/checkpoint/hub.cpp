@@ -3,6 +3,7 @@
 #include "kidi/checkpoint/weights.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
@@ -328,6 +329,8 @@ auto Hub::download(std::string_view reference) const -> Result<std::filesystem::
     }
     auto files = hub_files(raw);
     if (!files) return std::unexpected(files.error());
+    auto candidates = hub_files(raw, true);
+    if (!candidates) return std::unexpected(candidates.error());
 
     const auto download_command = [&](std::span<const std::string> includes) {
         std::vector<std::string> command{"hf", "download", std::string(model_id), "--local-dir", directory->string()};
@@ -348,6 +351,19 @@ auto Hub::download(std::string_view reference) const -> Result<std::filesystem::
         std::ranges::move(optional_files(*files), std::back_inserter(payload_files));
         if (auto status = run_hf(download_command(payload_files), reference); !status)
             return std::unexpected(status.error());
+        const auto preferred = std::ranges::find_if(*files, is_weight_file);
+        if (preferred != files->end() && !non_empty_file(*directory / *preferred)) {
+            for (const auto& candidate : *candidates) {
+                if (std::ranges::contains(*files, candidate)) continue;
+                const std::array includes{candidate};
+                if (auto status = run_hf(download_command(includes), reference); !status)
+                    return std::unexpected(status.error());
+                if (non_empty_file(*directory / candidate)) {
+                    files->push_back(candidate);
+                    break;
+                }
+            }
+        }
         // Shard names are only known once the index has been downloaded.
         auto all = with_shards(*directory, *files);
         if (!all) return std::unexpected(all.error());

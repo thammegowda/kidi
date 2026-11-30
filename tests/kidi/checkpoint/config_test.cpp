@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -284,6 +285,24 @@ TEST_F(ConfigTest, ImportsGemmaConfig) {
     const auto relocated_files = kidi::checkpoint::hub_files(relocated_tokenizer);
     ASSERT_TRUE(relocated_files.has_value()) << relocated_files.error().message;
     EXPECT_TRUE(std::ranges::contains(*relocated_files, "text/tokenizer_config.json"));
+}
+
+TEST_F(ConfigTest, HubWeightCandidatesRespectOverride) {
+    auto config = YAML::Load(R"({"model_type":"qwen3_5","text_config":{}})");
+    const auto preferred = kidi::checkpoint::hub_files(config);
+    const auto candidates = kidi::checkpoint::hub_files(config, true);
+    ASSERT_TRUE(preferred) << preferred.error().message;
+    ASSERT_TRUE(candidates) << candidates.error().message;
+    EXPECT_TRUE(std::ranges::contains(*preferred, "model.safetensors.index.json"));
+    EXPECT_FALSE(std::ranges::contains(*preferred, "model.safetensors"));
+    EXPECT_TRUE(std::ranges::contains(*candidates, "model.safetensors"));
+
+    config["weights_file"] = "custom.safetensors";
+    const auto explicit_weights = kidi::checkpoint::hub_files(config, true);
+    ASSERT_TRUE(explicit_weights) << explicit_weights.error().message;
+    EXPECT_TRUE(std::ranges::contains(*explicit_weights, "custom.safetensors"));
+    EXPECT_FALSE(std::ranges::contains(*explicit_weights, "model.safetensors.index.json"));
+    EXPECT_FALSE(std::ranges::contains(*explicit_weights, "model.safetensors"));
 }
 
 TEST_F(ConfigTest, ImportsWhisperHubConfig) {

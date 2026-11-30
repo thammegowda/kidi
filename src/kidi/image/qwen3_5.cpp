@@ -6,14 +6,17 @@
 namespace kidi::image {
 auto qwen3_5_resize(std::int32_t width, std::int32_t height, const Qwen3_5ImageOptions& options)
     -> Result<std::pair<std::int32_t, std::int32_t>> {
-    const auto factor = static_cast<double>(options.patch * options.merge);
     if (width <= 0 || height <= 0 || options.patch <= 0 || options.merge <= 0 || options.temporal <= 0 ||
         options.min_pixels > options.max_pixels)
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 image resize request"});
+    const auto factor = static_cast<double>(options.patch) * options.merge;
+    if (factor * factor > static_cast<double>(options.max_pixels))
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "Qwen3.5 image pixel limit is too small"});
     if (static_cast<double>(std::max(width, height)) / std::min(width, height) > 200)
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "image aspect ratio must be at most 200"});
     const double h = height, w = width;
-    auto resized_h = std::nearbyint(h / factor) * factor, resized_w = std::nearbyint(w / factor) * factor;
+    auto resized_h = std::max(factor, std::nearbyint(h / factor) * factor);
+    auto resized_w = std::max(factor, std::nearbyint(w / factor) * factor);
     if (resized_h * resized_w > static_cast<double>(options.max_pixels)) {
         const auto beta = std::sqrt(h * w / static_cast<double>(options.max_pixels));
         resized_h = std::max(factor, std::floor(h / beta / factor) * factor);
@@ -22,6 +25,16 @@ auto qwen3_5_resize(std::int32_t width, std::int32_t height, const Qwen3_5ImageO
         const auto beta = std::sqrt(static_cast<double>(options.min_pixels) / (h * w));
         resized_h = std::ceil(h * beta / factor) * factor;
         resized_w = std::ceil(w * beta / factor) * factor;
+    }
+    if (resized_h * resized_w > static_cast<double>(options.max_pixels)) {
+        // Rounding and the minimum dimension can exceed the cap, especially for narrow images.
+        if (resized_h >= resized_w) {
+            resized_w = std::min(resized_w, std::floor(options.max_pixels / factor / factor) * factor);
+            resized_h = std::floor(options.max_pixels / resized_w / factor) * factor;
+        } else {
+            resized_h = std::min(resized_h, std::floor(options.max_pixels / factor / factor) * factor);
+            resized_w = std::floor(options.max_pixels / resized_h / factor) * factor;
+        }
     }
     return std::pair{static_cast<std::int32_t>(resized_w), static_cast<std::int32_t>(resized_h)};
 }

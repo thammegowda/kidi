@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <optional>
 
 #include <gtest/gtest.h>
@@ -23,9 +24,21 @@ auto values_of(const kidi::tensor::Tensor& tensor) -> std::vector<T> {
 
 auto max_difference(std::span<const float> actual, std::span<const float> expected) -> float {
     float largest = 0;
-    for (std::size_t index = 0; index < expected.size(); ++index)
-        largest = std::max(largest, std::abs(actual[index] - expected[index]));
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        const auto difference = std::abs(actual[index] - expected[index]);
+        if (!std::isfinite(difference)) return difference;
+        largest = std::max(largest, difference);
+    }
     return largest;
+}
+
+TEST(Inkling2VisionParityTest, NonFiniteValuesFailComparison) {
+    const std::array<float, 1> finite{0};
+    for (const auto value : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        const std::array nonfinite{value};
+        EXPECT_FALSE(std::isfinite(max_difference(nonfinite, finite)));
+        EXPECT_FALSE(std::isfinite(max_difference(finite, nonfinite)));
+    }
 }
 
 class Inkling2VisionTest : public ::testing::Test {
@@ -64,7 +77,9 @@ TEST_F(Inkling2VisionTest, PreprocessingMatchesProcessor) {
                     const auto target =
                         (((token * merge + y / patch) * merge + x / patch) * patch + y % patch) * patch * 3 +
                         (x % patch) * 3 + channel;
-                    largest = std::max(largest, std::abs(prepared.patches[target] - expected[source]));
+                    const auto difference = std::abs(prepared.patches[target] - expected[source]);
+                    largest = std::isfinite(difference) ? std::max(largest, difference)
+                                                        : std::numeric_limits<float>::infinity();
                 }
     EXPECT_LT(largest, 1e-6F);
     EXPECT_EQ(require(kidi::image::inkling2_image_tokens(image, options)), static_cast<std::size_t>(grid[1] * grid[2]));

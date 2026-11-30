@@ -23,7 +23,8 @@ struct Qwen3_5Image {
     std::vector<float> patches;
 };
 
-/// Qwen2-VL `smart_resize`: returns (width, height) as multiples of `patch * merge` within the pixel bounds.
+/// Qwen2-VL `smart_resize`: returns multiples of `patch * merge` within the pixel cap.
+/// Rounding to the cap can result in fewer than min_pixels.
 auto qwen3_5_resize(std::int32_t width, std::int32_t height, const Qwen3_5ImageOptions& options)
     -> Result<std::pair<std::int32_t, std::int32_t>>;
 /// Normalizes a resized image with mean = std = 0.5 and repeats it across the temporal patch.

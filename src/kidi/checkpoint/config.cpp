@@ -66,10 +66,6 @@ auto find_package_spec(std::string_view type) -> const PackageSpec* {
     return nullptr;
 }
 
-auto is_weight_file(std::string_view name) -> bool {
-    return name.ends_with(".safetensors") || name.ends_with(".bin") || name.ends_with(".safetensors.index.json");
-}
-
 auto config_key_for(std::string_view filename) -> std::string {
     const auto base = std::filesystem::path(filename).filename().string();
     if (base == "tokenizer.json" || base == "tokenizer.json.gz") return "tokenizer_file";
@@ -171,12 +167,16 @@ auto check_required(const PackageSpec& spec, const YAML::Node& manifest) -> Resu
 
 } // namespace
 
+auto is_weight_file(std::string_view name) -> bool {
+    return name.ends_with(".safetensors") || name.ends_with(".bin") || name.ends_with(".safetensors.index.json");
+}
+
 auto native_qat(const YAML::Node& model_config) -> bool {
     const auto quantization = model_config["quantization_config"];
     return quantization && quantization.IsMap() && quantization["quant_method"].as<std::string>("") == "gemma";
 }
 
-auto hub_files(const YAML::Node& document) -> Result<std::vector<std::string>> {
+auto hub_files(const YAML::Node& document, bool all_weights) -> Result<std::vector<std::string>> {
     try {
         if (!document.IsMap())
             return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "config.json must contain a JSON object"});
@@ -191,8 +191,9 @@ auto hub_files(const YAML::Node& document) -> Result<std::vector<std::string>> {
         }
 
         std::vector<std::string> files{"config.json"};
+        const bool explicit_weights = document["weights_file"] && !document["weights_file"].IsNull();
         bool added_weights = false;
-        if (document["weights_file"] && !document["weights_file"].IsNull()) {
+        if (explicit_weights) {
             auto value = required_string(document, "weights_file");
             if (!value) return std::unexpected(value.error());
             if (auto ok = push_checked(files, *value); !ok) return std::unexpected(ok.error());
@@ -201,7 +202,7 @@ auto hub_files(const YAML::Node& document) -> Result<std::vector<std::string>> {
         std::filesystem::path tokenizer_parent;
         for (const auto& entry : spec->files) {
             if (is_weight_file(entry)) {
-                if (added_weights) continue;
+                if (added_weights && (explicit_weights || !all_weights)) continue;
                 added_weights = true;
             }
             const auto key = config_key_for(entry);

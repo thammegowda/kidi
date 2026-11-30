@@ -49,7 +49,7 @@ Every model directory (local or `<hub_cache>/<owner>/<repo>/`) stores `config.js
 | Task (`model::Task`) | `model.type` | Implementation | Companion Files in Directory | Fused Projections |
 |---|---|---|---|---|
 | `TEXT_GENERATION` | `gemma4` (HF `gemma4` or `gemma4_text`) | `Gemma4Impl` (+ optional `Gemma4VisionImpl`, `Gemma4AssistantImpl`) | `config.json`, `model.safetensors`, `tokenizer.json`, optional `lm_head.hnsw` | `kv_proj`, `gate_up_proj` (`q_proj` separate for QAT scales & shared KV) |
-| `TEXT_GENERATION` | `qwen3_5` (HF `qwen3_5` or `qwen3_5_text`) | `Qwen3_5Impl` (CPU; hybrid Gated DeltaNet + gated full attention, M-RoPE) + optional `Qwen3_5VisionImpl` (images) | `config.json`, `model.safetensors.index.json` + shards, `tokenizer.json`, `chat_template.jinja` | `in_proj` (GDN qkv/z/b/a), `qkv_proj`, `gate_up_proj` |
+| `TEXT_GENERATION` | `qwen3_5` (HF `qwen3_5` or `qwen3_5_text`) | `Qwen3_5Impl` (CPU; hybrid Gated DeltaNet + gated full attention, M-RoPE) + optional `Qwen3_5VisionImpl` (images) | `config.json`, `model.safetensors` or `model.safetensors.index.json` + shards, `tokenizer.json`, `tokenizer_config.json` | `in_proj` (GDN qkv/z/b/a), `qkv_proj`, `gate_up_proj` |
 | *(Backbone LLM)* | `qwen3` | `Qwen3Impl` | Embedded under `llm_config` or standalone `config.json` + `model.safetensors` | `qkv_proj`, `gate_up_proj` |
 | `TRANSLATION` | `rtg_transformer_nmt` | `TransformerImpl` | `config.json`, `model.safetensors`, `tokenizer.src.json`, `tokenizer.tgt.json` | `qkv` (self-attn), `source` (`kv` cross-attn) |
 | `SPEECH_RECOGNITION` | `whisper` | `WhisperImpl` | `config.json`, `model.safetensors` (or GGML `.bin`), `tokenizer.json`, `preprocessor_config.json`, `generation_config.json` | `qkv_proj` (self-attn), `kv_proj` (cross-attn) |
@@ -65,7 +65,8 @@ Qwen3.5 is a causal decoder with KV and recurrent state. Qwen3.5 currently runs 
 inference across backends and video input are follow-up goals, not permanent restrictions. The Qwen3.5-4B
 checkpoint has a vision encoder but no native audio encoder. Image soft tokens use interleaved M-RoPE positions
 (`qwen_mrope_positions`/`qwen_mrope_tables`); a request's `image_tokens` (default 280) caps the resized image at
-`image_tokens * 32 * 32` pixels (minimum 65,536), a tighter bound than Transformers' 16.7M-pixel default.
+`image_tokens * 32 * 32` pixels, a tighter bound than Transformers' 16.7M-pixel default. The 65,536-pixel minimum
+is a target, but the token cap takes priority when the budget is small or rounding prevents satisfying both.
 
 For Qwen3.5 CPU inference, `--precision q8` or `--precision q4` quantizes projections and the output head
 in memory at load time, using the configured worker pool. These explicit low-bit modes use packed operators

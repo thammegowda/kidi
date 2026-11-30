@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -36,9 +37,21 @@ auto load_reference(const std::filesystem::path& path) -> Reference {
 
 auto max_difference(std::span<const float> actual, std::span<const float> expected) -> float {
     float largest = 0;
-    for (std::size_t index = 0; index < expected.size(); ++index)
-        largest = std::max(largest, std::abs(actual[index] - expected[index]));
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        const auto difference = std::abs(actual[index] - expected[index]);
+        if (!std::isfinite(difference)) return difference;
+        largest = std::max(largest, difference);
+    }
     return largest;
+}
+
+TEST(Qwen3_5ParityTest, NonFiniteValuesFailComparison) {
+    const std::array<float, 1> finite{0};
+    for (const auto value : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        const std::array nonfinite{value};
+        EXPECT_FALSE(std::isfinite(max_difference(nonfinite, finite)));
+        EXPECT_FALSE(std::isfinite(max_difference(finite, nonfinite)));
+    }
 }
 
 class Qwen3_5Test : public ::testing::Test {
@@ -205,6 +218,37 @@ TEST_F(Qwen3_5VisionTest, PreprocessingMatchesPilProcessor) {
     EXPECT_LT(max_difference(prepared.patches, expected), 1e-5F);
     EXPECT_EQ(require(kidi::image::qwen3_5_image_tokens(image, options)),
               static_cast<std::size_t>(expected_grid[1] * expected_grid[2]));
+}
+
+TEST(Qwen3_5ResizeTest, HonorsPixelCap) {
+    kidi::image::Qwen3_5ImageOptions options;
+    constexpr std::size_t UNIT = 32;
+    for (const auto budget : {1U, 2U, 7U, 64U}) {
+        options.min_pixels = options.max_pixels = budget * UNIT * UNIT;
+        for (const auto [width, height] : {std::pair{200, 1}, std::pair{1, 200}, std::pair{100, 100}}) {
+            SCOPED_TRACE(::testing::Message() << width << "x" << height << " budget " << budget);
+            const auto target = kidi::image::qwen3_5_resize(width, height, options);
+            ASSERT_TRUE(target) << target.error().message;
+            EXPECT_GT(target->first, 0);
+            EXPECT_GT(target->second, 0);
+            EXPECT_EQ(target->first % UNIT, 0);
+            EXPECT_EQ(target->second % UNIT, 0);
+            EXPECT_LE(static_cast<std::size_t>(target->first) * target->second, options.max_pixels);
+        }
+    }
+    options.min_pixels = 0;
+    options.max_pixels = UNIT * UNIT - 1;
+    EXPECT_FALSE(kidi::image::qwen3_5_resize(1, 1, options));
+}
+
+TEST_F(Qwen3_5VisionTest, TokenBudgetMatchesPreparedImage) {
+    for (const auto budget : {1, 2, 7}) {
+        const auto options = kidi::model::qwen3_5_image_options(config["vision_config"], {budget});
+        const auto prepared = require(kidi::image::prepare_qwen3_5(image, options));
+        const auto tokens = static_cast<std::size_t>(prepared.grid_h / options.merge) * (prepared.grid_w / options.merge);
+        EXPECT_LE(tokens, budget);
+        EXPECT_EQ(require(kidi::image::qwen3_5_image_tokens(image, options)), tokens);
+    }
 }
 
 TEST_F(Qwen3_5VisionTest, FeaturesMatchReference) {

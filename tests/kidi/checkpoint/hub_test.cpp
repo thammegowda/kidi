@@ -2,6 +2,7 @@
 #include "kidi/text/tokenizer.h"
 
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <optional>
@@ -118,6 +119,29 @@ TEST(HubTest, ResolvesCompleteChatCacheOffline) {
     EXPECT_NE(missing_weights.error().message.find("'hf' was not found in PATH"), std::string::npos);
 #endif
 }
+
+#if !defined(__EMSCRIPTEN__)
+TEST(HubTest, DownloadsSingleFileCheckpoint) {
+    const auto root = fs::temp_directory_path() /
+                      ("kidi-hub-download-test-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ASSERT_TRUE(fs::create_directory(root));
+    struct Cleanup {
+        fs::path root;
+        ~Cleanup() {
+            std::error_code error;
+            fs::remove_all(root, error);
+        }
+    } cleanup{root};
+
+    const kidi::checkpoint::Hub hub{"https://huggingface.co", root};
+    const auto result = hub.download("tiny-random/qwen3.5@07ad2f323e908adc8d023136610ded7656a40ff0");
+    if (!result && result.error().message.starts_with("'hf' was not found")) GTEST_SKIP() << result.error().message;
+    ASSERT_TRUE(result) << result.error().message;
+    EXPECT_TRUE(fs::exists(*result / "model.safetensors"));
+    EXPECT_FALSE(fs::exists(*result / "model.safetensors.index.json"));
+}
+#endif
 
 TEST(HubTest, DefaultCacheOverride) {
     const auto* original = std::getenv("KIDI_HUB");

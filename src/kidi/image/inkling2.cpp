@@ -53,11 +53,15 @@ auto inkling2_patchify(const RgbImage& image, const Inkling2ImageOptions& option
                         for (std::int32_t x = 0; x < patch; ++x) {
                             const auto top = row * block + inner_y * patch + y;
                             const auto left = column * block + inner_x * patch + x;
-                            const auto* pixel =
-                                image.pixels.data() + (static_cast<std::size_t>(top) * image.width + left) * 3;
-                            const bool inside = top < image.height && left < image.width;
-                            for (std::int32_t channel = 0; channel < 3; ++channel)
-                                *out++ = inside ? 2.F * pixel[channel] - 1.F : PAD;
+                            if (top < image.height && left < image.width) {
+                                const auto* pixel =
+                                    image.pixels.data() + (static_cast<std::size_t>(top) * image.width + left) * 3;
+                                for (std::int32_t channel = 0; channel < 3; ++channel)
+                                    *out++ = 2.F * pixel[channel] - 1.F;
+                            } else {
+                                std::fill_n(out, 3, PAD);
+                                out += 3;
+                            }
                         }
     return result;
 }
