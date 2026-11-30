@@ -151,6 +151,33 @@ TEST_F(FusedMetalTest, ShortConvolutionMatchesCpu) {
     expect_close(state_gpu, cpu_state, 0.F);
 }
 
+TEST_F(FusedMetalTest, GatedDeltaNetOperatorsMatchCpu) {
+    // Widths off the 32-lane grid exercise partial simdgroups and inactive value columns.
+    constexpr std::int64_t KEY_HEADS = 2, VALUE_HEADS = 4, KEY_WIDTH = 48, VALUE_WIDTH = 40, KERNEL = 4;
+    constexpr std::int64_t CHANNELS = 2 * KEY_HEADS * KEY_WIDTH + VALUE_HEADS * VALUE_WIDTH;
+    const auto [gate, gate_gpu] = pair({3, 70}, 3.F);
+    const auto [value, value_gpu] = pair({3, 70});
+    expect_close(gpu.sigmoid_multiply(gate_gpu, value_gpu), cpu.sigmoid_multiply(gate, value), 1e-5F);
+
+    const auto [weight, weight_gpu] = pair({CHANNELS, KERNEL}, 0.5F);
+    const auto [a_log, a_log_gpu] = pair({VALUE_HEADS}, 0.5F);
+    const auto [dt_bias, dt_bias_gpu] = pair({VALUE_HEADS});
+    auto [history, history_gpu] = pair({KERNEL - 1, CHANNELS});
+    auto [recurrent, recurrent_gpu] = pair({VALUE_HEADS, KEY_WIDTH, VALUE_WIDTH}, 0.1F);
+    for (const std::int64_t tokens : {5, 1, 1}) {
+        const auto [input, input_gpu] = pair({1, tokens, CHANNELS});
+        const auto [a, a_gpu] = pair({1, tokens, VALUE_HEADS});
+        const auto [b, b_gpu] = pair({1, tokens, VALUE_HEADS});
+        const auto mixed = cpu.causal_convolution_silu(input, weight, history);
+        const auto mixed_gpu = gpu.causal_convolution_silu(input_gpu, weight_gpu, history_gpu);
+        expect_close(mixed_gpu, mixed, 1e-5F);
+        expect_close(history_gpu, history, 0.F);
+        expect_close(gpu.gated_delta_rule(mixed_gpu, a_gpu, b_gpu, a_log_gpu, dt_bias_gpu, recurrent_gpu, KEY_HEADS),
+                     cpu.gated_delta_rule(mixed, a, b, a_log, dt_bias, recurrent, KEY_HEADS), 1e-4F);
+        expect_close(recurrent_gpu, recurrent, 1e-4F);
+    }
+}
+
 TEST_F(FusedMetalTest, RelativeAttentionMatchesCpu) {
     constexpr std::int64_t TOKENS = 3, HEADS = 4, KEY_HEADS = 2, WIDTH = 64, EXTENT = 5, CAPACITY = 40;
     const auto [query, query_gpu] = pair({TOKENS, HEADS * WIDTH});
@@ -272,7 +299,7 @@ TEST_F(FusedMetalTest, VqExpertPrefillMatchesSingleTokenArithmetic) {
 
 TEST(Inkling2MetalTest, CacheGrowthKeepsPrefix) {
     const auto config = YAML::Load(R"(
-type: inkling2_text
+type: inkling2
 model_type: inkling2_loop_text
 hidden_size: 64
 num_hidden_layers: 2
@@ -370,6 +397,51 @@ TEST_F(FusedMetalTest, VqPrefillReportsInvalidExpertId) {
         EXPECT_EQ(failure.error().code, ErrorCode::INVALID_ARGUMENT);
         EXPECT_EQ(failure.error().message, "Metal expert ID out of bounds");
     }
+}
+
+TEST_F(FusedMetalTest, Int8CacheSupportsSmallGroupsAndRejectsInvalidGeometry) {
+    constexpr std::int64_t TOKENS = 3, HEADS = 2, WIDTH = 32, CAPACITY = 5, KV = HEADS * WIDTH;
+    std::vector<float> rows(TOKENS * KV);
+    for (std::size_t i = 0; i < rows.size(); ++i)
+        rows[i] = static_cast<float>((static_cast<int>(i % 8) * 32 - 127) * static_cast<int>(1 + (i / 8) % 4));
+    const auto source = host({TOKENS, HEADS, WIDTH}, rows);
+    const auto source_gpu = require(source.to(Device::apple_gpu()));
+    const std::array<std::int32_t, TOKENS> indices{4, 0, 2};
+    const auto positions = require(Tensor::from_host({TOKENS}, std::span<const std::int32_t>(indices)));
+    const auto positions_gpu = require(positions.to(Device::apple_gpu()));
+    for (const std::int64_t group : {8, 16, 32}) {
+        SCOPED_TRACE(group);
+        auto cache = require(Tensor::zeros({1, CAPACITY, KV}, DType::I8));
+        auto scales = require(Tensor::zeros({CAPACITY, KV / group}, DType::F32));
+        auto cache_gpu = require(cache.to(Device::apple_gpu()));
+        auto scales_gpu = require(scales.to(Device::apple_gpu()));
+        cpu.quantize_cache_(cache, scales, source, positions);
+        gpu.quantize_cache_(cache_gpu, scales_gpu, source_gpu, positions_gpu);
+        gpu.synchronize();
+        EXPECT_EQ(require(cache_gpu.copy_to_host()), require(cache.copy_to_host()));
+        expect_close(scales_gpu, scales, 1e-6F);
+    }
+
+    auto cache = require(Tensor::zeros({1, CAPACITY, KV}, DType::I8, Device::apple_gpu()));
+    auto scales = require(Tensor::zeros({CAPACITY, KV / 32}, DType::F32, Device::apple_gpu()));
+    auto wrong_rank = require(Tensor::zeros({CAPACITY}, DType::F32, Device::apple_gpu()));
+    EXPECT_THROW(gpu.quantize_cache_(cache, wrong_rank, source_gpu, positions_gpu), ops::Failure);
+    auto no_groups = require(Tensor::zeros({CAPACITY, 0}, DType::F32, Device::apple_gpu()));
+    EXPECT_THROW(gpu.quantize_cache_(cache, no_groups, source_gpu, positions_gpu), ops::Failure);
+    const auto no_heads = require(Tensor::zeros({TOKENS, 0, WIDTH}, DType::F32, Device::apple_gpu()));
+    EXPECT_THROW(gpu.quantize_cache_(cache, scales, no_heads, positions_gpu), ops::Failure);
+    const auto no_tokens = require(Tensor::zeros({0, HEADS, WIDTH}, DType::F32, Device::apple_gpu()));
+    const auto no_positions = require(Tensor::zeros({0}, DType::I32, Device::apple_gpu()));
+    EXPECT_THROW(gpu.quantize_cache_(cache, scales, no_tokens, no_positions), ops::Failure);
+
+    const auto wide_gpu = require(Tensor::zeros({TOKENS, HEADS, 64}, DType::F32, Device::apple_gpu()));
+    auto wide_cache = require(Tensor::zeros({1, CAPACITY, HEADS * 64}, DType::I8, Device::apple_gpu()));
+    auto wide_scales = require(Tensor::zeros({CAPACITY, HEADS}, DType::F32, Device::apple_gpu()));
+    EXPECT_THROW(gpu.quantize_cache_(wide_cache, wide_scales, wide_gpu, positions_gpu), ops::Failure);
+    const auto misaligned = require(Tensor::zeros({TOKENS, 4, 24}, DType::F32, Device::apple_gpu()));
+    auto misaligned_cache = require(Tensor::zeros({1, CAPACITY, 96}, DType::I8, Device::apple_gpu()));
+    auto misaligned_scales = require(Tensor::zeros({CAPACITY, 3}, DType::F32, Device::apple_gpu()));
+    EXPECT_THROW(gpu.quantize_cache_(misaligned_cache, misaligned_scales, misaligned, positions_gpu), ops::Failure);
 }
 
 TEST_F(FusedMetalTest, RelativeAttentionBf16AndInt8CacheMatchCpu) {
@@ -530,6 +602,58 @@ TEST_F(FusedMetalTest, RelativeAttentionSwaRingBufferMatchesLinearCpu) {
                 }
             }
         }
+    }
+}
+
+TEST_F(FusedMetalTest, Int8GroupedQueryAttentionMatchesCpu) {
+    constexpr std::int64_t HEADS = 8, KV_HEADS = 2, DIM = 64, CAP = 32, KV = KV_HEADS * DIM, GROUPS = KV / 32;
+    const auto [k_cpu_in, k_gpu_in] = pair({CAP, KV_HEADS, DIM}, 0.5F);
+    const auto [v_cpu_in, v_gpu_in] = pair({CAP, KV_HEADS, DIM}, 0.5F);
+    auto k_cpu = require(Tensor::zeros({1, CAP, KV}, DType::I8, Device::cpu()));
+    auto v_cpu = require(Tensor::zeros({1, CAP, KV}, DType::I8, Device::cpu()));
+    auto ks_cpu = require(Tensor::zeros({CAP, GROUPS}, DType::F32, Device::cpu()));
+    auto vs_cpu = require(Tensor::zeros({CAP, GROUPS}, DType::F32, Device::cpu()));
+    auto k_gpu = require(Tensor::zeros({1, CAP, KV}, DType::I8, Device::apple_gpu()));
+    auto v_gpu = require(Tensor::zeros({1, CAP, KV}, DType::I8, Device::apple_gpu()));
+    auto ks_gpu = require(Tensor::zeros({CAP, GROUPS}, DType::F32, Device::apple_gpu()));
+    auto vs_gpu = require(Tensor::zeros({CAP, GROUPS}, DType::F32, Device::apple_gpu()));
+
+    std::vector<std::int32_t> pos(CAP);
+    std::iota(pos.begin(), pos.end(), 0);
+    const auto pos_cpu = require(Tensor::from_host({CAP}, std::span<const std::int32_t>(pos), Device::cpu()));
+    const auto pos_gpu = require(pos_cpu.to(Device::apple_gpu()));
+    cpu.quantize_cache_(k_cpu, ks_cpu, k_cpu_in, pos_cpu);
+    cpu.quantize_cache_(v_cpu, vs_cpu, v_cpu_in, pos_cpu);
+    gpu.quantize_cache_(k_gpu, ks_gpu, k_gpu_in, pos_gpu);
+    gpu.quantize_cache_(v_gpu, vs_gpu, v_gpu_in, pos_gpu);
+
+    for (const auto [start, tokens] : {std::pair{0, 12}, std::pair{23, 1}}) {
+        const auto extent = start + tokens;
+        const auto [q_cpu, q_gpu] = pair({1, tokens, HEADS * DIM}, 0.4F);
+        std::vector<float> mask_vals(static_cast<std::size_t>(tokens * extent),
+                                     -std::numeric_limits<float>::infinity());
+        for (int t = 0; t < tokens; ++t) std::fill_n(mask_vals.data() + t * extent, start + t + 1, 0.F);
+        const auto mask_cpu =
+            require(Tensor::from_host({1, 1, tokens, extent}, std::span<const float>(mask_vals), Device::cpu()));
+        const auto mask_gpu = require(mask_cpu.to(Device::apple_gpu()));
+        const ops::BlockwiseQuantization kq_cpu{.block_size = 32, .dynamic_scales = ks_cpu};
+        const ops::BlockwiseQuantization vq_cpu{.block_size = 32, .dynamic_scales = vs_cpu};
+        const ops::BlockwiseQuantization kq_gpu{.block_size = 32, .dynamic_scales = ks_gpu};
+        const ops::BlockwiseQuantization vq_gpu{.block_size = 32, .dynamic_scales = vs_gpu};
+        const float scale = 1.F / std::sqrt(static_cast<float>(DIM));
+        const auto k_sub_cpu =
+            require(require(require(k_cpu.select(0, 0)).narrow(0, 0, extent)).reshape({1, extent, KV}));
+        const auto v_sub_cpu =
+            require(require(require(v_cpu.select(0, 0)).narrow(0, 0, extent)).reshape({1, extent, KV}));
+        const auto k_sub_gpu =
+            require(require(require(k_gpu.select(0, 0)).narrow(0, 0, extent)).reshape({1, extent, KV}));
+        const auto v_sub_gpu =
+            require(require(require(v_gpu.select(0, 0)).narrow(0, 0, extent)).reshape({1, extent, KV}));
+        const auto out_cpu = cpu.grouped_query_attention(q_cpu, k_sub_cpu, v_sub_cpu, HEADS, KV_HEADS, mask_cpu, scale,
+                                                         0, kq_cpu, vq_cpu);
+        const auto out_gpu = gpu.grouped_query_attention(q_gpu, k_sub_gpu, v_sub_gpu, HEADS, KV_HEADS, mask_gpu, scale,
+                                                         0, kq_gpu, vq_gpu);
+        expect_close(out_gpu, out_cpu, 1e-4F);
     }
 }
 } // namespace

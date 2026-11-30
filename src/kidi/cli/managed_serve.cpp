@@ -383,7 +383,7 @@ auto configure_managed_agent_parser(ArgumentParser& parser) -> void {
         .help("inference backend; auto prefers CUDA, then Metal, then CPU");
     parser.add_argument("--precision")
         .default_value(std::string("auto"))
-        .choices({"auto", "checkpoint", "bf16", "vq3d-hybrid"})
+        .choices({"auto", "checkpoint", "bf16", "q8", "q4", "vq3d-hybrid"})
         .help("weight quantization policy (auto selects vq3d-hybrid for Inkling-2 on Metal)");
     parser.add_argument("--kv-cache-precision")
         .dest("kv_cache_precision")

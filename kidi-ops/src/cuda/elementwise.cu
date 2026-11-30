@@ -30,6 +30,8 @@ __global__ void pointwise(Launch plan) {
                  read(plan.inputs[1], index);
     if (plan.operation == static_cast<int>(Op::SILU_MULTIPLY))
         result = left / (1 + expf(-left)) * read(plan.inputs[1], index);
+    if (plan.operation == static_cast<int>(Op::SIGMOID_MULTIPLY))
+        result = read(plan.inputs[1], index) / (1 + expf(-left));
     if (plan.operation == static_cast<int>(Op::ROTARY)) {
         const auto width = plan.output.shape[3], half = width / 2;
         const auto column = index % width;

@@ -181,4 +181,43 @@ auto DecoderBlockImpl::forward(ops::Context& context, const Tensor& input, const
         cross_attention_->forward(context, query_->forward(context, normalized_self), source, source_mask));
     return context.add(hidden, feed_forward_->forward(context, normalized));
 }
+VisionAttentionImpl::VisionAttentionImpl(std::int32_t hidden, std::int32_t heads)
+    : hidden_(hidden), heads_(heads), qkv_(hidden, 3 * hidden, true, true), proj_(hidden, hidden, true, true) {
+    register_module("qkv", qkv_);
+    register_module("proj", proj_);
+}
+
+auto VisionAttentionImpl::forward(ops::Context& context, const Tensor& input, const Tensor& cosine, const Tensor& sine,
+                                  std::int64_t segments) const -> Tensor {
+    // Bounds CPU attention scores to rows x segment length per head.
+    constexpr std::int64_t ROWS = 256;
+    const auto length = static_cast<std::int64_t>(input.size(1));
+    const auto width = hidden_ / heads_;
+    const auto packed = qkv_->forward(context, input);
+    const auto rotate = [&](std::int64_t index) {
+        const auto shaped =
+            context.reshape(context.slice(packed, 2, index * hidden_, hidden_), {1, length, heads_, width});
+        return context.reshape(context.rotary(shaped, cosine, sine), {1, length, hidden_});
+    };
+    const auto query = rotate(0), key = rotate(1);
+    const auto value = context.slice(packed, 2, 2 * hidden_, hidden_);
+    const auto segment = length / segments;
+    const auto scale = 1.F / std::sqrt(static_cast<float>(width));
+    const auto mask = require(Tensor::zeros({1, 1, 1, segment}, tensor::DType::F32, context.device()));
+    auto attended = require(Tensor::empty({1, length, hidden_}, tensor::DType::F32, context.device()));
+    for (std::int64_t start = 0; start < length; start += segment) {
+        const auto segment_key = context.slice(key, 1, start, segment);
+        const auto segment_value = context.slice(value, 1, start, segment);
+        for (std::int64_t row = 0; row < segment; row += ROWS) {
+            const auto count = std::min(ROWS, segment - row);
+            context.copy_slice_(
+                attended,
+                context.grouped_query_attention(context.slice(query, 1, start + row, count), segment_key, segment_value,
+                                                heads_, heads_, mask, scale),
+                1, start + row);
+        }
+    }
+    return proj_->forward(context, attended);
+}
+
 } // namespace kidi::layers

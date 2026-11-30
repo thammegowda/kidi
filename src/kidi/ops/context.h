@@ -57,6 +57,8 @@ struct BlockwiseQuantization {
     std::vector<float> scales;
     std::vector<std::int32_t> zero_points;
     std::size_t block_size = 0;
+    /// Per-position F32 group scales [capacity, key_heads * groups_per_head] for dynamically quantized KV caches.
+    Tensor dynamic_scales;
 };
 
 /// Work applied to a projection's input before it is quantized. CUDA prefill fuses it into the projection's
@@ -158,7 +160,7 @@ public:
     auto crop_local_attention() const noexcept -> bool;
     auto prefill_chunk_size(std::size_t requested) const -> std::size_t;
     auto prepare_linear_weights(const Tensor& weight, std::int32_t bits, std::int32_t group_size = 128,
-                                bool packed_prefill = true) -> void;
+                                bool packed_prefill = true, bool eager = false) -> void;
     auto bind_packed_zero(const Tensor& scales, Tensor zeros) -> void;
     auto add(const Tensor& left, const Tensor& right) -> Tensor;
     auto add_(Tensor& left, const Tensor& right) -> Tensor&;
@@ -173,10 +175,9 @@ public:
                                  std::int64_t key_start = 0, const BlockwiseQuantization& key_quantization = {},
                                  const BlockwiseQuantization& value_quantization = {}) -> Tensor;
     /// CUDA causal attention uses I32 query positions shaped [1, 1, queries, 1]; window 0 means unbounded history.
-    auto grouped_query_attention_causal(const Tensor& query, const Tensor& key, const Tensor& value,
-                                        std::int32_t heads, std::int32_t key_value_heads,
-                                        const Tensor& query_positions, std::int64_t window, float scale = 1.F,
-                                        std::int64_t key_start = 0,
+    auto grouped_query_attention_causal(const Tensor& query, const Tensor& key, const Tensor& value, std::int32_t heads,
+                                        std::int32_t key_value_heads, const Tensor& query_positions,
+                                        std::int64_t window, float scale = 1.F, std::int64_t key_start = 0,
                                         const BlockwiseQuantization& key_quantization = {},
                                         const BlockwiseQuantization& value_quantization = {}) -> Tensor;
     auto rotary(const Tensor& input, const Tensor& cosine, const Tensor& sine) -> Tensor;
@@ -196,6 +197,17 @@ public:
     auto gelu_gate(const Tensor& gate_up) -> Tensor;
     auto silu_gate(const Tensor& gate_up, float gate_cap = 0.F, float up_cap = 0.F, const Tensor& row_weights = {})
         -> Tensor;
+    /// value * sigmoid(gate) for same-shaped operands. CPU only.
+    auto sigmoid_multiply(const Tensor& gate, const Tensor& value) -> Tensor;
+    /// Depthwise causal convolution + SiLU of `input` [..., tokens, channels] with `weight` [channels, kernel];
+    /// `state` (F32 [kernel - 1, channels]) supplies earlier rows and is advanced in place. Returns F32. CPU only.
+    auto causal_convolution_silu(const Tensor& input, const Tensor& weight, Tensor& state) -> Tensor;
+    /// Gated DeltaNet recurrence (see cpu::gated_delta_rule) over `mixed` [..., tokens, 2 * key_heads * key_width +
+    /// value_heads * value_width] with `a`/`b` [..., tokens, value_heads] and per-head `a_log`/`dt_bias`. `state`
+    /// (F32 [value_heads, key_width, value_width]) is advanced in place. Returns F32 [1, tokens, value_heads *
+    /// value_width]. CPU only.
+    auto gated_delta_rule(const Tensor& mixed, const Tensor& a, const Tensor& b, const Tensor& a_log,
+                          const Tensor& dt_bias, Tensor& state, std::int64_t key_heads) -> Tensor;
     /// Expands NVFP4 (U8, E4M3 block scales and FP32 expert scales) or MXFP8 (E4M3, U8 exponents) to
     /// BF16 [experts, rows, columns] for reference comparisons. Native inference does not expand or rearrange weights.
     auto dequantize_experts(const Tensor& values, const Tensor& scales, const Tensor& global = {},
@@ -280,14 +292,15 @@ public:
     auto l2_clip(const Tensor& input, const Tensor& scale, float threshold) -> Tensor;
     /// Causal attention of [tokens, heads * width] queries over [capacity, key_heads * width] caches, with relative
     /// logits [tokens, heads, extent], sink logits [tokens, heads] and sigmoid `gate`. I8 caches require F32 scales
-    /// [capacity, key_heads * groups_per_head]; scale groups must divide each head's width (32 columns on CUDA and
-    /// Metal, which also require `positions`).
+    /// [capacity, key_heads * groups_per_head]; scale groups must divide each head's width (32 columns on CUDA, up to
+    /// 32 on Metal, both of which also require `positions`).
     auto relative_attention(const Tensor& query, const Tensor& key, const Tensor& value, const Tensor& relative,
                             const Tensor& sink, const Tensor& gate, RelativeAttention shape,
                             const Tensor& positions = {}, const Tensor& key_scales = {},
                             const Tensor& value_scales = {}) -> Tensor;
     /// Quantizes [tokens, heads, width] into I8 cache [1, capacity, heads * width] at cache rows `positions`, with F32
-    /// scales [capacity, heads * groups_per_head] (32 columns per group on CUDA and Metal). Other rows are unchanged.
+    /// scales [capacity, heads * groups_per_head] (32 columns per group on CUDA, up to 32 on Metal). Other rows are
+    /// unchanged.
     /// On CUDA, U64 [tokens] `cache`/`scales` tables write each token into its own request's cache.
     auto quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input, const Tensor& positions) -> void;
     /// Scatters BF16 key and value updates [1, tokens, width] into per-request CUDA caches `key_ptrs` and `value_ptrs`
@@ -296,12 +309,13 @@ public:
                              const Tensor& value_updates, const Tensor& indices, std::int64_t capacity) -> void;
     /// Returns the raw device address of a contiguous device tensor (CUDA), or 0 when unsupported.
     auto device_address(const Tensor& tensor) const noexcept -> std::uint64_t;
-    /// Unit-RMS-normalizes `destination` and `message` [tokens, width] and writes concatenated BF16 [tokens, 2 * width].
+    /// Unit-RMS-normalizes `destination` and `message` [tokens, width] and writes concatenated BF16 [tokens, 2 *
+    /// width].
     auto blend_prologue(const Tensor& destination, const Tensor& message, float epsilon) -> Tensor;
     /// Computes mixed = destination * (1 + tanh(forget)) + message * tanh(gain) from [tokens, 2 * width]
     /// `gain_forget`, RMS-normalizes by `norm` [width], and writes BF16 [tokens, width].
-    auto blend_epilogue(const Tensor& destination, const Tensor& message, const Tensor& gain_forget,
-                        const Tensor& norm, float epsilon) -> Tensor;
+    auto blend_epilogue(const Tensor& destination, const Tensor& message, const Tensor& gain_forget, const Tensor& norm,
+                        float epsilon) -> Tensor;
     auto rms_norm(const Tensor& input, const Tensor& scale, float epsilon,
                   std::optional<tensor::DType> output_dtype = std::nullopt) -> Tensor;
     auto rms_rotary(const Tensor& input, const Tensor& scale, const Tensor& cosine, const Tensor& sine, float epsilon)

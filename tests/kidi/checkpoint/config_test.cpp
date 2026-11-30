@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -49,8 +50,9 @@ const auto RTG_MANIFEST = R"({
 class ConfigTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        directory = std::filesystem::temp_directory_path() /
-                    (std::string("kidi-config-test-") + ::testing::UnitTest::GetInstance()->current_test_info()->name());
+        directory =
+            std::filesystem::temp_directory_path() /
+            (std::string("kidi-config-test-") + ::testing::UnitTest::GetInstance()->current_test_info()->name());
         std::filesystem::remove_all(directory);
         std::filesystem::create_directories(directory);
         write(directory / "model.safetensors");
@@ -97,7 +99,8 @@ TEST_F(ConfigTest, RejectsInvalidManifestPaths) {
             write(directory / "invalid.json", YAML::Dump(invalid));
             auto result = kidi::checkpoint::load_config(directory / "invalid.json");
             ASSERT_FALSE(result);
-            EXPECT_EQ(result.error().code, kidi::ErrorCode::INVALID_MANIFEST);
+            EXPECT_EQ(result.error().code, std::string_view(bad_path) == "missing" ? kidi::ErrorCode::IO
+                                                                                   : kidi::ErrorCode::INVALID_MANIFEST);
         }
     }
 }
@@ -178,6 +181,10 @@ TEST_F(ConfigTest, LegacyOmniVoice) {
     EXPECT_EQ((*legacy_config)["model"]["type"].as<std::string>(), "omnivoice");
     EXPECT_EQ((*legacy_config)["tokenizer_file"].as<std::string>(), (legacy_dir / "tokenizer.json.gz").string());
     EXPECT_EQ((*legacy_config)["synthesis"]["steps"].as<int>(), 32);
+    std::filesystem::remove(legacy_dir / "model.yaml");
+    const auto missing_fallback = kidi::checkpoint::load_config(legacy_dir);
+    ASSERT_FALSE(missing_fallback);
+    EXPECT_EQ(missing_fallback.error().code, kidi::ErrorCode::IO);
 }
 
 TEST_F(ConfigTest, LoadsKokoroManifest) {
@@ -214,11 +221,11 @@ TEST_F(ConfigTest, ImportsGemmaHubConfig) {
                 document["quantization_config"] = YAML::Null;
             write(directory / "config.json", YAML::Dump(document));
             const auto imported = kidi::checkpoint::load_config(directory);
-            SCOPED_TRACE(::testing::Message() << "Gemma runtime import failed for hidden=" << hidden
-                                              << " quantized=" << quantized << ": "
-                                              << (imported ? YAML::Dump(*imported) : imported.error().message));
+            SCOPED_TRACE(::testing::Message()
+                         << "Gemma runtime import failed for hidden=" << hidden << " quantized=" << quantized << ": "
+                         << (imported ? YAML::Dump(*imported) : imported.error().message));
             ASSERT_TRUE(imported.has_value());
-            EXPECT_EQ((*imported)["model"]["type"].as<std::string>(), "gemma4_text");
+            EXPECT_EQ((*imported)["model"]["type"].as<std::string>(), "gemma4");
             EXPECT_EQ((*imported)["model"]["hidden_size"].as<int>(), hidden);
             EXPECT_TRUE((*imported)["model"]["tie_word_embeddings"].as<bool>());
             EXPECT_EQ(static_cast<bool>((*imported)["model"]["quantization_config"]), quantized);
@@ -242,25 +249,17 @@ TEST_F(ConfigTest, ImportsInklingHubConfig) {
       "text_config":{"model_max_length":1048576,"eos_token_id":1,"torch_dtype":"bfloat16"}
     })");
     write(directory / "model-00001-of-00001.safetensors");
-    write(directory / "generation_config.json", R"({"eos_token_id":[200006,200007],"pad_token_id":199999})");
+    write(directory / "generation_config.json", "[]");
     auto inkling = kidi::checkpoint::load_config(directory);
     ASSERT_TRUE(inkling.has_value()) << inkling.error().message;
     EXPECT_EQ((*inkling)["model"]["dtype"].as<std::string>(), "bfloat16");
     EXPECT_EQ((*inkling)["model"]["max_position_embeddings"].as<int>(), 1048576);
     EXPECT_EQ((*inkling)["model"]["quantization_config"]["quant_algo"].as<std::string>(), "NVFP4");
     EXPECT_FALSE(kidi::checkpoint::native_qat((*inkling)["model"]));
-    EXPECT_EQ((*inkling)["generation"]["eos_token_id"].as<std::vector<int>>(), (std::vector<int>{200006, 200007}));
-    EXPECT_EQ((*inkling)["generation"]["pad_token_id"].as<int>(), 199999);
+    EXPECT_EQ((*inkling)["generation"]["eos_token_id"].as<int>(), 200006) << "generation_config.json must be ignored";
+    EXPECT_FALSE((*inkling)["generation"]["stop_tokens"]);
     EXPECT_FALSE((*inkling)["special_tokens"]);
     EXPECT_FALSE((*inkling)["parameter_tensor"]);
-    std::filesystem::remove(directory / "generation_config.json");
-    inkling = kidi::checkpoint::load_config(directory);
-    ASSERT_TRUE(inkling.has_value()) << inkling.error().message;
-    EXPECT_EQ((*inkling)["generation"]["eos_token_id"].as<int>(), 200006);
-    write(directory / "generation_config.json", "[]");
-    const auto malformed_generation = kidi::checkpoint::load_config(directory);
-    ASSERT_FALSE(malformed_generation);
-    EXPECT_EQ(malformed_generation.error().code, kidi::ErrorCode::INVALID_MANIFEST);
 }
 
 TEST_F(ConfigTest, ImportsGemmaConfig) {
@@ -275,16 +274,36 @@ TEST_F(ConfigTest, ImportsGemmaConfig) {
     EXPECT_TRUE(kidi::checkpoint::native_qat((*gemma_generation)["model"]));
     EXPECT_EQ((*gemma_generation)["model"]["dtype"].as<std::string>(), "bfloat16");
     EXPECT_EQ((*gemma_generation)["generation"]["eos_token_id"].as<std::vector<int>>(), (std::vector<int>{1, 106}));
+    EXPECT_EQ((*gemma_generation)["generation"]["stop_tokens"].as<std::vector<std::string>>(),
+              (std::vector<std::string>{"<|tool_response>"}));
     const auto chat_files = kidi::checkpoint::hub_files(YAML::LoadFile((directory / "config.json").string()));
     ASSERT_TRUE(chat_files.has_value()) << chat_files.error().message;
-    EXPECT_TRUE(std::ranges::contains(*chat_files, "generation_config.json"));
+    EXPECT_TRUE(std::ranges::contains(*chat_files, "tokenizer_config.json"));
+    EXPECT_FALSE(std::ranges::contains(*chat_files, "generation_config.json"));
+    EXPECT_FALSE(std::ranges::contains(*chat_files, "chat_template.jinja"));
     auto relocated_tokenizer = YAML::LoadFile((directory / "config.json").string());
     relocated_tokenizer["tokenizer_file"] = "text/tokenizer.json";
     const auto relocated_files = kidi::checkpoint::hub_files(relocated_tokenizer);
     ASSERT_TRUE(relocated_files.has_value()) << relocated_files.error().message;
-    EXPECT_TRUE(std::ranges::contains(*relocated_files, "generation_config.json"));
-    EXPECT_FALSE(std::ranges::contains(*relocated_files, "text/generation_config.json"));
     EXPECT_TRUE(std::ranges::contains(*relocated_files, "text/tokenizer_config.json"));
+}
+
+TEST_F(ConfigTest, HubWeightCandidatesRespectOverride) {
+    auto config = YAML::Load(R"({"model_type":"qwen3_5","text_config":{}})");
+    const auto preferred = kidi::checkpoint::hub_files(config);
+    const auto candidates = kidi::checkpoint::hub_files(config, true);
+    ASSERT_TRUE(preferred) << preferred.error().message;
+    ASSERT_TRUE(candidates) << candidates.error().message;
+    EXPECT_TRUE(std::ranges::contains(*preferred, "model.safetensors.index.json"));
+    EXPECT_FALSE(std::ranges::contains(*preferred, "model.safetensors"));
+    EXPECT_TRUE(std::ranges::contains(*candidates, "model.safetensors"));
+
+    config["weights_file"] = "custom.safetensors";
+    const auto explicit_weights = kidi::checkpoint::hub_files(config, true);
+    ASSERT_TRUE(explicit_weights) << explicit_weights.error().message;
+    EXPECT_TRUE(std::ranges::contains(*explicit_weights, "custom.safetensors"));
+    EXPECT_FALSE(std::ranges::contains(*explicit_weights, "model.safetensors.index.json"));
+    EXPECT_FALSE(std::ranges::contains(*explicit_weights, "model.safetensors"));
 }
 
 TEST_F(ConfigTest, ImportsWhisperHubConfig) {
@@ -355,8 +374,8 @@ TEST_F(ConfigTest, ConcurrentProcessesSharePreparedCheckpoint) {
     const auto policy = [](const YAML::Node& config) -> kidi::Result<kidi::checkpoint::Preparation> {
         auto result = FixtureModel::preparation(config);
         if (!result) return result;
-        result->convert = [](const YAML::Node& model, const kidi::checkpoint::Weights& weights)
-            -> kidi::Result<kidi::StateDict> {
+        result->convert = [](const YAML::Node& model,
+                             const kidi::checkpoint::Weights& weights) -> kidi::Result<kidi::StateDict> {
             std::ofstream(model["marker"].as<std::string>(), std::ios::app) << "converted\n";
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             return weights.state_dict();
@@ -382,5 +401,18 @@ TEST_F(ConfigTest, ConcurrentProcessesSharePreparedCheckpoint) {
     EXPECT_FALSE(std::getline(marker, line)) << "concurrent callers must not convert twice";
 }
 #endif
+
+TEST(PackageExamplesTest, ListsExampleIdsByTask) {
+    const auto all = kidi::checkpoint::package_examples();
+    EXPECT_FALSE(all.empty());
+    for (const auto& entry : all) {
+        EXPECT_FALSE(entry.type.empty());
+        EXPECT_FALSE(entry.examples.empty());
+        for (const auto& id : entry.examples) EXPECT_TRUE(id.starts_with('@')) << id;
+    }
+    const auto chat = kidi::checkpoint::package_examples("chat");
+    EXPECT_TRUE(std::ranges::any_of(chat, [](const auto& entry) { return entry.type == "qwen3_5"; }));
+    EXPECT_FALSE(std::ranges::any_of(chat, [](const auto& entry) { return entry.type == "whisper"; }));
+}
 
 } // namespace

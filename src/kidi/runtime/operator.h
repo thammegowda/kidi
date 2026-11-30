@@ -92,7 +92,10 @@ enum class Operation {
     SCATTER_KV,
     QUANTIZE_CACHE,
     BLEND_PROLOGUE,
-    BLEND_EPILOGUE
+    BLEND_EPILOGUE,
+    SIGMOID_MULTIPLY,
+    CAUSAL_CONVOLUTION,
+    GATED_DELTA_RULE
 };
 struct BlockwiseQuantizationSpec {
     std::span<const float> scales;

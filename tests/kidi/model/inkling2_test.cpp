@@ -533,6 +533,34 @@ auto check_cuda_batched_decode(const std::shared_ptr<model::CausalLanguageModel>
     ops::set_profile_options(previous);
     EXPECT_NE(captures.find("kidi_cuda_graph|key=inkling2_batch:3:"), std::string::npos)
         << "batched decode did not run through a compiled CUDA graph";
+
+    const auto position = serial_states[0]->sequence_position();
+    const auto invalid_image =
+        require(tensor::Tensor::zeros({1, 1, model->hidden_size() - 1}, tensor::DType::F32, tensor::Device::cuda()));
+    require(serial_states[0]->attach_embeddings({{position, invalid_image}}));
+    const auto invalid_single = model->forward_token(std::span(&serial_tokens[0], 1), *serial_states[0]);
+    ASSERT_FALSE(invalid_single);
+    EXPECT_EQ(invalid_single.error().code, ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(serial_states[0]->sequence_position(), position);
+
+    require(batch_states[0]->attach_embeddings({{position, invalid_image}}));
+    const auto invalid_batch = model->forward_batch_tokens(batch_tokens, state_ptrs);
+    ASSERT_FALSE(invalid_batch);
+    EXPECT_EQ(invalid_batch.error().code, ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(batch_states[0]->sequence_position(), position);
+
+    std::vector<float> image_values(static_cast<std::size_t>(model->hidden_size()));
+    for (std::size_t i = 0; i < image_values.size(); ++i) image_values[i] = std::sin(static_cast<float>(i) * 0.1F);
+    const auto image = require(tensor::Tensor::from_host({1, 1, model->hidden_size()},
+                                                         std::span<const float>(image_values), tensor::Device::cuda()));
+    require(serial_states[0]->attach_embeddings({{position, image}}));
+    require(batch_states[0]->attach_embeddings({{position, image}}));
+    for (int step = 0; step < 2; ++step) {
+        for (std::size_t i = 0; i < texts.size(); ++i)
+            serial_tokens[i] = require(model->forward_token(std::span(&serial_tokens[i], 1), *serial_states[i]));
+        batch_tokens = require(model->forward_batch_tokens(batch_tokens, state_ptrs));
+        EXPECT_EQ(batch_tokens, serial_tokens) << "image step " << step;
+    }
 }
 
 TEST_F(Inkling2Test, CudaExecution) {

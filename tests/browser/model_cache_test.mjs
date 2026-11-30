@@ -380,6 +380,18 @@ test('Hub ranges are cached sign-flipped once and reload into owned memory witho
         const savedTemplate = cache.get(templateKey);
         cache.delete(templateKey);
         assert.equal(await isModelCached(source), false);
+        const tokenizerKey = new URL('tokenizer_config.json', source).href;
+        const savedTokenizer = cache.get(tokenizerKey);
+        for (const chat_template of ['{{ messages }}', [{name: 'default', template: '{{ messages }}'}]]) {
+            const metadata = JSON.stringify({chat_template});
+            cache.set(tokenizerKey, new Response(metadata, {headers: {'X-Kidi-Size': String(metadata.length)}}));
+            assert.equal(await isModelCached(source), true);
+            const inline = runtime();
+            await loadModel(inline, source, () => {}, {cacheOnly: true});
+            assert.equal(inline.files.has('/model/chat_template.jinja'), false);
+            assert.equal(requests.length, count);
+        }
+        cache.set(tokenizerKey, savedTokenizer);
         cache.set(templateKey, savedTemplate);
         assert.equal(await isModelCached(source), true);
         assert.equal(requests.length, count);

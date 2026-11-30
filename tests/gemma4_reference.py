@@ -83,7 +83,7 @@ def generate(destination: Path, qat: bool = False):
     document = config.to_dict()
     document["global_head_dim"] = 8
     document["num_global_key_value_heads"] = None
-    document["type"] = "gemma4_text"
+    document["type"] = "gemma4"
     if qat:
         document["tie_word_embeddings"] = False
         document["quantization_config"] = {

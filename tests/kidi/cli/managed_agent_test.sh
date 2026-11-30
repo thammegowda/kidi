@@ -31,7 +31,8 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM
 
 mkdir "$model"
-cp "$fixture/"{config.json,model.safetensors} "$model/"
+cp "$fixture/model.safetensors" "$model/"
+sed 's/"eos_token_id": 1,/"eos_token_id": 4,/' "$fixture/config.json" > "$model/config.json"
 cat > "$model/tokenizer.json" <<'JSON'
 {
   "version":"1.0", "pre_tokenizer":{"type":"WhitespaceSplit"},
@@ -42,7 +43,6 @@ cat > "$model/tokenizer.json" <<'JSON'
 }
 JSON
 printf '{}\n' > "$model/tokenizer_config.json"
-printf '{"eos_token_id":4}\n' > "$model/generation_config.json"
 cat > "$model/chat_template.jinja" <<'JINJA'
 {%- if 'You are Kidi' in messages[0].content and 'run_command' in messages[0].content and tools and tools[0].function.name == 'read_file' -%}
 theta
@@ -145,6 +145,22 @@ if [[ -n ${KIDI_TEST_AUTO_CUDA:-} ]]; then
         --workspace "$root" --timeout-ms 30000 --max-tokens 8 --temperature 0 -p auto-cuda)" = lambda
     test "$(grep -l 'inference device: cuda:0 (backend=auto)' "$auto_root"/kidi-agent-*/*/serve.log | wc -l)" -eq 1
 fi
+
+# Q8 passes through the agent parser to its managed inference server.
+lowbit_runtime="$root/lowbit-runtime"
+mkdir -m 700 "$lowbit_runtime"
+XDG_RUNTIME_DIR="$lowbit_runtime" "$kidi" agent --model "$model" --backend ynnpack \
+    --precision q8 --threads 1 --workspace "$root" --timeout-ms 5000 \
+    --max-tokens 8 --temperature 0 --permissions none -p lowbit > "$root/q8.out"
+test -s "$root/q8.out"
+# The tiny Gemma projection width cannot use the default Q4 group size.
+if XDG_RUNTIME_DIR="$lowbit_runtime" "$kidi" agent --model "$model" --backend ynnpack \
+    --precision q4 --threads 1 --workspace "$root" --timeout-ms 5000 \
+    --max-tokens 8 --temperature 0 --permissions none -p lowbit > "$root/q4.out" 2> "$root/q4.log"; then
+    exit 1
+fi
+grep -q 'background inference exited during startup' "$root/q4.log"
+grep -q 'quantization group must divide projection width' "$lowbit_runtime"/kidi-agent-*/*/serve.log
 
 # Real inference with a tiny context: accumulate tasks, compact and continue.
 # The template measures long text without requiring the tiny fixture to

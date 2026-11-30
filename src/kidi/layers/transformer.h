@@ -73,6 +73,22 @@ private:
     std::int32_t heads_;
 };
 
+KIDI_MODULE(VisionAttention);
+
+/// Bidirectional ViT self-attention: fused `qkv` projection, half-split rotary on queries and keys, and an output
+/// `proj`. `segments` splits the sequence into equal attention segments (frames or images).
+class VisionAttentionImpl : public Module {
+public:
+    VisionAttentionImpl(std::int32_t hidden, std::int32_t heads);
+    /// `input` is [1, length, hidden]; `cosine`/`sine` are [1, length, 1, head_width / 2].
+    auto forward(ops::Context&, const Tensor& input, const Tensor& cosine, const Tensor& sine,
+                 std::int64_t segments = 1) const -> Tensor;
+
+private:
+    std::int64_t hidden_, heads_;
+    Linear qkv_, proj_;
+};
+
 KIDI_MODULE(FeedForward);
 
 /// Positionwise hidden-to-intermediate-to-hidden projections with GELU between them.

@@ -33,6 +33,11 @@ struct StateMappingSpec {
 auto prefix_state_mappings(std::string_view source_prefix, std::string_view destination_prefix,
                            std::span<const StateMappingSpec> mappings) -> std::vector<StateMappingSpec>;
 
+/// True for a Hugging Face `*.safetensors.index.json` shard index.
+auto is_shard_index(const std::filesystem::path& path) -> bool;
+/// Shard file names listed by a shard index's `weight_map`, relative to its directory, in sorted order.
+auto shard_files(const std::filesystem::path& index) -> Result<std::vector<std::string>>;
+
 class Weights {
 public:
     Weights(Weights&&) noexcept;
@@ -42,6 +47,7 @@ public:
     Weights(const Weights&) = delete;
     auto operator=(const Weights&) -> Weights& = delete;
 
+    /// Loads one Safetensors/GGML file, or every shard listed by a `*.safetensors.index.json`.
     static auto load(const std::filesystem::path& path, std::span<const StateMappingSpec> mappings = {})
         -> Result<Weights>;
     static auto save(const std::filesystem::path& path, const StateDict& state) -> Result<void>;

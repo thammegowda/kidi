@@ -25,7 +25,9 @@ struct GenerationOptions {
     float temperature = 0, top_p = 1;
     std::size_t top_k = 0;
     std::optional<std::uint64_t> seed = std::nullopt;
-    std::int32_t image_tokens = 280;
+    /// Soft-token budget per image (Gemma 4: exact budget; Qwen3.5: caps resized pixels at image_tokens * 32^2;
+    /// Inkling-2: downscales images above image_tokens 40x40 blocks).
+    std::int32_t image_tokens = model::VisionModel::DEFAULT_IMAGE_TOKENS;
     std::size_t image_max_pixels = image::MAX_RESIZED_PIXELS;
     std::function<void(std::string_view)> on_image_progress;
 };
@@ -143,10 +145,7 @@ public:
     auto prefill_logits(std::span<const std::int32_t> tokens) -> Result<tensor::Tensor>;
     auto native_qat() const -> bool { return checkpoint::native_qat(config_["model"]); }
     auto speculative() const noexcept -> bool { return static_cast<bool>(drafter_); }
-    auto vision_supported() const -> bool {
-        return config_["model"]["type"].as<std::string>() == "gemma4_text" && static_cast<bool>(config_["vision"]) &&
-               !config_["vision"]["use_clipped_linears"].as<bool>(false);
-    }
+    auto vision_supported() const -> bool;
     auto memory() const -> GeneratorMemory;
     /// Prepares reusable request shapes and weights before the first request. Serving recycles compatible
     /// text-only CUDA states after all pending work completes.
@@ -179,6 +178,7 @@ private:
     struct CachedImage {
         std::string encoded;
         tensor::Tensor embeddings;
+        std::array<std::int32_t, 3> grid;
         std::int32_t tokens;
         std::size_t max_pixels;
     };
@@ -188,8 +188,10 @@ private:
         std::string key;
     };
     auto check_image_request(const GenerationOptions& options) const -> void;
-    // Encodes one image (or reuses its cached embeddings) and returns the prompt placeholders that stand for it.
-    auto image_placeholders(std::string encoded, const GenerationOptions& options, ImageBatch& batch) -> std::string;
+    // Encodes one image (or reuses its cached embeddings) and returns its soft-token count.
+    auto add_image(std::string encoded, const GenerationOptions& options, ImageBatch& batch) -> std::size_t;
+    // Expands the k-th image placeholder the chat template rendered into `counts[k]` soft-token placeholders.
+    auto expand_image_tokens(const std::string& prompt, std::span<const std::size_t> counts) const -> std::string;
     auto enqueue_with_images(const std::string& prompt, GenerationOptions options, ImageBatch batch) -> std::uint64_t;
     GeneratorOptions options_;
     bool prefill_warmed_ = false;

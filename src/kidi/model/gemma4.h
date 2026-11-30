@@ -7,10 +7,6 @@
 #include <yaml-cpp/yaml.h>
 
 namespace kidi::model {
-struct Gemma4ImageTokens {
-    std::size_t position;
-    tensor::Tensor embeddings;
-};
 /// Per-token inputs of a captured decode step, written in place before each step.
 struct Gemma4StepInputs {
     tensor::Tensor token, index;                         // I32 [1]
@@ -19,7 +15,7 @@ struct Gemma4StepInputs {
 };
 struct Gemma4State : LanguageModelState {
     std::vector<layers::KeyValue> layers;
-    std::vector<Gemma4ImageTokens> images;
+    std::vector<EmbeddingSpan> images;
     std::size_t position = 0, capacity = 0;
     bool crop_local_attention = true;
     bool capture_prefill = true;
@@ -53,6 +49,7 @@ public:
     auto vocabulary_size() const noexcept -> std::int32_t override;
     auto max_positions() const noexcept -> std::size_t override;
     auto supports_state_recycling() const noexcept -> bool override { return true; }
+    auto supports_assistant_model() const noexcept -> bool override { return true; }
     auto configure_cache(const std::filesystem::path& directory, const std::filesystem::path& source) -> void override;
     auto set_precision(core::InferencePrecision precision) noexcept -> void override;
     auto set_kv_cache_precision(core::KVCachePrecision precision) noexcept -> void override;
@@ -90,7 +87,7 @@ private:
     auto assistant_embedding(ops::Context& context, std::int32_t token) const -> tensor::Tensor;
     auto assistant_cache(Gemma4State& state, int type) const -> layers::KeyValue&;
     auto assistant_positions(int type, std::size_t position) -> std::array<tensor::Tensor, 2>;
-    auto embed(std::span<const std::int32_t> tokens, std::span<const Gemma4ImageTokens> images = {},
+    auto embed(std::span<const std::int32_t> tokens, std::span<const EmbeddingSpan> images = {},
                std::size_t position = 0) -> std::array<tensor::Tensor, 2>;
     auto attention_inputs(Gemma4State& state, std::span<LanguageModelState* const> batch_states, std::size_t step_count)
         -> Attention;

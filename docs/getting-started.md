@@ -243,6 +243,23 @@ That assistant now also uses the adaptive budget.
 
 ## Scripted Generation and the Server API
 
+For Qwen3.5 CPU chat, use load-time Q4 quantization and a bounded context:
+
+```bash
+CUDA_VISIBLE_DEVICES= ./build-release/kidi agent --restart \
+  -m @Qwen/Qwen3.5-4B --backend ynnpack -j 12 \
+  --precision q4 --context-size 4096 --workspace tools/
+```
+
+Q4 and Q8 quantize weights in memory at startup and use packed CPU projections for prefill and decode.
+On Apple silicon, `--backend mps --precision q8` (or `q4`) runs the same model on Metal with packed GPU
+projections; it is several times faster than the CPU backend for both prefill and decode.
+Use `--precision q8` for less weight-quantization error; neither mode modifies the original checkpoint.
+Runtime operator preparation can still make the first request slower. When benchmarking with
+`kidi generate --profile`, warm up first and measure the phases separately: prefill throughput is
+`prompt_tokens * 1e9 / prefill_ns`, and decode throughput is `decode_tokens * 1e9 / decode_ns`.
+Do not include model loading or queued-request waiting time in either rate.
+
 For scripted pipelines, `kidi generate` streams JSONL requests to JSONL responses:
 
 ```bash
@@ -261,7 +278,9 @@ Template options and tool-call argument formats are model-specific; Inkling expe
 JSON-encoded string. The structured path uses the template's own thinking default unless explicitly overridden.
 Requests without `template_args` retain the existing simple-chat behavior. User messages may also carry OpenAI
 `image_url` parts with base64 `data:image/...` URLs when the checkpoint has a supported vision tower (Gemma 4 E2B
-QAT); `kidi serve` reports this as `capabilities.vision` in `/v1/models`. `generate` responses contain raw assistant text; use `serve` for
+QAT, Qwen3.5 and Inkling-2 on CPU); `kidi serve` reports this as `capabilities.vision` in `/v1/models`. Inkling-2
+encodes images at native resolution, one token per 40x40 block, downscaling only images above the per-image token budget
+(280 by default) or the pixel limit. `generate` responses contain raw assistant text; use `serve` for
 parsed reasoning and tool calls.
 
 Add `--assistant-model` (with `@owner/model` or a local directory) to enable Gemma CPU speculative decoding in
@@ -380,9 +399,15 @@ kidi inspect \
   --model @google/gemma-4-E2B-it-qat-mobile-transformers@dd693ff40353f057ca5f07e945ad867f4afbf2ec
 ```
 
-Inspection should include `model: gemma4_text` and `native mobile QAT: yes`.
+Inspection should include `model: gemma4` and `native mobile QAT: yes`.
 Once a model is cached locally, `@owner/model` (or passing the cached directory
 directly) runs offline without invoking `hf`.
+Chat models read only `config.json`, weights, `tokenizer.json` and
+`tokenizer_config.json`; `generation_config.json` is neither downloaded nor read.
+`chat_template.jinja` (for repos without a template in `tokenizer_config.json`,
+such as Gemma and Inkling) is fetched along with a download when the repo has
+it, but never triggers one. Kidi invokes `hf` only for missing required files
+or an explicitly requested revision.
 
 Use the same `--cache` when using a custom location. Missing files in a partial
 cache produce an error; rerun online to complete the download. A local path such

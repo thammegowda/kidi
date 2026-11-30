@@ -72,6 +72,17 @@ auto retains_local_history(const Inkling2State& state, std::size_t rewind, std::
            state.position - rewind <= state.local_capacity - static_cast<std::size_t>(window) + 1;
 }
 
+auto needs_image_step(const Inkling2State& state, std::size_t length, std::int32_t hidden, tensor::Device device)
+    -> bool {
+    return std::ranges::any_of(state.images, [&](const EmbeddingSpan& span) {
+        const auto& embeddings = span.embeddings;
+        return !embeddings.defined() || embeddings.dimensions() != 3 || embeddings.size(0) != 1 ||
+               embeddings.size(2) != hidden || embeddings.device() != device ||
+               (embeddings.size(1) && span.position < state.position + length &&
+                state.position < span.position + embeddings.size(1));
+    });
+}
+
 /// Metal and CUDA keep sliding-window layers in ring caches instead of full-context caches.
 auto ring_caches(tensor::Device device) -> bool {
     return device.kind == tensor::DeviceKind::A_GPU || device.kind == tensor::DeviceKind::CUDA;
@@ -901,6 +912,15 @@ auto Inkling2Impl::grow_state(LanguageModelState& base, std::size_t capacity) ->
     }
 }
 
+auto Inkling2State::attach_embeddings(std::vector<EmbeddingSpan> spans) -> Result<void> {
+    for (const auto& span : spans)
+        if (!span.embeddings.defined() || span.embeddings.dimensions() != 3 || span.embeddings.size(0) != 1 ||
+            span.position + span.embeddings.size(1) > capacity)
+            return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Inkling-2 embedding span"});
+    images = std::move(spans);
+    return {};
+}
+
 auto Inkling2Impl::rewind(LanguageModelState& base, std::size_t position) -> Result<void> {
     auto* state = dynamic_cast<Inkling2State*>(&base);
     if (!state || !state->capacity || state->position > state->capacity || position > state->position)
@@ -950,6 +970,7 @@ auto Inkling2Impl::rewind(LanguageModelState& base, std::size_t position) -> Res
         if (position < state->verify_position) state->verify_convs.clear();
         state->verify_end = std::min(state->verify_end, position);
         state->position = position;
+        std::erase_if(state->images, [&](const EmbeddingSpan& span) { return span.position >= position; });
         return {};
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
@@ -1347,7 +1368,8 @@ auto Inkling2Impl::visit(std::int32_t layer, Stream stream, Inkling2Visit& cache
 
 auto Inkling2Impl::execute_step(const Tensor& ids, const Tensor& positions, const Tensor& local_positions,
                                 const Tensor& conv_slot, const Tensor& tail_slots, std::span<Inkling2Visit> visits,
-                                std::int64_t T, bool all_logits, std::optional<ops::TokenOutput> select, Tensor* hidden,
+                                std::span<const EmbeddingSpan> images, std::size_t position, std::int64_t T,
+                                bool all_logits, std::optional<ops::TokenOutput> select, Tensor* hidden,
                                 bool need_logits) -> Tensor {
     auto& context = *context_;
     const auto& embedding = weight("embed.weight");
@@ -1367,7 +1389,9 @@ auto Inkling2Impl::execute_step(const Tensor& ids, const Tensor& positions, cons
         return rows;
     }();
     if (embedded.dtype() != activation_) embedded = context.cast(embedded, activation_);
-    Stream stream{{}, context.rms_norm(embedded, weight("embed_norm.weight"), EPSILON)};
+    auto normed = context.rms_norm(embedded, weight("embed_norm.weight"), EPSILON);
+    apply_embedding_spans(context, normed, images, position, hidden_, 0);
+    Stream stream{{}, std::move(normed)};
     std::size_t visit_index = 0;
     for (std::int32_t layer = 0; layer < core_start_; ++layer)
         stream = visit(layer, std::move(stream), visits[visit_index++], positions, local_positions, conv_slot,
@@ -1422,7 +1446,9 @@ auto Inkling2Impl::run_forward(const Tensor& ids, const Tensor& positions, const
     const bool replay_prefill = device().kind == tensor::DeviceKind::CUDA && !need_logits && T >= 128 &&
                                 std::has_single_bit(static_cast<std::size_t>(T)) && !all_logits && !hidden;
     // Native decode (T == 1) and power-of-two CUDA prefill chunks run inside captured CUDA graphs across positions.
-    if ((T == 1 || replay_prefill) && !stacked_experts_.empty() && context.replay_enabled()) {
+    // Image slices depend on the request and position, so they cannot use a cached text-only CUDA graph.
+    if ((T == 1 || replay_prefill) && !stacked_experts_.empty() && context.replay_enabled() &&
+        !needs_image_step(state, static_cast<std::size_t>(T), hidden_, device())) {
         // Ring caches add the local write slot as a step input, after ids, positions, conv_slot (and tail_slots for
         // T > 1). Each visit passes its caches, plus their scales when INT8, so every request binds to the graph.
         const bool ring = local_positions.defined();
@@ -1482,10 +1508,10 @@ auto Inkling2Impl::run_forward(const Tensor& ids, const Tensor& positions, const
                     }
                 }
                 Tensor captured_hidden;
-                auto result = execute_step(operands[0], operands[1], ring ? operands[local_index] : Tensor{},
-                                           operands[2], has_tail ? operands[tail_index] : Tensor{}, state.visits, T,
-                                           false,
-                                           select, hidden ? &captured_hidden : nullptr, need_logits);
+                auto result =
+                    execute_step(operands[0], operands[1], ring ? operands[local_index] : Tensor{}, operands[2],
+                                 has_tail ? operands[tail_index] : Tensor{}, state.visits, state.images, state.position,
+                                 T, false, select, hidden ? &captured_hidden : nullptr, need_logits);
                 if (!need_logits && !hidden) return std::vector<Tensor>{};
                 if (hidden) return std::vector{std::move(result), std::move(captured_hidden)};
                 return std::vector{std::move(result)};
@@ -1495,8 +1521,8 @@ auto Inkling2Impl::run_forward(const Tensor& ids, const Tensor& positions, const
         if (hidden) *hidden = outputs[1];
         return outputs[0];
     }
-    return execute_step(ids, positions, local_positions, conv_slot, tail_slots, state.visits, T, all_logits, select,
-                        hidden, need_logits);
+    return execute_step(ids, positions, local_positions, conv_slot, tail_slots, state.visits, state.images,
+                        state.position, T, all_logits, select, hidden, need_logits);
 }
 
 auto Inkling2Impl::prefill(std::span<const std::int32_t> tokens, LanguageModelState& state) -> Result<void> {
@@ -1654,6 +1680,9 @@ auto Inkling2Impl::select_batch_tokens(std::span<const std::int32_t> tokens,
                     return std::unexpected(
                         Error{ErrorCode::INVALID_ARGUMENT, "batched requests must not alias mutable caches"});
         }
+        if (std::ranges::any_of(
+                states, [&](const Inkling2State* state) { return needs_image_step(*state, 1, hidden_, device()); }))
+            return CausalLanguageModel::select_batch_tokens(tokens, base_states);
 
         auto& context = *context_;
         const auto B = static_cast<std::int64_t>(tokens.size());
@@ -1703,8 +1732,8 @@ auto Inkling2Impl::select_batch_tokens(std::span<const std::int32_t> tokens,
                     visit.*kinds[k] = require(operands[first_table + k].select(0, v));
                 visit.table_rows = static_cast<std::int64_t>(lead.visits[static_cast<std::size_t>(v)].key.size(1));
             }
-            return execute_step(operands[0], operands[1], ring ? operands[3] : Tensor{}, operands[2], {}, visits, B,
-                                true, ops::TokenOutput::HOST, nullptr);
+            return execute_step(operands[0], operands[1], ring ? operands[3] : Tensor{}, operands[2], {}, visits, {}, 0,
+                                B, true, ops::TokenOutput::HOST, nullptr);
         };
         Tensor selected;
         if (context.replay_enabled()) {

@@ -43,8 +43,11 @@ struct Inkling2State : LanguageModelState {
     /// rewinding to any position in [verify_position, verify_end].
     std::vector<tensor::Tensor> verify_convs;
     std::size_t verify_position = 0, verify_end = 0;
+    /// Image soft tokens that replace normalized token embeddings at their positions.
+    std::vector<EmbeddingSpan> images;
 
     auto sequence_position() const noexcept -> std::size_t override { return position; }
+    auto attach_embeddings(std::vector<EmbeddingSpan> spans) -> Result<void> override;
     auto sequence_capacity() const noexcept -> std::size_t override { return capacity; }
     auto cache_bytes() const noexcept -> std::size_t override;
 };
@@ -68,6 +71,7 @@ public:
     auto hidden_size() const noexcept -> std::int32_t override { return hidden_; }
     auto vocabulary_size() const noexcept -> std::int32_t override { return vocabulary_; }
     auto max_positions() const noexcept -> std::size_t override { return max_positions_; }
+    auto validate_precision(core::InferencePrecision) const -> Result<void> override { return {}; }
     auto set_kv_cache_precision(core::KVCachePrecision precision) noexcept -> void override {
         kv_cache_precision_ = precision;
     }
@@ -88,6 +92,7 @@ public:
     auto trim_workspaces() -> void override;
     auto accelerator() const -> std::string_view override;
     auto supports_state_recycling() const noexcept -> bool override { return true; }
+    auto supports_prompt_lookup() const noexcept -> bool override { return true; }
     auto supports_device_tokens() const -> bool override;
     auto create_state(std::size_t capacity) -> Result<std::unique_ptr<LanguageModelState>> override;
     auto grow_state(LanguageModelState& state, std::size_t capacity) -> Result<void> override;
@@ -129,9 +134,8 @@ private:
                               std::map<std::string, ops::PackedWeight, std::less<>>& packed) const -> void;
     auto convolve(const tensor::Tensor& input, tensor::Tensor& state, const tensor::Tensor& weight,
                   const tensor::Tensor& taps, const tensor::Tensor& conv_slot, const tensor::Tensor& tail_slots,
-                  float scale, const tensor::Tensor& residual = {},
-                  std::optional<tensor::DType> output_dtype = {}, tensor::Tensor* saved_input = nullptr,
-                  bool fuse_single_update = true) -> tensor::Tensor;
+                  float scale, const tensor::Tensor& residual = {}, std::optional<tensor::DType> output_dtype = {},
+                  tensor::Tensor* saved_input = nullptr, bool fuse_single_update = true) -> tensor::Tensor;
     auto save_convolution_input(tensor::Tensor& saved, const tensor::Tensor& input) -> void;
     auto snapshot_verification(Inkling2State& state) -> void;
     auto stage_host_step(std::span<const std::int32_t> tokens, Inkling2State& state, bool all_logits,
@@ -143,8 +147,8 @@ private:
                      bool need_logits = true) -> tensor::Tensor;
     auto execute_step(const tensor::Tensor& ids, const tensor::Tensor& positions, const tensor::Tensor& local_positions,
                       const tensor::Tensor& conv_slot, const tensor::Tensor& tail_slots,
-                      std::span<Inkling2Visit> visits, std::int64_t T, bool all_logits,
-                      std::optional<ops::TokenOutput> select, tensor::Tensor* hidden,
+                      std::span<Inkling2Visit> visits, std::span<const EmbeddingSpan> images, std::size_t position,
+                      std::int64_t T, bool all_logits, std::optional<ops::TokenOutput> select, tensor::Tensor* hidden,
                       bool need_logits = true) -> tensor::Tensor;
     auto make_context() const -> std::unique_ptr<ops::Context>;
     auto local(std::int32_t layer) const -> bool;

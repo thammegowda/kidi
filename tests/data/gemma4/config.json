@@ -75,5 +75,5 @@
   },
   "global_head_dim": 8,
   "num_global_key_value_heads": null,
-  "type": "gemma4_text"
+  "type": "gemma4"
 }

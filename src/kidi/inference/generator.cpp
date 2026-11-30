@@ -5,7 +5,6 @@
 #include "kidi/core/memory.h"
 #include "kidi/image/gemma4.h"
 #include "kidi/model/gemma4_assistant.h"
-#include "kidi/model/gemma4_vision.h"
 #include "kidi/model/inkling2.h"
 #include "kidi/model/registry.h"
 #include "kidi/runtime/operator.h"
@@ -99,12 +98,14 @@ auto validate_text_chat(const nlohmann::ordered_json& messages) -> Result<void> 
         if (!message.contains("content") || message["content"].is_null() || message["content"].is_string()) continue;
         const auto& content = message["content"];
         if (!content.is_array())
-            return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "message content must be text, null or an array"});
+            return std::unexpected(
+                Error{ErrorCode::INVALID_ARGUMENT, "message content must be text, null or an array"});
         for (const auto& part : content) {
             if (part.is_string()) continue;
             if (!part.is_object() || !part.contains("type") || !part["type"].is_string() ||
-                (part["type"] != "text" && part["type"] != "input_text") || !part.contains("text") ||
-                !part["text"].is_string())
+                ((part["type"] != "text" && part["type"] != "input_text") || !part.contains("text") ||
+                 !part["text"].is_string()) &&
+                    part["type"] != "image")
                 return std::unexpected(Error{ErrorCode::UNSUPPORTED, "structured chat generation is text-only"});
         }
     }
@@ -118,13 +119,20 @@ auto decode_base64(std::string_view text) -> std::string {
     int bits = 0;
     for (const char character : text) {
         std::uint32_t value;
-        if (character >= 'A' && character <= 'Z') value = character - 'A';
-        else if (character >= 'a' && character <= 'z') value = character - 'a' + 26;
-        else if (character >= '0' && character <= '9') value = character - '0' + 52;
-        else if (character == '+' || character == '-') value = 62;
-        else if (character == '/' || character == '_') value = 63;
-        else if (character == '=') break;
-        else throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "image data is not valid base64"});
+        if (character >= 'A' && character <= 'Z')
+            value = character - 'A';
+        else if (character >= 'a' && character <= 'z')
+            value = character - 'a' + 26;
+        else if (character >= '0' && character <= '9')
+            value = character - '0' + 52;
+        else if (character == '+' || character == '-')
+            value = 62;
+        else if (character == '/' || character == '_')
+            value = 63;
+        else if (character == '=')
+            break;
+        else
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "image data is not valid base64"});
         buffer = (buffer << 6) | value;
         bits += 6;
         if (bits >= 8) {
@@ -161,31 +169,30 @@ auto check_image_limits(const std::string& encoded, std::size_t count, std::size
         throw ops::Failure({ErrorCode::UNSUPPORTED, "images must be PNG, JPEG or PPM"});
 }
 
-// Flattens each user message with image parts to text, replacing every image by `placeholders(bytes)` in place.
-template <class Placeholders>
-auto expand_image_parts(nlohmann::ordered_json messages, Placeholders&& placeholders) -> nlohmann::ordered_json {
+// Replaces each image_url part of a user message by {"type": "image"} for the chat template, passing its bytes to
+// `add` in prompt order.
+template <class Add>
+auto expand_image_parts(nlohmann::ordered_json messages, Add&& add) -> nlohmann::ordered_json {
     if (!messages.is_array()) return messages;
     for (auto& message : messages) {
         if (!message.is_object() || !message.contains("content") || !message["content"].is_array()) continue;
-        const auto& content = message["content"];
+        auto& content = message["content"];
+        if (std::ranges::any_of(content,
+                                [](const auto& part) { return part.is_object() && part.value("type", "") == "image"; }))
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "image parts require image_url data"});
         const auto image = [](const auto& part) { return part.is_object() && part.value("type", "") == "image_url"; };
         if (std::ranges::none_of(content, image)) continue;
         if (message.value("role", "") != "user")
             throw ops::Failure(
                 {ErrorCode::INVALID_ARGUMENT, "images require user messages, at most eight per context"});
-        std::string text;
-        for (const auto& part : content) {
+        for (auto& part : content) {
             if (auto bytes = image_part_bytes(part)) {
-                text += placeholders(std::move(*bytes));
-            } else if (part.is_string()) {
-                text += part.get<std::string>();
-            } else if (part.is_object() && part.contains("text") && part["text"].is_string()) {
-                text += part["text"].get<std::string>();
-            } else {
+                add(std::move(*bytes));
+                part = {{"type", "image"}};
+            } else if (!part.is_string() && !(part.is_object() && part.contains("text") && part["text"].is_string())) {
                 throw ops::Failure({ErrorCode::UNSUPPORTED, "message content parts must be text or image_url"});
             }
         }
-        message["content"] = std::move(text);
     }
     return messages;
 }
@@ -353,20 +360,17 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         const bool qat = checkpoint::native_qat(config["model"]);
         const bool speculative = !options.assistant_model.empty() || options.prompt_lookup;
         if (options.prompt_lookup && !options.assistant_model.empty())
-            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "choose either prompt lookup or an assistant model"});
-        if (options.prompt_lookup && config["model"]["type"].as<std::string>() != "inkling2_text")
-            throw ops::Failure({ErrorCode::UNSUPPORTED, "prompt lookup currently supports Inkling-2 targets only"});
-        if (!options.assistant_model.empty() && config["model"]["type"].as<std::string>() != "gemma4_text")
-            throw ops::Failure({ErrorCode::UNSUPPORTED, "the current assistant model supports Gemma 4 targets only"});
+            return std::unexpected(
+                Error{ErrorCode::INVALID_ARGUMENT, "choose either prompt lookup or an assistant model"});
         if (speculative && !options.device.capabilities().compute.host())
-            throw ops::Failure(
-                {ErrorCode::UNSUPPORTED, "speculative decoding currently requires CPU target execution"});
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "speculative decoding currently requires CPU target execution"});
         if (speculative && (!options.draft_tokens || options.draft_tokens > MAX_DRAFT_TOKENS))
-            throw ops::Failure({ErrorCode::INVALID_ARGUMENT,
-                                "speculative decoding requires 1 to 16 draft tokens"});
+            return std::unexpected(
+                Error{ErrorCode::INVALID_ARGUMENT, "speculative decoding requires 1 to 16 draft tokens"});
         if (!speculative && options.draft_tokens != 3)
-            throw ops::Failure({ErrorCode::INVALID_ARGUMENT,
-                                "draft tokens require an assistant model or prompt lookup"});
+            return std::unexpected(
+                Error{ErrorCode::INVALID_ARGUMENT, "draft tokens require an assistant model or prompt lookup"});
         std::filesystem::path lm_head_index;
         if (!options.dense_lm_head && options.device.capabilities().compute.host()) {
             const auto checkpoint_directory =
@@ -385,31 +389,26 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         const auto checkpoint_bf16 = !qat && options.precision == core::InferencePrecision::BF16;
         const auto vq_mode = options.precision == core::InferencePrecision::VQ3D_HYBRID;
         const auto model_type = config["model"]["type"].as<std::string>();
-        if (vq_mode && model_type != "inkling2_text")
-            throw ops::Failure({ErrorCode::UNSUPPORTED, "vq3d-hybrid is currently an Inkling-2 precision"});
         const auto cuda_w8a16 =
             options.device.kind == tensor::DeviceKind::CUDA && options.precision == core::InferencePrecision::Q8;
         if (options.precision == core::InferencePrecision::Q4 || options.precision == core::InferencePrecision::Q8) {
             // QAT weights keep their trained widths; only CUDA can run trained INT8 layers with BF16 activations.
             if (qat && !cuda_w8a16)
-                throw ops::Failure(
-                    {ErrorCode::UNSUPPORTED, "QAT checkpoints keep their trained precision; use checkpoint"});
+                return std::unexpected(
+                    Error{ErrorCode::UNSUPPORTED, "QAT checkpoints keep their trained precision; use checkpoint"});
             weight_bits = options.precision == core::InferencePrecision::Q4 ? 4 : (qat ? 0 : 8);
             group_size = 128;
         }
         const auto precision = runtime_precision(options.precision, options.device);
         if (options.precision == core::InferencePrecision::QAT_FP32 && !qat)
-            throw ops::Failure({ErrorCode::UNSUPPORTED, "qat-fp32 requires a native QAT checkpoint"});
+            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "qat-fp32 requires a native QAT checkpoint"});
         if (precision != core::InferencePrecision::CHECKPOINT && !checkpoint_bf16 && !cuda_w8a16 &&
             !(vq_mode &&
               (options.device.kind == tensor::DeviceKind::CPU || options.device.kind == tensor::DeviceKind::CUDA ||
                options.device.kind == tensor::DeviceKind::A_GPU)) &&
             !options.device.capabilities().compute.host())
-            throw ops::Failure(
-                {ErrorCode::UNSUPPORTED, "selected precision is currently implemented only by the CPU backend"});
-        if (options.kv_cache_precision == core::KVCachePrecision::INT8 && !qat && model_type != "inkling2_text")
-            throw ops::Failure(
-                {ErrorCode::UNSUPPORTED, "INT8 KV cache requires a calibrated QAT or Inkling-2 checkpoint"});
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "selected precision is currently implemented only by the CPU backend"});
         auto tokenizer = [&] {
             const core::MemoryScope memory("load:tokenizer");
             return require(text::Tokenizer::load(config["tokenizer_file"].as<std::string>()));
@@ -442,6 +441,13 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         }
         if (stops.empty())
             throw ops::Failure({ErrorCode::INVALID_MANIFEST, "checkpoint requires at least one EOS token"});
+        // The tokenizer's EOS often ends a chat turn (e.g. Qwen's <|im_end|>) when the config lists another.
+        if (tokenizer_tokens.eos && !std::ranges::contains(stops, *tokenizer_tokens.eos))
+            stops.push_back(*tokenizer_tokens.eos);
+        // Package-declared chat-format stops (e.g. Gemma's <|tool_response>); absent vocabulary entries are skipped.
+        for (const auto& name : generation["stop_tokens"])
+            if (const auto id = tokenizer.token_id(name.as<std::string>()); id && !std::ranges::contains(stops, *id))
+                stops.push_back(*id);
         const auto token_or = [&](const char* key, std::optional<std::int32_t> fallback) {
             const auto value = generation[key];
             return value && !value.IsNull() ? checked_id(value) : fallback.value_or(stops.front());
@@ -450,10 +456,10 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         const auto warmup = token_or("bos_token_id", tokenizer_tokens.bos);
         auto weights_path = std::filesystem::path(config["weights_file"].as<std::string>());
 #if !defined(__EMSCRIPTEN__)
-        if (vq_mode) {
+        if (vq_mode && model_type == "inkling2") {
             weights_path =
                 require(checkpoint::prepare(directory, model::Inkling2Impl::vq_preparation)) / "model.safetensors";
-        } else if (options.device.kind == tensor::DeviceKind::CPU && model_type == "inkling2_text" &&
+        } else if (options.device.kind == tensor::DeviceKind::CPU && model_type == "inkling2" &&
                    precision == core::InferencePrecision::CHECKPOINT && (weight_bits == 0 || weight_bits == 8))
             weights_path =
                 require(checkpoint::prepare(directory, model::Inkling2Impl::int8_preparation)) / "model.safetensors";
@@ -486,18 +492,30 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
             accelerator.emplace(require(runtime::npu_step_compiler()));
             device = tensor::Device::cpu();
         }
+        // Checkpoints whose embeddings are padded past the tokenizer (e.g. Qwen3.5) produce unpadded logits.
+        if (!config["model"]["unpadded_vocab_size"] && tokenizer.vocabulary_size() < model_vocabulary)
+            config["model"]["unpadded_vocab_size"] = tokenizer.vocabulary_size();
         auto model = require(model::create_model_as<model::CausalLanguageModel>(
             config["model"], {.device = device, .parameter_dtype = dtype}));
+        if (auto valid_precision = model->validate_precision(options.precision); !valid_precision)
+            return std::unexpected(std::move(valid_precision.error()));
+        if (options.prompt_lookup && !model->supports_prompt_lookup())
+            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "prompt lookup is not implemented for this model"});
+        if (!options.assistant_model.empty() && !model->supports_assistant_model())
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "assistant-model speculation is not implemented for this model"});
         if (static_cast<std::size_t>(model->vocabulary_size()) != tokenizer.vocabulary_size())
-            throw ops::Failure({ErrorCode::INVALID_MANIFEST,
-                                "model output vocabulary must match the tokenizer; "
-                                "padded embeddings require unpadded logits"});
+            return std::unexpected(Error{ErrorCode::INVALID_MANIFEST,
+                                         "model output vocabulary must match the tokenizer; "
+                                         "padded embeddings require unpadded logits"});
         {
             const core::MemoryScope memory("load:bind_weights");
-            require(model->set_checkpoint(weights, {.weight_bits = weight_bits,
-                                                    .group_size = group_size,
-                                                    .packed_prefill = options.packed_prefill,
-                                                    .precision = precision}));
+            if (auto bound = model->set_checkpoint(weights, {.weight_bits = weight_bits,
+                                                             .group_size = group_size,
+                                                             .packed_prefill = options.packed_prefill,
+                                                             .precision = precision});
+                !bound)
+                return std::unexpected(std::move(bound.error()));
         }
 #if !defined(__EMSCRIPTEN__)
         if (uses_padded_prefill(model)) {
@@ -507,12 +525,16 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
 #endif
         model->set_precision(precision);
         model->set_kv_cache_precision(options.kv_cache_precision);
-        require(model->kv_cache_dtype(1));
+        if (auto cache_dtype = model->kv_cache_dtype(1); !cache_dtype)
+            return std::unexpected(std::move(cache_dtype.error()));
         if (speculative && !model->accelerator().empty())
-            throw ops::Failure({ErrorCode::UNSUPPORTED, "speculative decoding requires a native CPU target"});
+            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "speculative decoding requires a native CPU target"});
         if (!lm_head_index.empty() && weight_bits)
-            throw ops::Failure({ErrorCode::UNSUPPORTED, "HNSW head does not support load-time weight packing"});
-        if (!lm_head_index.empty()) require(model->configure_lm_head(lm_head_index));
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "HNSW head does not support load-time weight packing"});
+        if (!lm_head_index.empty()) {
+            if (auto lm = model->configure_lm_head(lm_head_index); !lm) return std::unexpected(std::move(lm.error()));
+        }
         std::unique_ptr<DraftBackend> drafter;
         if (!options.assistant_model.empty())
             drafter = require(DraftBackend::load(options.assistant_model, config["model"], device));
@@ -619,8 +641,8 @@ auto Generator::warm_up(std::size_t prefill_chunk_size, std::size_t context_size
             model_->trim_workspaces();
             prefill_warmed_ = true;
         } else {
-            const bool reusable = model_->device().kind == tensor::DeviceKind::CUDA && !drafter_ &&
-                                  model_->supports_state_recycling();
+            const bool reusable =
+                model_->device().kind == tensor::DeviceKind::CUDA && !drafter_ && model_->supports_state_recycling();
             auto state = require(model_->create_state(reusable ? requested : capacity));
             const std::array tokens{token};
             // The selected token is never read, so devices that finish asynchronously need no wait here.
@@ -685,8 +707,8 @@ auto Generator::memory() const -> GeneratorMemory {
     return result;
 }
 auto Generator::user_prompt(std::string_view prompt) const -> std::string {
-    return require(tokenizer_.format_chat(
-        nlohmann::ordered_json::array({{{"role", "user"}, {"content", std::string(prompt)}}})));
+    return require(
+        tokenizer_.format_chat(nlohmann::ordered_json::array({{{"role", "user"}, {"content", std::string(prompt)}}})));
 }
 auto Generator::require_immediate_tokens() const -> void {
     if (model_->device().capabilities().memory.deferred())
@@ -970,17 +992,19 @@ auto Generator::configure_serving(ServingOptions options) -> Result<void> {
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, error.what()});
     }
 }
+auto Generator::vision_supported() const -> bool { return model::find_vision(config_) != nullptr; }
+
 auto Generator::check_image_request(const GenerationOptions& options) const -> void {
     if (!vision_supported())
         throw ops::Failure({ErrorCode::UNSUPPORTED, "this checkpoint has no supported vision tower"});
     if (drafter_)
         throw ops::Failure({ErrorCode::UNSUPPORTED, "speculative decoding currently supports text-only requests"});
-    if (options.image_max_pixels < image::MIN_RESIZED_PIXELS || options.image_max_pixels > image::MAX_RESIZED_PIXELS)
-        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "image resize limit must be 161280 to 3000000 pixels"});
+    if (!options.image_max_pixels || options.image_max_pixels > image::MAX_RESIZED_PIXELS)
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "image resize limit must be between 1 and " +
+                                                             std::to_string(image::MAX_RESIZED_PIXELS) + " pixels"});
 }
 
-auto Generator::image_placeholders(std::string encoded, const GenerationOptions& options, ImageBatch& batch)
-    -> std::string {
+auto Generator::add_image(std::string encoded, const GenerationOptions& options, ImageBatch& batch) -> std::size_t {
     std::size_t total_bytes = 0;
     for (const auto& image : batch.images) total_bytes += image.encoded.size();
     check_image_limits(encoded, batch.images.size(), total_bytes);
@@ -989,39 +1013,63 @@ auto Generator::image_placeholders(std::string encoded, const GenerationOptions&
                image.max_pixels == options.image_max_pixels;
     });
     tensor::Tensor embeddings;
+    std::array<std::int32_t, 3> grid{};
     if (cached != images_.end()) {
         embeddings = cached->embeddings;
+        grid = cached->grid;
     } else {
         if (model_->device().capabilities().compute.host() && model_->accelerator().empty()) {
             model_->release_workspaces();
             if (vision_) vision_->release_workspaces();
         }
-        if (options.on_image_progress) options.on_image_progress("Preparing image pixels");
-        const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size());
-        const auto pixels = require(image::prepare_gemma4(bytes, options.image_tokens, options.image_max_pixels));
         if (!vision_) {
             if (options.on_image_progress) options.on_image_progress("Preparing image model");
             const core::MemoryScope memory("load:vision");
             const ModuleScope construction(tensor::DType::F32, false, model_->device());
-            auto vision = model::Gemma4Vision(config_["vision"], model_->hidden_size(), native_qat());
+            auto vision = require(model::find_vision(config_)->create(config_));
+            if (vision->output_dim() != model_->hidden_size())
+                throw ops::Failure({ErrorCode::INVALID_MANIFEST, "vision output does not match the text model"});
             auto weights = require(checkpoint::Weights::load(config_["weights_file"].as<std::string>()));
             require(vision->set_checkpoint(weights));
             vision->set_precision(runtime_precision(options_.precision, model_->device()));
-            vision_ = vision.ptr();
+            vision_ = std::move(vision);
         }
         if (options.on_image_progress) options.on_image_progress("Encoding images");
-        auto features = vision_->encode_image(pixels);
+        const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size());
+        auto span = vision_->encode_image(bytes, {options.image_tokens, options.image_max_pixels});
         if (vision_->device().capabilities().compute.host()) vision_->release_workspaces();
-        embeddings = require(require(std::move(features)).to(model_->device()));
+        auto encoded_span = require(std::move(span));
+        embeddings = require(encoded_span.embeddings.to(model_->device()));
+        grid = encoded_span.grid;
         if (options.on_image_progress) options.on_image_progress("Image encoded");
     }
-    std::string placeholders = "<|image>";
-    for (std::size_t index = 0; index < embeddings.size(1); ++index) placeholders += "<|image|>";
-    placeholders += "<image|>";
+    const auto count = embeddings.size(1);
     batch.key += std::to_string(options.image_tokens) + ":" + std::to_string(options.image_max_pixels) + ":" +
                  std::to_string(encoded.size()) + ":" + encoded;
-    batch.images.push_back({std::move(encoded), std::move(embeddings), options.image_tokens, options.image_max_pixels});
-    return placeholders;
+    batch.images.push_back(
+        {std::move(encoded), std::move(embeddings), grid, options.image_tokens, options.image_max_pixels});
+    return count;
+}
+
+auto Generator::expand_image_tokens(const std::string& prompt, std::span<const std::size_t> counts) const
+    -> std::string {
+    if (counts.empty()) return prompt;
+    const auto& vision = *model::find_vision(config_);
+    const std::string placeholder(vision.placeholder);
+    std::string expanded;
+    std::size_t start = 0;
+    for (const auto count : counts) {
+        const auto found = prompt.find(placeholder, start);
+        if (found == std::string::npos)
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "the chat template dropped an image placeholder"});
+        expanded.append(prompt, start, found - start).append(vision.prefix);
+        for (std::size_t index = 0; index < count; ++index) expanded += placeholder;
+        expanded.append(vision.suffix);
+        start = found + placeholder.size();
+    }
+    if (prompt.find(placeholder, start) != std::string::npos)
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "extra image placeholders"});
+    return expanded.append(prompt, start);
 }
 
 auto Generator::enqueue_with_images(const std::string& prompt, GenerationOptions options, ImageBatch batch)
@@ -1029,10 +1077,11 @@ auto Generator::enqueue_with_images(const std::string& prompt, GenerationOptions
     std::vector<model::EmbeddingSpan> positions;
     if (!batch.images.empty()) {
         const auto ids = require(tokenizer_.encode(prompt));
-        const auto image_token = config_["image_token_id"].as<std::int32_t>();
+        const auto image_token = tokenizer_.token_id(model::find_vision(config_)->placeholder);
+        if (!image_token) throw ops::Failure({ErrorCode::INVALID_MANIFEST, "tokenizer lacks the image placeholder"});
         std::size_t image_index = 0;
         for (std::size_t position = 0; position < ids.size();) {
-            if (ids[position] != image_token) {
+            if (ids[position] != *image_token) {
                 ++position;
                 continue;
             }
@@ -1042,9 +1091,9 @@ auto Generator::enqueue_with_images(const std::string& prompt, GenerationOptions
             const auto count = embeddings.size(1);
             if (count > ids.size() - position ||
                 !std::ranges::all_of(std::span(ids).subspan(position, count),
-                                     [&](auto token) { return token == image_token; }))
+                                     [&](auto token) { return token == *image_token; }))
                 throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "image token count mismatch"});
-            positions.push_back({position, embeddings});
+            positions.push_back({position, embeddings, batch.images[image_index - 1].grid});
             position += count;
         }
         if (image_index != batch.images.size())
@@ -1078,14 +1127,15 @@ auto Generator::chat_prompt_tokens(std::span<const text::ChatMessage> messages) 
     }
 }
 auto Generator::enqueue_chat(const nlohmann::ordered_json& messages, GenerationOptions options,
-                              const nlohmann::ordered_json& template_args) -> Result<std::uint64_t> {
+                             const nlohmann::ordered_json& template_args) -> Result<std::uint64_t> {
     try {
         ImageBatch batch;
+        std::vector<std::size_t> counts;
         const auto expanded = expand_image_parts(messages, [&](std::string encoded) {
             check_image_request(options);
-            return image_placeholders(std::move(encoded), options, batch);
+            counts.push_back(add_image(std::move(encoded), options, batch));
         });
-        auto prompt = require(format_text_chat(tokenizer_, expanded, template_args));
+        auto prompt = expand_image_tokens(require(format_text_chat(tokenizer_, expanded, template_args)), counts);
         return enqueue_with_images(prompt, std::move(options), std::move(batch));
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
@@ -1099,15 +1149,19 @@ auto Generator::chat_prompt_tokens(const nlohmann::ordered_json& messages,
     try {
         // Counts each image at the default token budget without encoding it, under the same limits as generation.
         std::size_t count = 0, total_bytes = 0;
+        std::vector<std::size_t> counts;
         const auto expanded = expand_image_parts(messages, [&](const std::string& encoded) {
             check_image_request(GenerationOptions{});
             check_image_limits(encoded, count++, total_bytes);
             total_bytes += encoded.size();
-            std::string placeholders = "<|image>";
-            for (std::int32_t index = 0; index < GenerationOptions{}.image_tokens; ++index) placeholders += "<|image|>";
-            return placeholders + "<image|>";
+            const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size());
+            const GenerationOptions defaults;
+            counts.push_back(require(model::find_vision(config_)->tokens(
+                config_["vision"], bytes, {defaults.image_tokens, defaults.image_max_pixels})));
         });
-        return require(tokenizer_.encode(require(format_text_chat(tokenizer_, expanded, template_args)))).size();
+        return require(tokenizer_.encode(
+                           expand_image_tokens(require(format_text_chat(tokenizer_, expanded, template_args)), counts)))
+            .size();
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
     } catch (const std::exception& error) {
@@ -1244,9 +1298,8 @@ auto Generator::reap_retired() -> void {
 }
 
 auto Generator::acquire_state(std::size_t capacity) -> std::unique_ptr<model::LanguageModelState> {
-    const auto reusable = std::ranges::find_if(reusable_states_, [&](const auto& state) {
-        return state->sequence_capacity() == capacity;
-    });
+    const auto reusable = std::ranges::find_if(
+        reusable_states_, [&](const auto& state) { return state->sequence_capacity() == capacity; });
     if (reusable != reusable_states_.end()) {
         auto state = std::move(*reusable);
         reusable_states_.erase(reusable);
@@ -1495,9 +1548,9 @@ auto Generator::step() -> Result<GenerationStep> {
                 const auto prepared = model_->preparation_ns() + drafter_->preparation_ns();
                 const auto previous = request.search.result().token_ids.size();
                 SpeculativeStats step_stats;
-                const auto step_result = require(drafter_->step(*model_, *request.state, request.draft_hidden,
-                                                                request.search, request.prompt, draft_tokens_,
-                                                                &step_stats));
+                const auto step_result =
+                    require(drafter_->step(*model_, *request.state, request.draft_hidden, request.search,
+                                           request.prompt, draft_tokens_, &step_stats));
                 request.stats.draft_ns += step_stats.draft_ns;
                 request.stats.verify_ns += step_stats.verify_ns;
                 request.stats.draft_tokens += step_stats.draft_tokens;
@@ -1596,7 +1649,8 @@ auto Generator::step() -> Result<GenerationStep> {
                 selected = require(
                     model_->forward_batch_tokens(std::span(tokens).first(count), std::span(states).first(count)));
             result.decode_ns = elapsed(started);
-            for (std::size_t index = 0; index < count; ++index) running_[rows[index]].stats.decode_ns += result.decode_ns;
+            for (std::size_t index = 0; index < count; ++index)
+                running_[rows[index]].stats.decode_ns += result.decode_ns;
             if (serving_->maximum_active == 1)
                 running_[rows[0]].stats.preparation_ns += model_->preparation_ns() - prepared;
             for (std::size_t index = 0; index < count; ++index) accept(running_[rows[index]], selected[index]);
@@ -1612,10 +1666,23 @@ auto Generator::step() -> Result<GenerationStep> {
             prefill_after_ = request.id;
             const auto length = chunk_length(request);
             const auto start_position = request.state->sequence_position();
-            const auto input = std::span(request.prompt).subspan(start_position, length);
+            auto input = std::span(request.prompt).subspan(start_position, length);
             const bool final_chunk = start_position + length == request.prompt.size();
             const auto started = Clock::now();
             const auto prepared = model_->preparation_ns();
+            if (final_chunk && request.options.prefix_cache_bytes && model_->supports_sparse_rewind() &&
+                !uses_padded_prefill(model_) && !drafter_) {
+                // Keep a fallback checkpoint just before chat-template generation tags, which often shift on the next
+                // turn.
+                constexpr std::size_t REWIND_TAIL = 12;
+                if (length > REWIND_TAIL) {
+                    require(model_->prefill(input.first(length - REWIND_TAIL), *request.state));
+                    require(model_->mark_rewind_point(*request.state));
+                    input = input.last(REWIND_TAIL);
+                } else if (start_position > 0) {
+                    require(model_->mark_rewind_point(*request.state));
+                }
+            }
             std::optional<std::int32_t> selected;
             const bool deferred = final_chunk && serving_->deferred_tokens && !sampled(request.options);
             if (final_chunk && sampled(request.options))
@@ -1625,9 +1692,8 @@ auto Generator::step() -> Result<GenerationStep> {
                 pending_tokens_.push_back(
                     {request.id, require(model_->select_token(input, *request.state)), 0, started, true});
             else if (final_chunk)
-                selected =
-                    require(model_->forward_token(input, *request.state,
-                                                  drafter_ && drafter_->drafter ? &request.draft_hidden : nullptr));
+                selected = require(model_->forward_token(
+                    input, *request.state, drafter_ && drafter_->drafter ? &request.draft_hidden : nullptr));
             else if (uses_padded_prefill(model_)) {
                 const auto maximum = prefill_bucket(
                     model_, std::min(request.options.prefill_chunk_size, serving_->prefill_tokens_per_step));
@@ -1639,8 +1705,7 @@ auto Generator::step() -> Result<GenerationStep> {
                 if (execution_length > length) require(model_->rewind(*request.state, start_position + length));
             } else
                 require(model_->prefill(input, *request.state));
-            if (final_chunk && request.options.prefix_cache_bytes)
-                require(model_->mark_rewind_point(*request.state));
+            if (final_chunk && request.options.prefix_cache_bytes) require(model_->mark_rewind_point(*request.state));
             result.prefill_ns = elapsed(started);
             if (!deferred) request.stats.prefill_ns += result.prefill_ns;
             request.stats.preparation_ns += model_->preparation_ns() - prepared;
