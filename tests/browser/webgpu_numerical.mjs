@@ -1,4 +1,4 @@
-import {createWebGpu} from '../../web/hosts/wasm/webgpu.mjs';
+import {createWebGpu} from '../../kidi-ui/hosts/wasm/webgpu.mjs';
 
 const roundEven = value => {
     const low = Math.floor(value), fraction = value - low;

@@ -293,7 +293,7 @@ kidi generate -m @google/gemma-4-E2B-it \
   --precision q8 --draft-tokens 4
 ```
 
-`kidi serve` and `kidi agent`'s background server run the same server module (`src/kidi/server`): one engine thread owns the model and
+`kidi serve` and `kidi agent`'s background server run the same server module (`kidi/server`): one engine thread owns the model and
 serves every request, and the same routes expose an OpenAI-compatible `/v1/chat/completions` endpoint (streaming or
 not) for agent harnesses. It supports OpenAI `tools`, string tool-call `arguments`, `chat_template_kwargs`,
 `reasoning_effort` and `max_tokens`. Decoding is greedy unless a request sets `temperature`; `top_p` and `top_k` are

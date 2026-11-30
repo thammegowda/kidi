@@ -1,4 +1,4 @@
-import {MessageTransport, ServiceRouter} from '../../../third_party/liteapp/web/liteapp.mjs';
+import {MessageTransport, ServiceRouter} from '../../../kidi-libs/liteapp/web/liteapp.mjs';
 import {createWebGpu} from './webgpu.mjs';
 import {configureModelHub, loadModel, storeConvertedSpeech} from './model-cache.mjs';
 import {chatMessages, hasImages, heapString} from './images.js';

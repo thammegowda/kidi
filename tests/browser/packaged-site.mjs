@@ -3,7 +3,7 @@ import {mkdir, mkdtemp, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {packageSite} from '../../web/tools/package-site.mjs';
+import {packageSite} from '../../kidi-ui/tools/package-site.mjs';
 
 // The Wasm UI imports LiteApp through site-relative paths (./liteapp/...), so tests import its modules from a
 // packaged site with stub runtimes. The site is built once per test process.

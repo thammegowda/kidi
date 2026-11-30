@@ -26,19 +26,19 @@ build-dir = "build-python/{wheel_tag}"
 wheel.packages = ["python/kidi"]
 wheel.py-api = "cp312"
 wheel.license-files = [
-	"third_party/*/LICENSE*",
-	"third_party/*/COPYING*",
-	"third_party/*/NOTICE*",
-	"third_party/uni-algo/include/uni_algo/impl/LICENSE.txt",
-	"third_party/uni-algo/include/uni_algo/impl/data/LICENSE.txt",
+	"kidi-libs/*/LICENSE*",
+	"kidi-libs/*/COPYING*",
+	"kidi-libs/*/NOTICE*",
+	"kidi-libs/uni-algo/include/uni_algo/impl/LICENSE.txt",
+	"kidi-libs/uni-algo/include/uni_algo/impl/data/LICENSE.txt",
 ]
 install.components = ["python"]
 sdist.exclude = [
-	"third_party/**/.git",
-	"third_party/**/__pycache__/**",
-	"third_party/**/.cache/**",
-	"third_party/**/build/**",
-	"third_party/**/build-*/**",
+	"kidi-libs/**/.git",
+	"kidi-libs/**/__pycache__/**",
+	"kidi-libs/**/.cache/**",
+	"kidi-libs/**/build/**",
+	"kidi-libs/**/build-*/**",
 	"/dist/**",
 ]
 

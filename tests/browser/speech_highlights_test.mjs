@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {speechMatchText, speechSearchOffset} from '../../web/ui/speech-highlights.js';
+import {speechMatchText, speechSearchOffset} from '../../kidi-ui/ui/speech-highlights.js';
 
 test('speech highlights match visible Markdown without matching hidden URLs', () => {
     assert.equal(speechMatchText('A **bright** [star](https://example.com).'), 'abrightstar');

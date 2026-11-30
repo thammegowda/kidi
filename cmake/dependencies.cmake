@@ -2,12 +2,12 @@ include_guard(GLOBAL)
 
 include(FetchContent)
 
-set(KIDI_THIRD_PARTY_DIR "${PROJECT_SOURCE_DIR}/third_party")
+set(KIDI_THIRD_PARTY_DIR "${PROJECT_SOURCE_DIR}/kidi-libs")
 
 function(kidi_require_submodule name marker)
     if(NOT EXISTS "${KIDI_THIRD_PARTY_DIR}/${marker}")
         message(FATAL_ERROR
-            "${name} is missing from third_party. "
+            "${name} is missing from kidi-libs. "
             "Run: git submodule update --init --recursive")
     endif()
 endfunction()
@@ -20,7 +20,7 @@ kidi_require_submodule("ynnpack-dev" "ynnpack-dev/CMakeLists.txt")
 
 add_subdirectory(
     "${KIDI_THIRD_PARTY_DIR}/ynnpack-dev"
-    "${PROJECT_BINARY_DIR}/third_party/ynnpack-dev"
+    "${PROJECT_BINARY_DIR}/kidi-libs/ynnpack-dev"
     EXCLUDE_FROM_ALL
 )
 
@@ -37,7 +37,7 @@ set(YAML_CPP_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(YAML_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 add_subdirectory(
     "${KIDI_THIRD_PARTY_DIR}/yaml-cpp"
-    "${PROJECT_BINARY_DIR}/third_party/yaml-cpp"
+    "${PROJECT_BINARY_DIR}/kidi-libs/yaml-cpp"
     EXCLUDE_FROM_ALL
 )
 
@@ -51,12 +51,12 @@ set(UNI_ALGO_INSTALL OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     nlohmann_json
     SOURCE_DIR "${KIDI_THIRD_PARTY_DIR}/nlohmann-json"
-    BINARY_DIR "${PROJECT_BINARY_DIR}/third_party/nlohmann-json"
+    BINARY_DIR "${PROJECT_BINARY_DIR}/kidi-libs/nlohmann-json"
 )
 FetchContent_Declare(
     uni_algo
     SOURCE_DIR "${KIDI_THIRD_PARTY_DIR}/uni-algo"
-    BINARY_DIR "${PROJECT_BINARY_DIR}/third_party/uni-algo"
+    BINARY_DIR "${PROJECT_BINARY_DIR}/kidi-libs/uni-algo"
 )
 
 FetchContent_MakeAvailable(nlohmann_json uni_algo)
@@ -72,7 +72,7 @@ set(TOKENIZERPP_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 set(CMAKE_POLICY_DEFAULT_CMP0135 NEW)
 add_subdirectory(
     "${KIDI_THIRD_PARTY_DIR}/tokenizerspp"
-    "${PROJECT_BINARY_DIR}/third_party/tokenizerspp"
+    "${PROJECT_BINARY_DIR}/kidi-libs/tokenizerspp"
     EXCLUDE_FROM_ALL
 )
 
@@ -89,7 +89,7 @@ set(PIGZPP_INSTALL OFF CACHE BOOL "" FORCE)
 set(CMAKE_PROJECT_TahomaVision_INCLUDE "${CMAKE_CURRENT_LIST_DIR}/tahoma_vision.cmake")
 add_subdirectory(
     "${KIDI_THIRD_PARTY_DIR}/tahoma-vision"
-    "${PROJECT_BINARY_DIR}/third_party/tahoma-vision"
+    "${PROJECT_BINARY_DIR}/kidi-libs/tahoma-vision"
     EXCLUDE_FROM_ALL
 )
 unset(CMAKE_PROJECT_TahomaVision_INCLUDE)

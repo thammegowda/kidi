@@ -49,7 +49,7 @@ build-test: debug
 native-test: test
 
 ynnpack-test:
-	$(MAKE) -C third_party/ynnpack-dev test
+	$(MAKE) -C kidi-libs/ynnpack-dev test
 
 build-python-test: setup-test
 	rm -rf "$(TEST_DIST)"
@@ -64,16 +64,16 @@ python-test: build-python-test
 	$(TEST_PYTHON) -m unittest discover -s tests -p '*_test.py'
 
 web-deps: setup-node
-	node web/tools/prepare-libs.mjs
+	node kidi-ui/tools/prepare-libs.mjs
 
 web-test-deps: setup-node
-	node web/tools/prepare-libs.mjs --tests
+	node kidi-ui/tools/prepare-libs.mjs --tests
 
 web-test: web-deps
-	node --test tests/browser/*_test.mjs third_party/liteapp/tests/browser/*_test.mjs
+	node --test tests/browser/*_test.mjs kidi-libs/liteapp/tests/browser/*_test.mjs
 
 web-smoke-test: web-test-deps
-	npm --prefix web run test:pages -- "$(abspath $(WEB_DIR))"
+	npm --prefix kidi-ui run test:pages -- "$(abspath $(WEB_DIR))"
 
 regression-test: setup-test debug
 	$(TEST_PYTHON) tests/rtg_regression.py setup
@@ -100,50 +100,50 @@ test-all test-all-cuda:
 	ctest --preset $(patsubst test-all%,debug%,$@) -j $(CTEST_JOBS)
 
 wasm:
-	node web/tools/build.mjs "$(WEB_DIR)"
+	node kidi-ui/tools/build.mjs "$(WEB_DIR)"
 
 extension:
-	node web/tools/build-extension.mjs
+	node kidi-ui/tools/build-extension.mjs
 
 extension-smoke-test:
-	npm --prefix web run test:extension -- "$(abspath build-extension/chromium)"
+	npm --prefix kidi-ui run test:extension -- "$(abspath build-extension/chromium)"
 
 extension-gmail-test:
-	npm --prefix web run test:gmail -- "$(abspath build-extension/chromium)"
-	node web/tools/test-editor-wasm.mjs
+	npm --prefix kidi-ui run test:gmail -- "$(abspath build-extension/chromium)"
+	node kidi-ui/tools/test-editor-wasm.mjs
 
 extension-article-test:
-	npm --prefix web run test:articles -- "$(abspath build-extension/chromium)"
+	npm --prefix kidi-ui run test:articles -- "$(abspath build-extension/chromium)"
 
 extension-pdf-test:
 	KIDI_LIVE_PAGE_URL=https://arxiv.org/pdf/1706.03762 KIDI_LIVE_EXPECT='Attention' \
-		npm --prefix web run test:live-wikipedia
+		npm --prefix kidi-ui run test:live-wikipedia
 
 extension-edge-test:
-	KIDI_BROWSER_CHANNEL=msedge npm --prefix web run test:extension -- "$(abspath build-extension/chromium)"
-	KIDI_BROWSER_CHANNEL=msedge npm --prefix web run test:gmail -- "$(abspath build-extension/chromium)"
-	node web/tools/test-editor-wasm.mjs
-	KIDI_BROWSER_CHANNEL=msedge npm --prefix web run test:articles -- "$(abspath build-extension/chromium)"
+	KIDI_BROWSER_CHANNEL=msedge npm --prefix kidi-ui run test:extension -- "$(abspath build-extension/chromium)"
+	KIDI_BROWSER_CHANNEL=msedge npm --prefix kidi-ui run test:gmail -- "$(abspath build-extension/chromium)"
+	node kidi-ui/tools/test-editor-wasm.mjs
+	KIDI_BROWSER_CHANNEL=msedge npm --prefix kidi-ui run test:articles -- "$(abspath build-extension/chromium)"
 
 extension-edge-e2e-test: extension-edge-test
-	KIDI_BROWSER_CHANNEL=msedge npm --prefix web run test:live-wikipedia
+	KIDI_BROWSER_CHANNEL=msedge npm --prefix kidi-ui run test:live-wikipedia
 
 extension-edge-open:
 	KIDI_EDGE_PROFILE="$(HOME)/.cache/kidi/edge-extension-profile" \
-		node web/tools/open-edge-extension.mjs "$(abspath build-extension/chromium)"
+		node kidi-ui/tools/open-edge-extension.mjs "$(abspath build-extension/chromium)"
 
 extension-edge-open-local:
 	KIDI_EDGE_PROFILE="$(HOME)/.cache/kidi/edge-extension-profile" \
 		KIDI_LOCAL_MODEL_CACHE="$(KIDI_HUB)" \
-		node web/tools/open-edge-extension.mjs "$(abspath build-extension/chromium)"
+		node kidi-ui/tools/open-edge-extension.mjs "$(abspath build-extension/chromium)"
 
 extension-edge-load-local: extension-edge-open-local
 	KIDI_EDGE_PROFILE="$(HOME)/.cache/kidi/edge-extension-profile" \
-		npm --prefix web run test:edge-model-load
+		npm --prefix kidi-ui run test:edge-model-load
 
 extension-edge-summary-local: extension-edge-open-local
 	KIDI_EDGE_PROFILE="$(HOME)/.cache/kidi/edge-extension-profile" \
-		KIDI_MODEL_LOAD_TIMEOUT_MS=900000 npm --prefix web run test:edge-summary
+		KIDI_MODEL_LOAD_TIMEOUT_MS=900000 npm --prefix kidi-ui run test:edge-summary
 
 serve:
 	$(PYTHON) -m http.server "$(PORT)" --bind 127.0.0.1 --directory "$(WEB_DIR)"

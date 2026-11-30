@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
-import {access, copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile} from 'node:fs/promises';
+import {access, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {prepareWebLibraries} from '../../web/tools/prepare-libs.mjs';
+import {prepareWebLibraries} from '../../kidi-ui/tools/prepare-libs.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const vendored = ['acorn', 'acorn-walk', 'coi-serviceworker', 'js-yaml', 'lucide-static', 'readability'];
@@ -14,7 +14,7 @@ const vendored = ['acorn', 'acorn-walk', 'coi-serviceworker', 'js-yaml', 'lucide
 async function vendorSnapshot() {
     const files = {};
     for (const directory of vendored) {
-        for (const entry of await readdir(join(root, 'web/libs', directory), {recursive: true, withFileTypes: true})) {
+        for (const entry of await readdir(join(root, 'kidi-ui/libs', directory), {recursive: true, withFileTypes: true})) {
             if (!entry.isFile()) continue;
             const path = join(entry.parentPath, entry.name);
             files[path] = {
@@ -46,11 +46,11 @@ test('acquisition generates only Mermaid and PDF.js without changing vendored fi
         ['pdfjs/standard_fonts/FoxitSerif.pfb', 'pdfjs-dist/standard_fonts/FoxitSerif.pfb'],
         ['pdfjs/standard_fonts/LICENSE_FOXIT', 'pdfjs-dist/standard_fonts/LICENSE_FOXIT'],
         ['pdfjs/standard_fonts/LICENSE_LIBERATION', 'pdfjs-dist/standard_fonts/LICENSE_LIBERATION'],
-    ]) assert.deepEqual(await readFile(join(destination, output)), await readFile(join(root, 'web/node_modules', source)));
+    ]) assert.deepEqual(await readFile(join(destination, output)), await readFile(join(root, 'kidi-ui/node_modules', source)));
     for (const directory of ['mermaid', 'pdfjs'])
         await access(join(destination, directory, 'LICENSE'));
     for (const directory of ['cmaps', 'standard_fonts']) {
-        const expected = join(root, 'web/node_modules/pdfjs-dist', directory);
+        const expected = join(root, 'kidi-ui/node_modules/pdfjs-dist', directory);
         const actual = join(destination, 'pdfjs', directory);
         const files = await readdir(expected);
         assert.deepEqual((await readdir(actual)).sort(), files.sort());
@@ -83,14 +83,14 @@ test('build setup omits test tools and preserves them after test setup', {
     skip: process.platform === 'win32' && 'uses a POSIX npm shim',
 }, async t => {
     await prepareWebLibraries();
-    const fixture = await mkdtemp(join(tmpdir(), 'kidi-web-setup-'));
+    const fixture = await realpath(await mkdtemp(join(tmpdir(), 'kidi-web-setup-')));
     t.after(() => rm(fixture, {recursive: true, force: true}));
     for (const directory of ['tools', 'bin', 'node_modules'])
         await mkdir(join(fixture, directory));
     for (const file of ['package.json', 'package-lock.json', 'tools/prepare-libs.mjs'])
-        await copyFile(join(root, 'web', file), join(fixture, file));
+        await copyFile(join(root, 'kidi-ui', file), join(fixture, file));
     for (const dependency of ['mermaid', 'pdfjs-dist'])
-        await symlink(join(root, 'web/node_modules', dependency), join(fixture, 'node_modules', dependency));
+        await symlink(join(root, 'kidi-ui/node_modules', dependency), join(fixture, 'node_modules', dependency));
     await writeFile(join(fixture, 'bin/npm'), `#!${process.execPath}
 import {appendFileSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 const args = process.argv.slice(2);

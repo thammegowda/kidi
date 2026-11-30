@@ -28,7 +28,7 @@ async function loadPackageSpecs() {
                 text = await readFile(new URL('./packages.jsonl', import.meta.url), 'utf8');
             } catch {
                 text = await readFile(
-                    join(dirname(fileURLToPath(import.meta.url)), '../../../src/kidi/checkpoint/packages.jsonl'), 'utf8');
+                    join(dirname(fileURLToPath(import.meta.url)), '../../../kidi/checkpoint/packages.jsonl'), 'utf8');
             }
         } else {
             const response = await fetch(new URL('./packages.jsonl', import.meta.url));

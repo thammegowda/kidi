@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {clearVoicePromptCache, describeVoicePrompt, loadVoicePrompt, storeVoicePrompt}
-    from '../../web/hosts/wasm/voice-prompt-cache.mjs';
+    from '../../kidi-ui/hosts/wasm/voice-prompt-cache.mjs';
 
 function memoryCaches() {
     const stores = new Map();

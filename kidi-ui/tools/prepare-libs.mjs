@@ -89,7 +89,7 @@ export async function prepareWebLibraries(destination = libraries, {includeTests
             const metadata = JSON.parse(await readFile(join(source, 'package.json'), 'utf8'));
             const version = pins.dependencies[packageName] || pins.devDependencies[packageName];
             if (metadata.version !== version)
-                throw new Error(`${packageName} does not match its ${version} pin. Run npm ci --prefix web.`);
+                throw new Error(`${packageName} does not match its ${version} pin. Run npm ci --prefix kidi-ui.`);
             const target = join(destination, directory);
             await rm(target, {recursive: true, force: true});
             await mkdir(target, {recursive: true});
@@ -111,6 +111,6 @@ if (process.argv[1] && resolve(process.argv[1]) === script) {
     const includeTests = args.includes('--tests');
     const destinations = args.filter(arg => arg !== '--tests');
     if (destinations.length > 1 || destinations.some(arg => arg.startsWith('--')))
-        throw new Error('Usage: node web/tools/prepare-libs.mjs [destination] [--tests]');
+        throw new Error('Usage: node kidi-ui/tools/prepare-libs.mjs [destination] [--tests]');
     await prepareWebLibraries(destinations[0], {includeTests});
 }

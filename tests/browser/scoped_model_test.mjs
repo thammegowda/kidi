@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {scopedModel} from '../../web/hosts/wasm/scoped-model.mjs';
+import {scopedModel} from '../../kidi-ui/hosts/wasm/scoped-model.mjs';
 
 test('model loader namespaces and host allocations belong to their session', () => {
     const calls = [];

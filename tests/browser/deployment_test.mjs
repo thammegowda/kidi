@@ -3,16 +3,16 @@ import assert from 'node:assert/strict';
 import {access, readFile} from 'node:fs/promises';
 
 test('shared entry assets and audio worklets resolve within repository subpaths', async () => {
-    const html = await readFile(new URL('../../web/ui/index.html', import.meta.url), 'utf8');
-    const css = await readFile(new URL('../../web/ui/style.css', import.meta.url), 'utf8');
-    const app = await readFile(new URL('../../web/ui/app.js', import.meta.url), 'utf8');
-    const worker = await readFile(new URL('../../web/hosts/wasm/tts-worker.mjs', import.meta.url), 'utf8');
-    const build = await readFile(new URL('../../web/tools/build.mjs', import.meta.url), 'utf8');
-    const packager = await readFile(new URL('../../web/tools/package-site.mjs', import.meta.url), 'utf8');
-    const manifest = await readFile(new URL('../../web/ui/assets.txt', import.meta.url), 'utf8');
+    const html = await readFile(new URL('../../kidi-ui/ui/index.html', import.meta.url), 'utf8');
+    const css = await readFile(new URL('../../kidi-ui/ui/style.css', import.meta.url), 'utf8');
+    const app = await readFile(new URL('../../kidi-ui/ui/app.js', import.meta.url), 'utf8');
+    const worker = await readFile(new URL('../../kidi-ui/hosts/wasm/tts-worker.mjs', import.meta.url), 'utf8');
+    const build = await readFile(new URL('../../kidi-ui/tools/build.mjs', import.meta.url), 'utf8');
+    const packager = await readFile(new URL('../../kidi-ui/tools/package-site.mjs', import.meta.url), 'utf8');
+    const manifest = await readFile(new URL('../../kidi-ui/ui/assets.txt', import.meta.url), 'utf8');
     const assets = [...html.matchAll(/(?:src|href)="([^"]+)"/g)].map(match => match[1]);
     assets.push(...[...css.matchAll(/url\("([^"]+)"\)/g)].map(match => match[1]));
-    const audio = await readFile(new URL('../../third_party/liteapp/web/media/audio.mjs', import.meta.url), 'utf8');
+    const audio = await readFile(new URL('../../kidi-libs/liteapp/web/media/audio.mjs', import.meta.url), 'utf8');
     const worklets = [...audio.matchAll(/audioWorklet\.addModule\(new URL\('([^']+)', import\.meta\.url\)\)/g)];
     assert.equal(worklets.length, 2);
     assets.push(...worklets.map(match => match[1]));
@@ -32,7 +32,7 @@ test('shared entry assets and audio worklets resolve within repository subpaths'
     for (const asset of ['speech-highlights.js', 'pause.svg', 'play.svg']) {
         assert.match(manifest, new RegExp(asset.replace('.', '\\.')));
     }
-    assert.match(packager, /web\/ui\/assets\.txt/);
+    assert.match(packager, /kidi-ui\/ui\/assets\.txt/);
     assert.match(packager, /browser-epub\.js/);
-    for (const file of manifest.split(/\r?\n/).filter(Boolean)) await access(new URL(`../../web/ui/${file}`, import.meta.url));
+    for (const file of manifest.split(/\r?\n/).filter(Boolean)) await access(new URL(`../../kidi-ui/ui/${file}`, import.meta.url));
 });

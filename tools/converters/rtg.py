@@ -247,7 +247,7 @@ def find_tokenizer_converter(explicit: Path | None) -> Path:
     candidates.extend(
         [
             Path(__file__).with_name("nlcodec_to_tokenizer_json.py"),
-            repository / "third_party/tokenizerspp/tools/nlcodec_to_tokenizer_json.py",
+            repository / "kidi-libs/tokenizerspp/tools/nlcodec_to_tokenizer_json.py",
             repository.parent / "tokenizerspp/tools/nlcodec_to_tokenizer_json.py",
         ]
     )

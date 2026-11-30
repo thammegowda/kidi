@@ -51,7 +51,7 @@ const pcm = bytes => {
 };
 
 const {loadModel, storeConvertedSpeech} =
-    await import(new URL('../../web/hosts/wasm/model-cache.mjs', import.meta.url).href);
+    await import(new URL('../../kidi-ui/hosts/wasm/model-cache.mjs', import.meta.url).href);
 const {default: createKidi} = await import(pathToFileURL(resolve(options.glue)).href);
 const GiB = bytes => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
 let module, call;

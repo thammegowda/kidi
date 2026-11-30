@@ -1,4 +1,4 @@
-import {MessageTransport, RequestChannel} from '../../../third_party/liteapp/web/liteapp.mjs';
+import {MessageTransport, RequestChannel} from '../../../kidi-libs/liteapp/web/liteapp.mjs';
 
 let runtime;
 

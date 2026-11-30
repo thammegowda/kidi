@@ -20,7 +20,7 @@ Requirements:
 
 ```bash
 brew install emscripten node
-node web/tools/build.mjs build-web
+node kidi-ui/tools/build.mjs build-web
 ```
 
 The packaged site contains two runtimes: the primary non-pthread WebGPU module
@@ -49,7 +49,7 @@ download and cache byte counts, and the current file. Model initialization
 uses an indeterminate indicator rather than a misleading completed download bar.
 Cached automatic restores report the same progress as manual loads.
 Compact libraries and selected icons are vendored in
-[`web/libs/`](./libs/README.md), with pinned upstream versions and archive checksums.
+[`kidi-ui/libs/`](./libs/README.md), with pinned upstream versions and archive checksums.
 Only Mermaid and PDF.js are acquired during the build, with exact npm pins and
 integrity hashes in [`package-lock.json`](./package-lock.json). Their generated
 directories are ignored by Git. All deployment assets and licenses remain local;
@@ -80,7 +80,7 @@ To test a built site in a real browser:
 
 ```bash
 make web-test-deps
-npm --prefix web exec --no -- playwright install --only-shell chromium
+npm --prefix kidi-ui exec --no -- playwright install --only-shell chromium
 make wasm WEB_DIR=build-pages
 make web-smoke-test WEB_DIR=build-pages
 ```
@@ -109,12 +109,12 @@ The JavaScript files have distinct roles:
 
 | Files | Run in | Purpose |
 |---|---|---|
-| `web/ui/` | Browser | Shared multi-view Kidi shell, Chat UI, Markdown, images, voice controls, settings, and persistence |
+| `kidi-ui/ui/` | Browser | Shared multi-view Kidi shell, Chat UI, Markdown, images, voice controls, settings, and persistence |
 | `backend.js`, `runtime-client.mjs` | Browser main thread | Shared UI adapter and logical GPU model leases |
 | `gpu-runtime-worker.mjs`, `runtime-scheduler.mjs`, `model-residency.mjs`, `scoped-model.mjs` | One GPU worker | One device/Wasm heap, isolated native model sessions, priority scheduling, scoped files/weights, and residency |
 | `inference-worker.mjs`, `asr-worker.mjs`, `tts-worker.mjs`, `model-cache.mjs` | Workers | CPU execution, standalone benchmark/reference execution, Hub downloads, and persistent model cache |
 | `prepare-libs.mjs`, `build.mjs`, `package-site.mjs`, `wasm-glue.mjs` | Node.js during build | Acquire locked dependencies, compile/package the wasm32 variants, and fix their generated heap indexing above 2 GiB |
-| `web/libs/` | Build inputs | Vendored compact libraries/icons and build-only parsers; Mermaid/PDF.js distributions are acquired and ignored |
+| `kidi-ui/libs/` | Build inputs | Vendored compact libraries/icons and build-only parsers; Mermaid/PDF.js distributions are acquired and ignored |
 
 Only browser assets and their licenses are copied to the deployment directory.
 Do not deploy build scripts or the build-only parsers. Serving via Python does not replace the
@@ -316,7 +316,7 @@ To verify a live PDF in Microsoft Edge with a real toolbar `activeTab` grant:
 
 ```bash
 KIDI_LIVE_PAGE_URL=https://arxiv.org/pdf/1706.03762 \
-KIDI_LIVE_EXPECT='Attention' npm --prefix web run test:live-wikipedia
+KIDI_LIVE_EXPECT='Attention' npm --prefix kidi-ui run test:live-wikipedia
 ```
 
 ### Document processing limits
@@ -532,7 +532,7 @@ does not silently fall back to CPU.
 
 The application shell, Chat view, EPUB Reader, message rendering,
 Markdown, attachments, settings, and voice-mode controller come from
-[`web/ui/`](./ui/), which is also embedded in the native desktop
+[`kidi-ui/ui/`](./ui/), which is also embedded in the native desktop
 application. This directory contains only the WASM host adapter, model workers,
 cache implementation, and build packaging.
 

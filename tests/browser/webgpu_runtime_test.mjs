@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setImmediate} from 'node:timers/promises';
-import {createWebGpu} from '../../web/hosts/wasm/webgpu.mjs';
+import {createWebGpu} from '../../kidi-ui/hosts/wasm/webgpu.mjs';
 
 function deferred() {
     let resolve, reject;

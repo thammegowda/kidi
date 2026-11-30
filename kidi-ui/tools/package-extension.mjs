@@ -7,15 +7,15 @@ import {packageSite} from './package-site.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const extensionAssets = [
-    ['web/extension/background.mjs', 'background.mjs'],
-    ['web/extension/editor.html', 'editor.html'],
-    ['web/extension/editor.mjs', 'editor.mjs'],
-    ['web/extension/editor.css', 'editor.css'],
-    ['web/extension/progress.mjs', 'progress.mjs'],
-    ['web/extension/gmail-bridge.js', 'gmail-bridge.js'],
-    ['web/extension/article-bridge.js', 'article-bridge.js'],
-    ['web/extension/pdf.mjs', 'pdf.mjs'],
-    ['third_party/liteapp/web/extension/selection-bridge.js', 'selection-bridge.js'],
+    ['kidi-ui/extension/background.mjs', 'background.mjs'],
+    ['kidi-ui/extension/editor.html', 'editor.html'],
+    ['kidi-ui/extension/editor.mjs', 'editor.mjs'],
+    ['kidi-ui/extension/editor.css', 'editor.css'],
+    ['kidi-ui/extension/progress.mjs', 'progress.mjs'],
+    ['kidi-ui/extension/gmail-bridge.js', 'gmail-bridge.js'],
+    ['kidi-ui/extension/article-bridge.js', 'article-bridge.js'],
+    ['kidi-ui/extension/pdf.mjs', 'pdf.mjs'],
+    ['kidi-libs/liteapp/web/extension/selection-bridge.js', 'selection-bridge.js'],
 ];
 
 export async function packageExtensions(outputRoot, runtimes, {
@@ -30,14 +30,14 @@ export async function packageExtensions(outputRoot, runtimes, {
     for (const [source, destination] of extensionAssets)
         await copyFile(join(root, source), join(base, destination));
     for (const library of ['readability', 'pdfjs'])
-        await cp(join(root, 'web/libs', library), join(base, 'libs', library), {recursive: true});
+        await cp(join(root, 'kidi-ui/libs', library), join(base, 'libs', library), {recursive: true});
 
     if (distribution) await mkdir(resolve(distribution), {recursive: true});
     const packages = {};
     for (const target of ['chromium', 'firefox']) {
         const destination = join(resolvedOutput, target);
         await cp(base, destination, {recursive: true});
-        await copyFile(join(root, 'web/extension/manifests', `${target}.json`), join(destination, 'manifest.json'));
+        await copyFile(join(root, 'kidi-ui/extension/manifests', `${target}.json`), join(destination, 'manifest.json'));
         let archivePath;
         if (archive) {
             archivePath = join(resolve(distribution), `kidi-${target}.zip`);

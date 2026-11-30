@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 
 async function backendSource() {
-  let source = await readFile(new URL('../../web/hosts/wasm/backend.js', import.meta.url), 'utf8');
+  let source = await readFile(new URL('../../kidi-ui/hosts/wasm/backend.js', import.meta.url), 'utf8');
   source = source.replace("import {loadAppConfig} from './app-config.mjs';",
     `const loadAppConfig = async () => ({version:1,model_hub:{remote:'https://huggingface.co',local:'cache'},
       runtime:{threads:4},prompts:{

@@ -38,7 +38,7 @@ globalThis.fetch = async (url, request = {}) => {
     } finally { await handle.close(); }
 };
 
-const {loadModel} = await import(new URL('../../web/hosts/wasm/model-cache.mjs', import.meta.url).href);
+const {loadModel} = await import(new URL('../../kidi-ui/hosts/wasm/model-cache.mjs', import.meta.url).href);
 const {default: createKidi} = await import(pathToFileURL(resolve(options.glue)).href);
 const module = await createKidi({printErr: text => console.error('[wasm]', text)});
 const GiB = bytes => `${(bytes / 2 ** 30).toFixed(3)} GiB`;

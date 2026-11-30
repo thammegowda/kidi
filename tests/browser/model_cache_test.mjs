@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {configureModelHub, deleteCachedModel, interleavePacked, isModelCached, listCachedModels, loadModel, resolveModelSource,
-    storeConvertedSpeech, weightLayout} from '../../web/hosts/wasm/model-cache.mjs';
-import {unsignedHeapIndices} from '../../web/tools/wasm-glue.mjs';
+    storeConvertedSpeech, weightLayout} from '../../kidi-ui/hosts/wasm/model-cache.mjs';
+import {unsignedHeapIndices} from '../../kidi-ui/tools/wasm-glue.mjs';
 
 test('model Hub configuration permits only HTTPS or explicit IPv4 loopback HTTP', () => {
     assert.doesNotThrow(() => configureModelHub('https://huggingface.co'));

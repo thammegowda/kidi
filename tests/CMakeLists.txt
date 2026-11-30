@@ -119,7 +119,7 @@ kidi_add_test(kidi_gemma4_image_test tests/kidi/image/gemma4_test.cpp LINK Tahom
 kidi_add_test(kidi_response_test tests/kidi/text/response_test.cpp)
 kidi_add_test(kidi_tokenizer_test tests/kidi/text/tokenizer_test.cpp LINK kidi::zlib)
 target_compile_definitions(kidi_tokenizer_test PRIVATE
-    KIDI_INKLING_TEMPLATE="${PROJECT_SOURCE_DIR}/third_party/tokenizerspp/tests/chat-templates/inkling2.jinja")
+    KIDI_INKLING_TEMPLATE="${PROJECT_SOURCE_DIR}/kidi-libs/tokenizerspp/tests/chat-templates/inkling2.jinja")
 kidi_add_test(kidi_phonemizer_test tests/kidi/text/phonemizer_test.cpp)
 kidi_add_test(kidi_sentence_test tests/kidi/text/sentence_test.cpp)
 kidi_add_test(kidi_rtg_package_test tests/kidi/checkpoint/package_test.cpp)

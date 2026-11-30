@@ -35,7 +35,7 @@ setup_tests() {
 
     PATH="$environment/bin:$PATH" bash scripts/download-test-models.sh
     setup_node
-    node web/tools/prepare-libs.mjs --tests
+    node kidi-ui/tools/prepare-libs.mjs --tests
 }
 
 setup_node() (
@@ -128,5 +128,5 @@ setup_node
 
 "${PYTHON:-python3}" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else "Python 3.12+ is required; set PYTHON to a compatible interpreter.")'
 git submodule update --init --recursive --depth 10 --jobs 8
-node web/tools/prepare-libs.mjs
+node kidi-ui/tools/prepare-libs.mjs
 printf '\nBuild setup complete. Run make debug or make release; make setup-test installs test tools and downloads test checkpoints.\n'

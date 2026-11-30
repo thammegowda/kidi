@@ -31,7 +31,7 @@ test('partial ebook translations are cached by source, model, chapter, and langu
     },
   };
   try {
-    const module = await import(`../../web/ui/ebooks.js?translation-test=${Date.now()}`);
+    const module = await import(`../../kidi-ui/ui/ebooks.js?translation-test=${Date.now()}`);
     const book = {id: 'a'.repeat(64), title: 'Sample'};
     await module.storeEbookTranslation(
       book, 2, 'kn', 'Source paragraph', ['ಅನುವಾದ', null, 'ಎರಡು'], 'model-a');

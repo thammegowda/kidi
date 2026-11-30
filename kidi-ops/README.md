@@ -16,9 +16,9 @@ SDK-independent math tests and simulator tests under [`tests/qnn/htp`](tests/qnn
 For a new accelerator, gate its subdirectory on its enable option and use
 `kidi_ops_add_backend` to attach its host adapter to Kidi. Keep SDK discovery
 and SDK-specific types inside that module. Reuse Kidi core's
-[`tensor::Backend`](../src/kidi/tensor/backend.h) for device storage,
-[`runtime::OperatorBackend`](../src/kidi/runtime/operator.h) for eager ops, and
-[`graph::Compiler`](../src/kidi/graph/compiler.h) for captured steps. An attached
+[`tensor::Backend`](../kidi/tensor/backend.h) for device storage,
+[`runtime::OperatorBackend`](../kidi/runtime/operator.h) for eager ops, and
+[`graph::Compiler`](../kidi/graph/compiler.h) for captured steps. An attached
 accelerator such as QNN needs only the captured-step interface. YNNPACK owns
 CPU kernels.
 

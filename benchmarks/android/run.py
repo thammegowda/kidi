@@ -120,7 +120,7 @@ def benchmark(serial, output):
             "dirty_files": command(["git", "diff", "--name-only", "HEAD"]).stdout.strip().split("\n"),
             "harness_sha256": digest("benchmarks/android/baseline.cpp"),
             "binary_sha256": digest("build-android-baseline/kidi_android_baseline"),
-            "ynnpack_commit": command(["git", "-C", "third_party/ynnpack-dev", "rev-parse", "HEAD"]).stdout.strip(),
+            "ynnpack_commit": command(["git", "-C", "kidi-libs/ynnpack-dev", "rev-parse", "HEAD"]).stdout.strip(),
         },
         "inputs": {
             "gemma_model": GEMMA_MODEL, "whisper_model": WHISPER_MODEL, "requested_revision": "main",

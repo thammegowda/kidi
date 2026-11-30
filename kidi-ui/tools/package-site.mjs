@@ -5,7 +5,7 @@ import {prepareWebLibraries} from './prepare-libs.mjs';
 import {unsignedHeapIndices} from './wasm-glue.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const libraries = join(root, 'web/libs');
+const libraries = join(root, 'kidi-ui/libs');
 
 export async function packageSite(destination, runtimes = {
     threads: join(root, 'build-wasm-threads'),
@@ -27,23 +27,23 @@ export async function packageSite(destination, runtimes = {
     for (const file of ['backend.js', 'inference-worker.mjs', 'asr-worker.mjs',
         'tts-worker.mjs', 'speech.mjs', 'model-cache.mjs', 'voice-prompt-cache.mjs',
         'webgpu.mjs', 'webgpu-kernels.mjs', 'scoped-model.mjs', 'runtime-scheduler.mjs', 'browser-epub.js'])
-        await copyFile(join(root, 'web/hosts/wasm', file), join(destination, file));
+        await copyFile(join(root, 'kidi-ui/hosts/wasm', file), join(destination, file));
     await writeFile(join(destination, 'app-config.mjs'),
-        (await readFile(join(root, 'web/hosts/wasm/app-config.mjs'), 'utf8'))
+        (await readFile(join(root, 'kidi-ui/hosts/wasm/app-config.mjs'), 'utf8'))
             .replace('../../libs/js-yaml/', './libs/js-yaml/'));
     await copyFile(join(root, 'examples/kidi-app.yaml'), join(destination, 'app-config.yaml'));
-    await copyFile(join(root, 'src/kidi/checkpoint/packages.jsonl'), join(destination, 'packages.jsonl'));
+    await copyFile(join(root, 'kidi/checkpoint/packages.jsonl'), join(destination, 'packages.jsonl'));
     await writeFile(join(destination, 'model-residency.mjs'),
-        (await readFile(join(root, 'web/hosts/wasm/model-residency.mjs'), 'utf8'))
+        (await readFile(join(root, 'kidi-ui/hosts/wasm/model-residency.mjs'), 'utf8'))
             .replace('../../ui/speech-controller.js', './speech-controller.js'));
     for (const file of ['runtime-client.mjs', 'gpu-runtime-worker.mjs']) {
-        const source = await readFile(join(root, 'web/hosts/wasm', file), 'utf8');
+        const source = await readFile(join(root, 'kidi-ui/hosts/wasm', file), 'utf8');
         await writeFile(join(destination, file),
-            source.replaceAll('../../../third_party/liteapp/web/', './liteapp/'));
+            source.replaceAll('../../../kidi-libs/liteapp/web/', './liteapp/'));
     }
     // The browser app uses LiteApp's transports and Markdown renderer with its libraries; the IDE components, editor
     // libraries and the vendoring tool are not part of the site.
-    const liteappWeb = join(root, 'third_party/liteapp/web');
+    const liteappWeb = join(root, 'kidi-libs/liteapp/web');
     const unused = new Set(['ide', 'tools', 'libs/codemirror', 'libs/xterm']);
     await cp(liteappWeb, join(destination, 'liteapp'), {
         recursive: true,
@@ -52,20 +52,20 @@ export async function packageSite(destination, runtimes = {
             return !unused.has(parts[0]) && !unused.has(parts.slice(0, 2).join('/'));
         },
     });
-    const sharedAssets = (await readFile(join(root, 'web/ui/assets.txt'), 'utf8')).split(/\r?\n/).filter(Boolean);
+    const sharedAssets = (await readFile(join(root, 'kidi-ui/ui/assets.txt'), 'utf8')).split(/\r?\n/).filter(Boolean);
     for (const file of sharedAssets) {
         const target = join(destination, file);
         await mkdir(dirname(target), {recursive: true});
-        await copyFile(join(root, 'web/ui', file), target);
+        await copyFile(join(root, 'kidi-ui/ui', file), target);
     }
-    const sharedIndex = await readFile(join(root, 'web/ui/index.html'), 'utf8');
+    const sharedIndex = await readFile(join(root, 'kidi-ui/ui/index.html'), 'utf8');
     await copyFile(join(root, 'benchmarks/browser/runtime_bench.mjs'), join(destination, 'runtime-bench.mjs'));
     const numericalChecks = await readFile(join(root, 'tests/browser/webgpu_numerical.mjs'), 'utf8');
     await writeFile(join(destination, 'webgpu-checks.mjs'),
-        numericalChecks.replace('../../web/hosts/wasm/', './'));
+        numericalChecks.replace('../../kidi-ui/hosts/wasm/', './'));
     const integrationChecks = await readFile(join(root, 'tests/browser/gpu_runtime_integration.mjs'), 'utf8');
     await writeFile(join(destination, 'gpu-runtime-checks.mjs'),
-        integrationChecks.replace('../../web/hosts/wasm/', './'));
+        integrationChecks.replace('../../kidi-ui/hosts/wasm/', './'));
     await writeFile(join(destination, 'index.html'), isolationServiceWorker
         ? sharedIndex.replace('<script type="module" src="./app.js"></script>',
             '<script src="./coi-serviceworker.js"></script>\n  <script type="module" src="./app.js"></script>')
@@ -81,7 +81,7 @@ export async function packageSite(destination, runtimes = {
         await copyFile(join(libraries, 'coi-serviceworker/LICENSE'),
             join(destination, 'coi-serviceworker.LICENSE.txt'));
     }
-    await copyFile(join(root, 'src/kidi/checkpoint/ggml/LICENSE'), join(destination, 'ggml.LICENSE.txt'));
+    await copyFile(join(root, 'kidi/checkpoint/ggml/LICENSE'), join(destination, 'ggml.LICENSE.txt'));
     await writeFile(join(destination, '.nojekyll'), '');
     await mkdir(join(destination, 'icons'), {recursive: true});
     await copyFile(join(libraries, 'lucide-static/LICENSE'), join(destination, 'icons/LICENSE.txt'));

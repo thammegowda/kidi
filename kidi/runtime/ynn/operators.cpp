@@ -479,7 +479,7 @@ private:
 };
 
 #if defined(__APPLE__)
-// PyTorch-compatible attention reduction order; see third_party/PYTORCH_LICENSE.txt.
+// PyTorch-compatible attention reduction order; see kidi-libs/PYTORCH_LICENSE.txt.
 class PytorchParityAttention final : public Operator {
 public:
     static auto supports(const OperatorSpec& spec, TensorInputs inputs) -> bool {

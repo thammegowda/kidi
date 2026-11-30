@@ -67,7 +67,7 @@ This performs a clean optimized release build and lint, aligns/signs/verifies th
 APK, and writes `dist/kidi-release.apk`. It does not install anything or change
 phone data. Compact frontend libraries and icons are vendored; Gradle acquires
 the pinned Mermaid bundle and packages local assets with their licenses.
-See [dependency policy](../web/libs/README.md).
+See [dependency policy](../kidi-ui/libs/README.md).
 By default it uses your existing `~/.android/debug.keystore`, so this
 is a release-mode APK signed for **local testing**, not public distribution.
 If that key does not exist, build `assembleDeveloper` once using the commands below.
@@ -294,7 +294,7 @@ across changing audio, since Whisper's encoder is bidirectional; encoding remain
 ## Interface
 
 Android uses the responsive shared interface documented in the
-[browser guide](../web/README.md). It follows system light/dark mode and provides
+[browser guide](../kidi-ui/README.md). It follows system light/dark mode and provides
 the same Chat and Reader views, searchable local history, Markdown and diagrams,
 streaming metrics, image questions, microphone dictation, read aloud, continuous
 voice, model settings, EPUB import, incremental translation, and cached reader

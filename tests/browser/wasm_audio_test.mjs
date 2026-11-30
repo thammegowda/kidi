@@ -106,7 +106,7 @@ async function withBackend(action, {ready = true} = {}) {
     try {
         for (const [key, value] of Object.entries(globals))
             Object.defineProperty(globalThis, key, {configurable: true, value});
-        const url = new URL('../../web/hosts/wasm/backend.js', import.meta.url);
+        const url = new URL('../../kidi-ui/hosts/wasm/backend.js', import.meta.url);
         url.searchParams.set('audio-test', String(++nextModule));
         const {backend} = await import(url.href);
         await action({backend, workers, events, connect: callbacks =>

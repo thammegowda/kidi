@@ -9,9 +9,9 @@
 
 // Numerical compatibility helpers for Kidi's qat-fp32 verification mode; there is no PyTorch or Python runtime
 // dependency.
-// Reduction ordering is adapted from PyTorch (BSD-3-Clause): third_party/PYTORCH_LICENSE.txt.
+// Reduction ordering is adapted from PyTorch (BSD-3-Clause): kidi-libs/PYTORCH_LICENSE.txt.
 // The sin/cos/exp approximations are adapted from SLEEF by Naoki Shibata and contributors (BSL-1.0):
-// third_party/SLEEF_LICENSE.txt.
+// kidi-libs/SLEEF_LICENSE.txt.
 namespace kidi::runtime::parity {
 namespace {
 

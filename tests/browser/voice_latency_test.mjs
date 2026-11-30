@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {VoiceLatencyBenchmark} from '../../web/ui/speech-controller.js';
+import {VoiceLatencyBenchmark} from '../../kidi-ui/ui/speech-controller.js';
 
 test('voice latency benchmark reports user-visible stages and percentiles', () => {
     let now = 1000;

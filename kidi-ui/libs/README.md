@@ -7,7 +7,7 @@ Keep both kinds unmodified and package them locally with their licenses.
 ## Vendored releases
 
 The Markdown stack (marked, DOMPurify, highlight.js and Temml for math) is vendored by LiteApp under
-`third_party/liteapp/web/libs/` together with its renderer, `third_party/liteapp/web/markdown/`.
+`kidi-libs/liteapp/web/libs/` together with its renderer, `kidi-libs/liteapp/web/markdown/`.
 
 These files are checked in. Versions, source archives, and SHA-512 archive
 integrity values are pinned below; npm acquisition never updates these copies.
@@ -57,7 +57,7 @@ only Mermaid and PDF.js files here. Package installation scripts are disabled.
 `make setup-test` calls it with `--tests` to include development-only test tools
 such as Playwright. Later build-only preparation preserves an existing test-tool
 installation.
-Their directories, preparation metadata, and `web/node_modules/` are ignored
+Their directories, preparation metadata, and `kidi-ui/node_modules/` are ignored
 by Git. The preparation step must never overwrite vendored libraries or icons.
 
 Browser builds and packaging, CMake desktop assets, and Gradle Android assets

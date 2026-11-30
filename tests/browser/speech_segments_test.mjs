@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     MAX_SPEECH_SEGMENT_UNITS, SPEECH_BLOCK_PAUSE_MS, SpeechSegments, plainSpeechText, speechUnits,
-} from '../../web/ui/speech-controller.js';
-import {READER_BLOCK_BREAK} from '../../web/ui/reader-position.js';
+} from '../../kidi-ui/ui/speech-controller.js';
+import {READER_BLOCK_BREAK} from '../../kidi-ui/ui/reader-position.js';
 
 test('speech starts at complete sentences before the input stream finishes', () => {
     const stream = new SpeechSegments();

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {listCachedFiles, deleteCachedFile, deleteCachedFiles, clearModelCache} from '../../web/hosts/wasm/model-cache.mjs';
+import {listCachedFiles, deleteCachedFile, deleteCachedFiles, clearModelCache} from '../../kidi-ui/hosts/wasm/model-cache.mjs';
 
 test('file cache inventory and deletion are scoped to model storage', async () => {
     const previous = globalThis.caches;
