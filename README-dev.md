@@ -33,8 +33,11 @@ under `.cache/tools/`, verifying its SHA-256 checksum. Make targets use
 these local tools. For direct shell commands, run
 `export PATH="$PWD/.cache/tools/bin:$PATH"`. `make setup-test` installs the
 Python test/build tools and browser test tools without APT or Homebrew.
+It also downloads Inkling-2-Mini and Gemma 4 E2B test checkpoints into
+`KIDI_HUB` (default: `~/.cache/kidi/model-hub`), using the test environment's `hf`.
+Gemma requires Hugging Face access approval and login; download failures stop setup.
 `make test-all` and `make test-all-cuda` prepare their test tools automatically.
-Model fixtures are acquired only by the test goals that need them.
+Repeated setup reuses downloaded files; the RTG regression acquires its own pinned fixture.
 
 C/C++ dependencies are pinned submodules under `third_party/`.
 [ynnpack-dev](https://github.com/thammegowda/ynnpack-dev) owns nested Slinky,
@@ -590,6 +593,10 @@ make test
 
 This builds the `debug` preset with integration tests disabled and runs CTest in
 parallel: at most 12 jobs (`TEST_JOBS` can lower this but is clamped to 12).
+CTest reports one entry per functional native binary, rather than hundreds of individual
+cases. GoogleTest still runs the cases inside each binary and prints their names,
+assertions, and scoped variant traces when a group fails. See the
+[native test inventory](tests/README.md) for the groups and consolidation decisions.
 The CPU preset runs the fixture-based Gemma model checks without requiring CUDA; real-checkpoint Inkling checks
 are registered only in CUDA builds and, for the CPU INT8 path, in `make test-all`. In CUDA builds, at most one
 `cuda`-labelled GPU test runs per GPU (max 8). Before GPU tests run, the
@@ -614,8 +621,11 @@ make test-all
 installed Debug wheel, and runs the 50-sentence RTG regression through one CTest
 invocation. It never uses the Release binary. The pinned public model downloads
 on the first CPU regression run; no Hub login is required. It also runs the CPU INT8
-Inkling-2 regression when `@thinkingmachines/Inkling-2-Mini` is cached; that check builds a
+Inkling-2 regression; test setup caches `@thinkingmachines/Inkling-2-Mini`, and that check builds a
 ~26 GB INT8 cache and skips on hosts with less than 64 GiB of RAM.
+Inkling-2 `vq3d-hybrid` also executes on CPU using packed VQ experts and CPU routing.
+CUDA does not support this VQ format; use CPU for numerical screening and Metal
+on the target Mac for speed and peak-memory measurements.
 Browser and extension suites remain separate. Individual targets are
 `python-test`, `web-test`, and `regression-test`. See
 [tests/data/README.md](tests/data/README.md) for fixtures and numerical contracts.
@@ -634,12 +644,15 @@ make test-all-cuda KIDI_CUTLASS_ROOT=/path/to/cutlass
 Both configure the `debug-cuda` preset (`build-debug-cuda/`, Debug with
 `KIDI_ENABLE_CUDA=ON`). `make test-cuda` runs native tests only;
 `make test-all-cuda` also runs Python tests against a CUDA-enabled Debug wheel.
-The Inkling2 model tests (~80 s) and Gemma tokenizer check resolve
+The Inkling2 model tests (~35 s on an H100 with cached files) and Gemma tokenizer check resolve
 `@thinkingmachines/Inkling-2-Mini` and `@google/gemma-4-E2B-it` locally from
 the default hub (`KIDI_HUB`, or `~/.cache/kidi/model-hub`) and skip if missing;
 tests never download models. This also applies to `make test-cuda`.
-To populate the cache explicitly before test setup, run
-`bash scripts/download-test-models.sh` (requires `hf` and access to the gated Gemma model).
+To populate the cache before the native CUDA tests, run
+`make setup-test TEST_PRESET=debug-cuda`. This installs `hf` in the CUDA test
+environment and downloads both checkpoints. For gated Gemma access, first obtain
+approval on Hugging Face and run `.cache/test-venv-cuda/bin/hf auth login`, then rerun setup.
+Downloads run even when the Python test environment is already prepared.
 Set `KIDI_HUB=/path/to/test-cache` for an isolated cache; CLI `--cache` still overrides it.
 Production code and tests share the same local-only API, for example
 `checkpoint::Hub{}.resolve("@google/gemma-4-E2B-it/tokenizer.json")`.
@@ -656,12 +669,13 @@ Run only the GPU tests (kernels plus CUDA model checks) with
 `ctest --preset debug-cuda -L cuda`.
 
 Native tests are GoogleTest binaries (GoogleTest comes from the `ynnpack-dev`
-submodule). CTest lists each case separately as `<Suite>.<Name>`, so select a
-suite or one case with `-R`, or run a binary directly with `--gtest_filter`:
+submodule). CTest lists functional groups as `Native.<target stem>`. Select a
+group with `-R`, or run a binary directly with `--gtest_filter` for one suite or case:
 
 ```bash
-ctest --test-dir build-debug -R '^ChatTest\.' --output-on-failure
+ctest --test-dir build-debug -R '^Native.chat$' --output-on-failure
 ./build-debug/tests/kidi_chat_test --gtest_filter='ChatTest.*'
+./build-debug-cuda/tests/kidi_gemma4_test --gtest_filter='Gemma4RefTest.ReferenceLogits/qat'
 ```
 
 To check long-file Whisper processing with a local checkpoint and a short English

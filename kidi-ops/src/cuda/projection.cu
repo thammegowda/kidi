@@ -682,22 +682,13 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
             for (int j = 0; j < ColsPerWarp; ++j) {
                 if (col_base + j >= columns) break;
-                const uint4 packed_w = *reinterpret_cast<const uint4*>(weights + (col_base + j) * width + k);
-                const auto* w_pairs = reinterpret_cast<const std::uint16_t*>(&packed_w);
+                const uint4 packed_w = __ldg(reinterpret_cast<const uint4*>(weights + (col_base + j) * width + k));
+                const auto* w_bytes = reinterpret_cast<const std::int8_t*>(&packed_w);
                 float partial = 0.F;
 #pragma unroll
                 for (int p = 0; p < 8; ++p) {
-                    const std::uint32_t u = w_pairs[p];
-                    std::uint32_t lo_hi = 0, pos = 0, neg = 0;
-                    asm("prmt.b32 %0, %1, 0, 0x4140;" : "=r"(lo_hi) : "r"(u));
-                    constexpr std::uint32_t imm = (0xf0U & 0xccU) ^ 0xaaU;
-                    asm("lop3.b32 %0, %1, 0x007f007f, 0x43004300, %2;" : "=r"(pos) : "r"(lo_hi), "n"(imm));
-                    asm("lop3.b32 %0, %1, 0x00800080, 0x43004300, %2;" : "=r"(neg) : "r"(lo_hi), "n"(imm));
-                    const __nv_bfloat162 fw = __hsub2(reinterpret_cast<const __nv_bfloat162&>(pos),
-                                                      reinterpret_cast<const __nv_bfloat162&>(neg));
-                    const float2 wf = __bfloat1622float2(fw);
-                    partial = fmaf(fx[p].x, wf.x, partial);
-                    partial = fmaf(fx[p].y, wf.y, partial);
+                    partial = fmaf(fx[p].x, static_cast<float>(w_bytes[2 * p]), partial);
+                    partial = fmaf(fx[p].y, static_cast<float>(w_bytes[2 * p + 1]), partial);
                 }
                 if constexpr (Grouped)
                     acc[0][j] = fmaf(partial, scale_vals[j], acc[0][j]);
@@ -708,29 +699,23 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
             for (int j = 0; j < ColsPerWarp; ++j) {
                 if (col_base + j >= columns) break;
-                const uint4 packed_w = *reinterpret_cast<const uint4*>(weights + (col_base + j) * width + k);
-                const auto* w_pairs = reinterpret_cast<const std::uint16_t*>(&packed_w);
+                const uint4 packed_w = __ldg(reinterpret_cast<const uint4*>(weights + (col_base + j) * width + k));
+                const auto* w_bytes = reinterpret_cast<const std::int8_t*>(&packed_w);
+                float wf[16];
+#pragma unroll
+                for (int p = 0; p < 16; ++p) wf[p] = static_cast<float>(w_bytes[p]);
 #pragma unroll
                 for (int m = 0; m < Rows; ++m) {
-                    const uint4 x_lo = *reinterpret_cast<const uint4*>(input + m * width + k);
-                    const uint4 x_hi = *reinterpret_cast<const uint4*>(input + m * width + k + 8);
+                    const uint4 x_lo = __ldg(reinterpret_cast<const uint4*>(input + m * width + k));
+                    const uint4 x_hi = __ldg(reinterpret_cast<const uint4*>(input + m * width + k + 8));
                     const auto* x2_lo = reinterpret_cast<const __nv_bfloat162*>(&x_lo);
                     const auto* x2_hi = reinterpret_cast<const __nv_bfloat162*>(&x_hi);
                     float partial = 0.F;
 #pragma unroll
                     for (int p = 0; p < 8; ++p) {
-                        const std::uint32_t u = w_pairs[p];
-                        std::uint32_t lo_hi = 0, pos = 0, neg = 0;
-                        asm("prmt.b32 %0, %1, 0, 0x4140;" : "=r"(lo_hi) : "r"(u));
-                        constexpr std::uint32_t imm = (0xf0U & 0xccU) ^ 0xaaU;
-                        asm("lop3.b32 %0, %1, 0x007f007f, 0x43004300, %2;" : "=r"(pos) : "r"(lo_hi), "n"(imm));
-                        asm("lop3.b32 %0, %1, 0x00800080, 0x43004300, %2;" : "=r"(neg) : "r"(lo_hi), "n"(imm));
-                        const __nv_bfloat162 fw = __hsub2(reinterpret_cast<const __nv_bfloat162&>(pos),
-                                                          reinterpret_cast<const __nv_bfloat162&>(neg));
-                        const float2 wf = __bfloat1622float2(fw);
                         const float2 fx = __bfloat1622float2(p < 4 ? x2_lo[p] : x2_hi[p - 4]);
-                        partial = fmaf(fx.x, wf.x, partial);
-                        partial = fmaf(fx.y, wf.y, partial);
+                        partial = fmaf(fx.x, wf[2 * p], partial);
+                        partial = fmaf(fx.y, wf[2 * p + 1], partial);
                     }
                     if constexpr (Grouped)
                         acc[m][j] = fmaf(partial, scale_vals[j], acc[m][j]);
@@ -757,6 +742,72 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
             for (int m = 0; m < Rows; ++m) output[m * columns + col] = __float2bfloat16(acc[m][j] * scale);
         }
+    }
+}
+
+// One 128-thread block per output column for single-row projections with small output count (e.g. N=64/128, K>=512).
+__global__ void __launch_bounds__(128)
+    w8a16_vector_small_n(Launch plan, std::int64_t width, std::int64_t columns) {
+    __shared__ float partial_warps[4];
+    const auto col = static_cast<std::int64_t>(blockIdx.x);
+    if (col >= columns) return;
+    const auto* input = static_cast<const __nv_bfloat16*>(plan.inputs[0].data);
+    const auto* weight_row = static_cast<const std::int8_t*>(plan.inputs[1].data) + col * width;
+    float acc = 0.F;
+    for (std::int64_t k = static_cast<std::int64_t>(threadIdx.x) * 16; k < width; k += 128 * 16) {
+        const uint4 x_lo = __ldg(reinterpret_cast<const uint4*>(input + k));
+        const uint4 x_hi = __ldg(reinterpret_cast<const uint4*>(input + k + 8));
+        const uint4 packed_w = __ldg(reinterpret_cast<const uint4*>(weight_row + k));
+        const auto* x2_lo = reinterpret_cast<const __nv_bfloat162*>(&x_lo);
+        const auto* x2_hi = reinterpret_cast<const __nv_bfloat162*>(&x_hi);
+        const auto* w_bytes = reinterpret_cast<const std::int8_t*>(&packed_w);
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const float2 fx = __bfloat1622float2(p < 4 ? x2_lo[p] : x2_hi[p - 4]);
+            acc = fmaf(fx.x, static_cast<float>(w_bytes[2 * p]), acc);
+            acc = fmaf(fx.y, static_cast<float>(w_bytes[2 * p + 1]), acc);
+        }
+    }
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int delta = 16; delta > 0; delta >>= 1) acc += __shfl_down_sync(0xffffffffU, acc, delta);
+    if (lane == 0) partial_warps[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const float sum = partial_warps[0] + partial_warps[1] + partial_warps[2] + partial_warps[3];
+        const float scale = static_cast<const float*>(plan.inputs[2].data)[col];
+        static_cast<__nv_bfloat16*>(plan.output.data)[col] = __float2bfloat16(sum * scale);
+    }
+}
+
+// Sub-warp single-row projection for narrow K (width = 16 * LanesPerCol, e.g. K=64 -> 4 lanes/col, 32 cols/block).
+template <int LanesPerCol>
+__global__ void __launch_bounds__(128)
+    w8a16_vector_narrow_k(Launch plan, std::int64_t width, std::int64_t columns) {
+    constexpr int ColsPerBlock = 128 / LanesPerCol;
+    const int sub = threadIdx.x & (LanesPerCol - 1);
+    const auto col = static_cast<std::int64_t>(blockIdx.x) * ColsPerBlock + (threadIdx.x / LanesPerCol);
+    if (col >= columns) return;
+    const auto* input = static_cast<const __nv_bfloat16*>(plan.inputs[0].data) + sub * 16;
+    const auto* weight = static_cast<const std::int8_t*>(plan.inputs[1].data) + col * width + sub * 16;
+    const uint4 x_lo = __ldg(reinterpret_cast<const uint4*>(input));
+    const uint4 x_hi = __ldg(reinterpret_cast<const uint4*>(input + 8));
+    const uint4 packed_w = __ldg(reinterpret_cast<const uint4*>(weight));
+    const auto* x2_lo = reinterpret_cast<const __nv_bfloat162*>(&x_lo);
+    const auto* x2_hi = reinterpret_cast<const __nv_bfloat162*>(&x_hi);
+    const auto* w_bytes = reinterpret_cast<const std::int8_t*>(&packed_w);
+    float acc = 0.F;
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const float2 fx = __bfloat1622float2(p < 4 ? x2_lo[p] : x2_hi[p - 4]);
+        acc = fmaf(fx.x, static_cast<float>(w_bytes[2 * p]), acc);
+        acc = fmaf(fx.y, static_cast<float>(w_bytes[2 * p + 1]), acc);
+    }
+#pragma unroll
+    for (int delta = LanesPerCol >> 1; delta > 0; delta >>= 1) acc += __shfl_xor_sync(0xffffffffU, acc, delta);
+    if (sub == 0) {
+        const float scale = static_cast<const float*>(plan.inputs[2].data)[col];
+        static_cast<__nv_bfloat16*>(plan.output.data)[col] = __float2bfloat16(acc * scale);
     }
 }
 
@@ -1027,7 +1078,26 @@ auto w8a16_projection(const Launch& plan, int device, bool reference_projection,
     if (!reference_projection && aligned && rows >= 1 && rows <= 4 && width > 0 && width <= 65536 && width % 16 == 0 &&
         group_size > 0 && group_size % 16 == 0 && width % group_size == 0) {
         const bool grouped = group_size < width;
-        const bool wide = output_columns >= 4096;
+        if (rows == 1 && !grouped) {
+            if (width == 64) {
+                kernel::w8a16_vector_narrow_k<4>
+                    <<<static_cast<unsigned int>((output_columns + 31) / 32), 128, 0, stream>>>(plan, width,
+                                                                                                output_columns);
+                return;
+            }
+            if (width == 128) {
+                kernel::w8a16_vector_narrow_k<8>
+                    <<<static_cast<unsigned int>((output_columns + 15) / 16), 128, 0, stream>>>(plan, width,
+                                                                                                output_columns);
+                return;
+            }
+            if (output_columns <= 256 && width >= 512) {
+                kernel::w8a16_vector_small_n<<<static_cast<unsigned int>(output_columns), 128, 0, stream>>>(
+                    plan, width, output_columns);
+                return;
+            }
+        }
+        const bool wide = output_columns >= 32768;
         const auto grid = static_cast<unsigned int>((output_columns + (wide ? 15 : 3)) / (wide ? 16 : 4));
         if (grouped) {
             if (wide)

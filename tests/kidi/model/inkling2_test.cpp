@@ -19,6 +19,8 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -38,7 +40,7 @@ auto host_logits(const tensor::Tensor& logits) -> std::vector<float> {
 
 auto chat_messages(inference::Generator& generator, const nlohmann::ordered_json& messages,
                    const nlohmann::ordered_json& template_args = nlohmann::ordered_json::object(),
-                   std::size_t maximum_new_tokens = 48) -> inference::TextGeneration {
+                   std::size_t maximum_new_tokens = 64) -> inference::TextGeneration {
     const auto id = require(generator.enqueue_chat(
         messages,
         {.maximum_new_tokens = maximum_new_tokens, .context_size = 512, .prefix_cache_bytes = std::size_t{1} << 30},
@@ -49,8 +51,10 @@ auto chat_messages(inference::Generator& generator, const nlohmann::ordered_json
 }
 
 auto chat(inference::Generator& generator, std::string_view question) -> inference::TextGeneration {
-    return chat_messages(generator, nlohmann::ordered_json{{{"role", "system"}, {"content", "Answer in one word."}},
-                                                  {{"role", "user"}, {"content", question}}});
+    return chat_messages(generator,
+                         nlohmann::ordered_json{{{"role", "system"}, {"content", "Answer in one word."}},
+                                                {{"role", "user"}, {"content", question}}},
+                         {{"reasoning_effort", 0.0}}, 16);
 }
 
 auto run_core_benchmark(bool quick_512) -> void {
@@ -163,23 +167,49 @@ auto run_core_benchmark(bool quick_512) -> void {
         }
 }
 
+class Inkling2Test : public testing::Test {
+protected:
+    struct CheckpointInputs {
+        YAML::Node config;
+        checkpoint::Weights weights;
+        text::Tokenizer tokenizer;
+    };
+
+    void SetUp() override {
+        const auto resolved = checkpoint::Hub{}.resolve("@thinkingmachines/Inkling-2-Mini");
+        if (!resolved && resolved.error().code == ErrorCode::IO) GTEST_SKIP() << resolved.error().message;
+        ASSERT_TRUE(resolved.has_value()) << resolved.error().message;
+        directory = *resolved;
+    }
+
+    auto inputs() -> const CheckpointInputs& {
+        if (!inputs_) {
+            auto config = require(checkpoint::load_config(directory));
+            auto weights = require(checkpoint::Weights::load(config["weights_file"].as<std::string>()));
+            auto tokenizer = require(text::Tokenizer::load(config["tokenizer_file"].as<std::string>()));
+            inputs_ = std::make_unique<CheckpointInputs>(
+                CheckpointInputs{std::move(config), std::move(weights), std::move(tokenizer)});
+        }
+        return *inputs_;
+    }
+
+public:
+    static void TearDownTestSuite() { inputs_.reset(); }
+
+protected:
+    std::filesystem::path directory;
+
+private:
+    inline static std::unique_ptr<CheckpointInputs> inputs_;
+};
+
 // Opt-in performance workloads, not timing assertions in the correctness suite.
-TEST(Inkling2Test, DISABLED_CoreBenchmark) { run_core_benchmark(false); }
+TEST_F(Inkling2Test, DISABLED_CoreBenchmark) { run_core_benchmark(false); }
 
-TEST(Inkling2Test, DISABLED_Quick512Benchmark) { run_core_benchmark(true); }
+TEST_F(Inkling2Test, DISABLED_Quick512Benchmark) { run_core_benchmark(true); }
 
-TEST(Inkling2Test, PrefillMatchesDecode) {
-    const auto directory = checkpoint::Hub{}.resolve("@thinkingmachines/Inkling-2-Mini");
-    if (!directory && directory.error().code == ErrorCode::IO) GTEST_SKIP() << directory.error().message;
-    ASSERT_TRUE(directory.has_value()) << directory.error().message;
-    const auto config = require(checkpoint::load_config(*directory));
-    const auto started = std::chrono::steady_clock::now();
-    auto model = require(model::create_model_as<model::CausalLanguageModel>(
-        config["model"], {.device = tensor::Device::cuda(), .parameter_dtype = tensor::DType::BF16}));
-    require(model->set_checkpoint(require(checkpoint::Weights::load(config["weights_file"].as<std::string>()))));
-    std::cout << "loaded in " << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()
-              << " s\n";
-    const auto tokenizer = require(text::Tokenizer::load(config["tokenizer_file"].as<std::string>()));
+auto check_prefill_matches_decode(const std::shared_ptr<model::CausalLanguageModel>& model,
+                                  const text::Tokenizer& tokenizer) -> void {
     const auto prompt = require(tokenizer.encode("The capital of France is Paris. The capital of Japan is"));
     const auto vocabulary = static_cast<std::size_t>(model->vocabulary_size());
 
@@ -206,32 +236,14 @@ TEST(Inkling2Test, PrefillMatchesDecode) {
             << "incremental decoding changed the top token at position " << index;
     }
     std::cout << "prefill vs incremental max |logit diff| = " << worst << '\n';
-
-    std::vector<std::int32_t> generated;
-    auto next = argmax(std::span(full).subspan((prompt.size() - 1) * vocabulary, vocabulary));
-    const auto decode_started = std::chrono::steady_clock::now();
-    for (int count = 0; count < 16 && next != 200006; ++count) {
-        generated.push_back(next);
-        next = argmax(host_logits(require(model->forward(std::span(&generated.back(), 1), *full_state))));
-    }
-    const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - decode_started).count();
-    std::cout << "greedy:";
-    for (const auto token : generated) std::cout << ' ' << token;
-    std::cout << "\ntext: " << require(tokenizer.decode(generated)) << '\n'
-              << "decode: " << static_cast<double>(generated.size()) / seconds << " tokens/s\n";
 }
 
-TEST(Inkling2Test, CompactWeightsMatchBfloatReference) {
-    const auto directory = checkpoint::Hub{}.resolve("@thinkingmachines/Inkling-2-Mini");
-    if (!directory && directory.error().code == ErrorCode::IO) GTEST_SKIP() << directory.error().message;
-    ASSERT_TRUE(directory.has_value()) << directory.error().message;
+TEST_F(Inkling2Test, CompactWeightsMatchBfloatReference) {
     // The BF16 reference expands all ~26B parameters (~49 GiB), more than 48 GB GPUs hold.
     const auto backend = require(tensor::BackendRegistry::instance().backend(tensor::Device::cuda()));
     if (const auto free = backend->free_memory(tensor::Device::cuda()); free < (std::size_t{56} << 30))
         GTEST_SKIP() << "the BF16 reference needs 56 GiB of free GPU memory; " << (free >> 30) << " GiB are free";
-    const auto config = require(checkpoint::load_config(*directory));
-    const auto weights = require(checkpoint::Weights::load(config["weights_file"].as<std::string>()));
-    const auto tokenizer = require(text::Tokenizer::load(config["tokenizer_file"].as<std::string>()));
+    const auto& [config, weights, tokenizer] = inputs();
     const auto prompt = require(tokenizer.encode("The capital of France is Paris. The capital of Japan is"));
     std::vector<float> reference;
     {
@@ -285,12 +297,9 @@ TEST(Inkling2Test, CompactWeightsMatchBfloatReference) {
 }
 
 // A retained prefix whose recurrent state cannot rewind to the shared token count must fall back to a fresh start
-// instead of failing the serving loop, and must not change the answer.
-TEST(Inkling2Test, PrefixReuseFallback) {
-    const auto directory = checkpoint::Hub{}.resolve("@thinkingmachines/Inkling-2-Mini");
-    if (!directory && directory.error().code == ErrorCode::IO) GTEST_SKIP() << directory.error().message;
-    ASSERT_TRUE(directory.has_value()) << directory.error().message;
-    auto generator = require(inference::Generator::load(*directory, {.device = tensor::Device::cuda()}));
+// instead of failing the serving loop, and must not change the generated prefix.
+TEST_F(Inkling2Test, PrefixReuseFallback) {
+    auto generator = require(inference::Generator::load(directory, {.device = tensor::Device::cuda()}));
     require(generator.configure_serving({.maximum_active = 1, .maximum_requests = 1, .cache_token_budget = 512}));
     const auto fresh = chat(generator, "What color is the sky?");
     (void)chat(generator, "What color is grass?");
@@ -303,7 +312,7 @@ TEST(Inkling2Test, PrefixReuseFallback) {
     // full requests, so BF16 rounding may reword the brief thinking trace; the one-word answer must still match.
     const nlohmann::ordered_json direct{{"reasoning_effort", 0.0}};
     const auto answer = [&](const nlohmann::ordered_json& messages) {
-        auto result = chat_messages(generator, messages, direct, 160);
+        auto result = chat_messages(generator, messages, direct);
         auto response = text::parse_assistant_response(result.text);
         return std::pair{std::move(result), std::move(response)};
     };
@@ -324,31 +333,18 @@ TEST(Inkling2Test, PrefixReuseFallback) {
     EXPECT_EQ(full_response.content, "Green") << full.text;
 }
 
-TEST(Inkling2Test, CudaReplayMatchesEager) {
-    const auto directory = checkpoint::Hub{}.resolve("@thinkingmachines/Inkling-2-Mini");
-    if (!directory && directory.error().code == ErrorCode::IO) GTEST_SKIP() << directory.error().message;
-    ASSERT_TRUE(directory.has_value()) << directory.error().message;
-    const auto config = require(checkpoint::load_config(*directory));
-    const auto weights = require(checkpoint::Weights::load(config["weights_file"].as<std::string>()));
-    const auto tokenizer = require(text::Tokenizer::load(config["tokenizer_file"].as<std::string>()));
+auto check_cuda_replay(const YAML::Node& config, const checkpoint::Weights& weights, const text::Tokenizer& tokenizer,
+                       std::shared_ptr<model::CausalLanguageModel> model) -> void {
     const auto prompt = require(tokenizer.encode("The capital of France is Paris. The capital of Japan is"));
     const auto continuation = require(tokenizer.encode(" Tokyo is the capital of Japan."));
 
-    const auto run = [&](bool replay) {
-        const auto run_model = [&] {
-            auto model = require(model::create_model_as<model::CausalLanguageModel>(
-                config["model"], {.device = tensor::Device::cuda(), .parameter_dtype = tensor::DType::BF16}));
-            require(model->set_checkpoint(weights));
-            auto state = require(model->create_state(256));
-            std::vector<std::vector<float>> logits;
-            logits.push_back(host_logits(require(model->forward(prompt, *state, true))));
-            for (const auto token : continuation)
-                logits.push_back(host_logits(require(model->forward(std::span(&token, 1), *state))));
-            return logits;
-        };
-        if (replay) return run_model();
-        const ops::EagerScope eager;
-        return run_model();
+    const auto run = [&] {
+        auto state = require(model->create_state(256));
+        std::vector<std::vector<float>> logits;
+        logits.push_back(host_logits(require(model->forward(prompt, *state, true))));
+        for (const auto token : continuation)
+            logits.push_back(host_logits(require(model->forward(std::span(&token, 1), *state))));
+        return logits;
     };
 
     const auto previous = ops::profile_options();
@@ -356,12 +352,19 @@ TEST(Inkling2Test, CudaReplayMatchesEager) {
     logged.log_graph_captures = true;
     ops::set_profile_options(logged);
     testing::internal::CaptureStderr();
-    const auto captured = run(true);
+    const auto captured = run();
     const auto captures = testing::internal::GetCapturedStderr();
     ops::set_profile_options(previous);
     ASSERT_NE(captures.find("kidi_cuda_graph|key=inkling2_decode:"), std::string::npos)
         << "decode steps did not run through a compiled CUDA graph";
-    const auto eager = run(false);
+    model.reset();
+    const auto eager = [&] {
+        const ops::EagerScope eager;
+        model = require(model::create_model_as<model::CausalLanguageModel>(
+            config["model"], {.device = tensor::Device::cuda(), .parameter_dtype = tensor::DType::BF16}));
+        require(model->set_checkpoint(weights));
+        return run();
+    }();
 
     // Compiled replay fuses projections that share an input; the wider BF16 GEMV may round differently, so logits
     // need not be bitwise equal, but stale or misbound recurrent state would move them far more.
@@ -383,15 +386,8 @@ TEST(Inkling2Test, CudaReplayMatchesEager) {
 // CUDA keeps sliding-window layers in ring caches, so only full-attention layer visits grow with the context. A prompt
 // longer than the ring, passed in one call, runs in bounded steps of a few lengths and decodes as it prefills, with
 // BF16 or INT8 caches.
-TEST(Inkling2Test, CudaLongPrompt) {
-    const auto directory = checkpoint::Hub{}.resolve("@thinkingmachines/Inkling-2-Mini");
-    if (!directory && directory.error().code == ErrorCode::IO) GTEST_SKIP() << directory.error().message;
-    ASSERT_TRUE(directory.has_value()) << directory.error().message;
-    const auto config = require(checkpoint::load_config(*directory));
-    auto model = require(model::create_model_as<model::CausalLanguageModel>(
-        config["model"], {.device = tensor::Device::cuda(), .parameter_dtype = tensor::DType::BF16}));
-    require(model->set_checkpoint(require(checkpoint::Weights::load(config["weights_file"].as<std::string>()))));
-
+auto check_cuda_long_prompt(const std::shared_ptr<model::CausalLanguageModel>& model, const YAML::Node& config,
+                            const text::Tokenizer& tokenizer) -> void {
     const auto spec = config["model"];
     const auto local = spec["local_layer_ids"].as<std::vector<std::int32_t>>();
     const auto loop = spec["loop_config"];
@@ -417,12 +413,17 @@ TEST(Inkling2Test, CudaLongPrompt) {
 
     // Rings hold the window plus 4096 rows; the last prefill chunk and every decode step below wrap around them.
     const auto ring_rows = spec["sliding_window_size"].as<std::size_t>() + 4096;
-    const auto tokenizer = require(text::Tokenizer::load(config["tokenizer_file"].as<std::string>()));
     std::string text;
     for (int line = 0; line < 400; ++line)
         text += "Line " + std::to_string(line) + ": the quick brown fox jumps over the lazy dog.\n";
-    const auto prompt = require(tokenizer.encode(text + "Line 400: the quick brown fox jumps over the lazy"));
-    ASSERT_GT(prompt.size(), ring_rows + 64);
+    constexpr std::size_t DECODE_STEPS = 8;
+    auto prompt = require(tokenizer.encode(text));
+    const auto tail = require(tokenizer.encode("Line 400: the quick brown fox jumps over the lazy"));
+    ASSERT_GT(prompt.size(), ring_rows + DECODE_STEPS + 1);
+    ASSERT_LT(tail.size(), ring_rows);
+    prompt.resize(ring_rows + DECODE_STEPS + 1 - tail.size());
+    prompt.insert(prompt.end(), tail.begin(), tail.end());
+    ASSERT_GT(prompt.size() - DECODE_STEPS, ring_rows);
     ASSERT_LT(prompt.size(), 8192U);
 
     const auto backend = require(tensor::BackendRegistry::instance().backend(tensor::Device::cuda()));
@@ -443,9 +444,9 @@ TEST(Inkling2Test, CudaLongPrompt) {
         // Buffers for one bounded step stay cached for reuse; a single 6,000-token step would keep about 15 GiB.
         EXPECT_LT(free_before > free_after ? free_before - free_after : 0, std::size_t{6} << 30);
 
-        // Decode the last 64 tokens one at a time through a compiled CUDA graph.
+        // Prefill crosses the ring once, then multiple decode steps exercise replay after wrapping.
         auto decoded = require(model->create_state(8192));
-        const auto split = prompt.size() - 64;
+        const auto split = prompt.size() - DECODE_STEPS;
         (void)require(model->forward(std::span(prompt).first(split), *decoded));
         const auto previous = ops::profile_options();
         auto logged = previous;
@@ -491,5 +492,113 @@ TEST(Inkling2Test, CudaLongPrompt) {
     }
     const auto tails_after = backend->free_memory(tensor::Device::cuda());
     EXPECT_LT(tails_before > tails_after ? tails_before - tails_after : 0, std::size_t{1} << 30);
+}
+
+auto check_cuda_batched_decode(const std::shared_ptr<model::CausalLanguageModel>& model,
+                               const text::Tokenizer& tokenizer) -> void {
+    const std::array<std::string_view, 3> texts{
+        "The capital of France is",
+        "Water freezes at zero degrees Celsius and boils at",
+        "In mathematics, a prime number is a natural number greater than",
+    };
+    std::vector<std::vector<std::int32_t>> prompts;
+    std::vector<std::unique_ptr<model::LanguageModelState>> serial_states, batch_states;
+    std::vector<std::int32_t> serial_tokens(texts.size()), batch_tokens(texts.size());
+    for (std::size_t i = 0; i < texts.size(); ++i) {
+        prompts.push_back(require(tokenizer.encode(texts[i])));
+        serial_states.push_back(require(model->create_state(256)));
+        batch_states.push_back(require(model->create_state(256)));
+        serial_tokens[i] = require(model->forward_token(prompts[i], *serial_states[i]));
+        batch_tokens[i] = require(model->forward_token(prompts[i], *batch_states[i]));
+        ASSERT_EQ(batch_tokens[i], serial_tokens[i]);
+    }
+    std::vector<model::LanguageModelState*> state_ptrs;
+    for (auto& s : batch_states) state_ptrs.push_back(s.get());
+    const auto previous = ops::profile_options();
+    auto logged = previous;
+    logged.log_graph_captures = true;
+    ops::set_profile_options(logged);
+    testing::internal::CaptureStderr();
+    for (int step = 0; step < 6; ++step) {
+        for (std::size_t i = 0; i < texts.size(); ++i)
+            serial_tokens[i] = require(model->forward_token(std::span(&serial_tokens[i], 1), *serial_states[i]));
+        batch_tokens = require(model->forward_batch_tokens(batch_tokens, state_ptrs));
+        ASSERT_EQ(batch_tokens.size(), texts.size());
+        for (std::size_t i = 0; i < texts.size(); ++i) {
+            EXPECT_EQ(batch_tokens[i], serial_tokens[i]) << "row " << i << " step " << step;
+            EXPECT_EQ(batch_states[i]->sequence_position(), serial_states[i]->sequence_position());
+        }
+    }
+    const auto captures = testing::internal::GetCapturedStderr();
+    ops::set_profile_options(previous);
+    EXPECT_NE(captures.find("kidi_cuda_graph|key=inkling2_batch:3:"), std::string::npos)
+        << "batched decode did not run through a compiled CUDA graph";
+
+    const auto position = serial_states[0]->sequence_position();
+    const auto invalid_image =
+        require(tensor::Tensor::zeros({1, 1, model->hidden_size() - 1}, tensor::DType::F32, tensor::Device::cuda()));
+    require(serial_states[0]->attach_embeddings({{position, invalid_image}}));
+    const auto invalid_single = model->forward_token(std::span(&serial_tokens[0], 1), *serial_states[0]);
+    ASSERT_FALSE(invalid_single);
+    EXPECT_EQ(invalid_single.error().code, ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(serial_states[0]->sequence_position(), position);
+
+    require(batch_states[0]->attach_embeddings({{position, invalid_image}}));
+    const auto invalid_batch = model->forward_batch_tokens(batch_tokens, state_ptrs);
+    ASSERT_FALSE(invalid_batch);
+    EXPECT_EQ(invalid_batch.error().code, ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(batch_states[0]->sequence_position(), position);
+
+    std::vector<float> image_values(static_cast<std::size_t>(model->hidden_size()));
+    for (std::size_t i = 0; i < image_values.size(); ++i) image_values[i] = std::sin(static_cast<float>(i) * 0.1F);
+    const auto image = require(tensor::Tensor::from_host({1, 1, model->hidden_size()},
+                                                         std::span<const float>(image_values), tensor::Device::cuda()));
+    require(serial_states[0]->attach_embeddings({{position, image}}));
+    require(batch_states[0]->attach_embeddings({{position, image}}));
+    for (int step = 0; step < 2; ++step) {
+        for (std::size_t i = 0; i < texts.size(); ++i)
+            serial_tokens[i] = require(model->forward_token(std::span(&serial_tokens[i], 1), *serial_states[i]));
+        batch_tokens = require(model->forward_batch_tokens(batch_tokens, state_ptrs));
+        EXPECT_EQ(batch_tokens, serial_tokens) << "image step " << step;
+    }
+}
+
+TEST_F(Inkling2Test, CudaExecution) {
+    const auto& [config, weights, tokenizer] = inputs();
+    using Clock = std::chrono::steady_clock;
+    auto started = Clock::now();
+    auto model = require(model::create_model_as<model::CausalLanguageModel>(
+        config["model"], {.device = tensor::Device::cuda(), .parameter_dtype = tensor::DType::BF16}));
+    require(model->set_checkpoint(weights));
+    std::cout << "execution checkpoint load: " << std::chrono::duration<double>(Clock::now() - started).count()
+              << " s\n";
+    started = Clock::now();
+    {
+        SCOPED_TRACE("prefill, rewind and incremental decode");
+        ASSERT_NO_FATAL_FAILURE(check_prefill_matches_decode(model, tokenizer));
+    }
+    std::cout << "prefill/decode parity: " << std::chrono::duration<double>(Clock::now() - started).count() << " s\n";
+    model->release_workspaces();
+    started = Clock::now();
+    {
+        SCOPED_TRACE("long prompt and ring-cache boundaries");
+        ASSERT_NO_FATAL_FAILURE(check_cuda_long_prompt(model, config, tokenizer));
+    }
+    std::cout << "ring-cache parity: " << std::chrono::duration<double>(Clock::now() - started).count() << " s\n";
+    model->set_kv_cache_precision(core::KVCachePrecision::AUTO);
+    model->release_workspaces();
+    started = Clock::now();
+    {
+        SCOPED_TRACE("batched decode parity");
+        ASSERT_NO_FATAL_FAILURE(check_cuda_batched_decode(model, tokenizer));
+    }
+    std::cout << "batched decode parity: " << std::chrono::duration<double>(Clock::now() - started).count() << " s\n";
+    model->release_workspaces();
+    started = Clock::now();
+    {
+        SCOPED_TRACE("CUDA replay versus eager");
+        ASSERT_NO_FATAL_FAILURE(check_cuda_replay(config, weights, tokenizer, std::move(model)));
+    }
+    std::cout << "replay/eager parity: " << std::chrono::duration<double>(Clock::now() - started).count() << " s\n";
 }
 } // namespace

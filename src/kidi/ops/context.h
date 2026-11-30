@@ -268,10 +268,12 @@ public:
     /// Positions are `start + row` unless a device I32 [tokens] `positions` tensor supplies them. A positive
     /// `log_floor` multiplies each query's logits by 1 + log_alpha * log(max(1, (position + 1) / log_floor)).
     /// On CUDA and Metal, `ring_mode` windowed attention with positions reads key `p` from cache row `p % rows`.
+    /// Batched CUDA decode passes U64 [tokens] tables of per-request cache pointers with `cache_rows` rows each.
     struct RelativeAttention {
         std::int64_t heads, key_heads, start, window, extent;
         float log_alpha = 0, log_floor = 0;
         bool ring_mode = false;
+        std::int64_t cache_rows = 0;
     };
     /// RMS-normalizes each [tokens, width] source and mixes them per token with softmax weights from the
     /// [queries, width] pseudo-queries; returns FP32 [queries, tokens, width].
@@ -281,7 +283,8 @@ public:
     auto short_convolution(const Tensor& padded, const Tensor& weight, const Tensor& taps, float scale) -> Tensor;
     /// Ring-buffered causal depthwise convolution of `input` [tokens, channels] reading prior rows from `state`
     /// [ring, channels] starting before `slot` (I32 [1], index of row 0 mod `ring`), optionally adding `residual`
-    /// and updating `state[slot]` in place when `tokens == 1 && update_state`.
+    /// and updating `state[slot]` in place when `tokens == 1 && update_state`. On CUDA, a U64 [tokens] `state` table
+    /// of per-request BF16 [4, channels] rings with I32 [tokens] `slot` decodes one token per request in one launch.
     auto short_convolution(const Tensor& input, const Tensor& state, const Tensor& weight, const Tensor& taps,
                            const Tensor& slot, float scale, const Tensor& residual = {},
                            std::optional<tensor::DType> output_dtype = {}, bool update_state = false) -> Tensor;
@@ -289,8 +292,8 @@ public:
     auto l2_clip(const Tensor& input, const Tensor& scale, float threshold) -> Tensor;
     /// Causal attention of [tokens, heads * width] queries over [capacity, key_heads * width] caches, with relative
     /// logits [tokens, heads, extent], sink logits [tokens, heads] and sigmoid `gate`. I8 caches require F32 scales
-    /// [capacity, key_heads * groups_per_head]; scale groups must divide each head's width (32 columns on CUDA and
-    /// Metal, which also require `positions`).
+    /// [capacity, key_heads * groups_per_head]; scale groups must divide each head's width (32 columns on CUDA, up to
+    /// 32 on Metal, both of which also require `positions`).
     auto relative_attention(const Tensor& query, const Tensor& key, const Tensor& value, const Tensor& relative,
                             const Tensor& sink, const Tensor& gate, RelativeAttention shape,
                             const Tensor& positions = {}, const Tensor& key_scales = {},
@@ -298,7 +301,16 @@ public:
     /// Quantizes [tokens, heads, width] into I8 cache [1, capacity, heads * width] at cache rows `positions`, with F32
     /// scales [capacity, heads * groups_per_head] (32 columns per group on CUDA, up to 32 on Metal). Other rows are
     /// unchanged.
-    auto quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input, const Tensor& positions) -> void;
+    /// On CUDA, U64 [tokens] `cache`/`scales` tables write each token into its own request's cache.
+    enum class CacheNorm : std::uint8_t { NONE, L2_CLIP, RMS_NORM };
+    auto quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input, const Tensor& positions,
+                         CacheNorm norm = CacheNorm::NONE, float norm_param = 0.F) -> void;
+    /// Scatters BF16 key and value updates [1, tokens, width] into per-request CUDA caches `key_ptrs` and `value_ptrs`
+    /// (U64 [tokens] tables of `capacity`-row caches) at rows `indices` (I32 [tokens]).
+    auto scatter_kv_batched_(const Tensor& key_ptrs, const Tensor& value_ptrs, const Tensor& key_updates,
+                             const Tensor& value_updates, const Tensor& indices, std::int64_t capacity) -> void;
+    /// Returns the raw device address of a contiguous device tensor (CUDA), or 0 when unsupported.
+    auto device_address(const Tensor& tensor) const noexcept -> std::uint64_t;
     /// Unit-RMS-normalizes `destination` and `message` [tokens, width] and writes concatenated BF16 [tokens, 2 *
     /// width].
     auto blend_prologue(const Tensor& destination, const Tensor& message, float epsilon) -> Tensor;

@@ -391,7 +391,7 @@ auto Qwen3_5Impl::mark_rewind_point(LanguageModelState& state) -> Result<void> {
     if (found != qwen->rewind_points.end()) {
         target = &*found;
     } else {
-        constexpr std::size_t MAX_REWIND_POINTS = 2;
+        constexpr std::size_t MAX_REWIND_POINTS = 4;
         if (qwen->rewind_points.size() >= MAX_REWIND_POINTS) {
             auto recycled = std::move(qwen->rewind_points.front());
             qwen->rewind_points.erase(qwen->rewind_points.begin());

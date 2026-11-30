@@ -200,7 +200,15 @@ auto expand_image_parts(nlohmann::ordered_json messages, Add&& add) -> nlohmann:
 auto format_text_chat(const text::Tokenizer& tokenizer, const nlohmann::ordered_json& messages,
                       const nlohmann::ordered_json& template_args) -> Result<std::string> {
     if (auto valid = validate_text_chat(messages); !valid) return std::unexpected(std::move(valid.error()));
-    return tokenizer.format_chat(messages, template_args);
+    // assistant_prefix is text forced after the generation prompt (assistant prefill), not a template variable.
+    if (!template_args.contains("assistant_prefix")) return tokenizer.format_chat(messages, template_args);
+    if (!template_args["assistant_prefix"].is_string())
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "assistant_prefix must be a string"});
+    auto args = template_args;
+    args.erase("assistant_prefix");
+    auto prompt = tokenizer.format_chat(messages, args);
+    if (prompt) *prompt += template_args["assistant_prefix"].get<std::string>();
+    return prompt;
 }
 
 auto sampled(const GenerationOptions& options) -> bool { return options.temperature > 0; }
@@ -396,7 +404,8 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
             return std::unexpected(Error{ErrorCode::UNSUPPORTED, "qat-fp32 requires a native QAT checkpoint"});
         if (precision != core::InferencePrecision::CHECKPOINT && !checkpoint_bf16 && !cuda_w8a16 &&
             !(vq_mode &&
-              (options.device.kind == tensor::DeviceKind::CPU || options.device.kind == tensor::DeviceKind::A_GPU)) &&
+              (options.device.kind == tensor::DeviceKind::CPU || options.device.kind == tensor::DeviceKind::CUDA ||
+               options.device.kind == tensor::DeviceKind::A_GPU)) &&
             !options.device.capabilities().compute.host())
             return std::unexpected(
                 Error{ErrorCode::UNSUPPORTED, "selected precision is currently implemented only by the CPU backend"});
@@ -446,16 +455,23 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         const auto pad = token_or("pad_token_id", tokenizer_tokens.pad);
         const auto warmup = token_or("bos_token_id", tokenizer_tokens.bos);
         auto weights_path = std::filesystem::path(config["weights_file"].as<std::string>());
+        auto loaded_weights = std::optional(require(checkpoint::Weights::load(weights_path)));
 #if !defined(__EMSCRIPTEN__)
-        if (vq_mode && model_type == "inkling2") {
+        if (vq_mode && model_type == "inkling2" && !loaded_weights->contains("kidi.vq.version")) {
+            loaded_weights.reset();
             weights_path =
                 require(checkpoint::prepare(directory, model::Inkling2Impl::vq_preparation)) / "model.safetensors";
+            loaded_weights.emplace(require(checkpoint::Weights::load(weights_path)));
         } else if (options.device.kind == tensor::DeviceKind::CPU && model_type == "inkling2" &&
-                   precision == core::InferencePrecision::CHECKPOINT && (weight_bits == 0 || weight_bits == 8))
+                   precision == core::InferencePrecision::CHECKPOINT && (weight_bits == 0 || weight_bits == 8) &&
+                   !loaded_weights->contains("kidi.cpu.version") && !loaded_weights->contains("kidi.vq.version")) {
+            loaded_weights.reset();
             weights_path =
                 require(checkpoint::prepare(directory, model::Inkling2Impl::int8_preparation)) / "model.safetensors";
+            loaded_weights.emplace(require(checkpoint::Weights::load(weights_path)));
+        }
 #endif
-        auto weights = require(checkpoint::Weights::load(weights_path));
+        auto weights = std::move(*loaded_weights);
         for (const auto& declared : config["external_tensors"]) {
             if (!external)
                 throw ops::Failure({ErrorCode::UNSUPPORTED, "model declares external tensors but none were provided"});
@@ -692,7 +708,8 @@ auto Generator::memory() const -> GeneratorMemory {
         if (request.state) result.cache_bytes += request.state->cache_bytes();
     for (const auto& state : reusable_states_) result.cache_bytes += state->cache_bytes();
     if (prefix_ && prefix_->state) result.cache_bytes += prefix_->state->cache_bytes();
-    if (serving_prefix_ && serving_prefix_->state) result.cache_bytes += serving_prefix_->state->cache_bytes();
+    for (const auto& entry : serving_prefixes_)
+        if (entry.state) result.cache_bytes += entry.state->cache_bytes();
     for (const auto& image : images_) result.image_bytes += image.embeddings.nbytes();
     return result;
 }
@@ -713,7 +730,7 @@ auto Generator::generate(std::string_view prompt, GenerationOptions options) -> 
         if (pending_requests() || serving_failed_)
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT,
                                 "drain serving requests before serial generation; reload after a serving failure"});
-        serving_prefix_.reset();
+        serving_prefixes_.clear();
         if (drafter_ && options.prefix_cache_bytes)
             throw ops::Failure(
                 {ErrorCode::UNSUPPORTED, "serial speculative prefix caching is not implemented; use the serving API"});
@@ -861,7 +878,7 @@ auto Generator::generate_batch(std::span<const std::string> prompts, GenerationO
         if (pending_requests() || serving_failed_)
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT,
                                 "drain serving requests before batch generation; reload after a serving failure"});
-        serving_prefix_.reset();
+        serving_prefixes_.clear();
         if (prompts.empty() || prompts.size() > 16 || options.prefix_cache_bytes || !options.prefill_chunk_size)
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT,
                                 "batch generation supports 1-16 prompts, positive chunks and no prefix-cache policy"});
@@ -968,7 +985,7 @@ auto Generator::configure_serving(ServingOptions options) -> Result<void> {
             throw ops::Failure(
                 {ErrorCode::INVALID_ARGUMENT, "invalid serving limits, outstanding requests or failed engine"});
         prefix_.reset();
-        serving_prefix_.reset();
+        serving_prefixes_.clear();
         std::size_t reusable_capacity = 0;
         for (const auto& state : reusable_states_) reusable_capacity += state->sequence_capacity();
         if (reusable_states_.size() > options.maximum_active || reusable_capacity > options.cache_token_budget)
@@ -1246,8 +1263,14 @@ auto Generator::enqueue(std::string_view prompt, GenerationOptions options) -> R
     }
 }
 auto Generator::retain_serving_prefix(QueuedGeneration& request) -> void {
-    serving_prefix_.reset();
+    const auto max_entries = std::max<std::size_t>(1, serving_ ? serving_->maximum_active : 1);
+    if (max_entries == 1) serving_prefixes_.clear();
     if (!request.options.prefix_cache_bytes || !request.state || !request.state->sequence_position()) return;
+    if (!request.decode && model_->supports_sparse_rewind() &&
+        request.state->sequence_position() > request.last_rewind_mark) {
+        if (model_->mark_rewind_point(*request.state))
+            request.last_rewind_mark = request.state->sequence_position();
+    }
     const auto bytes = request.state->cache_bytes();
     if (bytes > request.options.prefix_cache_bytes) return;
     const auto position = request.state->sequence_position();
@@ -1260,11 +1283,18 @@ auto Generator::retain_serving_prefix(QueuedGeneration& request) -> void {
     } else {
         tokens.resize(position);
     }
+    std::size_t retained_bytes = 0;
+    for (const auto& entry : serving_prefixes_) retained_bytes += entry.bytes;
+    while (!serving_prefixes_.empty() &&
+           (serving_prefixes_.size() >= max_entries || retained_bytes + bytes > request.options.prefix_cache_bytes)) {
+        retained_bytes -= serving_prefixes_.front().bytes;
+        serving_prefixes_.erase(serving_prefixes_.begin());
+    }
     request.stats.prefix_cache_bytes = bytes / request.capacity * position;
     request.stats.prefix_reserved_bytes = bytes;
     const auto chunk = std::min(request.options.prefill_chunk_size, serving_->prefill_tokens_per_step);
-    serving_prefix_.emplace(PrefixEntry{std::move(tokens), std::move(request.state), bytes, chunk,
-                                        !request.options.full_attention_cache, std::move(request.image_key)});
+    serving_prefixes_.push_back(PrefixEntry{std::move(tokens), std::move(request.state), bytes, chunk,
+                                            !request.options.full_attention_cache, std::move(request.image_key)});
     request.state.reset();
 }
 
@@ -1290,7 +1320,7 @@ auto Generator::acquire_state(std::size_t capacity) -> std::unique_ptr<model::La
     reusable_states_.clear();
     // Captured graphs and workspaces are sized per capacity; drop stale ones so variable capacities do not pile up.
     if (serving_ && serving_->compact_cache && model_->device().kind == tensor::DeviceKind::CUDA && running_.empty() &&
-        retired_.empty() && !serving_prefix_)
+        retired_.empty() && serving_prefixes_.empty())
         model_->trim_workspaces();
     return require(model_->create_state(capacity));
 }
@@ -1347,21 +1377,39 @@ auto Generator::step() -> Result<GenerationStep> {
                    waiting_.front().capacity <= serving_->cache_token_budget - reserved_cache_tokens_) {
                 auto& request = waiting_.front();
                 const auto chunk = std::min(request.options.prefill_chunk_size, serving_->prefill_tokens_per_step);
-                const auto retained_capacity =
-                    serving_prefix_ ? serving_prefix_->state->sequence_capacity() : std::size_t{0};
-                const bool fits = retained_capacity == request.capacity ||
-                                  (serving_->compact_cache && retained_capacity > request.capacity &&
-                                   retained_capacity <= serving_->cache_token_budget - reserved_cache_tokens_);
-                const bool can_grow = serving_->compact_cache && retained_capacity < request.capacity;
-                if (serving_prefix_ && request.options.prefix_cache_bytes >= serving_prefix_->bytes &&
-                    request.image_key == serving_prefix_->image_key && (fits || can_grow) &&
-                    chunk == serving_prefix_->chunk_size &&
-                    serving_prefix_->crop_local_attention == !request.options.full_attention_cache) {
-                    const auto limit = std::min(serving_prefix_->tokens.size(), request.prompt.size() - 1);
+                // A retained state fits as is, or (compact caches) can grow to the request's capacity.
+                const auto capacity_match = [&](const PrefixEntry& entry) {
+                    const auto retained = entry.state->sequence_capacity();
+                    const bool fits = retained == request.capacity ||
+                                      (serving_->compact_cache && retained > request.capacity &&
+                                       retained <= serving_->cache_token_budget - reserved_cache_tokens_);
+                    return std::pair{fits, serving_->compact_cache && retained < request.capacity};
+                };
+                std::size_t best_index = SIZE_MAX, best_common = 0;
+                for (std::size_t idx = 0; idx < serving_prefixes_.size(); ++idx) {
+                    const auto& entry = serving_prefixes_[idx];
+                    const auto [fits, can_grow] = capacity_match(entry);
+                    if (request.options.prefix_cache_bytes < entry.bytes || request.image_key != entry.image_key ||
+                        !(fits || can_grow) || chunk != entry.chunk_size ||
+                        entry.crop_local_attention != !request.options.full_attention_cache)
+                        continue;
+                    const auto limit = std::min(entry.tokens.size(), request.prompt.size() - 1);
                     std::size_t common = 0;
-                    while (common < limit && serving_prefix_->tokens[common] == request.prompt[common]) ++common;
-                    auto& cached = *serving_prefix_->state;
-                    common = model_->rewind_floor(cached, common);
+                    while (common < limit && entry.tokens[common] == request.prompt[common]) ++common;
+                    common = model_->rewind_floor(*entry.state, common);
+                    if (common > 0 && (best_index == SIZE_MAX || common >= best_common)) {
+                        best_index = idx;
+                        best_common = common;
+                    } else if (serving_->maximum_active == 1 && best_index == SIZE_MAX && fits) {
+                        best_index = idx;
+                        best_common = 0;
+                    }
+                }
+                if (best_index != SIZE_MAX) {
+                    auto& entry = serving_prefixes_[best_index];
+                    const auto [fits, can_grow] = capacity_match(entry);
+                    auto& cached = *entry.state;
+                    auto common = best_common;
                     bool reuse = fits;
                     if (can_grow && common) {
                         auto grown = model_->grow_state(cached, request.capacity);
@@ -1377,14 +1425,17 @@ auto Generator::step() -> Result<GenerationStep> {
                         }
                         if (rewound) {
                             request.stats.reused_prompt_tokens = common;
+                            request.last_rewind_mark = common;
                             request.capacity = cached.sequence_capacity();
-                            request.state = std::move(serving_prefix_->state);
+                            request.state = std::move(entry.state);
+                            serving_prefixes_.erase(serving_prefixes_.begin() +
+                                                    static_cast<std::ptrdiff_t>(best_index));
                         } else if (rewound.error().code != ErrorCode::UNSUPPORTED) {
                             throw ops::Failure(rewound.error());
                         }
                     }
                 }
-                serving_prefix_.reset();
+                if (serving_->maximum_active == 1 && !request.state) serving_prefixes_.clear();
                 if (!request.state) request.state = acquire_state(request.capacity);
                 if (!request.images.empty()) require(request.state->attach_embeddings(request.images));
                 model_->configure_state(
@@ -1444,6 +1495,13 @@ auto Generator::step() -> Result<GenerationStep> {
                        request.search.result().token_ids, request.search.finished());
         };
         const auto accept = [&](QueuedGeneration& request, std::int32_t token) {
+            constexpr std::size_t DECODE_REWIND_INTERVAL = 512;
+            if (!request.decode && request.state && request.options.prefix_cache_bytes &&
+                model_->supports_sparse_rewind() &&
+                request.state->sequence_position() >= request.last_rewind_mark + DECODE_REWIND_INTERVAL) {
+                require(model_->mark_rewind_point(*request.state));
+                request.last_rewind_mark = request.state->sequence_position();
+            }
             accept_scores(request, TokenScores{{}, ScoreKind::LOGITS, token});
         };
         admit();
@@ -1667,7 +1725,10 @@ auto Generator::step() -> Result<GenerationStep> {
                 if (execution_length > length) require(model_->rewind(*request.state, start_position + length));
             } else
                 require(model_->prefill(input, *request.state));
-            if (final_chunk && request.options.prefix_cache_bytes) require(model_->mark_rewind_point(*request.state));
+            if (final_chunk && request.options.prefix_cache_bytes) {
+                require(model_->mark_rewind_point(*request.state));
+                request.last_rewind_mark = request.state->sequence_position();
+            }
             result.prefill_ns = elapsed(started);
             if (!deferred) request.stats.prefill_ns += result.prefill_ns;
             request.stats.preparation_ns += model_->preparation_ns() - prepared;
@@ -1681,7 +1742,7 @@ auto Generator::step() -> Result<GenerationStep> {
         return result;
     } catch (const ops::Failure& error) {
         serving_failed_ = true;
-        serving_prefix_.reset();
+        serving_prefixes_.clear();
         waiting_.clear();
         running_.clear();
         pending_tokens_.clear();
@@ -1689,7 +1750,7 @@ auto Generator::step() -> Result<GenerationStep> {
         return std::unexpected(error.error());
     } catch (const std::exception& error) {
         serving_failed_ = true;
-        serving_prefix_.reset();
+        serving_prefixes_.clear();
         waiting_.clear();
         running_.clear();
         pending_tokens_.clear();

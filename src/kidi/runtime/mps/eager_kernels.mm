@@ -639,30 +639,49 @@ auto encode_conv_transpose_fold(CommandBatch& batch, const tensor::Tensor& proje
 }
 
 auto encode_quantize_cache_i8(CommandBatch& batch, const tensor::Tensor& input, const tensor::Tensor& positions,
-                              tensor::Tensor& cache, tensor::Tensor& scales) -> Result<void> {
+                              tensor::Tensor& cache, tensor::Tensor& scales, std::span<const std::int64_t> attributes)
+    -> Result<void> {
     if (input.dtype() != tensor::DType::F32 || positions.dtype() != tensor::DType::I32 ||
         cache.dtype() != tensor::DType::I8 || scales.dtype() != tensor::DType::F32 || cache.dimensions() != 3 ||
         cache.size(0) != 1 || scales.dimensions() != 2 || scales.size(0) != cache.size(1) || !scales.size(1) ||
         cache.size(2) % scales.size(1) || cache.size(2) / scales.size(1) > 32)
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Metal INT8 KV cache update"});
+    const std::uint32_t mode = attributes.size() == 3 ? static_cast<std::uint32_t>(attributes[0]) : 0u;
+    const std::uint32_t head_width = attributes.size() == 3 ? static_cast<std::uint32_t>(attributes[1]) : 0u;
+    const float param = attributes.size() == 3 ? std::bit_cast<float>(static_cast<std::int32_t>(attributes[2])) : 0.F;
+    const auto group_size = static_cast<std::uint32_t>(cache.size(2) / scales.size(1));
+    if (mode != 0u && (head_width == 0u || head_width > 256u || group_size != 32u || head_width % 32u != 0u ||
+                       static_cast<std::uint32_t>(cache.size(2)) % head_width != 0u))
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Metal fused INT8 KV cache geometry"});
     auto shared = pipelines();
     if (!shared) return std::unexpected(std::move(shared.error()));
     auto handle = batch.compute_encoder();
     if (!handle) return std::unexpected(std::move(handle.error()));
     id<MTLComputeCommandEncoder> encoder = (__bridge id<MTLComputeCommandEncoder>)*handle;
     const struct {
-        std::uint32_t tokens, width, groups, capacity;
-    } geom{static_cast<std::uint32_t>(positions.size(0)), static_cast<std::uint32_t>(cache.size(2)),
-           static_cast<std::uint32_t>(scales.size(1)), static_cast<std::uint32_t>(cache.size(1))};
+        std::uint32_t tokens, width, groups, capacity, mode, head_width;
+        float param;
+    } geom{static_cast<std::uint32_t>(positions.size(0)),
+           static_cast<std::uint32_t>(cache.size(2)),
+           static_cast<std::uint32_t>(scales.size(1)),
+           static_cast<std::uint32_t>(cache.size(1)),
+           mode,
+           head_width,
+           param};
     [encoder setComputePipelineState:(*shared)->quantize_cache_i8];
     auto status = bind_audio(encoder, input, 0);
     if (status) status = bind_audio(encoder, positions, 1);
     if (status) status = bind_audio(encoder, cache, 2);
     if (status) status = bind_audio(encoder, scales, 3);
     [encoder setBytes:&geom length:sizeof(geom) atIndex:4];
-    if (status)
-        [encoder dispatchThreadgroups:MTLSizeMake(geom.groups, geom.tokens, 1)
-                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    if (status) {
+        if (mode == 0u)
+            [encoder dispatchThreadgroups:MTLSizeMake(geom.groups, geom.tokens, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        else
+            [encoder dispatchThreadgroups:MTLSizeMake(geom.width / head_width, geom.tokens, 1)
+                    threadsPerThreadgroup:MTLSizeMake(head_width, 1, 1)];
+    }
     return status;
 }
 } // namespace kidi::runtime::mps

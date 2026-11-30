@@ -797,7 +797,9 @@ auto Context::replay(std::string_view key, std::span<const Tensor> inputs, const
     auto& impl = *impl_;
     const auto started = impl.profiling ? Clock::now() : Clock::time_point{};
     const auto result = impl.replays.replay(key, inputs, step, validate_structure, [&] {
-        if (impl.device.policy().replay.region_layers) trim_workspaces();
+        // Release one-time eager operator pools once a compiled graph owns its planned intermediate buffers.
+        if (impl.device.policy().replay.region_layers || impl.device.kind == tensor::DeviceKind::CUDA)
+            trim_workspaces();
     });
     if (impl.profiling && result.mode != graph::ReplayMode::EAGER) {
         static constexpr std::array MODES{"eager", "capture", "replay", "accelerated"};
@@ -1091,8 +1093,9 @@ auto Context::packed_linear(const Tensor& input, const Tensor& weight, const Ten
         weight.device() == device() && scales.device() == device() &&
         (scales.dtype() == tensor::DType::F32 || scales.dtype() == tensor::DType::F16))
         return block_scaled_linear(input, {BlockScaledFormat::INT4, weight, scales, {}, group_size});
-    if (device().kind == tensor::DeviceKind::CUDA && impl_->precision == core::InferencePrecision::Q8 && bits == 8 &&
-        (!bound_zero || !bound_zero->defined())) {
+    if (device().kind == tensor::DeviceKind::CUDA && bits == 8 && (!bound_zero || !bound_zero->defined()) &&
+        (impl_->precision == core::InferencePrecision::Q8 ||
+         (input.dtype() == tensor::DType::BF16 && input_scale == 0.F && output_scale == 0.F))) {
         const auto activation = input.dtype() == tensor::DType::BF16 ? input : cast(input, tensor::DType::BF16);
         const std::array<std::int64_t, 3> attributes{bits, group_size, 0};
         return impl_->run({Operation::PACKED_LINEAR, attributes, tensor::DType::BF16, 0.F},
@@ -1357,8 +1360,9 @@ auto Context::block_scaled_silu(const Tensor& input, const BlockScaledWeight& we
 }
 
 auto Context::route_experts(const Tensor& logits, const Tensor& bias, std::int32_t top, float scale) -> Tensor {
-    if (device().kind != tensor::DeviceKind::CUDA && device().kind != tensor::DeviceKind::A_GPU)
-        throw Failure({ErrorCode::UNSUPPORTED, "expert routing requires CUDA or Metal"});
+    if (device().kind != tensor::DeviceKind::CPU && device().kind != tensor::DeviceKind::CUDA &&
+        device().kind != tensor::DeviceKind::A_GPU)
+        throw Failure({ErrorCode::UNSUPPORTED, "expert routing requires CPU, CUDA or Metal"});
     const std::array<std::int64_t, 2> attributes{top, std::bit_cast<std::int32_t>(scale)};
     return impl_->run({Operation::ROUTE_EXPERTS, attributes, tensor::DType::F32}, {&logits, &bias});
 }
@@ -1497,19 +1501,24 @@ auto Context::short_convolution(const Tensor& input, const Tensor& state, const 
         throw Failure({ErrorCode::INVALID_ARGUMENT, "short convolution requires nonempty [width, channels] taps"});
     const auto width = static_cast<std::int64_t>(weight.size(0));
     const auto channels = static_cast<std::int64_t>(weight.size(1));
-    if (input.dimensions() != 2 || input.size(1) != channels || !input.size(0) || state.dimensions() != 2 ||
-        state.size(1) != channels || state.size(0) < width - 1 || state.dtype() != input.dtype() ||
-        slot.dtype() != tensor::DType::I32 || slot.numel() != 1)
+    const auto rows = input.dimensions() == 2 ? static_cast<std::int64_t>(input.size(0)) : 0;
+    // A U64 state is a table of per-request CUDA rings (batched decode); the CUDA runtime validates its geometry.
+    const bool batched = state.dtype() == tensor::DType::U64;
+    if (batched && (device().kind != tensor::DeviceKind::CUDA || !update_state))
+        throw Failure({ErrorCode::UNSUPPORTED, "batched short convolution requires CUDA and an in-place update"});
+    if (!batched && (input.dimensions() != 2 || input.size(1) != channels || !rows || state.dimensions() != 2 ||
+                     state.size(1) != channels || state.size(0) < width - 1 || state.dtype() != input.dtype() ||
+                     slot.dtype() != tensor::DType::I32 || slot.numel() != 1))
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid ring short convolution input, state or slot"});
-    const auto rows = static_cast<std::int64_t>(input.size(0));
-    const auto ring = static_cast<std::int64_t>(state.size(0));
-    if (update_state && (rows != 1 || ring < width))
+    const auto ring = batched ? width : static_cast<std::int64_t>(state.size(0));
+    if (update_state && !batched && (rows != 1 || ring < width))
         throw Failure(
             {ErrorCode::INVALID_ARGUMENT, "ring short convolution in-place update requires 1 token and ring >= width"});
-    if (taps.defined() && (taps.dimensions() != 2 || taps.size(0) != rows || !taps.size(1) || taps.size(1) % width ||
-                           channels % (taps.size(1) / width)))
+    if (taps.defined() && (taps.dimensions() != 2 || taps.size(0) != static_cast<std::size_t>(rows) || !taps.size(1) ||
+                           taps.size(1) % width || channels % (taps.size(1) / width)))
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid short convolution dynamic taps"});
-    if (residual.defined() && (residual.dimensions() != 2 || residual.size(0) != rows || residual.size(1) != channels ||
+    if (residual.defined() && (residual.dimensions() != 2 || residual.size(0) != static_cast<std::size_t>(rows) ||
+                               residual.size(1) != static_cast<std::size_t>(channels) ||
                                (residual.dtype() != tensor::DType::BF16 && residual.dtype() != tensor::DType::F32)))
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid short convolution residual tensor"});
     const auto out_dtype = output_dtype.value_or(input.dtype());
@@ -1662,16 +1671,20 @@ auto Context::relative_attention(const Tensor& query, const Tensor& key, const T
         throw Failure({ErrorCode::UNSUPPORTED, "relative attention requires CPU, CUDA or Metal"});
     const bool ring_mode = shape.ring_mode && shape.window > 0 &&
                            (device().kind == tensor::DeviceKind::A_GPU || device().kind == tensor::DeviceKind::CUDA);
-    const std::array<std::int64_t, 8> attributes{shape.heads,
+    // U64 caches are per-request pointer tables (batched CUDA decode) whose rows come from `shape.cache_rows`.
+    const bool batched = key.dtype() == tensor::DType::U64;
+    if (batched && (device().kind != tensor::DeviceKind::CUDA || shape.cache_rows <= 0))
+        throw Failure({ErrorCode::UNSUPPORTED, "batched relative attention requires CUDA and cache_rows"});
+    const std::array<std::int64_t, 9> attributes{shape.heads,
                                                  shape.key_heads,
                                                  shape.start,
                                                  shape.window,
                                                  shape.extent,
                                                  std::bit_cast<std::int32_t>(shape.log_alpha),
                                                  std::bit_cast<std::int32_t>(shape.log_floor),
-                                                 ring_mode ? 1 : 0};
-    const auto attr_span =
-        ring_mode ? std::span<const std::int64_t>(attributes) : std::span<const std::int64_t>(attributes).first(7);
+                                                 ring_mode ? 1 : 0,
+                                                 shape.cache_rows};
+    const auto attr_span = std::span<const std::int64_t>(attributes).first(batched ? 9 : ring_mode ? 8 : 7);
     if (key_scales.defined() || value_scales.defined()) {
         if (!positions.defined() || !key_scales.defined() || !value_scales.defined())
             throw Failure({ErrorCode::INVALID_ARGUMENT,
@@ -1685,20 +1698,36 @@ auto Context::relative_attention(const Tensor& query, const Tensor& key, const T
     return impl_->run({Operation::RELATIVE_ATTENTION, attr_span, query.dtype()},
                       {&query, &key, &value, &relative, &sink, &gate});
 }
-auto Context::quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input, const Tensor& positions) -> void {
+auto Context::quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input, const Tensor& positions,
+                              CacheNorm norm, float norm_param) -> void {
+    if (norm != CacheNorm::NONE && device().kind != tensor::DeviceKind::A_GPU)
+        throw Failure({ErrorCode::UNSUPPORTED, "fused INT8 cache normalization is only supported on Metal"});
     if (device().kind == tensor::DeviceKind::A_GPU || device().kind == tensor::DeviceKind::CUDA) {
-        const bool valid_groups = scales.size(1) > 0 && scales.size(1) % input.size(1) == 0 &&
-                                  cache.size(2) % scales.size(1) == 0 &&
-                                  (device().kind == tensor::DeviceKind::A_GPU ? cache.size(2) / scales.size(1) <= 32
-                                                                              : cache.size(2) == scales.size(1) * 32);
-        if (input.dimensions() != 3 || cache.dimensions() != 3 || cache.size(0) != 1 || input.size(1) == 0 ||
-            input.size(2) == 0 || cache.size(2) != input.size(1) * input.size(2) ||
-            cache.dtype() != tensor::DType::I8 || scales.dimensions() != 2 || scales.size(0) != cache.size(1) ||
-            !valid_groups || scales.dtype() != tensor::DType::F32 || positions.dtype() != tensor::DType::I32 ||
-            positions.dimensions() != 1 || positions.size(0) != input.size(0))
+        // U64 cache/scales are per-request pointer tables (batched CUDA decode), validated by the CUDA runtime.
+        const bool batched = device().kind == tensor::DeviceKind::CUDA && cache.dtype() == tensor::DType::U64;
+        if (!input.dimensions() || input.size(0) == 0 ||
+            (!batched &&
+             (input.dimensions() != 3 || cache.dimensions() != 3 || cache.size(0) != 1 || input.size(1) == 0 ||
+              input.size(2) == 0 || cache.size(2) != input.size(1) * input.size(2) ||
+              cache.dtype() != tensor::DType::I8 || scales.dimensions() != 2 || scales.size(0) != cache.size(1) ||
+              scales.size(1) == 0 || scales.size(1) % input.size(1) || cache.size(2) % scales.size(1) ||
+              (device().kind == tensor::DeviceKind::A_GPU ? cache.size(2) / scales.size(1) > 32
+                                                          : cache.size(2) / scales.size(1) != 32) ||
+              scales.dtype() != tensor::DType::F32 || positions.dtype() != tensor::DType::I32 ||
+              positions.dimensions() != 1 || positions.size(0) != input.size(0))))
             throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid GPU INT8 cache update"});
-        auto flat = require(
-            input.reshape({static_cast<std::int64_t>(input.size(0)), static_cast<std::int64_t>(cache.size(2))}));
+        if (device().kind == tensor::DeviceKind::A_GPU && norm != CacheNorm::NONE) {
+            auto flat = require(input.reshape(
+                {static_cast<std::int64_t>(input.size(0)), static_cast<std::int64_t>(input.numel() / input.size(0))}));
+            const std::array<std::int64_t, 3> attributes{static_cast<std::int64_t>(norm),
+                                                         static_cast<std::int64_t>(input.size(2)),
+                                                         std::bit_cast<std::int32_t>(norm_param)};
+            impl_->run({Operation::QUANTIZE_CACHE, attributes, tensor::DType::F32},
+                       {&flat, &positions, &cache, &scales});
+            return;
+        }
+        auto flat = require(input.reshape(
+            {static_cast<std::int64_t>(input.size(0)), static_cast<std::int64_t>(input.numel() / input.size(0))}));
         impl_->run({Operation::QUANTIZE_CACHE, {}, tensor::DType::F32}, {&flat, &positions, &cache, &scales});
         return;
     }
@@ -2024,6 +2053,17 @@ auto Context::scatter_unique_(Tensor& input, const Tensor& updates, const Tensor
     const std::array<std::int64_t, 1> attributes{1};
     impl_->run({Operation::SCATTER, attributes, input.dtype()}, {&input, &updates, &indices}, nullptr, &input);
     return input;
+}
+auto Context::scatter_kv_batched_(const Tensor& key_ptrs, const Tensor& value_ptrs, const Tensor& key_updates,
+                                  const Tensor& value_updates, const Tensor& indices, std::int64_t capacity) -> void {
+    if (impl_->device.kind != tensor::DeviceKind::CUDA)
+        throw Failure({ErrorCode::UNSUPPORTED, "batched key/value scatter requires CUDA"});
+    const std::array<std::int64_t, 2> attributes{1, capacity};
+    impl_->run({Operation::SCATTER_KV, attributes, tensor::DType::F32},
+               {&key_ptrs, &value_ptrs, &key_updates, &value_updates, &indices});
+}
+auto Context::device_address(const Tensor& tensor) const noexcept -> std::uint64_t {
+    return impl_->backend ? impl_->backend->device_address(tensor) : 0;
 }
 auto Context::copy_slice_(Tensor& destination, const Tensor& source, std::int64_t axis, std::int64_t start) -> Tensor& {
     if (impl_->replays.recorder())

@@ -6,6 +6,7 @@
 #include "cuda/projection.h"
 #include "cuda/dense_gemm.h"
 #include "cuda/int8_gemm.h"
+#include "cuda/vq_experts.h"
 
 #include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
@@ -249,6 +250,10 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
             output.type = Type::BF16;
             break;
         case Op::EXPERT_LINEAR: {
+            if (descriptor.attribute_count == 7 && vq_format(descriptor.attributes[3])) {
+                infer_vq_experts(descriptor, requested_type);
+                break;
+            }
             const auto& values = descriptor.inputs[1];
             const auto& scales = descriptor.inputs[2];
             const auto& routes = descriptor.inputs[count - 1];
@@ -348,13 +353,20 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
                 const auto& state = descriptor.inputs[1];
                 const auto& weight = descriptor.inputs[2];
                 const auto& slot = descriptor.inputs[3];
+                // A U64 state is a table of per-request [4, channels] BF16 rings updated in place (batched decode).
+                const bool batched = state.type == Type::U64;
+                const bool state_ok = batched ? (state.rank == 1 && state.shape[0] == input.shape[0] &&
+                                                 input.type == Type::BF16 && update_state && width == 4 && ring == 4 &&
+                                                 input.shape[1] % 8 == 0)
+                                              : (state.rank == 2 && state.shape[0] == ring &&
+                                                 state.shape[1] == input.shape[1] && state.type == input.type);
+                const bool slot_ok =
+                    slot.type == Type::I32 && slot.elements() == static_cast<std::size_t>(batched ? input.shape[0] : 1);
                 fail((descriptor.attribute_count == 2 && count != 4 && count != 5) ||
                          (descriptor.attribute_count == 3 && (flags < 0 || flags > 7 || count != expected_count)) ||
-                         (update_state && (input.shape[0] != 1 || ring < width)) || width <= 0 || ring < width - 1 ||
-                         input.rank != 2 || !input.shape[0] || state.rank != 2 || state.shape[0] != ring ||
-                         state.shape[1] != input.shape[1] || state.type != input.type || weight.rank != 2 ||
-                         weight.shape[0] != width || weight.shape[1] != input.shape[1] ||
-                         slot.type != Type::I32 || slot.elements() != 1 ||
+                         (update_state && !batched && (input.shape[0] != 1 || ring < width)) || width <= 0 ||
+                         ring < width - 1 || input.rank != 2 || !input.shape[0] || !state_ok || weight.rank != 2 ||
+                         weight.shape[0] != width || weight.shape[1] != input.shape[1] || !slot_ok ||
                          (has_taps && (descriptor.inputs[4].rank != 2 ||
                                        descriptor.inputs[4].shape[0] != input.shape[0] ||
                                        descriptor.inputs[4].shape[1] % width ||
@@ -424,10 +436,34 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
             const auto* attributes = descriptor.attributes.data();
             const auto heads = attributes[0], key_heads = attributes[1], extent = attributes[4];
             const auto tokens = input.shape[0];
+            const auto& key = descriptor.inputs[1];
+            const auto& value = descriptor.inputs[2];
+            // U64 caches are per-request pointer tables [tokens] (batched decode): BF16 caches, or INT8 with U64
+            // scale tables, all with attributes[8] rows.
+            const bool batched = key.type == Type::U64;
             fail((count != 6 && count != 7 && count != 9) ||
-                     (descriptor.attribute_count != 7 && descriptor.attribute_count != 8) || heads <= 0 ||
-                     key_heads <= 0 || heads % key_heads || input.rank != 2 || input.shape[1] % heads,
+                     (batched ? descriptor.attribute_count != 9
+                              : descriptor.attribute_count != 7 && descriptor.attribute_count != 8) ||
+                     heads <= 0 || key_heads <= 0 || heads % key_heads || input.rank != 2 || input.shape[1] % heads,
                  "relative attention heads");
+            const auto width = input.shape[1] / heads;
+            if (batched) {
+                bool tables_ok = true;
+                for (const int operand : {1, 2, 7, 8})
+                    if (operand < count)
+                        tables_ok = tables_ok && descriptor.inputs[operand].type == Type::U64 &&
+                                    descriptor.inputs[operand].rank == 1 && descriptor.inputs[operand].shape[0] == tokens;
+                fail(count == 6 || !tables_ok || attributes[7] < 0 || attributes[7] > 1 || attributes[8] <= 0 ||
+                         width != 128 || input.type != Type::BF16 || descriptor.inputs[6].type != Type::I32 ||
+                         descriptor.inputs[6].elements() != static_cast<std::size_t>(tokens) || attributes[3] < 0 ||
+                         extent < 0 ||
+                         descriptor.inputs[3].elements() != static_cast<std::size_t>(tokens * heads * extent) ||
+                         descriptor.inputs[4].elements() != static_cast<std::size_t>(tokens * heads) ||
+                         descriptor.inputs[5].type != Type::BF16 ||
+                         descriptor.inputs[5].elements() != input.elements(),
+                     "batched relative attention geometry");
+                break;
+            }
             // Ring caches keep key `position` in row `position % rows`, so a chunk and its window must fit the rows.
             if (descriptor.attribute_count == 8)
                 fail(attributes[7] < 0 || attributes[7] > 1 ||
@@ -438,9 +474,6 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
             fail(count >= 7 && (descriptor.inputs[6].type != Type::I32 ||
                                 descriptor.inputs[6].elements() != static_cast<std::size_t>(tokens)),
                  "relative attention positions");
-            const auto width = input.shape[1] / heads;
-            const auto& key = descriptor.inputs[1];
-            const auto& value = descriptor.inputs[2];
             fail(width % 32 || width > 256 || key.rank != 2 || key.shape[1] != key_heads * width ||
                      !std::equal(key.shape.begin(), key.shape.begin() + 2, value.shape.begin()) ||
                      attributes[2] < 0 || attributes[2] + tokens > key.shape[0] || attributes[3] < 0 || extent < 0 ||
@@ -461,18 +494,29 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
             break;
         }
         case Op::QUANTIZE_CACHE: {
-            // rows [tokens, width] -> cache I8 [capacity, width] and scales F32 [capacity, width / 32] at positions.
+            // rows [tokens, width] -> cache I8 [capacity, width] and scales F32 [capacity, width / 32] at positions,
+            // or batched U64 pointer tables [tokens] when cache.type == Type::U64.
             const auto& positions = descriptor.inputs[1];
             const auto& cache = descriptor.inputs[2];
             const auto& scales = descriptor.inputs[3];
-            const auto rows = cache.rank == 3 ? cache.shape[1] : cache.shape[0];
-            const auto width = cache.shape[cache.rank - 1];
-            fail(count != 4 || input.rank != 2 || (input.type != Type::F32 && input.type != Type::BF16) ||
-                     positions.type != Type::I32 || positions.elements() != static_cast<std::size_t>(input.shape[0]) ||
-                     cache.type != Type::I8 || (cache.rank != 2 && !(cache.rank == 3 && cache.shape[0] == 1)) ||
-                     width != input.shape[1] || width % 32 || scales.type != Type::F32 || scales.rank != 2 ||
-                     scales.shape[0] != rows || scales.shape[1] * 32 != width,
-                 "INT8 cache update");
+            if (cache.type == Type::U64) {
+                fail(count != 4 || input.rank != 2 || (input.type != Type::F32 && input.type != Type::BF16) ||
+                         input.shape[1] % 32 || positions.type != Type::I32 ||
+                         positions.elements() != static_cast<std::size_t>(input.shape[0]) || cache.rank != 1 ||
+                         cache.shape[0] != input.shape[0] || scales.type != Type::U64 || scales.rank != 1 ||
+                         scales.shape[0] != input.shape[0],
+                     "batched INT8 cache update");
+            } else {
+                const auto rows = cache.rank == 3 ? cache.shape[1] : cache.shape[0];
+                const auto width = cache.shape[cache.rank - 1];
+                fail(count != 4 || input.rank != 2 || (input.type != Type::F32 && input.type != Type::BF16) ||
+                         positions.type != Type::I32 ||
+                         positions.elements() != static_cast<std::size_t>(input.shape[0]) || cache.type != Type::I8 ||
+                         (cache.rank != 2 && !(cache.rank == 3 && cache.shape[0] == 1)) || width != input.shape[1] ||
+                         width % 32 || scales.type != Type::F32 || scales.rank != 2 || scales.shape[0] != rows ||
+                         scales.shape[1] * 32 != width,
+                     "INT8 cache update");
+            }
             output.rank = 1;
             output.shape[0] = 1;
             output.type = Type::F32;
@@ -534,6 +578,14 @@ void infer(Descriptor& descriptor) {
                     (index == 1 || index == 2))
                     break;
                 throw std::runtime_error("CUDA: E4M3 input requires expert dequantization");
+            case Type::U64:
+                if ((descriptor.operation == Op::SHORT_CONVOLUTION && index == 1) ||
+                    (descriptor.operation == Op::SCATTER_KV && index < 2) ||
+                    (descriptor.operation == Op::QUANTIZE_CACHE && (index == 2 || index == 3)) ||
+                    (descriptor.operation == Op::RELATIVE_ATTENTION &&
+                     (index == 1 || index == 2 || index == 7 || index == 8)))
+                    break;
+                throw std::runtime_error("CUDA: U64 input requires batched pointer-table operation");
             default:
                 throw std::runtime_error("CUDA: unsupported input dtype");
         }
@@ -597,6 +649,24 @@ void infer(Descriptor& descriptor) {
             const auto& key_updates = descriptor.inputs[2];
             const auto& value_updates = descriptor.inputs[3];
             const auto& indices = descriptor.inputs[4];
+            if (input.type == Type::U64) {
+                // Batched decode: per-request BF16 cache pointers [tokens] and BF16 updates [1, tokens, width].
+                const bool updates_match =
+                    key_updates.rank == 3 && key_updates.type == Type::BF16 && value_updates.type == Type::BF16 &&
+                    key_updates.shape[0] == 1 && key_updates.shape[2] % 8 == 0 &&
+                    std::equal(value_updates.shape.begin(), value_updates.shape.begin() + 3,
+                               key_updates.shape.begin()) &&
+                    key_updates.shape[1] == indices.shape[0] && input.rank == 1 && value_cache.rank == 1 &&
+                    value_cache.type == Type::U64 && input.shape[0] == indices.shape[0] &&
+                    value_cache.shape[0] == indices.shape[0];
+                if (descriptor.input_count != 5 || !updates_match || indices.rank != 1 || indices.type != Type::I32 ||
+                    descriptor.attribute_count != 2 || descriptor.attributes[0] != 1 || descriptor.attributes[1] <= 0)
+                    throw std::runtime_error("CUDA: invalid batched key/value scatter geometry");
+                output.rank = 1;
+                output.shape[0] = 1;
+                output.type = Type::F32;
+                break;
+            }
             const auto cache_accepts = [](Type cache, Type updates) {
                 return cache == updates || (cache == Type::BF16 && updates == Type::F32);
             };
@@ -1128,6 +1198,7 @@ struct Program::Impl {
     std::unique_ptr<void, decltype(&release)> accumulators{nullptr, release};
     std::unique_ptr<void, decltype(&release)> attention_partials{nullptr, release};
     std::unique_ptr<void, decltype(&release)> token_candidates{nullptr, release};
+    const float* vq_codebook = nullptr;
     std::shared_ptr<PreparedProjection> prepared;
     std::shared_ptr<void> shared_workspace;
     const void* prepared_weight = nullptr;
@@ -1248,6 +1319,20 @@ struct Program::Impl {
             } else if (tensor_projection && !vector_projection) {
                 accumulators.reset(allocate(descriptor.output.elements() * sizeof(int), device));
             }
+        } else if (operation == Op::RELATIVE_ATTENTION) {
+            if (const auto bytes = relative_attention_workspace_bytes(descriptor)) {
+                if (descriptor.projection_cache)
+                    shared_workspace = descriptor.projection_cache->workspace(device, bytes);
+                else
+                    scratch.reset(allocate(bytes, device));
+            }
+        } else if (operation == Op::EXPERT_LINEAR && vq_format(descriptor.attributes[3])) {
+            vq_codebook = vq_device_codebook(device);
+            const auto bytes = vq_expert_workspace_bytes(descriptor);
+            if (descriptor.projection_cache)
+                shared_workspace = descriptor.projection_cache->workspace(device, bytes);
+            else
+                scratch.reset(allocate(bytes, device));
         } else if (operation == Op::EXPERT_LINEAR) {
             const auto& values = descriptor.inputs[1];
             const auto& routes = descriptor.inputs[descriptor.input_count - 1];
@@ -1385,8 +1470,7 @@ void Program::run(const Tensor* inputs, int count, void* output) {
         std::any_of(launch.inputs, launch.inputs + count, [](const View& tensor) { return tensor.binding != nullptr; });
     if (relocated && operation != Op::SCATTER && operation != Op::SCATTER_KV &&
         !(operation == Op::ATTENTION && descriptor.inputs[0].shape[1] == 1) &&
-        !(operation == Op::RELATIVE_ATTENTION && descriptor.inputs[0].shape[0] == 1) &&
-        operation != Op::QUANTIZE_CACHE &&
+        operation != Op::RELATIVE_ATTENTION && operation != Op::QUANTIZE_CACHE &&
         !(operation == Op::SHORT_CONVOLUTION && descriptor.attribute_count >= 2))
         throw std::runtime_error("CUDA: relocated operands are only supported by scatter and single-query attention");
     if (operation == Op::CONV1D || operation == Op::SNAKE_CONV1D || operation == Op::SNAKE_QUANTIZED_LINEAR) {
@@ -1466,6 +1550,9 @@ void Program::run(const Tensor* inputs, int count, void* output) {
         }
         launch.elements = inputs[1].elements();
         scatter_updates(launch, execution_stream);
+    } else if (operation == Op::SCATTER_KV && inputs[0].type == Type::U64) {
+        launch.elements = inputs[2].elements();
+        scatter_key_value_updates(launch, execution_stream);
     } else if (operation == Op::SCATTER_KV && output == inputs[0].data) {
         const auto bytes = [](Type type) -> std::size_t {
             return type == Type::F32 || type == Type::I32 ? 4 : type == Type::F16 || type == Type::BF16 ? 2 : 1;
@@ -1527,7 +1614,12 @@ void Program::run(const Tensor* inputs, int count, void* output) {
                operation == Op::DEQUANTIZE_EXPERTS ||
                operation == Op::BLOCK_SCALED_LINEAR || operation == Op::ROUTE_EXPERTS ||
                operation == Op::BLEND_PROLOGUE || operation == Op::BLEND_EPILOGUE) {
-        fused_operation(launch, operation, execution_stream);
+        fused_operation(launch, operation, execution_stream,
+                        impl_->shared_workspace ? impl_->shared_workspace.get() : impl_->scratch.get());
+    } else if (operation == Op::EXPERT_LINEAR && vq_format(descriptor.attributes[3])) {
+        vq_expert_linear(launch, impl_->vq_codebook,
+                         impl_->shared_workspace ? impl_->shared_workspace.get() : impl_->scratch.get(),
+                         execution_stream);
     } else if (operation == Op::EXPERT_LINEAR) {
         expert_linear(launch, impl_->shared_workspace ? impl_->shared_workspace.get() : impl_->scratch.get(),
                       execution_stream);

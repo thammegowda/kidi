@@ -465,36 +465,63 @@ kernel void relative_attention(device const float* query [[buffer(0)]], device c
         const float q2 = query[qbase + 64] * scale, q3 = query[qbase + 96] * scale;
         float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
         const uint key_col = key_head * 128 + lane;
-        for (int k = first + int(simd); k <= position; k += int(groups)) {
-            const uint slot = geometry.ring_mode ? (uint(k) % geometry.capacity) : uint(k);
-            const float k0 = read_kv_val(key, key_scales, slot, key_col + 0, geometry.key_stride, geometry.kv_dtype,
-                                         geometry.scale_stride, geometry.scale_group);
-            const float k1 = read_kv_val(key, key_scales, slot, key_col + 32, geometry.key_stride, geometry.kv_dtype,
-                                         geometry.scale_stride, geometry.scale_group);
-            const float k2 = read_kv_val(key, key_scales, slot, key_col + 64, geometry.key_stride, geometry.kv_dtype,
-                                         geometry.scale_stride, geometry.scale_group);
-            const float k3 = read_kv_val(key, key_scales, slot, key_col + 96, geometry.key_stride, geometry.kv_dtype,
-                                         geometry.scale_stride, geometry.scale_group);
-            const float dot = q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3;
-            float logit = simd_sum(dot);
-            const uint distance = uint(position - k);
-            if (distance < geometry.extent) logit += relative[row * geometry.extent + distance];
-            logit *= tau;
-            const float next = max(peak, logit), decay = precise::exp(peak - next), weight = precise::exp(logit - next);
-            total = total * decay + weight;
-            const float v0 = read_kv_val(value, value_scales, slot, key_col + 0, geometry.key_stride, geometry.kv_dtype,
-                                         geometry.scale_stride, geometry.scale_group);
-            const float v1 = read_kv_val(value, value_scales, slot, key_col + 32, geometry.key_stride, geometry.kv_dtype,
-                                         geometry.scale_stride, geometry.scale_group);
-            const float v2 = read_kv_val(value, value_scales, slot, key_col + 64, geometry.key_stride, geometry.kv_dtype,
-                                         geometry.scale_stride, geometry.scale_group);
-            const float v3 = read_kv_val(value, value_scales, slot, key_col + 96, geometry.key_stride, geometry.kv_dtype,
-                                         geometry.scale_stride, geometry.scale_group);
-            a0 = a0 * decay + weight * v0;
-            a1 = a1 * decay + weight * v1;
-            a2 = a2 * decay + weight * v2;
-            a3 = a3 * decay + weight * v3;
-            peak = next;
+        if (geometry.kv_dtype == 2u && geometry.scale_group == 32u) {
+            const device char* k_i8 = (const device char*)key;
+            const device char* v_i8 = (const device char*)value;
+            for (int k = first + int(simd); k <= position; k += int(groups)) {
+                const uint slot = geometry.ring_mode ? (uint(k) % geometry.capacity) : uint(k);
+                const ulong k_base = ulong(slot) * geometry.key_stride + key_col;
+                const ulong s_base = ulong(slot) * geometry.scale_stride + key_head * 4u;
+                const float4 ks = *reinterpret_cast<const device float4*>(key_scales + s_base);
+                const float dot = q0 * (float(k_i8[k_base + 0]) * ks.x) + q1 * (float(k_i8[k_base + 32]) * ks.y) +
+                                  q2 * (float(k_i8[k_base + 64]) * ks.z) + q3 * (float(k_i8[k_base + 96]) * ks.w);
+                float logit = simd_sum(dot);
+                const uint distance = uint(position - k);
+                if (distance < geometry.extent) logit += relative[row * geometry.extent + distance];
+                logit *= tau;
+                const float next = max(peak, logit), decay = precise::exp(peak - next),
+                            weight = precise::exp(logit - next);
+                total = total * decay + weight;
+                const float4 vs = *reinterpret_cast<const device float4*>(value_scales + s_base);
+                a0 = a0 * decay + weight * (float(v_i8[k_base + 0]) * vs.x);
+                a1 = a1 * decay + weight * (float(v_i8[k_base + 32]) * vs.y);
+                a2 = a2 * decay + weight * (float(v_i8[k_base + 64]) * vs.z);
+                a3 = a3 * decay + weight * (float(v_i8[k_base + 96]) * vs.w);
+                peak = next;
+            }
+        } else {
+            for (int k = first + int(simd); k <= position; k += int(groups)) {
+                const uint slot = geometry.ring_mode ? (uint(k) % geometry.capacity) : uint(k);
+                const float k0 = read_kv_val(key, key_scales, slot, key_col + 0, geometry.key_stride, geometry.kv_dtype,
+                                             geometry.scale_stride, geometry.scale_group);
+                const float k1 = read_kv_val(key, key_scales, slot, key_col + 32, geometry.key_stride, geometry.kv_dtype,
+                                             geometry.scale_stride, geometry.scale_group);
+                const float k2 = read_kv_val(key, key_scales, slot, key_col + 64, geometry.key_stride, geometry.kv_dtype,
+                                             geometry.scale_stride, geometry.scale_group);
+                const float k3 = read_kv_val(key, key_scales, slot, key_col + 96, geometry.key_stride, geometry.kv_dtype,
+                                             geometry.scale_stride, geometry.scale_group);
+                const float dot = q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3;
+                float logit = simd_sum(dot);
+                const uint distance = uint(position - k);
+                if (distance < geometry.extent) logit += relative[row * geometry.extent + distance];
+                logit *= tau;
+                const float next = max(peak, logit), decay = precise::exp(peak - next),
+                            weight = precise::exp(logit - next);
+                total = total * decay + weight;
+                const float v0 = read_kv_val(value, value_scales, slot, key_col + 0, geometry.key_stride,
+                                             geometry.kv_dtype, geometry.scale_stride, geometry.scale_group);
+                const float v1 = read_kv_val(value, value_scales, slot, key_col + 32, geometry.key_stride,
+                                             geometry.kv_dtype, geometry.scale_stride, geometry.scale_group);
+                const float v2 = read_kv_val(value, value_scales, slot, key_col + 64, geometry.key_stride,
+                                             geometry.kv_dtype, geometry.scale_stride, geometry.scale_group);
+                const float v3 = read_kv_val(value, value_scales, slot, key_col + 96, geometry.key_stride,
+                                             geometry.kv_dtype, geometry.scale_stride, geometry.scale_group);
+                a0 = a0 * decay + weight * v0;
+                a1 = a1 * decay + weight * v1;
+                a2 = a2 * decay + weight * v2;
+                a3 = a3 * decay + weight * v3;
+                peak = next;
+            }
         }
         if (lane == 0) peaks[simd] = peak, totals[simd] = total;
         partial[simd][0 + lane] = a0;
@@ -650,27 +677,68 @@ kernel void blend_epilogue(device const float* destination [[buffer(0)]], device
 }
 
 struct QuantizeCacheGeometry {
-    uint tokens, width, groups, capacity;
+    uint tokens, width, groups, capacity, mode, head_width;
+    float param;
 };
-// Group dynamic symmetric INT8 KV cache writer: 1 simdgroup per (token, group), up to 32 columns/group.
+// Group dynamic symmetric INT8 KV cache writer:
+// mode 0: 1 simdgroup per (token, group), up to 32 columns/group.
+// mode 1/2: 1 threadgroup per (token, head) fusing L2_CLIP (1) or RMS_NORM (2) + group-32 INT8 quantization.
 kernel void quantize_cache_i8(device const float* input [[buffer(0)]], device const int* positions [[buffer(1)]],
                               device char* cache [[buffer(2)]], device float* scales [[buffer(3)]],
                               constant QuantizeCacheGeometry& geom [[buffer(4)]],
                               uint2 group [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint simd [[simdgroup_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]]) {
-    const uint g = group.x, t = group.y;
-    if (g >= geom.groups || t >= geom.tokens) return;
+    const uint t = group.y;
+    if (t >= geom.tokens) return;
     const int pos = positions[t];
     if (pos < 0 || uint(pos) >= geom.capacity) return;
-    const uint group_size = geom.width / geom.groups;
-    const uint col = g * group_size + lane;
-    const float v = lane < group_size ? input[ulong(t) * geom.width + col] : 0.0f;
+
+    if (geom.mode == 0u) {
+        const uint g = group.x;
+        if (g >= geom.groups) return;
+        const uint group_size = geom.width / geom.groups;
+        const uint col = g * group_size + lane;
+        const float v = lane < group_size ? input[ulong(t) * geom.width + col] : 0.0f;
+        const float peak = simd_max(abs(v));
+        const float scale = peak > 0.0f ? (peak / 127.0f) : 1.0f;
+        if (lane < group_size) {
+            const float q = clamp(rint(v / scale), -127.0f, 127.0f);
+            cache[ulong(pos) * geom.width + col] = char(int(q));
+            if (lane == 0) scales[ulong(pos) * geom.groups + g] = scale;
+        }
+        return;
+    }
+
+    const uint head = group.x;
+    const uint col = head * geom.head_width + tid;
+    float v = input[ulong(t) * geom.width + col];
+    threadgroup float s_sq[8];
+    const float sq = simd_sum(v * v);
+    if (lane == 0u) s_sq[simd] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u) {
+        const uint n_simds = geom.head_width >> 5;
+        float total = 0.0f;
+        for (uint i = 0u; i < n_simds; ++i) total += s_sq[i];
+        s_sq[0] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total_sq = s_sq[0];
+    if (geom.mode == 1u) {
+        const float norm = sqrt(total_sq);
+        if (norm > geom.param) v *= geom.param / norm;
+    } else {
+        v *= precise::rsqrt(total_sq / float(geom.head_width) + geom.param);
+    }
     const float peak = simd_max(abs(v));
     const float scale = peak > 0.0f ? (peak / 127.0f) : 1.0f;
-    if (lane < group_size) {
-        const float q = clamp(rint(v / scale), -127.0f, 127.0f);
-        cache[ulong(pos) * geom.width + col] = char(int(q));
-        if (lane == 0) scales[ulong(pos) * geom.groups + g] = scale;
+    const float q = clamp(rint(v / scale), -127.0f, 127.0f);
+    cache[ulong(pos) * geom.width + col] = char(int(q));
+    if (lane == 0u) {
+        const uint g = head * (geom.head_width >> 5) + simd;
+        scales[ulong(pos) * geom.groups + g] = scale;
     }
 }
 

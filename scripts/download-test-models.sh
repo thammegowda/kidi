@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Explicitly download real-model test resources into the local hub, before running tests.
+# Download real-model test resources into the local hub before running tests.
 set -euo pipefail
 
 cache="${KIDI_HUB:-$HOME/.cache/kidi/model-hub}"
@@ -9,5 +9,6 @@ if ! command -v hf >/dev/null 2>&1; then
     exit 1
 fi
 
-hf download google/gemma-4-E2B-it --local-dir "$cache/google/gemma-4-E2B-it"
+printf 'Preparing test checkpoints in %s\n' "$cache"
 hf download thinkingmachines/Inkling-2-Mini --local-dir "$cache/thinkingmachines/Inkling-2-Mini"
+hf download google/gemma-4-E2B-it --local-dir "$cache/google/gemma-4-E2B-it"

@@ -145,6 +145,7 @@ public:
     virtual auto graph_compiler() -> std::shared_ptr<graph::Compiler> { return {}; }
     virtual auto stage_inputs(std::span<const tensor::Tensor> inputs, tensor::Device device)
         -> std::vector<tensor::Tensor>;
+    virtual auto device_address(const tensor::Tensor&) const noexcept -> std::uint64_t { return 0; }
     virtual auto copy_slice_(tensor::Tensor& destination, const tensor::Tensor& source, std::size_t outer,
                              std::size_t source_bytes, std::size_t destination_bytes, std::size_t offset_bytes)
         -> void = 0;

@@ -1,13 +1,16 @@
 #include "kidi/image/inkling2.h"
+#include "kidi/model/inkling2.h"
 #include "kidi/model/inkling2_vision.h"
 #include "kidi/ops/context.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -104,5 +107,98 @@ TEST_F(Inkling2VisionTest, FeaturesMatchReference) {
     const auto expected = values_of<float>(require(reference->tensor("features")));
     ASSERT_EQ(actual.size(), expected.size());
     EXPECT_LT(max_difference(actual, expected), 1e-4F);
+}
+
+TEST_F(Inkling2VisionTest, TextDecoderSplicesImageRowsAcrossChunks) {
+    using namespace kidi;
+    using tensor::DType;
+    using tensor::Tensor;
+    constexpr std::int64_t WIDTH = 32, VOCAB = 4;
+    const auto text_config = YAML::Load(R"(
+model_type: inkling2_loop_text
+hidden_size: 32
+num_hidden_layers: 0
+num_attention_heads: 1
+num_key_value_heads: 1
+head_dim: 32
+vocab_size: 4
+n_routed_experts: 1
+num_experts_per_tok: 1
+intermediate_size: 32
+n_layers_per_attn_res_block: 1
+sliding_window_size: 16
+local_layer_ids: []
+rel_extent: 4
+model_max_length: 16
+sconv_kernel_size: 4
+use_value_norm_no_gamma: true
+attn_res_normalize_values: true
+q_bias: false
+o_bias: false
+route_scale: 1
+mlp_gate_softcap: 4
+mlp_up_softcap: 25
+final_logit_softcapping: 30
+qk_l2_clip_threshold: 1
+rel_l2_clip_threshold: 1
+log_scaling_alpha: 0
+log_scaling_n_floor: 0
+)");
+    ops::Context context;
+    std::vector<float> table(VOCAB * WIDTH), ones(WIDTH, 1.F), zeros(WIDTH);
+    for (std::int64_t token = 0; token < VOCAB; ++token) table[token * WIDTH + token] = 1.F;
+    const auto floats = [](std::vector<std::int64_t> shape, const std::vector<float>& values) {
+        return require(Tensor::from_host(std::move(shape), std::span<const float>(values)));
+    };
+    const auto matrix = context.cast(floats({VOCAB, WIDTH}, table), DType::BF16);
+    const auto add = [&](const std::string& name, const Tensor& value) {
+        require(weights->add("model.llm." + name, value));
+    };
+    add("embed.weight", matrix);
+    add("unembed.weight", matrix);
+    add("embed_norm.weight", floats({WIDTH}, ones));
+    add("norm.weight", floats({WIDTH}, ones));
+    add("attn_res.output_query", floats({1, WIDTH}, zeros));
+    add("middle_cycle_cross_pass_queries", floats({1, WIDTH}, zeros));
+    add("middle_cycle_cross_pass_kv_queries", floats({1, WIDTH}, zeros));
+
+    const ModuleScope scope(DType::F32, false, tensor::Device::cpu());
+    auto text = require(model::Inkling2Impl::create(text_config));
+    require(text->set_checkpoint(*weights));
+    const std::array<std::int32_t, 4> tokens{0, 0, 0, 0};
+    std::vector<float> image_rows(2 * WIDTH);
+    image_rows[1] = 1.F;
+    image_rows[WIDTH + 2] = 1.F;
+    const model::EmbeddingSpan image_span{1, floats({1, 2, WIDTH}, image_rows)};
+    auto full_state = require(text->create_state(tokens.size()));
+    require(full_state->attach_embeddings({image_span}));
+    const auto full = values_of<float>(require(text->forward(tokens, *full_state, true)));
+    auto plain_state = require(text->create_state(tokens.size()));
+    const auto plain = values_of<float>(require(text->forward(tokens, *plain_state, true)));
+    ASSERT_EQ(full.size(), tokens.size() * VOCAB);
+    for (std::size_t token = 0; token < tokens.size(); ++token) {
+        const auto actual = std::span(full).subspan(token * VOCAB, VOCAB);
+        const auto baseline = std::span(plain).subspan(token * VOCAB, VOCAB);
+        if (token == 1 || token == 2)
+            EXPECT_GT(max_difference(actual, baseline), 1.F);
+        else
+            EXPECT_LT(max_difference(actual, baseline), 1e-5F);
+    }
+
+    auto chunked_state = require(text->create_state(tokens.size()));
+    require(chunked_state->attach_embeddings({image_span}));
+    for (std::size_t token = 0; token < tokens.size(); ++token) {
+        const auto actual =
+            values_of<float>(require(text->forward(std::span(tokens).subspan(token, 1), *chunked_state)));
+        EXPECT_LT(max_difference(actual, std::span(full).subspan(token * VOCAB, VOCAB)), 1e-5F) << token;
+    }
+
+    auto invalid_state = require(text->create_state(tokens.size()));
+    const auto invalid_image = require(Tensor::zeros({1, 1, WIDTH - 1}, DType::F32));
+    require(invalid_state->attach_embeddings({{0, invalid_image}}));
+    const auto invalid = text->forward(std::span(tokens).first(1), *invalid_state);
+    ASSERT_FALSE(invalid);
+    EXPECT_EQ(invalid.error().code, ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(invalid_state->sequence_position(), 0U);
 }
 } // namespace

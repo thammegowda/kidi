@@ -239,11 +239,57 @@ TEST_F(FusedMetalTest, VqExpertsMatchCpu) {
         const ops::BlockScaledWeight down_gpu{down_fmt, require(down_cpu.values.to(Device::apple_gpu())),
                                               require(down_cpu.scales.to(Device::apple_gpu())),
                                               require(down_cpu.global.to(Device::apple_gpu())), down_cpu.group_size};
-        for (const std::int64_t tokens : {1, 5, 37}) {
+        for (const std::int64_t top : {1, 2, 3}) {
+            for (const std::int64_t tokens : {1, 5, 37}) {
+                SCOPED_TRACE(top);
+                SCOPED_TRACE(tokens);
+                std::vector<float> routes;
+                for (std::int64_t token = 0; token < tokens; ++token) {
+                    const float base = static_cast<float>(token % EXPERTS);
+                    for (std::int64_t slot = 0; slot < top; ++slot) {
+                        const float expert = static_cast<float>((static_cast<std::int64_t>(base) + slot) % EXPERTS);
+                        const float weight = 1.F / static_cast<float>(top);
+                        routes.insert(routes.end(), {expert, weight});
+                    }
+                }
+                const auto routes_cpu = host({tokens, top, 2}, routes);
+                const auto routes_gpu = require(routes_cpu.to(Device::apple_gpu()));
+                const auto [x_cpu, x_gpu] = pair({tokens, WIDTH});
+                const auto h_cpu = cpu.expert_silu(x_cpu, gate_cpu, routes_cpu, GATE_CAP, UP_CAP);
+                const auto h_gpu = gpu.expert_silu(x_gpu, gate_gpu, routes_gpu, GATE_CAP, UP_CAP);
+                const auto y_cpu = cpu.expert_linear(h_cpu, down_cpu, routes_cpu);
+                const auto y_gpu = gpu.expert_linear(h_gpu, down_gpu, routes_gpu);
+                expect_close(h_gpu, h_cpu, 5e-4F);
+                expect_close(y_gpu, y_cpu, 5e-4F);
+            }
+        }
+    }
+}
+
+TEST_F(FusedMetalTest, TiledVqExpertsMatchCpu) {
+    constexpr std::int64_t EXPERTS = 4, TOP = 2, WIDTH = 192, HIDDEN = 128;
+    constexpr float GATE_CAP = 4.F, UP_CAP = 25.F;
+    const auto to_gpu = [](const ops::BlockScaledWeight& src) {
+        return ops::BlockScaledWeight{src.format, require(src.values.to(Device::apple_gpu())),
+                                      require(src.scales.to(Device::apple_gpu())),
+                                      require(src.global.to(Device::apple_gpu())), src.group_size};
+    };
+    for (const auto [gate_fmt, down_fmt] : {std::pair{ops::BlockScaledFormat::VQ3D, ops::BlockScaledFormat::VQ3D},
+                                            std::pair{ops::BlockScaledFormat::VQ4D, ops::BlockScaledFormat::VQ3D}}) {
+        const auto gate_w =
+            host({EXPERTS, 2 * HIDDEN, WIDTH}, random_values(EXPERTS * 2 * HIDDEN * WIDTH, random, 0.3F));
+        const auto down_w = host({EXPERTS, WIDTH, HIDDEN}, random_values(EXPERTS * WIDTH * HIDDEN, random, 0.3F));
+        const auto gate_cpu = require(ops::pack_vq_weight(gate_w, gate_fmt));
+        const auto down_cpu = require(ops::pack_vq_weight(down_w, down_fmt));
+        const auto gate_gpu = to_gpu(require(ops::pack_vq_experts_tiled(gate_cpu, true)));
+        const auto down_gpu = to_gpu(require(ops::pack_vq_experts_tiled(down_cpu, false)));
+        EXPECT_EQ(gate_gpu.values.dimensions(), 4U);
+        EXPECT_EQ(down_gpu.values.dimensions(), 4U);
+        for (const std::int64_t tokens : {1, 5, 16, 37, 128}) {
             SCOPED_TRACE(tokens);
             std::vector<float> routes;
             for (std::int64_t token = 0; token < tokens; ++token) {
-                const float other = 1.F + static_cast<float>(token % 2);
+                const float other = 1.F + static_cast<float>(token % 3);
                 const float weight = 0.25F + 0.05F * static_cast<float>(token % 5);
                 if (token % 2 == 0)
                     routes.insert(routes.end(), {other, weight, 0.F, 1.F - weight});
@@ -257,8 +303,29 @@ TEST_F(FusedMetalTest, VqExpertsMatchCpu) {
             const auto h_gpu = gpu.expert_silu(x_gpu, gate_gpu, routes_gpu, GATE_CAP, UP_CAP);
             const auto y_cpu = cpu.expert_linear(h_cpu, down_cpu, routes_cpu);
             const auto y_gpu = gpu.expert_linear(h_gpu, down_gpu, routes_gpu);
-            expect_close(h_gpu, h_cpu, 5e-4F);
-            expect_close(y_gpu, y_cpu, 5e-4F);
+            const float tol = tokens >= 16 ? 3e-2F : 5e-4F;
+            expect_close(h_gpu, h_cpu, tol);
+            expect_close(y_gpu, y_cpu, tokens >= 16 ? 5e-2F : 5e-4F);
+        }
+    }
+
+    // Verify invalid expert ID reporting on both tiled decode (T=1) and tiled MPP prefill (T=16).
+    const auto zero_cpu = require(ops::pack_vq_weight(
+        require(Tensor::zeros({EXPERTS, 2 * HIDDEN, WIDTH}, DType::F32, Device::cpu())), ops::BlockScaledFormat::VQ4D));
+    const auto zero_gpu = to_gpu(require(ops::pack_vq_experts_tiled(zero_cpu, true)));
+    for (const std::int64_t tokens : {1, 16}) {
+        ops::Context bad_gpu(Device::apple_gpu(), false, false, DType::F32);
+        std::vector<float> bad_routes(static_cast<std::size_t>(tokens * 2), 0.F);
+        bad_routes[(tokens - 1) * 2] = static_cast<float>(EXPERTS);
+        const auto routed = require(host({tokens, 1, 2}, bad_routes).to(Device::apple_gpu()));
+        const auto input = require(Tensor::zeros({tokens, WIDTH}, DType::F32, Device::apple_gpu()));
+        bad_gpu.expert_silu(input, zero_gpu, routed, GATE_CAP, UP_CAP);
+        try {
+            bad_gpu.synchronize();
+            FAIL() << "out-of-range tiled expert ID was accepted for tokens=" << tokens;
+        } catch (const ops::Failure& failure) {
+            EXPECT_EQ(failure.error().code, ErrorCode::INVALID_ARGUMENT);
+            EXPECT_EQ(failure.error().message, "Metal expert ID out of bounds");
         }
     }
 }
@@ -378,6 +445,82 @@ log_scaling_n_floor: 0
     }
 }
 
+TEST(Inkling2MetalTest, SparseRewindRetainsMultiplePoints) {
+    const auto config = YAML::Load(R"(
+type: inkling2
+model_type: inkling2_loop_text
+hidden_size: 64
+num_hidden_layers: 2
+num_attention_heads: 1
+num_key_value_heads: 1
+head_dim: 64
+vocab_size: 64
+n_routed_experts: 4
+num_experts_per_tok: 2
+intermediate_size: 64
+n_layers_per_attn_res_block: 1
+sliding_window_size: 64
+local_layer_ids: [0]
+rel_extent: 64
+model_max_length: 8192
+sconv_kernel_size: 4
+use_value_norm_no_gamma: true
+attn_res_normalize_values: true
+q_bias: false
+o_bias: false
+route_scale: 1
+mlp_gate_softcap: 4
+mlp_up_softcap: 25
+final_logit_softcapping: 30
+qk_l2_clip_threshold: 1
+rel_l2_clip_threshold: 1
+log_scaling_alpha: 0
+log_scaling_n_floor: 0
+)");
+    auto network = require(model::create_model_as<model::CausalLanguageModel>(config, {.device = Device::apple_gpu()}));
+    ASSERT_TRUE(network->supports_sparse_rewind());
+    auto state = require(network->create_state(8192));
+    auto& cache = dynamic_cast<model::Inkling2State&>(*state);
+
+    const auto fill_conv = [&](std::byte marker) {
+        std::ranges::fill(require(cache.visits.front().key_conv.host_bytes()), marker);
+    };
+    cache.position = 2;
+    fill_conv(std::byte{0x11});
+    require(network->mark_rewind_point(cache));
+    cache.position = 5;
+    fill_conv(std::byte{0x22});
+    require(network->mark_rewind_point(cache));
+    cache.position = 8;
+    fill_conv(std::byte{0x33});
+    require(network->mark_rewind_point(cache));
+    cache.position = 10;
+    fill_conv(std::byte{0x44});
+
+    EXPECT_EQ(network->rewind_floor(cache, 9), 8U);
+    EXPECT_EQ(network->rewind_floor(cache, 7), 5U);
+    EXPECT_EQ(network->rewind_floor(cache, 4), 2U);
+    EXPECT_EQ(network->rewind_floor(cache, 1), 0U);
+
+    require(network->rewind(cache, 5));
+    EXPECT_EQ(cache.sequence_position(), 5U);
+    EXPECT_EQ(require(cache.visits.front().key_conv.host_bytes()).front(), std::byte{0x22});
+    EXPECT_EQ(network->rewind_floor(cache, 4), 2U);
+    EXPECT_FALSE(network->rewind(cache, 8));
+
+    // When the ring advances past local_capacity, expired earlier marks drop while recent marks stay usable.
+    for (std::size_t step = 0; step < 9; ++step) {
+        cache.position = 4100 + step * 64;
+        fill_conv(static_cast<std::byte>(0x50 + step));
+        require(network->mark_rewind_point(cache));
+    }
+    cache.position = 4100 + 8 * 64 + 16;
+    EXPECT_EQ(network->rewind_floor(cache, 4099), 0U);
+    EXPECT_EQ(network->rewind_floor(cache, cache.position - 1), 4100U + 8 * 64);
+    require(network->rewind(cache, 4100U + 8 * 64));
+    EXPECT_EQ(require(cache.visits.front().key_conv.host_bytes()).front(), std::byte{0x58});
+}
+
 TEST_F(FusedMetalTest, VqPrefillReportsInvalidExpertId) {
     constexpr std::int64_t TOKENS = 16, EXPERTS = 2, ROWS = 8, WIDTH = 1024;
     const auto device = Device::apple_gpu();
@@ -397,6 +540,51 @@ TEST_F(FusedMetalTest, VqPrefillReportsInvalidExpertId) {
         EXPECT_EQ(failure.error().code, ErrorCode::INVALID_ARGUMENT);
         EXPECT_EQ(failure.error().message, "Metal expert ID out of bounds");
     }
+}
+
+TEST_F(FusedMetalTest, Int8CacheSupportsSmallGroupsAndRejectsInvalidGeometry) {
+    constexpr std::int64_t TOKENS = 3, HEADS = 2, WIDTH = 32, CAPACITY = 5, KV = HEADS * WIDTH;
+    std::vector<float> rows(TOKENS * KV);
+    for (std::size_t i = 0; i < rows.size(); ++i)
+        rows[i] = static_cast<float>((static_cast<int>(i % 8) * 32 - 127) * static_cast<int>(1 + (i / 8) % 4));
+    const auto source = host({TOKENS, HEADS, WIDTH}, rows);
+    const auto source_gpu = require(source.to(Device::apple_gpu()));
+    const std::array<std::int32_t, TOKENS> indices{4, 0, 2};
+    const auto positions = require(Tensor::from_host({TOKENS}, std::span<const std::int32_t>(indices)));
+    const auto positions_gpu = require(positions.to(Device::apple_gpu()));
+    for (const std::int64_t group : {8, 16, 32}) {
+        SCOPED_TRACE(group);
+        auto cache = require(Tensor::zeros({1, CAPACITY, KV}, DType::I8));
+        auto scales = require(Tensor::zeros({CAPACITY, KV / group}, DType::F32));
+        auto cache_gpu = require(cache.to(Device::apple_gpu()));
+        auto scales_gpu = require(scales.to(Device::apple_gpu()));
+        cpu.quantize_cache_(cache, scales, source, positions);
+        gpu.quantize_cache_(cache_gpu, scales_gpu, source_gpu, positions_gpu);
+        gpu.synchronize();
+        EXPECT_EQ(require(cache_gpu.copy_to_host()), require(cache.copy_to_host()));
+        expect_close(scales_gpu, scales, 1e-6F);
+    }
+
+    auto cache = require(Tensor::zeros({1, CAPACITY, KV}, DType::I8, Device::apple_gpu()));
+    auto scales = require(Tensor::zeros({CAPACITY, KV / 32}, DType::F32, Device::apple_gpu()));
+    auto wrong_rank = require(Tensor::zeros({CAPACITY}, DType::F32, Device::apple_gpu()));
+    EXPECT_THROW(gpu.quantize_cache_(cache, wrong_rank, source_gpu, positions_gpu), ops::Failure);
+    auto no_groups = require(Tensor::zeros({CAPACITY, 0}, DType::F32, Device::apple_gpu()));
+    EXPECT_THROW(gpu.quantize_cache_(cache, no_groups, source_gpu, positions_gpu), ops::Failure);
+    const auto no_heads = require(Tensor::zeros({TOKENS, 0, WIDTH}, DType::F32, Device::apple_gpu()));
+    EXPECT_THROW(gpu.quantize_cache_(cache, scales, no_heads, positions_gpu), ops::Failure);
+    const auto no_tokens = require(Tensor::zeros({0, HEADS, WIDTH}, DType::F32, Device::apple_gpu()));
+    const auto no_positions = require(Tensor::zeros({0}, DType::I32, Device::apple_gpu()));
+    EXPECT_THROW(gpu.quantize_cache_(cache, scales, no_tokens, no_positions), ops::Failure);
+
+    const auto wide_gpu = require(Tensor::zeros({TOKENS, HEADS, 64}, DType::F32, Device::apple_gpu()));
+    auto wide_cache = require(Tensor::zeros({1, CAPACITY, HEADS * 64}, DType::I8, Device::apple_gpu()));
+    auto wide_scales = require(Tensor::zeros({CAPACITY, HEADS}, DType::F32, Device::apple_gpu()));
+    EXPECT_THROW(gpu.quantize_cache_(wide_cache, wide_scales, wide_gpu, positions_gpu), ops::Failure);
+    const auto misaligned = require(Tensor::zeros({TOKENS, 4, 24}, DType::F32, Device::apple_gpu()));
+    auto misaligned_cache = require(Tensor::zeros({1, CAPACITY, 96}, DType::I8, Device::apple_gpu()));
+    auto misaligned_scales = require(Tensor::zeros({CAPACITY, 3}, DType::F32, Device::apple_gpu()));
+    EXPECT_THROW(gpu.quantize_cache_(misaligned_cache, misaligned_scales, misaligned, positions_gpu), ops::Failure);
 }
 
 TEST_F(FusedMetalTest, RelativeAttentionBf16AndInt8CacheMatchCpu) {

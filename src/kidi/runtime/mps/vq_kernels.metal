@@ -110,17 +110,12 @@ kernel void bucket_expert_routes(device const float* routes [[buffer(0)]], devic
 // Dot product of one 16-byte scale group (48 weights for VQ3D, 64 weights for VQ4D) against x_rot.
 inline float vq_group_dot(const device uchar* gc, const device float* xb, threadgroup const float4* lut) {
     // Load all 16 codes in one 128-bit vector transaction.
-    const uchar4 c0 = *(const device uchar4*)(gc);
-    const uchar4 c1 = *(const device uchar4*)(gc + 4);
-    const uchar4 c2 = *(const device uchar4*)(gc + 8);
-    const uchar4 c3 = *(const device uchar4*)(gc + 12);
-    const uchar codes[16] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w,
-                             c2.x, c2.y, c2.z, c2.w, c3.x, c3.y, c3.z, c3.w};
+    const uint4 w4 = *(const device uint4*)(gc);
     float acc = 0.0f;
     if (VQ_DIM == 3) {
 #pragma unroll
         for (uint v = 0; v < 16; ++v) {
-            const uchar code = codes[v];
+            const uint code = (w4[v >> 2] >> ((v & 3) * 8)) & 255u;
             const float4 w = lut[code & 0x7Fu];
             const float d = fma(xb[3 * v], w.x, fma(xb[3 * v + 1], w.y, xb[3 * v + 2] * w.z));
             acc += (code & 0x80u) ? -d : d;
@@ -129,7 +124,7 @@ inline float vq_group_dot(const device uchar* gc, const device float* xb, thread
         const device packed_float4* x4 = (const device packed_float4*)xb;
 #pragma unroll
         for (uint v = 0; v < 16; ++v) {
-            const uchar code = codes[v];
+            const uint code = (w4[v >> 2] >> ((v & 3) * 8)) & 255u;
             const float4 w = lut[code & 0x7Fu];
             const float d = dot(float4(x4[v]), w);
             acc += (code & 0x80u) ? -d : d;
@@ -139,6 +134,7 @@ inline float vq_group_dot(const device uchar* gc, const device float* xb, thread
 }
 
 // Routed MoE expert gate_up projection (rotated output): y_rot[pair, row] for pair = t * top + slot.
+// Processes up to 2 route slots per threadgroup to halve LUT fills while keeping high GPU occupancy.
 kernel void vq_expert_gate_rot(device const float* x_rot [[buffer(0)]], device const uchar* values [[buffer(1)]],
                                device const uchar* scales [[buffer(2)]], device const float* global_scale [[buffer(3)]],
                                device const float* routes [[buffer(4)]], device float* y_rot [[buffer(5)]],
@@ -152,25 +148,63 @@ kernel void vq_expert_gate_rot(device const float* x_rot [[buffer(0)]], device c
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint row = group.x * 4 + simd;
-    const uint pair = group.y;
-    const uint pairs = geom.tokens * geom.top;
-    if (row >= geom.rows || pair >= pairs) return;
+    const uint pairs_per_token = (geom.top + 1u) / 2u;
+    const uint t = group.y / pairs_per_token;
+    const uint slot0 = (group.y % pairs_per_token) * 2u;
+    if (row >= geom.rows || t >= geom.tokens) return;
 
-    const uint t = pair / geom.top;
-    const uint expert = uint(routes[pair * 2]);
-    const ulong row_idx = ulong(expert) * geom.rows + row;
-    const device uchar* r_codes = values + row_idx * geom.row_codes;
-    const device uchar* r_scales = scales + row_idx * geom.n_groups;
     const device float* xr = x_rot + ulong(t) * geom.k_pad;
     const uint g_elems = (VQ_DIM == 3) ? 48u : 64u;
-
-    float total = 0.0f;
-    for (uint g = lane; g < geom.n_groups; g += 32) {
-        const float s = float(r_scales[g]);
-        if (s != 0.0f) total = fma(vq_group_dot(r_codes + g * 16, xr + g * g_elems, lut), s, total);
+    for (uint slot_off = 0; slot_off < 2u; ++slot_off) {
+        const uint slot = slot0 + slot_off;
+        if (slot >= geom.top) break;
+        const uint pair = t * geom.top + slot;
+        const uint expert = uint(routes[pair * 2]);
+        const ulong row_idx = ulong(expert) * geom.rows + row;
+        const device uchar* r_codes = values + row_idx * geom.row_codes;
+        const device uchar* r_scales = scales + row_idx * geom.n_groups;
+        float total = 0.0f;
+        for (uint g = lane; g < geom.n_groups; g += 32) {
+            const float s = float(r_scales[g]);
+            if (s != 0.0f) total = fma(vq_group_dot(r_codes + g * 16, xr + g * g_elems, lut), s, total);
+        }
+        const float sum = simd_sum(total) * global_scale[row_idx];
+        if (lane == 0) y_rot[ulong(pair) * geom.rows + row] = sum;
     }
-    const float sum = simd_sum(total) * global_scale[row_idx];
-    if (lane == 0) y_rot[ulong(pair) * geom.rows + row] = sum;
+}
+
+// Fused 64-point Walsh-Hadamard un-rotation + softcapped SiLU(gate) * up * route_weight epilogue.
+kernel void vq_expert_silu_had64(device const float* gate_up [[buffer(0)]], device const float* routes [[buffer(1)]],
+                                 device float* hidden [[buffer(2)]], constant VqGeometry& geom [[buffer(3)]],
+                                 uint2 group [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint simd [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    const uint h = geom.rows / 2;
+    const uint pair = group.y;
+    const uint col = group.x * 64 + tid;
+    if (pair >= geom.tokens * geom.top || col >= h) return;
+
+    threadgroup float buf_g[64], buf_u[64];
+    float g = gate_up[ulong(pair) * geom.rows + col];
+    float u = gate_up[ulong(pair) * geom.rows + h + col];
+    for (uint dist = 1; dist < 32; dist <<= 1) {
+        const float pg = simd_shuffle_xor(g, dist);
+        const float pu = simd_shuffle_xor(u, dist);
+        g = (lane & dist) ? (pg - g) : (g + pg);
+        u = (lane & dist) ? (pu - u) : (u + pu);
+    }
+    buf_g[tid] = g;
+    buf_u[tid] = u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float og = buf_g[tid ^ 32], ou = buf_u[tid ^ 32];
+    g = ((simd == 0) ? (g + og) : (og - g)) * 0.125f;
+    u = ((simd == 0) ? (u + ou) : (ou - u)) * 0.125f;
+
+    const float gc = precise::tanh(g / geom.gate_cap) * geom.gate_cap;
+    const float uc = precise::tanh(u / geom.up_cap) * geom.up_cap;
+    const float w = routes[pair * 2 + 1];
+    hidden[ulong(pair) * h + col] = (gc / (1.0f + precise::exp(-g))) * uc * w;
 }
 
 // Softcapped SiLU(gate) * up * route_weight epilogue after un-rotating gate_up [pairs, 2*H] -> hidden [pairs, H].
@@ -239,28 +273,57 @@ inline float vq_interleaved_dot(float4 x, float4 y) {
     return VQ_DIM == 3 ? fma(x.x, y.x, fma(x.y, y.y, x.z * y.z)) : dot(x, y);
 }
 
-template <bool PAIRED>
-inline float4 vq_interleaved_dots(device const uchar* c0, device const uchar* c1, device const float4* x0,
-                                  device const float4* x1, threadgroup const float4* lut, uint stride) {
-    const uint4 code0 = *reinterpret_cast<device const uint4*>(c0);
-    const uint4 code1 = *reinterpret_cast<device const uint4*>(c1);
-    float4 total = 0.f;
+template <uint COUNT>
+inline void vq_interleaved_tile4(const device uchar* c0, const device uchar* c1, const device uchar* s0,
+                                const device uchar* s1, const device float4* x0, const device float4* x1,
+                                const device float4* x2, const device float4* x3, threadgroup const float4* lut,
+                                uint n_groups, uint lane, thread float4& t01, thread float4& t23) {
+    for (uint g = lane; g < n_groups; g += 32) {
+        if (!(s0[g] || s1[g])) continue;
+        const uint4 code0 = *reinterpret_cast<device const uint4*>(c0 + 16 * g);
+        const uint4 code1 = *reinterpret_cast<device const uint4*>(c1 + 16 * g);
+        float4 a01 = 0.f, a23 = 0.f;
 #pragma unroll
-    for (uint v = 0; v < 16; ++v) {
-        const uint c = (code0[v >> 2] >> ((v & 3) * 8)) & 255u;
-        const uint d = (code1[v >> 2] >> ((v & 3) * 8)) & 255u;
-        const float4 a = x0[v * stride], w0 = lut[c & 127u], w1 = lut[d & 127u];
-        const float p0 = vq_interleaved_dot(a, w0), p1 = vq_interleaved_dot(a, w1);
-        total.x += (c & 128u) ? -p0 : p0;
-        total.y += (d & 128u) ? -p1 : p1;
-        if (PAIRED) {
-            const float4 b = x1[v * stride];
-            const float p2 = vq_interleaved_dot(b, w0), p3 = vq_interleaved_dot(b, w1);
-            total.z += (c & 128u) ? -p2 : p2;
-            total.w += (d & 128u) ? -p3 : p3;
+        for (uint v = 0; v < 16; ++v) {
+            const uint c = (code0[v >> 2] >> ((v & 3) * 8)) & 255u;
+            const uint d = (code1[v >> 2] >> ((v & 3) * 8)) & 255u;
+            const float4 w0 = (c & 128u) ? -lut[c & 127u] : lut[c & 127u];
+            const float4 w1 = (d & 128u) ? -lut[d & 127u] : lut[d & 127u];
+            const uint idx = v * n_groups + g;
+            const float4 b0 = x0[idx];
+            a01.x += vq_interleaved_dot(b0, w0);
+            a01.y += vq_interleaved_dot(b0, w1);
+            if (COUNT >= 2) {
+                const float4 b1 = x1[idx];
+                a01.z += vq_interleaved_dot(b1, w0);
+                a01.w += vq_interleaved_dot(b1, w1);
+            }
+            if (COUNT >= 3) {
+                const float4 b2 = x2[idx];
+                a23.x += vq_interleaved_dot(b2, w0);
+                a23.y += vq_interleaved_dot(b2, w1);
+            }
+            if (COUNT >= 4) {
+                const float4 b3 = x3[idx];
+                a23.z += vq_interleaved_dot(b3, w0);
+                a23.w += vq_interleaved_dot(b3, w1);
+            }
+        }
+        if (s0[g]) {
+            const float f0 = float(s0[g]);
+            t01.x = fma(a01.x, f0, t01.x);
+            if (COUNT >= 2) t01.z = fma(a01.z, f0, t01.z);
+            if (COUNT >= 3) t23.x = fma(a23.x, f0, t23.x);
+            if (COUNT >= 4) t23.z = fma(a23.z, f0, t23.z);
+        }
+        if (s1[g]) {
+            const float f1 = float(s1[g]);
+            t01.y = fma(a01.y, f1, t01.y);
+            if (COUNT >= 2) t01.w = fma(a01.w, f1, t01.w);
+            if (COUNT >= 3) t23.y = fma(a23.y, f1, t23.y);
+            if (COUNT >= 4) t23.w = fma(a23.w, f1, t23.w);
         }
     }
-    return total;
 }
 
 kernel void vq_interleaved_expert(device const float4* x [[buffer(0)]], device const uchar* values [[buffer(1)]],
@@ -279,39 +342,52 @@ kernel void vq_interleaved_expert(device const float4* x [[buffer(0)]], device c
     if (row >= geom.rows) return;
     const uint next = min(row + 1, geom.rows - 1);
     const uint start = tiles[1 + 2 * group.y], end = tiles[2 + 2 * group.y];
-    const bool two = start + 1 < end;
-    const uint p0 = work[start], p1 = work[start + uint(two)];
+    const uint count = end - start;
     const uint divisor = gated ? geom.top : 1;
-    const device float4* x0 = x + ulong(p0 / divisor) * 16 * geom.n_groups;
-    const device float4* x1 = x + ulong(p1 / divisor) * 16 * geom.n_groups;
+    const ulong x_stride = 16 * ulong(geom.n_groups);
+    const uint p0 = work[start];
+    const uint p1 = count >= 2 ? work[start + 1] : p0;
+    const uint p2 = count >= 3 ? work[start + 2] : p0;
+    const uint p3 = count >= 4 ? work[start + 3] : p0;
+    const device float4* x0 = x + ulong(p0 / divisor) * x_stride;
+    const device float4* x1 = x + ulong(p1 / divisor) * x_stride;
+    const device float4* x2 = x + ulong(p2 / divisor) * x_stride;
+    const device float4* x3 = x + ulong(p3 / divisor) * x_stride;
     const ulong expert = start / pairs;
     const ulong r0 = expert * geom.rows + row, r1 = expert * geom.rows + next;
     const device uchar* c0 = values + r0 * geom.row_codes;
     const device uchar* c1 = values + r1 * geom.row_codes;
     const device uchar* s0 = scales + r0 * geom.n_groups;
     const device uchar* s1 = scales + r1 * geom.n_groups;
-    float4 total = 0.f;
-    for (uint g = lane; g < geom.n_groups; g += 32) {
-        if (!(s0[g] || s1[g])) continue;
-        const auto d = two ? vq_interleaved_dots<true>(c0 + 16 * g, c1 + 16 * g, x0 + g, x1 + g, lut, geom.n_groups)
-                           : vq_interleaved_dots<false>(c0 + 16 * g, c1 + 16 * g, x0 + g, x1 + g, lut, geom.n_groups);
-        if (s0[g]) {
-            total.x = fma(d.x, float(s0[g]), total.x);
-            if (two) total.z = fma(d.z, float(s0[g]), total.z);
-        }
-        if (s1[g]) {
-            total.y = fma(d.y, float(s1[g]), total.y);
-            if (two) total.w = fma(d.w, float(s1[g]), total.w);
-        }
-    }
-    const float u = simd_sum(total.x), v = simd_sum(total.y);
-    const float a = simd_sum(total.z), b = simd_sum(total.w);
+    float4 t01 = 0.f, t23 = 0.f;
+    if (count >= 4)
+        vq_interleaved_tile4<4>(c0, c1, s0, s1, x0, x1, x2, x3, lut, geom.n_groups, lane, t01, t23);
+    else if (count == 3)
+        vq_interleaved_tile4<3>(c0, c1, s0, s1, x0, x1, x2, x3, lut, geom.n_groups, lane, t01, t23);
+    else if (count == 2)
+        vq_interleaved_tile4<2>(c0, c1, s0, s1, x0, x1, x2, x3, lut, geom.n_groups, lane, t01, t23);
+    else
+        vq_interleaved_tile4<1>(c0, c1, s0, s1, x0, x1, x2, x3, lut, geom.n_groups, lane, t01, t23);
+
+    const float u0 = simd_sum(t01.x), v0 = simd_sum(t01.y);
+    const float u1 = count >= 2 ? simd_sum(t01.z) : 0.f, v1 = count >= 2 ? simd_sum(t01.w) : 0.f;
+    const float u2 = count >= 3 ? simd_sum(t23.x) : 0.f, v2 = count >= 3 ? simd_sum(t23.y) : 0.f;
+    const float u3 = count >= 4 ? simd_sum(t23.z) : 0.f, v3 = count >= 4 ? simd_sum(t23.w) : 0.f;
     if (lane == 0) {
-        output[ulong(p0) * geom.rows + row] = gated ? u * global[r0] : u;
-        if (next != row) output[ulong(p0) * geom.rows + next] = gated ? v * global[r1] : v;
-        if (two) {
-            output[ulong(p1) * geom.rows + row] = gated ? a * global[r0] : a;
-            if (next != row) output[ulong(p1) * geom.rows + next] = gated ? b * global[r1] : b;
+        const float g0 = gated ? global[r0] : 1.f, g1 = gated ? global[r1] : 1.f;
+        output[ulong(p0) * geom.rows + row] = u0 * g0;
+        if (next != row) output[ulong(p0) * geom.rows + next] = v0 * g1;
+        if (count >= 2) {
+            output[ulong(p1) * geom.rows + row] = u1 * g0;
+            if (next != row) output[ulong(p1) * geom.rows + next] = v1 * g1;
+        }
+        if (count >= 3) {
+            output[ulong(p2) * geom.rows + row] = u2 * g0;
+            if (next != row) output[ulong(p2) * geom.rows + next] = v2 * g1;
+        }
+        if (count >= 4) {
+            output[ulong(p3) * geom.rows + row] = u3 * g0;
+            if (next != row) output[ulong(p3) * geom.rows + next] = v3 * g1;
         }
     }
 }
@@ -330,4 +406,192 @@ kernel void vq_reduce_expert_rows(device const float* partial [[buffer(0)]], dev
         out_sum += partial[ulong(pair) * geom.rows + row] * global[ulong(uint(id)) * geom.rows + row];
     }
     output[i] = out_sum;
+}
+
+// Fused vq_reduce_expert_rows + 64-point Walsh-Hadamard output transform.
+kernel void vq_reduce_expert_rows_had64(device const float* partial [[buffer(0)]],
+                                        device const float* global [[buffer(1)]],
+                                        device const float* routes [[buffer(2)]],
+                                        device float* output [[buffer(3)]],
+                                        constant VqGeometry& geom [[buffer(4)]],
+                                        uint2 group [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]],
+                                        uint simd [[simdgroup_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
+    const uint t = group.y;
+    const uint row = group.x * 64 + tid;
+    if (t >= geom.tokens || row >= geom.rows) return;
+    float out_sum = 0.f;
+    for (uint slot = 0; slot < geom.top; ++slot) {
+        const uint pair = t * geom.top + slot;
+        const float id = routes[pair * 2];
+        if (!valid_expert_id(id, geom.experts)) return;
+        out_sum += partial[ulong(pair) * geom.rows + row] * global[ulong(uint(id)) * geom.rows + row];
+    }
+    threadgroup float buf[64];
+    for (uint dist = 1; dist < 32; dist <<= 1) {
+        const float partner = simd_shuffle_xor(out_sum, dist);
+        out_sum = (lane & dist) ? (partner - out_sum) : (out_sum + partner);
+    }
+    buf[tid] = out_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float other = buf[tid ^ 32];
+    output[ulong(t) * geom.rows + row] = ((simd == 0) ? (out_sum + other) : (other - out_sum)) * 0.125f;
+}
+
+// Coalesced 4D tile-packed VQ MoE decode/small-batch gated projection:
+// 512 threads = 4 k-slices x (Gate_64 + Up_64), fusing global_scale + H_64 + softcapped SiLU * up * route_weight.
+kernel void vq_tiled_decode_gated(device const float* x_rot [[buffer(0)]], device const uchar* values [[buffer(1)]],
+                                  device const uchar* scales [[buffer(2)]],
+                                  device const float* global_scale [[buffer(3)]],
+                                  device const float* routes [[buffer(4)]], device float* output [[buffer(5)]],
+                                  constant VqGeometry& geom [[buffer(6)]], device atomic_int* error [[buffer(7)]],
+                                  uint2 group [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    const uint half_blocks = geom.rows / 128u;
+    const uint pair = group.y;
+    if (group.x >= half_blocks || pair >= geom.tokens * geom.top) return;
+
+    threadgroup float4 lut[128];
+    threadgroup float red[3][128];
+    threadgroup float had_buf[128];
+    threadgroup uint expert_shared;
+    threadgroup uint valid_flag;
+
+    if (tid < 128u) lut[tid] = (VQ_DIM == 3) ? vq3d_lut[tid] : vq4d_lut[tid];
+    if (tid == 0u) {
+        const float raw_id = routes[ulong(pair) * 2ul];
+        const bool ok = valid_expert_id(raw_id, geom.experts);
+        valid_flag = ok ? 1u : 0u;
+        if (ok)
+            expert_shared = uint(raw_id);
+        else
+            atomic_store_explicit(error, 2, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (valid_flag == 0u) return;
+
+    const uint expert = expert_shared;
+    const uint k_id = tid >> 7;
+    const uint sub_tid = tid & 127u;
+    const uint t = pair / geom.top;
+    const uint blocks = geom.rows / 64u;
+    const uint blk = 2u * group.x + (sub_tid >> 6);
+    const uint r = sub_tid & 63u;
+    const ulong blk_idx = ulong(expert) * blocks + blk;
+    const device uchar* blk_vals = values + blk_idx * ulong(geom.n_groups) * 1024ul + r * 16ul;
+    const device uchar* blk_scales = scales + blk_idx * ulong(geom.n_groups) * 64ul + r;
+    const device float* xr = x_rot + ulong(t) * geom.k_pad;
+    const uint g_elems = (VQ_DIM == 3) ? 48u : 64u;
+
+    float acc = 0.0f;
+    for (uint g = k_id; g < geom.n_groups; g += 4u) {
+        const float d = vq_group_dot(blk_vals + ulong(g) * 1024ul, xr + ulong(g) * g_elems, lut);
+        acc = fma(d, float(blk_scales[ulong(g) * 64ul]), acc);
+    }
+    if (k_id > 0u) red[k_id - 1u][sub_tid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (k_id == 0u) {
+        acc += red[0][sub_tid] + red[1][sub_tid] + red[2][sub_tid];
+
+        float v = acc * global_scale[ulong(expert) * geom.rows + blk * 64u + r];
+        for (uint dist = 1; dist < 32; dist <<= 1) {
+            const float partner = simd_shuffle_xor(v, dist);
+            v = (lane & dist) ? (partner - v) : (v + partner);
+        }
+        had_buf[sub_tid] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float h_out = 0.0f;
+    if (k_id == 0u) {
+        const float v = had_buf[sub_tid];
+        const float other = had_buf[sub_tid ^ 32u];
+        h_out = ((sub_tid & 32u) == 0u ? (v + other) : (other - v)) * 0.125f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_id == 0u) had_buf[sub_tid] = h_out;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (k_id == 0u && sub_tid < 64u) {
+        const float route_w = routes[ulong(pair) * 2ul + 1ul];
+        const float g = had_buf[sub_tid];
+        const float u = had_buf[sub_tid + 64u];
+        const float gc = precise::tanh(g / geom.gate_cap) * geom.gate_cap;
+        const float uc = precise::tanh(u / geom.up_cap) * geom.up_cap;
+        const uint h = geom.rows / 2u;
+        output[ulong(pair) * h + group.x * 64u + sub_tid] = (gc / (1.0f + precise::exp(-g))) * uc * route_w;
+    }
+}
+
+// Coalesced 4D tile-packed VQ MoE decode/small-batch down projection:
+// 512 threads = 8 slot workers x 64 rows, computing all routed experts in parallel + H_64 output Hadamard.
+kernel void vq_tiled_decode_down(device const float* x_rot [[buffer(0)]], device const uchar* values [[buffer(1)]],
+                                 device const uchar* scales [[buffer(2)]],
+                                 device const float* global_scale [[buffer(3)]],
+                                 device const float* routes [[buffer(4)]], device float* output [[buffer(5)]],
+                                 constant VqGeometry& geom [[buffer(6)]], device atomic_int* error [[buffer(7)]],
+                                 uint2 group [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint simd [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    const uint blocks = geom.rows / 64u;
+    const uint blk = group.x, t = group.y;
+    if (blk >= blocks || t >= geom.tokens) return;
+
+    threadgroup float4 lut[128];
+    threadgroup float slot_sums[8][64];
+    threadgroup float had_buf[64];
+    threadgroup uint bad_flag;
+
+    if (tid < 128u) lut[tid] = (VQ_DIM == 3) ? vq3d_lut[tid] : vq4d_lut[tid];
+    if (tid == 0u) bad_flag = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint slot_worker = tid >> 6;
+    const uint r = tid & 63u;
+    const uint g_elems = (VQ_DIM == 3) ? 48u : 64u;
+    float out_sum = 0.0f;
+    for (uint slot = slot_worker; slot < geom.top; slot += 8u) {
+        const uint pair = t * geom.top + slot;
+        const float raw_id = routes[ulong(pair) * 2ul];
+        if (!valid_expert_id(raw_id, geom.experts)) {
+            if (r == 0u) {
+                atomic_store_explicit(error, 2, memory_order_relaxed);
+                bad_flag = 1u;
+            }
+            break;
+        }
+        const uint expert = uint(raw_id);
+        const ulong blk_idx = ulong(expert) * blocks + blk;
+        const device uchar* blk_vals = values + blk_idx * ulong(geom.n_groups) * 1024ul + r * 16ul;
+        const device uchar* blk_scales = scales + blk_idx * ulong(geom.n_groups) * 64ul + r;
+        const device float* xr = x_rot + ulong(pair) * geom.k_pad;
+        float acc = 0.0f;
+        for (uint g = 0; g < geom.n_groups; ++g) {
+            const float d = vq_group_dot(blk_vals + ulong(g) * 1024ul, xr + ulong(g) * g_elems, lut);
+            acc = fma(d, float(blk_scales[ulong(g) * 64ul]), acc);
+        }
+        out_sum += acc * global_scale[ulong(expert) * geom.rows + blk * 64u + r];
+    }
+    slot_sums[slot_worker][r] = out_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (bad_flag != 0u) return;
+
+    float total = 0.0f;
+    if (slot_worker == 0u) {
+        total = slot_sums[0][r] + slot_sums[1][r] + slot_sums[2][r] + slot_sums[3][r] + slot_sums[4][r] +
+                slot_sums[5][r] + slot_sums[6][r] + slot_sums[7][r];
+        for (uint dist = 1; dist < 32; dist <<= 1) {
+            const float partner = simd_shuffle_xor(total, dist);
+            total = (lane & dist) ? (partner - total) : (total + partner);
+        }
+        had_buf[r] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (slot_worker == 0u) {
+        const float other = had_buf[r ^ 32u];
+        output[ulong(t) * geom.rows + blk * 64u + r] = ((simd == 0u) ? (total + other) : (other - total)) * 0.125f;
+    }
 }

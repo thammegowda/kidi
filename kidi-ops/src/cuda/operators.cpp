@@ -4,6 +4,7 @@
 #include "kidi/ops/context.h"
 #include "cuda/storage.h"
 #include "cuda/runtime.h"
+#include "ynnpack/composites/vq_linear.h"
 #include <cuda_runtime_api.h>
 #include <bit>
 #include <chrono>
@@ -43,6 +44,22 @@ auto view(const Tensor& tensor, bool bind = true) -> kidi::cuda::Tensor {
     std::copy(tensor.shape().begin(), tensor.shape().end(), result.shape.begin());
     if (bind) result.data = require(buffer_view(tensor)).data;
     return result;
+}
+
+// Operands a node writes in place besides its outputs. A U64 operand is a table of per-request pointers that the node
+// writes through; it is not itself modified, but treating it as written orders the readers of the same table.
+auto updated_operands(const graph::Node& node) -> std::vector<std::size_t> {
+    switch (node.operation) {
+        case Operation::SHORT_CONVOLUTION:
+            if (node.attributes.size() >= 3 && (node.attributes[2] & 4)) return {1};
+            return {};
+        case Operation::SCATTER_KV:
+            return {0, 1};
+        case Operation::QUANTIZE_CACHE:
+            return {2, 3};
+        default:
+            return {};
+    }
 }
 class CudaOperator final : public Operator {
 public:
@@ -296,11 +313,18 @@ public:
         check_cuda(cudaStreamWaitEvent(resources_->stream, resources_->before, 0));
         const kidi::cuda::StreamScope stream(resources_->stream);
         copy_inputs(source.inputs());
-        execute_nodes();
-        check_cuda(cudaStreamSynchronize(resources_->stream));
+        // Warmup runs newly fused projection groups before capture; when none were fused, every node just ran during
+        // capture recording, and re-running would mutate direct convolution ring buffers a second time for T > 1.
+        if (!projections_.empty()) {
+            execute_nodes();
+            check_cuda(cudaStreamSynchronize(resources_->stream));
+        }
         check_cuda(cudaStreamBeginCapture(resources_->stream, cudaStreamCaptureModeThreadLocal));
         try {
-            execute_nodes();
+            if (resources_->profiles.empty())
+                capture_nodes_parallel();
+            else
+                execute_nodes();
         } catch (...) {
             cudaGraph_t abandoned = nullptr;
             cudaStreamEndCapture(resources_->stream, &abandoned);
@@ -629,44 +653,235 @@ private:
         }
         kidi::cuda::copy_device_batch(destinations_.data(), sources_.data(), sizes_.data(), copies, device_.index);
     }
+    auto run_node(std::size_t index) -> void {
+        const auto& node = graph_.nodes()[index];
+        std::vector<Tensor> outputs(node.outputs().begin(), node.outputs().end());
+        if (node.operation == Operation::GREEDY_TOKEN && selection_.defined()) outputs[0] = selection_;
+        if (scatter_nodes_[index] != SIZE_MAX) {
+            auto& group = scatter_groups_[scatter_nodes_[index]];
+            if (group.nodes.front() == index) {
+                const auto& key = graph_.nodes()[group.nodes[0]];
+                const auto& value = graph_.nodes()[group.nodes[1]];
+                const std::array bindings{view(key.inputs()[0]), view(value.inputs()[0]), view(key.inputs()[1]),
+                                          view(value.inputs()[1]), view(key.inputs()[2])};
+                group.program->run(bindings.data(), static_cast<int>(bindings.size()),
+                                   require(buffer_view(key.outputs()[0])).data);
+            }
+        } else if (projection_nodes_[index] == SIZE_MAX) {
+            node.prepared->run_into(node.inputs(), outputs);
+        } else {
+            auto& group = projections_[projection_nodes_[index]];
+            if (group.nodes.front() == index) {
+                if (group.packed) {
+                    const std::array bindings{view(node.inputs()[0]), view(group.weight), view(group.scales)};
+                    group.program->run(bindings.data(), 3, require(buffer_view(group.output)).data);
+                } else {
+                    const std::array bindings{view(node.inputs()[0]), view(group.weight)};
+                    group.program->run(bindings.data(), 2, require(buffer_view(group.output)).data);
+                }
+            }
+        }
+    }
     auto execute_nodes() -> void {
         const kidi::cuda::BindingScope bindings(dynamic_bindings_.data(), dynamic_bindings_.size());
         cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
         if (!resources_->profiles.empty()) check_cuda(cudaStreamIsCapturing(resources_->stream, &status));
         const auto flags = status == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault;
         for (std::size_t index = 0; index < graph_.nodes().size(); ++index) {
-            const auto& node = graph_.nodes()[index];
             if (!resources_->profiles.empty())
                 check_cuda(cudaEventRecordWithFlags(resources_->profiles[index].first, resources_->stream, flags));
-            std::vector<Tensor> outputs(node.outputs().begin(), node.outputs().end());
-            if (node.operation == Operation::GREEDY_TOKEN && selection_.defined()) outputs[0] = selection_;
-            if (scatter_nodes_[index] != SIZE_MAX) {
-                auto& group = scatter_groups_[scatter_nodes_[index]];
-                if (group.nodes.front() == index) {
-                    const auto& key = graph_.nodes()[group.nodes[0]];
-                    const auto& value = graph_.nodes()[group.nodes[1]];
-                    const std::array bindings{view(key.inputs()[0]), view(value.inputs()[0]), view(key.inputs()[1]),
-                                              view(value.inputs()[1]), view(key.inputs()[2])};
-                    group.program->run(bindings.data(), static_cast<int>(bindings.size()),
-                                       require(buffer_view(key.outputs()[0])).data);
-                }
-            } else if (projection_nodes_[index] == SIZE_MAX) {
-                node.prepared->run_into(node.inputs(), outputs);
-            } else {
-                auto& group = projections_[projection_nodes_[index]];
-                if (group.nodes.front() == index) {
-                    if (group.packed) {
-                        const std::array bindings{view(node.inputs()[0]), view(group.weight), view(group.scales)};
-                        group.program->run(bindings.data(), 3, require(buffer_view(group.output)).data);
-                    } else {
-                        const std::array bindings{view(node.inputs()[0]), view(group.weight)};
-                        group.program->run(bindings.data(), 2, require(buffer_view(group.output)).data);
-                    }
-                }
-            }
+            run_node(index);
             if (!resources_->profiles.empty())
                 check_cuda(cudaEventRecordWithFlags(resources_->profiles[index].second, resources_->stream, flags));
         }
+    }
+    // Captures independent branches (e.g. parallel Q/K/V blends, convolutions, L2 clips, KV scatters) across
+    // multiple worker streams so the resulting cudaGraph_t executes concurrent small kernels in hardware.
+    auto capture_nodes_parallel() -> void {
+        constexpr int WORKERS = 8;
+        struct OpStep {
+            std::size_t node_index;
+            std::vector<const void*> reads, writes;
+            std::vector<std::size_t> preds;
+            int stream = 0;
+            bool needs_event = false;
+        };
+        const int shared_workspace_tag = 0;
+        const void* shared_workspace_key = &shared_workspace_tag;
+        const auto add_unique = [](std::vector<const void*>& list, const void* key) {
+            if (key && std::ranges::find(list, key) == list.end()) list.push_back(key);
+        };
+        std::vector<OpStep> steps;
+        steps.reserve(graph_.nodes().size());
+        for (std::size_t index = 0; index < graph_.nodes().size(); ++index) {
+            const auto& node = graph_.nodes()[index];
+            if (scatter_nodes_[index] != SIZE_MAX) {
+                const auto& group = scatter_groups_[scatter_nodes_[index]];
+                if (group.nodes.front() != index) continue;
+                OpStep step{.node_index = index};
+                for (const auto member : group.nodes) {
+                    const auto& n = graph_.nodes()[member];
+                    for (const auto& in : n.inputs()) add_unique(step.reads, in.storage_identity());
+                    for (const auto& out : n.outputs()) add_unique(step.writes, out.storage_identity());
+                    if (!n.inputs().empty()) add_unique(step.writes, n.inputs()[0].storage_identity());
+                }
+                steps.push_back(std::move(step));
+                continue;
+            }
+            if (projection_nodes_[index] != SIZE_MAX) {
+                const auto& group = projections_[projection_nodes_[index]];
+                if (group.nodes.front() != index) continue;
+                OpStep step{.node_index = index};
+                add_unique(step.reads, node.inputs()[0].storage_identity());
+                add_unique(step.writes, group.output.storage_identity());
+                for (const auto member : group.nodes)
+                    for (const auto& out : graph_.nodes()[member].outputs())
+                        add_unique(step.writes, out.storage_identity());
+                if (!group.packed) add_unique(step.writes, shared_workspace_key);
+                steps.push_back(std::move(step));
+                continue;
+            }
+            OpStep step{.node_index = index};
+            for (const auto& in : node.inputs()) add_unique(step.reads, in.storage_identity());
+            for (const auto& out : node.outputs()) add_unique(step.writes, out.storage_identity());
+            if (node.operation == Operation::GREEDY_TOKEN && selection_.defined())
+                add_unique(step.writes, selection_.storage_identity());
+            for (const auto operand : updated_operands(node))
+                if (operand < node.inputs().size()) add_unique(step.writes, node.inputs()[operand].storage_identity());
+            const auto op = node.operation;
+            const auto rows = (!node.inputs().empty() && node.inputs()[0].dimensions() > 0 && node.inputs()[0].size(-1))
+                                  ? node.inputs()[0].numel() / node.inputs()[0].size(-1)
+                                  : std::size_t{0};
+            const bool uses_shared_workspace =
+                op == Operation::EXPERT_LINEAR || op == Operation::RELATIVE_ATTENTION || op == Operation::LINEAR ||
+                op == Operation::MATMUL || op == Operation::GREEDY_TOKEN ||
+                ((op == Operation::PACKED_LINEAR || op == Operation::QUANTIZED_LINEAR) && rows > 4 &&
+                 node.inputs()[0].size(-1) % 64 == 0);
+            if (uses_shared_workspace) add_unique(step.writes, shared_workspace_key);
+            const bool has_program_scratch =
+                op == Operation::QUANTIZED_LINEAR || op == Operation::CONV1D || op == Operation::SNAKE_CONV1D ||
+                op == Operation::SNAKE_QUANTIZED_LINEAR || op == Operation::ATTENTION ||
+                op == Operation::DIFFUSION_UPDATE || op == Operation::GREEDY_TOKEN ||
+                (op == Operation::PACKED_LINEAR && !node.outputs().empty() &&
+                 node.outputs()[0].dtype() != tensor::DType::BF16);
+            if (has_program_scratch) add_unique(step.writes, node.prepared.get());
+            steps.push_back(std::move(step));
+        }
+
+        // Compute RAW, WAR, and WAW dependencies and schedule onto WORKERS streams.
+        std::unordered_map<const void*, std::size_t> last_writer;
+        std::unordered_map<const void*, std::vector<std::size_t>> last_readers;
+        std::array<std::int64_t, WORKERS> stream_last;
+        stream_last.fill(-1);
+        std::vector<int> depth(steps.size(), 0);
+        for (std::size_t i = 0; i < steps.size(); ++i) {
+            auto& step = steps[i];
+            const auto add_pred = [&](std::size_t p) {
+                if (std::ranges::find(step.preds, p) == step.preds.end()) step.preds.push_back(p);
+            };
+            for (const auto* key : step.reads) {
+                if (const auto it = last_writer.find(key); it != last_writer.end()) add_pred(it->second);
+            }
+            for (const auto* key : step.writes) {
+                if (const auto it = last_writer.find(key); it != last_writer.end()) add_pred(it->second);
+                if (const auto it = last_readers.find(key); it != last_readers.end())
+                    for (const auto reader : it->second) add_pred(reader);
+            }
+            int d = 0;
+            for (const auto p : step.preds) d = std::max(d, depth[p] + 1);
+            depth[i] = d;
+
+            // Prefer continuing directly on the deepest ready predecessor's stream (0 cross-stream sync);
+            // otherwise pick the least-recently-used stream to run sibling branches concurrently.
+            int chosen = -1, best_depth = -1;
+            for (const auto p : step.preds) {
+                const int ps = steps[p].stream;
+                if (stream_last[ps] == static_cast<std::int64_t>(p) && depth[p] > best_depth) {
+                    best_depth = depth[p];
+                    chosen = ps;
+                }
+            }
+            if (chosen < 0) {
+                chosen = 0;
+                for (int w = 1; w < WORKERS; ++w)
+                    if (stream_last[w] < stream_last[chosen]) chosen = w;
+            }
+            step.stream = chosen;
+            stream_last[chosen] = static_cast<std::int64_t>(i);
+            for (const auto p : step.preds)
+                if (steps[p].stream != chosen) steps[p].needs_event = true;
+
+            for (const auto* key : step.reads) last_readers[key].push_back(i);
+            for (const auto* key : step.writes) {
+                last_writer[key] = i;
+                last_readers.erase(key);
+            }
+        }
+
+        // Only create worker streams that were actually assigned at least one op.
+        int active_workers = 1;
+        for (const auto& s : steps) active_workers = std::max(active_workers, s.stream + 1);
+        if (active_workers == 1) {
+            execute_nodes();
+            return;
+        }
+
+        std::array<cudaStream_t, WORKERS> streams{};
+        streams[0] = resources_->stream;
+        std::vector<cudaEvent_t> op_events(steps.size(), nullptr);
+        cudaEvent_t fork_event = nullptr;
+        std::array<cudaEvent_t, WORKERS> join_events{};
+        const auto cleanup = [&] {
+            if (fork_event) cudaEventDestroy(fork_event);
+            for (int w = 1; w < active_workers; ++w)
+                if (join_events[w]) cudaEventDestroy(join_events[w]);
+            for (auto& ev : op_events)
+                if (ev) cudaEventDestroy(ev);
+            for (int w = 1; w < active_workers; ++w)
+                if (streams[w]) cudaStreamDestroy(streams[w]);
+        };
+        try {
+            check_cuda(cudaEventCreateWithFlags(&fork_event, cudaEventDisableTiming));
+            for (int w = 1; w < active_workers; ++w) {
+                check_cuda(cudaStreamCreateWithFlags(&streams[w], cudaStreamNonBlocking));
+                check_cuda(cudaEventCreateWithFlags(&join_events[w], cudaEventDisableTiming));
+            }
+            for (std::size_t i = 0; i < steps.size(); ++i)
+                if (steps[i].needs_event) check_cuda(cudaEventCreateWithFlags(&op_events[i], cudaEventDisableTiming));
+
+            check_cuda(cudaEventRecord(fork_event, streams[0]));
+            for (int w = 1; w < active_workers; ++w) check_cuda(cudaStreamWaitEvent(streams[w], fork_event, 0));
+
+            const kidi::cuda::BindingScope bindings(dynamic_bindings_.data(), dynamic_bindings_.size());
+            std::array<std::array<std::int64_t, WORKERS>, WORKERS> synced{};
+            for (auto& row : synced) row.fill(-1);
+            std::vector<std::array<std::int64_t, WORKERS>> op_clock(steps.size());
+            for (std::size_t i = 0; i < steps.size(); ++i) {
+                const auto& step = steps[i];
+                const int w = step.stream;
+                for (const auto p : step.preds) {
+                    const int ps = steps[p].stream;
+                    if (ps != w && static_cast<std::int64_t>(p) > synced[w][ps]) {
+                        check_cuda(cudaStreamWaitEvent(streams[w], op_events[p], 0));
+                        for (int k = 0; k < active_workers; ++k)
+                            if (k != w) synced[w][k] = std::max(synced[w][k], op_clock[p][k]);
+                    }
+                }
+                const kidi::cuda::StreamScope scope(streams[w]);
+                run_node(step.node_index);
+                synced[w][w] = static_cast<std::int64_t>(i);
+                op_clock[i] = synced[w];
+                if (step.needs_event) check_cuda(cudaEventRecord(op_events[i], streams[w]));
+            }
+            for (int w = 1; w < active_workers; ++w) {
+                check_cuda(cudaEventRecord(join_events[w], streams[w]));
+                check_cuda(cudaStreamWaitEvent(streams[0], join_events[w], 0));
+            }
+        } catch (...) {
+            cleanup();
+            throw;
+        }
+        cleanup();
     }
     Device device_;
     graph::Graph graph_;
@@ -723,20 +938,20 @@ public:
             bool direct = false, supported = true, updated = false;
             for (const auto& node : source.nodes()) {
                 if (node.mode == graph::Mode::IN_PLACE && node.sources[node.input_count].index == index) direct = true;
-                if (node.operation == Operation::SHORT_CONVOLUTION && node.attributes.size() >= 3 &&
-                    (node.attributes[2] & 4) != 0 && node.sources[1].kind == graph::Source::Kind::INPUT &&
-                    node.sources[1].index == index)
-                    direct = true;
+                // Pointer tables are read, not written, so only real state operands need the caller's tensor.
+                if (input.dtype() != tensor::DType::U64)
+                    for (const auto operand : updated_operands(node))
+                        if (operand < node.input_count && node.sources[operand].kind == graph::Source::Kind::INPUT &&
+                            node.sources[operand].index == index)
+                            direct = updated = true;
                 for (std::size_t operand = 0; operand < node.input_count; ++operand) {
                     const auto& origin = node.sources[operand];
                     if (origin.kind != graph::Source::Kind::INPUT || origin.index != index) continue;
-                    if (node.operation == Operation::QUANTIZE_CACHE && operand >= 2) direct = updated = true;
-                    if ((node.operation != Operation::SCATTER && node.operation != Operation::ATTENTION &&
-                         node.operation != Operation::RELATIVE_ATTENTION &&
+                    if ((node.operation != Operation::SCATTER && node.operation != Operation::SCATTER_KV &&
+                         node.operation != Operation::ATTENTION && node.operation != Operation::RELATIVE_ATTENTION &&
                          node.operation != Operation::SHORT_CONVOLUTION &&
                          node.operation != Operation::QUANTIZE_CACHE) ||
                         (node.operation == Operation::ATTENTION && node.inputs()[0].size(1) != 1) ||
-                        (node.operation == Operation::RELATIVE_ATTENTION && node.inputs()[0].size(0) != 1) ||
                         (node.operation == Operation::SHORT_CONVOLUTION &&
                          (node.attributes.size() < 2 || operand != 1)))
                         supported = false;
@@ -787,9 +1002,15 @@ private:
 
 class CudaBackend final : public OperatorBackend {
 public:
-    explicit CudaBackend(Device device) : device_(device), compiler_(std::make_shared<CudaCompiler>(device)) {}
+    explicit CudaBackend(Device device) : device_(device), compiler_(std::make_shared<CudaCompiler>(device)) {
+        kidi::cuda::set_vq_codebooks(::ynn::vq3d_codebook(), ::ynn::vq4d_codebook());
+    }
     auto supports_replay() const noexcept -> bool override { return true; }
     auto graph_compiler() -> std::shared_ptr<graph::Compiler> override { return compiler_; }
+    auto device_address(const Tensor& tensor) const noexcept -> std::uint64_t override {
+        const auto view = buffer_view(tensor);
+        return view ? static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(view->data)) : 0;
+    }
     auto stage_inputs(std::span<const Tensor> inputs, Device device) -> std::vector<Tensor> override {
         if (device != device_)
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "CUDA staging destination belongs to a different device"});

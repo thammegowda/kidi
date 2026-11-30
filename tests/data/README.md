@@ -64,7 +64,9 @@ Decoding settings: YNNPACK CPU, eight threads, greedy beam one, batch/window one
 50 maximum extra tokens, and length penalty 0.6. Expected translations are kept
 in Moses-tokenized form. The model is downloaded and checksum-verified by
 `make test-all` or `make regression-test`, not stored in this repository.
-`make setup-test` installs test tools only.
+`make setup-test` installs test tools and downloads the Inkling-2-Mini and
+Gemma 4 E2B checkpoints for the real-model tests; the RTG fixture is still acquired
+by the regression goals above.
 
 Scoring uses SacreBLEU 2.6.0 corpus chrF2: character order 6, word order 0,
 beta 2, case-sensitive, whitespace excluded, effective order enabled. The

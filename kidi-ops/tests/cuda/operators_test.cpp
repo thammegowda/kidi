@@ -896,6 +896,52 @@ TEST_F(CudaOpsTest, RelativeAttentionRingCache) {
         }
 }
 
+TEST_F(CudaOpsTest, QuantizeCacheUsesPerRequestPointerTables) {
+    using namespace kidi;
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    constexpr std::int64_t TOKENS = 3, HEADS = 2, WIDTH = 32, CAPACITY = 5, KV = HEADS * WIDTH;
+    const auto device = tensor::Device::cuda();
+    ops::Context context(device, false, false, DType::BF16), cpu;
+    std::vector<float> rows(TOKENS * KV);
+    for (std::size_t i = 0; i < rows.size(); ++i) rows[i] = static_cast<float>(static_cast<int>(i % 31) - 15) * 0.25F;
+    const std::array<std::int32_t, TOKENS> positions{4, 1, 3};
+    const auto input = require(Tensor::from_host({TOKENS, HEADS, WIDTH}, std::span<const float>(rows), device));
+    const auto indices = require(Tensor::from_host({TOKENS}, std::span<const std::int32_t>(positions), device));
+    std::array<Tensor, TOKENS> caches, scales;
+    std::array<std::uint64_t, TOKENS> cache_addresses{}, scale_addresses{};
+    for (std::size_t t = 0; t < caches.size(); ++t) {
+        caches[t] = require(Tensor::zeros({1, CAPACITY, KV}, DType::I8, device));
+        scales[t] = require(Tensor::zeros({CAPACITY, KV / 32}, DType::F32, device));
+        cache_addresses[t] = context.device_address(caches[t]);
+        scale_addresses[t] = context.device_address(scales[t]);
+        ASSERT_NE(cache_addresses[t], 0);
+        ASSERT_NE(scale_addresses[t], 0);
+    }
+    auto cache_table = require(Tensor::from_host({TOKENS}, std::span<const std::uint64_t>(cache_addresses), device));
+    auto scale_table = require(Tensor::from_host({TOKENS}, std::span<const std::uint64_t>(scale_addresses), device));
+    context.quantize_cache_(cache_table, scale_table, input, indices);
+    context.synchronize();
+    for (std::size_t t = 0; t < caches.size(); ++t) {
+        SCOPED_TRACE(t);
+        auto expected_cache = require(Tensor::zeros({1, CAPACITY, KV}, DType::I8));
+        auto expected_scales = require(Tensor::zeros({CAPACITY, KV / 32}, DType::F32));
+        const auto expected_input =
+            require(Tensor::from_host({1, HEADS, WIDTH}, std::span<const float>(rows).subspan(t * KV, KV)));
+        const auto expected_position =
+            require(Tensor::from_host({1}, std::span<const std::int32_t>(positions).subspan(t, 1)));
+        cpu.quantize_cache_(expected_cache, expected_scales, expected_input, expected_position);
+        EXPECT_EQ(require(caches[t].copy_to_host()), require(expected_cache.copy_to_host()));
+        const auto actual_scales = require(scales[t].to(tensor::Device::cpu()));
+        const auto actual = require(actual_scales.data<float>());
+        const auto expected = require(expected_scales.data<float>());
+        for (std::size_t i = 0; i < actual.size(); ++i) EXPECT_NEAR(actual[i], expected[i], 1e-6F);
+    }
+    auto invalid_scales = require(Tensor::zeros({TOKENS - 1}, DType::U64, device));
+    EXPECT_THROW(context.quantize_cache_(cache_table, invalid_scales, input, indices), ops::Failure);
+}
+
 // INT8 caches hold group-32 codes with F32 scales. The cache update must match the CPU quantizer, and relative
 // attention must read the dequantized values: FlashAttention rounds them to BF16 as tiles load, and per-key decode
 // kernels use them in F32.

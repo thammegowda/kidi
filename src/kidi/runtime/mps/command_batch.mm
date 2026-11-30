@@ -26,10 +26,9 @@ auto scatter_pipeline() -> id<MTLComputePipelineState> {
     static id<MTLComputePipelineState> pipeline = [] {
         auto device = command_queue().device;
         NSError* error = nil;
-        auto library =
-            [device newLibraryWithSource:[NSString stringWithUTF8String:KIDI_COMMAND_BATCH_METAL_SOURCE]
-                                 options:nil
-                                   error:&error];
+        auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:KIDI_COMMAND_BATCH_METAL_SOURCE]
+                                            options:nil
+                                              error:&error];
         if (!library) return (id<MTLComputePipelineState>)nil;
         return [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"scatter_bytes"] error:&error];
     }();
@@ -149,7 +148,8 @@ auto CommandBatch::copy_slice_(const tensor::Tensor& source, tensor::Tensor& des
     if (!from) return std::unexpected(std::move(from.error()));
     if (!to) return std::unexpected(std::move(to.error()));
     tensor::Tensor snapshot;
-    if (from->handle == to->handle) {
+    if (from->handle == to->handle && from->offset_bytes < to->offset_bytes + destination.nbytes() &&
+        to->offset_bytes < from->offset_bytes + source.nbytes()) {
         auto temporary =
             tensor::Tensor::empty({source.shape().begin(), source.shape().end()}, source.dtype(), source.device());
         if (!temporary) return std::unexpected(std::move(temporary.error()));
@@ -189,7 +189,8 @@ auto CommandBatch::scatter_(tensor::Tensor& destination, const tensor::Tensor& u
     auto pipeline = scatter_pipeline();
     if (!pipeline) return std::unexpected(Error{ErrorCode::RUNTIME, "create Metal in-place scatter pipeline"});
     tensor::Tensor update_snapshot, index_snapshot;
-    if (source->handle == target->handle) {
+    if (source->handle == target->handle && source->offset_bytes < target->offset_bytes + destination.nbytes() &&
+        target->offset_bytes < source->offset_bytes + updates.nbytes()) {
         auto snapshot =
             tensor::Tensor::empty({updates.shape().begin(), updates.shape().end()}, updates.dtype(), updates.device());
         if (!snapshot) return std::unexpected(std::move(snapshot.error()));
@@ -199,7 +200,8 @@ auto CommandBatch::scatter_(tensor::Tensor& destination, const tensor::Tensor& u
         source = tensor::metal_buffer(update_snapshot);
         if (!source) return std::unexpected(std::move(source.error()));
     }
-    if (slots->handle == target->handle) {
+    if (slots->handle == target->handle && slots->offset_bytes < target->offset_bytes + destination.nbytes() &&
+        target->offset_bytes < slots->offset_bytes + indices.nbytes()) {
         auto snapshot =
             tensor::Tensor::empty({indices.shape().begin(), indices.shape().end()}, indices.dtype(), indices.device());
         if (!snapshot) return std::unexpected(std::move(snapshot.error()));

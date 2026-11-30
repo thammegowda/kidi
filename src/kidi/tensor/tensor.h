@@ -32,6 +32,12 @@ public:
     explicit Dimensions(std::size_t size) : size_(size) {
         if (size_ > inline_.size()) large_.resize(size_);
     }
+    Dimensions(std::span<const std::int64_t> values) : size_(values.size()) {
+        if (size_ > inline_.size())
+            large_.assign(values.begin(), values.end());
+        else
+            std::copy(values.begin(), values.end(), inline_.begin());
+    }
     Dimensions(std::vector<std::int64_t> values) : size_(values.size()) {
         if (size_ > inline_.size())
             large_ = std::move(values);
@@ -110,7 +116,10 @@ public:
     auto zero_() -> Result<void>;
     auto to(Device target) const -> Result<Tensor>;
     static auto to_batch(std::span<const Tensor> sources, Device target) -> Result<std::vector<Tensor>>;
-    auto reshape(std::vector<std::int64_t> shape) const -> Result<Tensor>;
+    auto reshape(std::span<const std::int64_t> shape) const -> Result<Tensor>;
+    auto reshape(std::initializer_list<std::int64_t> shape) const -> Result<Tensor> {
+        return reshape(std::span<const std::int64_t>(shape.begin(), shape.size()));
+    }
     auto narrow(std::int64_t axis, std::int64_t start, std::int64_t length) const -> Result<Tensor>;
     auto select(std::int64_t axis, std::int64_t index) const -> Result<Tensor>;
 

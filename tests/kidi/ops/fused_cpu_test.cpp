@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <random>
 
@@ -296,6 +297,43 @@ TEST(FusedCpuTest, RoutedExpertProjectionsMatchReference) {
 }
 #endif
 
+TEST(FusedCpuTest, ExpertRouting) {
+    using ops::require;
+    const std::array<float, 12> logits{0, 0, 0, 0, 0, 2, -2, 3, -1000, -1000, -1000, -1000};
+    const std::array<float, 4> bias{0, .75F, .75F, 0};
+    for (const auto dtype : {tensor::DType::F32, tensor::DType::BF16})
+        for (const std::int64_t tokens : {1, 3}) {
+            SCOPED_TRACE(tensor::to_string(dtype));
+            SCOPED_TRACE(tokens);
+            ops::Context context;
+            const auto input = context.cast(make_tensor({tokens, 4}, std::span(logits).first(tokens * 4)), dtype);
+            const auto biases = make_tensor({4}, bias);
+            const auto output = context.route_experts(input, biases, 2, 2.5F);
+            ASSERT_TRUE(std::ranges::equal(output.shape(), std::array{tokens, std::int64_t{2}, std::int64_t{2}}));
+            const auto routes = require(output.data<float>());
+            EXPECT_EQ(routes[0], 1);
+            EXPECT_EQ(routes[2], 2);
+            EXPECT_NEAR(routes[1], 1.25F, TOLERANCE);
+            EXPECT_NEAR(routes[3], 1.25F, TOLERANCE);
+            if (tokens == 3) {
+                const float a = 1.F / (1.F + std::exp(-2.F));
+                const float b = 1.F / (1.F + std::exp(-3.F));
+                EXPECT_EQ(routes[4], 1);
+                EXPECT_EQ(routes[6], 3);
+                EXPECT_NEAR(routes[5], 2.5F * a / (a + b), TOLERANCE);
+                EXPECT_NEAR(routes[7], 2.5F * b / (a + b), TOLERANCE);
+                EXPECT_EQ(routes[8], 1);
+                EXPECT_EQ(routes[10], 2);
+                EXPECT_EQ(routes[9], 0);
+                EXPECT_EQ(routes[11], 0);
+            }
+            EXPECT_THROW(context.route_experts(input, biases, 0, 1.F), ops::Failure);
+            EXPECT_THROW(context.route_experts(input, biases, 5, 1.F), ops::Failure);
+            EXPECT_THROW(context.route_experts(input, make_tensor({1}, std::span(bias).first(1)), 2, 1.F),
+                         ops::Failure);
+        }
+}
+
 TEST(FusedCpuTest, VqExpertProjectionTracksDenseWeights) {
     constexpr std::int64_t TOKENS = 5, TOP = 2, EXPERTS = 3, ROWS = 128, WIDTH = 256;
     std::mt19937 random(7);
@@ -328,8 +366,117 @@ TEST(FusedCpuTest, VqExpertProjectionTracksDenseWeights) {
             norm += std::pow(expected[index], 2);
         }
         EXPECT_LT(std::sqrt(error / norm), bound);
+        const auto route_tensor = make_tensor({TOKENS, TOP, 2}, routes);
+        for (const auto dtype : {tensor::DType::F32, tensor::DType::BF16}) {
+            SCOPED_TRACE(tensor::to_string(dtype));
+            const auto activation = context.cast(make_tensor({TOKENS, TOP, WIDTH}, input), dtype);
+            const auto reference =
+                context.expert_linear(context.cast(activation, tensor::DType::F32), packed, route_tensor);
+            for (const auto out_dtype : {tensor::DType::F32, tensor::DType::BF16}) {
+                const auto result = context.expert_linear(activation, packed, route_tensor, out_dtype);
+                const auto rounded = context.cast(reference, out_dtype);
+                EXPECT_EQ(ops::require(result.copy_to_host()), ops::require(rounded.copy_to_host()));
+            }
+            const auto gate_input =
+                context.cast(make_tensor({TOKENS, WIDTH}, std::span(input).first(TOKENS * WIDTH)), dtype);
+            const auto gate_reference =
+                context.expert_silu(context.cast(gate_input, tensor::DType::F32), packed, route_tensor, 2.5F, 1.5F);
+            const auto gated = context.expert_silu(gate_input, packed, route_tensor, 2.5F, 1.5F);
+            const auto gate_rounded = context.cast(gate_reference, dtype);
+            EXPECT_EQ(ops::require(gated.copy_to_host()), ops::require(gate_rounded.copy_to_host()));
+        }
     }
 }
+
+#if defined(KIDI_HAS_CUDA)
+TEST(FusedCpuTest, CudaVqExpertsMatchCpu) {
+    if (!cuda::available()) GTEST_SKIP() << "CUDA device unavailable";
+    using tensor::DType;
+    constexpr std::int64_t TOP = 3, EXPERTS = 4;
+    std::mt19937 random(11);
+    std::normal_distribution<float> normal;
+    ops::Context cpu;
+    ops::Context gpu(tensor::Device::cuda());
+    const auto to_gpu = [](const tensor::Tensor& value) { return ops::require(value.to(tensor::Device::cuda())); };
+    const auto relative_error = [](const tensor::Tensor& actual, const tensor::Tensor& expected) {
+        const auto a = ops::require(actual.data<float>());
+        const auto e = ops::require(expected.data<float>());
+        double error = 0, norm = 0;
+        for (std::size_t index = 0; index < e.size(); ++index) {
+            error += std::pow(static_cast<double>(a[index]) - e[index], 2);
+            norm += std::pow(static_cast<double>(e[index]), 2);
+        }
+        return std::sqrt(error / norm);
+    };
+    // 256 columns pad to 288 for VQ3D; 160 uses 32-wide rotations; 2304 matches Inkling gate/up.
+    for (const std::int64_t width : {17, 256, 160, 1152, 2304})
+        for (const auto format : {ops::BlockScaledFormat::VQ3D, ops::BlockScaledFormat::VQ4D})
+            for (const std::int64_t tokens : {1, 9, 16, 37, 260}) {
+                if (tokens == 260 && width != 256) continue;
+                SCOPED_TRACE(width);
+                SCOPED_TRACE(static_cast<int>(format));
+                SCOPED_TRACE(tokens);
+                const std::int64_t ROWS =
+                    width == 17 ? 70 : (width >= 1152 && (tokens == 1 || tokens == 16) ? 2304 : 192);
+                std::vector<float> weights(EXPERTS * ROWS * width), input(tokens * TOP * width), routes;
+                for (auto& value : weights) value = normal(random);
+                std::fill(weights.begin() + (EXPERTS - 1) * ROWS * width, weights.end(), 0.F);
+                for (auto& value : input) value = normal(random);
+                for (std::int64_t pair = 0; pair < tokens * TOP; ++pair)
+                    routes.insert(routes.end(), {static_cast<float>(tokens == 37 ? 0 :
+                                                                   (pair * 7 + pair / TOP) % EXPERTS),
+                                                 0.25F + static_cast<float>(pair % TOP) / 4.F});
+                const auto packed =
+                    ops::require(ops::pack_vq_weight(make_tensor({EXPERTS, ROWS, width}, weights), format));
+                const ops::BlockScaledWeight device_packed{packed.format, to_gpu(packed.values),
+                                                           to_gpu(packed.scales), to_gpu(packed.global),
+                                                           packed.group_size};
+                const auto route_tensor = make_tensor({tokens, TOP, 2}, routes);
+                const auto device_routes = to_gpu(route_tensor);
+                for (const auto dtype : {DType::F32, DType::BF16}) {
+                    SCOPED_TRACE(tensor::to_string(dtype));
+                    const auto down_input = cpu.cast(make_tensor({tokens, TOP, width}, input), dtype);
+                    const auto down = gpu.expert_linear(to_gpu(down_input), device_packed, device_routes, dtype);
+                    ASSERT_EQ(down.dtype(), dtype);
+                    const auto down_reference = cpu.expert_linear(down_input, packed, route_tensor);
+                    EXPECT_LT(relative_error(cpu.cast(ops::require(down.to(tensor::Device::cpu())), DType::F32),
+                                             down_reference),
+                              dtype == DType::F32 ? 1e-5 : 1e-2);
+
+                    const auto gate_input = cpu.cast(
+                        make_tensor({tokens, width}, std::span(input).first(static_cast<std::size_t>(tokens * width))),
+                        dtype);
+                    const auto gated = gpu.expert_silu(to_gpu(gate_input), device_packed, device_routes, 2.5F, 1.5F);
+                    ASSERT_EQ(gated.dtype(), dtype);
+                    const auto gate_reference =
+                        cpu.cast(cpu.expert_silu(gate_input, packed, route_tensor, 2.5F, 1.5F), DType::F32);
+                    EXPECT_LT(relative_error(cpu.cast(ops::require(gated.to(tensor::Device::cpu())), DType::F32),
+                                             gate_reference),
+                              dtype == DType::F32 ? 1e-5 : 2e-2);
+                }
+                if (width == 17 && tokens == 16) {
+                    for (const float invalid : {-1.F, 0.5F, static_cast<float>(EXPERTS),
+                                                std::numeric_limits<float>::quiet_NaN()}) {
+                        auto invalid_routes = routes;
+                        invalid_routes[0] = invalid;
+                        const auto device_invalid_routes = to_gpu(make_tensor({tokens, TOP, 2}, invalid_routes));
+                        const auto down = ops::require(gpu.expert_linear(
+                            to_gpu(make_tensor({tokens, TOP, width}, input)), device_packed, device_invalid_routes)
+                                                          .to(tensor::Device::cpu()));
+                        const auto down_data = ops::require(down.data<float>());
+                        EXPECT_TRUE(std::ranges::all_of(down_data.first(ROWS), [](float x) { return std::isnan(x); }));
+                        EXPECT_TRUE(std::ranges::all_of(down_data.subspan(ROWS), [](float x) { return std::isfinite(x); }));
+                        const auto gated = ops::require(gpu.expert_silu(
+                            to_gpu(make_tensor({tokens, width}, std::span(input).first(tokens * width))),
+                            device_packed, device_invalid_routes, 2.5F, 1.5F).to(tensor::Device::cpu()));
+                        const auto gated_data = ops::require(gated.data<float>());
+                        EXPECT_TRUE(std::ranges::all_of(gated_data.first(ROWS / 2), [](float x) { return std::isnan(x); }));
+                        EXPECT_TRUE(std::ranges::all_of(gated_data.subspan(ROWS / 2), [](float x) { return std::isfinite(x); }));
+                    }
+                }
+            }
+}
+#endif
 
 TEST(FusedCpuTest, UnweightedRmsNorm) {
     ops::Context context;

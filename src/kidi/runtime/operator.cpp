@@ -82,7 +82,7 @@ auto OutputPool::acquire(std::span<const std::int64_t> shape, tensor::DType dtyp
         if (buffer.owns_unique_storage() && buffer.dtype() == dtype && buffer.device() == device &&
             std::ranges::equal(buffer.shape(), shape))
             return buffer;
-    auto output = ops::require(arena_ ? arena_->allocate({shape.begin(), shape.end()}, dtype)
+    auto output = ops::require(arena_ ? arena_->allocate(shape, dtype)
                                       : tensor::Tensor::empty({shape.begin(), shape.end()}, dtype, device));
     ++allocations_.count;
     allocations_.bytes += output.nbytes();
