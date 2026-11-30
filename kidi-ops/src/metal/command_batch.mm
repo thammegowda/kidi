@@ -1,4 +1,4 @@
-#include "kidi/runtime/mps/command_batch.h"
+#include "metal/command_batch.h"
 #include "kidi/tensor/tensor.h"
 #include "kidi/tensor/metal.h"
 #include "command_batch_metal_source.h"

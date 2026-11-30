@@ -85,7 +85,7 @@ operations; Android Gmail or webpage integration is not introduced here.
 | `inference` | Generic generation/search, translation and synthesis applications, profiling |
 | `app` | Typed assistant actions, request validation, and prompt/message policy |
 | `runtime/ynn` | Private prepared CPU operators and YNNPACK ownership |
-| `runtime/mps` | Private prepared Metal operators, command batches, INT8 kernels |
+| `kidi-ops/src/metal` | Metal storage, prepared operators, command batches, and kernels |
 | `kidi-ops/src/cuda` | CUDA storage, prepared operators, replay, and kernels |
 | `kidi-ops/src/qnn` | QNN host step compiler and standalone HTP op package |
 | `text`, `cli` | Tokenization and command/input/output policy |

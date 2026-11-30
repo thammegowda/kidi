@@ -14,7 +14,7 @@
 #include "kidi/checkpoint/weights.h"
 #include "kidi/layers/position_encoding.h"
 #if defined(__APPLE__)
-#include "kidi/runtime/mps/quantized_linear.h"
+#include "metal/quantized_linear.h"
 #endif
 
 namespace {

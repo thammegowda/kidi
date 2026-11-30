@@ -2,6 +2,7 @@
 #include "kidi/layers/gemma4.h"
 #include "kidi/layers/audio.h"
 #include "cuda/runtime.h"
+#include "kidi_ops/backend.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -26,6 +27,24 @@ protected:
         if (!kidi::cuda::available()) GTEST_SKIP() << "CUDA device unavailable";
     }
 };
+
+TEST_F(CudaOpsTest, CommonBackendRunsAdd) {
+    using namespace kidi;
+    using ops::require;
+    const auto device = tensor::Device::cuda();
+    auto backend = require(runtime::accelerator_operators(device));
+    const std::array values{1.F, 2.F};
+    const auto input = require(tensor::Tensor::from_host({2}, std::span<const float>(values), device));
+    const std::array inputs{input, input};
+    auto add = backend->prepare({runtime::Operation::ADD}, inputs);
+    auto output = add->run(inputs);
+    backend->synchronize();
+    const auto host = require(output.to(tensor::Device::cpu()));
+    const auto result = require(host.data<float>());
+    ASSERT_EQ(result.size(), 2);
+    EXPECT_FLOAT_EQ(result[0], 2.F);
+    EXPECT_FLOAT_EQ(result[1], 4.F);
+}
 
 TEST_F(CudaOpsTest, DequantizeExpertsMatchesCheckpoint) {
     using namespace kidi;

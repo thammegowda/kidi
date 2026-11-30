@@ -7,6 +7,7 @@ layout in `tests/`. Benchmark sources live with the backend they measure.
 | Module | Host adapter | Device code and tools |
 |---|---|---|
 | [`src/cuda`](src/cuda) | Storage, prepared operators, and graph replay | CUDA runtime and kernels, projection benchmark, and optional cuVS helper |
+| [`src/metal`](src/metal) | Storage, prepared operators, and Metal graph execution | Metal kernels and command batching |
 | [`src/qnn`](src/qnn) | QNN captured-step compiler and runtime loading | Standalone Qualcomm HTP op package and config under [`htp/`](src/qnn/htp) |
 
 Tests live in [`tests/cuda`](tests/cuda) and [`tests/qnn`](tests/qnn), with
@@ -21,6 +22,11 @@ and SDK-specific types inside that module. Reuse Kidi core's
 accelerator such as QNN needs only the captured-step interface. YNNPACK owns
 CPU kernels.
 
+[`accelerator_operators`](src/kidi_ops/backend.h) selects the common
+`runtime::OperatorBackend` interface for CUDA and Metal. Its `prepare` method
+throws for unsupported operations. QNN's direct eager interface currently
+returns an unsupported error; its existing graph compiler remains available.
+
 ## CUDA
 
 The CUDA module owns native CUDA/CUTLASS kernels, static runtime dispatch,
@@ -28,6 +34,11 @@ storage, and graph replay. It is built only with `KIDI_ENABLE_CUDA=ON` and
 requires CUDA 13 or later. Run `make release-cuda` from the Kidi root. The
 optional `kidi-index-cuda` executable keeps cuVS and DLPack dependencies
 separate from inference.
+
+## Metal
+
+The Metal module owns Apple GPU storage, prepared operators, command batching,
+and Metal kernels. It is built on Apple platforms.
 
 ## Qualcomm QNN
 

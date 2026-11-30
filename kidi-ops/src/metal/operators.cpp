@@ -1,7 +1,7 @@
 #include "kidi/runtime/operator.h"
-#include "kidi/runtime/mps/graph.h"
-#include "kidi/runtime/mps/quantized_linear.h"
-#include "kidi/runtime/mps/eager_kernels.h"
+#include "metal/graph.h"
+#include "metal/quantized_linear.h"
+#include "metal/eager_kernels.h"
 #include "kidi/ops/context.h"
 #include "kidi/tensor/metal.h"
 #include <array>

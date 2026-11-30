@@ -1,7 +1,7 @@
 #pragma once
 
 #include "kidi/runtime/operator.h"
-#include "kidi/runtime/mps/command_batch.h"
+#include "metal/command_batch.h"
 
 namespace kidi::runtime::mps {
 auto encode_greedy_token(CommandBatch& batch, const tensor::Tensor& input, tensor::Tensor& scratch,

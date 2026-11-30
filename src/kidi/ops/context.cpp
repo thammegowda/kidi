@@ -3,6 +3,7 @@
 #include "kidi/graph/compiler.h"
 #include "kidi/graph/session.h"
 #include "kidi/runtime/operator.h"
+#include "kidi_ops/backend.h"
 
 #include "kidi/ops/quantization.h"
 #include "kidi/ops/cpu_kernels.h"
@@ -672,11 +673,11 @@ Context::Context(tensor::Device device, bool packed_prefill, std::optional<bool>
     impl_->skip_requests = profile.skip_requests;
     if (impl_->skip_requests) impl_->profiling = false;
     impl_->synchronize_operators = profile.mode == ProfileMode::SYNC;
-    if (device == tensor::Device::cpu()) impl_->backend = runtime::cpu_operators();
-#if defined(KIDI_HAS_CUDA)
-    else if (device.kind == tensor::DeviceKind::CUDA)
-        impl_->backend = runtime::cuda_operators(device);
-#endif
+    if (device == tensor::Device::cpu())
+        impl_->backend = runtime::cpu_operators();
+    else if (device.kind == tensor::DeviceKind::CUDA || device.kind == tensor::DeviceKind::A_GPU ||
+             device.kind == tensor::DeviceKind::Q_NPU)
+        impl_->backend = require(runtime::accelerator_operators(device));
 #if defined(KIDI_HAS_WEBGPU)
     else if (device == tensor::Device::web_gpu())
         impl_->backend = runtime::web_gpu_operators();
@@ -684,10 +685,6 @@ Context::Context(tensor::Device device, bool packed_prefill, std::optional<bool>
 #if defined(KIDI_HAS_VULKAN)
     else if (device == tensor::Device::vulkan())
         impl_->backend = runtime::vulkan_operators();
-#endif
-#if defined(KIDI_HAS_METAL)
-    else if (device == tensor::Device::apple_gpu())
-        impl_->backend = runtime::metal_operators();
 #endif
     else
         throw Failure({ErrorCode::UNSUPPORTED, "no eager backend for requested device"});

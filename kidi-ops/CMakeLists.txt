@@ -13,6 +13,11 @@ function(kidi_ops_add_backend name)
     target_link_libraries(kidi PRIVATE kidi_ops::${name}_backend)
 endfunction()
 
+if(TARGET kidi)
+    target_sources(kidi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/backend.cpp")
+    target_include_directories(kidi PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>)
+endif()
+
 if(KIDI_OPS_BUILD_HOST_TESTS)
     enable_testing()
 endif()

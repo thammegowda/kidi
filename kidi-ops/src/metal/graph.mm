@@ -1,5 +1,5 @@
-#include "kidi/runtime/mps/graph.h"
-#include "kidi/runtime/mps/command_batch.h"
+#include "metal/graph.h"
+#include "metal/command_batch.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>

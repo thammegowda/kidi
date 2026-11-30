@@ -1,4 +1,4 @@
-#include "kidi/runtime/mps/quantized_linear.h"
+#include "metal/quantized_linear.h"
 #include "kidi/tensor/metal.h"
 #include "quantized_linear_metal_source.h"
 #include "vq_kernels_metal_source.h"

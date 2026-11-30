@@ -1,6 +1,7 @@
 #include "kidi/model/inkling2.h"
 #include "kidi/model/registry.h"
 #include "kidi/ops/context.h"
+#include "kidi_ops/backend.h"
 
 #include <algorithm>
 #include <array>
@@ -55,6 +56,18 @@ protected:
         return {tensor, require(tensor.to(Device::apple_gpu()))};
     }
 };
+
+TEST_F(FusedMetalTest, CommonBackendRunsAddAndRejectsUnsupportedOperation) {
+    auto backend = require(runtime::accelerator_operators(Device::apple_gpu()));
+    const auto [left, left_gpu] = pair({2, 8});
+    const auto [right, right_gpu] = pair({2, 8});
+    const std::array inputs{left_gpu, right_gpu};
+    auto add = backend->prepare({runtime::Operation::ADD}, inputs);
+    auto result = add->run(inputs);
+    backend->synchronize();
+    expect_close(result, cpu.add(left, right), 1e-5F);
+    EXPECT_THROW(backend->prepare({runtime::Operation::DIFFUSION_UPDATE}, inputs), ops::Failure);
+}
 
 TEST_F(FusedMetalTest, RejectsMismatchedOperandGeometry) {
     const auto [source, source_gpu] = pair({2, 32});

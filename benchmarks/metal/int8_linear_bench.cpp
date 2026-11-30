@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-#include "kidi/runtime/mps/quantized_linear.h"
+#include "metal/quantized_linear.h"
 
 namespace {
 using Clock = std::chrono::steady_clock;

@@ -1,6 +1,7 @@
 #include "kidi/graph/compiler.h"
 #include "kidi/ops/context.h"
 #include "kidi/runtime/operator.h"
+#include "kidi_ops/backend.h"
 
 #include <algorithm>
 #include <array>
@@ -28,6 +29,19 @@ auto packed(std::span<const std::int8_t> values, std::int64_t rows, std::int64_t
     for (std::size_t index = 0; index < values.size(); ++index)
         bytes[index / per_byte] |= static_cast<std::uint8_t>((values[index] & mask) << ((index % per_byte) * bits));
     return require(Tensor::from_host({rows, columns / per_byte}, std::span<const std::uint8_t>(bytes)));
+}
+
+TEST(QnnCompilerTest, DirectOperatorsReportUnsupported) {
+    auto backend = kidi::runtime::accelerator_operators(kidi::tensor::Device::qualcomm_npu());
+    ASSERT_FALSE(backend);
+    EXPECT_EQ(backend.error().code, kidi::ErrorCode::UNSUPPORTED);
+    EXPECT_NE(backend.error().message.find("QNN"), std::string::npos);
+}
+
+TEST(QnnCompilerTest, InvalidAcceleratorIndexIsRejected) {
+    auto backend = kidi::runtime::accelerator_operators(kidi::tensor::Device::cuda(-1));
+    ASSERT_FALSE(backend);
+    EXPECT_EQ(backend.error().code, kidi::ErrorCode::INVALID_ARGUMENT);
 }
 
 TEST(QnnCompilerTest, ReplayMatchesEager) {

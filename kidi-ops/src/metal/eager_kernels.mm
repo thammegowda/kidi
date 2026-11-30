@@ -1,5 +1,5 @@
-#include "kidi/runtime/mps/eager_kernels.h"
-#include "kidi/runtime/mps/quantized_linear.h"
+#include "metal/eager_kernels.h"
+#include "metal/quantized_linear.h"
 #include "kidi/tensor/metal.h"
 #include "eager_kernels_metal_source.h"
 
