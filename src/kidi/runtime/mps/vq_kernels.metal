@@ -504,11 +504,14 @@ kernel void vq_tiled_decode_gated(device const float* x_rot [[buffer(0)]], devic
         had_buf[sub_tid] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    float h_out = 0.0f;
     if (k_id == 0u) {
         const float v = had_buf[sub_tid];
         const float other = had_buf[sub_tid ^ 32u];
-        had_buf[sub_tid] = ((sub_tid & 32u) == 0u ? (v + other) : (other - v)) * 0.125f;
+        h_out = ((sub_tid & 32u) == 0u ? (v + other) : (other - v)) * 0.125f;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_id == 0u) had_buf[sub_tid] = h_out;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (k_id == 0u && sub_tid < 64u) {
