@@ -148,16 +148,17 @@ kernel void vq_expert_gate_rot(device const float* x_rot [[buffer(0)]], device c
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint row = group.x * 4 + simd;
-    const uint pairs = geom.tokens * geom.top;
-    const uint pair0 = group.y * 2;
-    if (row >= geom.rows || pair0 >= pairs) return;
+    const uint pairs_per_token = (geom.top + 1u) / 2u;
+    const uint t = group.y / pairs_per_token;
+    const uint slot0 = (group.y % pairs_per_token) * 2u;
+    if (row >= geom.rows || t >= geom.tokens) return;
 
-    const uint t = pair0 / geom.top;
     const device float* xr = x_rot + ulong(t) * geom.k_pad;
     const uint g_elems = (VQ_DIM == 3) ? 48u : 64u;
-    for (uint slot_off = 0; slot_off < 2; ++slot_off) {
-        const uint pair = pair0 + slot_off;
-        if (pair >= pairs || (pair / geom.top) != t) break;
+    for (uint slot_off = 0; slot_off < 2u; ++slot_off) {
+        const uint slot = slot0 + slot_off;
+        if (slot >= geom.top) break;
+        const uint pair = t * geom.top + slot;
         const uint expert = uint(routes[pair * 2]);
         const ulong row_idx = ulong(expert) * geom.rows + row;
         const device uchar* r_codes = values + row_idx * geom.row_codes;
@@ -492,22 +493,25 @@ kernel void vq_tiled_decode_gated(device const float* x_rot [[buffer(0)]], devic
     if (k_id > 0u) red[k_id - 1u][sub_tid] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (k_id != 0u) return;
-    acc += red[0][sub_tid] + red[1][sub_tid] + red[2][sub_tid];
+    if (k_id == 0u) {
+        acc += red[0][sub_tid] + red[1][sub_tid] + red[2][sub_tid];
 
-    float v = acc * global_scale[ulong(expert) * geom.rows + blk * 64u + r];
-    for (uint dist = 1; dist < 32; dist <<= 1) {
-        const float partner = simd_shuffle_xor(v, dist);
-        v = (lane & dist) ? (partner - v) : (v + partner);
+        float v = acc * global_scale[ulong(expert) * geom.rows + blk * 64u + r];
+        for (uint dist = 1; dist < 32; dist <<= 1) {
+            const float partner = simd_shuffle_xor(v, dist);
+            v = (lane & dist) ? (partner - v) : (v + partner);
+        }
+        had_buf[sub_tid] = v;
     }
-    had_buf[sub_tid] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float other = had_buf[sub_tid ^ 32u];
-    v = ((sub_tid & 32u) == 0u ? (v + other) : (other - v)) * 0.125f;
-    had_buf[sub_tid] = v;
+    if (k_id == 0u) {
+        const float v = had_buf[sub_tid];
+        const float other = had_buf[sub_tid ^ 32u];
+        had_buf[sub_tid] = ((sub_tid & 32u) == 0u ? (v + other) : (other - v)) * 0.125f;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (sub_tid < 64u) {
+    if (k_id == 0u && sub_tid < 64u) {
         const float route_w = routes[ulong(pair) * 2ul + 1ul];
         const float g = had_buf[sub_tid];
         const float u = had_buf[sub_tid + 64u];
@@ -570,16 +574,21 @@ kernel void vq_tiled_decode_down(device const float* x_rot [[buffer(0)]], device
     }
     slot_sums[slot_worker][r] = out_sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (bad_flag != 0u || slot_worker != 0u) return;
+    if (bad_flag != 0u) return;
 
-    float total = slot_sums[0][r] + slot_sums[1][r] + slot_sums[2][r] + slot_sums[3][r] + slot_sums[4][r] +
-                  slot_sums[5][r] + slot_sums[6][r] + slot_sums[7][r];
-    for (uint dist = 1; dist < 32; dist <<= 1) {
-        const float partner = simd_shuffle_xor(total, dist);
-        total = (lane & dist) ? (partner - total) : (total + partner);
+    float total = 0.0f;
+    if (slot_worker == 0u) {
+        total = slot_sums[0][r] + slot_sums[1][r] + slot_sums[2][r] + slot_sums[3][r] + slot_sums[4][r] +
+                slot_sums[5][r] + slot_sums[6][r] + slot_sums[7][r];
+        for (uint dist = 1; dist < 32; dist <<= 1) {
+            const float partner = simd_shuffle_xor(total, dist);
+            total = (lane & dist) ? (partner - total) : (total + partner);
+        }
+        had_buf[r] = total;
     }
-    had_buf[r] = total;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float other = had_buf[r ^ 32u];
-    output[ulong(t) * geom.rows + blk * 64u + r] = ((simd == 0u) ? (total + other) : (other - total)) * 0.125f;
+    if (slot_worker == 0u) {
+        const float other = had_buf[r ^ 32u];
+        output[ulong(t) * geom.rows + blk * 64u + r] = ((simd == 0u) ? (total + other) : (other - total)) * 0.125f;
+    }
 }

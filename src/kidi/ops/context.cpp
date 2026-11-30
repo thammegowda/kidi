@@ -1700,6 +1700,8 @@ auto Context::relative_attention(const Tensor& query, const Tensor& key, const T
 }
 auto Context::quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input, const Tensor& positions,
                               CacheNorm norm, float norm_param) -> void {
+    if (norm != CacheNorm::NONE && device().kind != tensor::DeviceKind::A_GPU)
+        throw Failure({ErrorCode::UNSUPPORTED, "fused INT8 cache normalization is only supported on Metal"});
     if (device().kind == tensor::DeviceKind::A_GPU || device().kind == tensor::DeviceKind::CUDA) {
         // U64 cache/scales are per-request pointer tables (batched CUDA decode), validated by the CUDA runtime.
         const bool batched = device().kind == tensor::DeviceKind::CUDA && cache.dtype() == tensor::DType::U64;

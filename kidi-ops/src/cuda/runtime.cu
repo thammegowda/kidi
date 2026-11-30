@@ -459,6 +459,7 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
                          extent < 0 ||
                          descriptor.inputs[3].elements() != static_cast<std::size_t>(tokens * heads * extent) ||
                          descriptor.inputs[4].elements() != static_cast<std::size_t>(tokens * heads) ||
+                         descriptor.inputs[5].type != Type::BF16 ||
                          descriptor.inputs[5].elements() != input.elements(),
                      "batched relative attention geometry");
                 break;

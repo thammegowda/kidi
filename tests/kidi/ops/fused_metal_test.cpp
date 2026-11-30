@@ -239,26 +239,29 @@ TEST_F(FusedMetalTest, VqExpertsMatchCpu) {
         const ops::BlockScaledWeight down_gpu{down_fmt, require(down_cpu.values.to(Device::apple_gpu())),
                                               require(down_cpu.scales.to(Device::apple_gpu())),
                                               require(down_cpu.global.to(Device::apple_gpu())), down_cpu.group_size};
-        for (const std::int64_t tokens : {1, 5, 37}) {
-            SCOPED_TRACE(tokens);
-            std::vector<float> routes;
-            for (std::int64_t token = 0; token < tokens; ++token) {
-                const float other = 1.F + static_cast<float>(token % 2);
-                const float weight = 0.25F + 0.05F * static_cast<float>(token % 5);
-                if (token % 2 == 0)
-                    routes.insert(routes.end(), {other, weight, 0.F, 1.F - weight});
-                else
-                    routes.insert(routes.end(), {0.F, 1.F - weight, other, weight});
+        for (const std::int64_t top : {1, 2, 3}) {
+            for (const std::int64_t tokens : {1, 5, 37}) {
+                SCOPED_TRACE(top);
+                SCOPED_TRACE(tokens);
+                std::vector<float> routes;
+                for (std::int64_t token = 0; token < tokens; ++token) {
+                    const float base = static_cast<float>(token % EXPERTS);
+                    for (std::int64_t slot = 0; slot < top; ++slot) {
+                        const float expert = static_cast<float>((static_cast<std::int64_t>(base) + slot) % EXPERTS);
+                        const float weight = 1.F / static_cast<float>(top);
+                        routes.insert(routes.end(), {expert, weight});
+                    }
+                }
+                const auto routes_cpu = host({tokens, top, 2}, routes);
+                const auto routes_gpu = require(routes_cpu.to(Device::apple_gpu()));
+                const auto [x_cpu, x_gpu] = pair({tokens, WIDTH});
+                const auto h_cpu = cpu.expert_silu(x_cpu, gate_cpu, routes_cpu, GATE_CAP, UP_CAP);
+                const auto h_gpu = gpu.expert_silu(x_gpu, gate_gpu, routes_gpu, GATE_CAP, UP_CAP);
+                const auto y_cpu = cpu.expert_linear(h_cpu, down_cpu, routes_cpu);
+                const auto y_gpu = gpu.expert_linear(h_gpu, down_gpu, routes_gpu);
+                expect_close(h_gpu, h_cpu, 5e-4F);
+                expect_close(y_gpu, y_cpu, 5e-4F);
             }
-            const auto routes_cpu = host({tokens, TOP, 2}, routes);
-            const auto routes_gpu = require(routes_cpu.to(Device::apple_gpu()));
-            const auto [x_cpu, x_gpu] = pair({tokens, WIDTH});
-            const auto h_cpu = cpu.expert_silu(x_cpu, gate_cpu, routes_cpu, GATE_CAP, UP_CAP);
-            const auto h_gpu = gpu.expert_silu(x_gpu, gate_gpu, routes_gpu, GATE_CAP, UP_CAP);
-            const auto y_cpu = cpu.expert_linear(h_cpu, down_cpu, routes_cpu);
-            const auto y_gpu = gpu.expert_linear(h_gpu, down_gpu, routes_gpu);
-            expect_close(h_gpu, h_cpu, 5e-4F);
-            expect_close(y_gpu, y_cpu, 5e-4F);
         }
     }
 }

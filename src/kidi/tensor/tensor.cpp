@@ -48,6 +48,8 @@ auto contiguous_strides(std::span<const std::int64_t> shape) -> detail::Dimensio
 
 auto Arena::reserve(std::size_t bytes) -> Result<void> {
     constexpr std::size_t GRANULARITY = 256;
+    if (bytes > std::numeric_limits<std::size_t>::max() - (GRANULARITY - 1))
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "arena size overflow"});
     bytes = std::max<std::size_t>((bytes + GRANULARITY - 1) & ~(GRANULARITY - 1), GRANULARITY);
     if (bytes > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()) ||
         bytes > std::numeric_limits<std::size_t>::max() - reserved_bytes_)

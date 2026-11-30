@@ -513,7 +513,9 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
         if (status) status = bind(encoder, gated ? pair_scratch : output, 5);
         if (!status) return status;
         [encoder setBytes:&geom length:sizeof(geom) atIndex:6];
-        [encoder dispatchThreadgroups:MTLSizeMake((rows + 3) / 4, gated ? (tokens * top + 1) / 2 : tokens, 1)
+        const auto token_pairs = (top + 1) / 2;
+        [encoder dispatchThreadgroups:MTLSizeMake((rows + 3) / 4,
+                                                  gated ? static_cast<NSUInteger>(tokens) * token_pairs : tokens, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
