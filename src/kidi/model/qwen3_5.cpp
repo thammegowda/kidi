@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 #include <utility>
 
 namespace kidi::model {
@@ -51,7 +52,8 @@ auto zero_centered_norm(std::string_view name) -> bool {
 auto Qwen3_5State::cache_bytes() const noexcept -> std::size_t {
     std::size_t bytes = 0;
     for (const auto& layer : layers)
-        for (const auto* value : {&layer.cache.key, &layer.cache.value, &layer.convolution, &layer.recurrent})
+        for (const auto* value : {&layer.cache.key, &layer.cache.value, &layer.cache.key_quantization.dynamic_scales,
+                                  &layer.cache.value_quantization.dynamic_scales, &layer.convolution, &layer.recurrent})
             if (value->defined()) bytes += value->nbytes();
     return bytes;
 }
@@ -235,12 +237,34 @@ auto Qwen3_5Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQuan
     }
 }
 
+auto Qwen3_5Impl::kv_cache_dtype(std::size_t capacity) const -> Result<tensor::DType> {
+    if (kv_cache_precision_ == core::KVCachePrecision::INT8) {
+        if ((device().kind != tensor::DeviceKind::A_GPU && device().kind != tensor::DeviceKind::CPU) ||
+            head_width_ > 256 || !capacity || capacity > max_positions_)
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "Qwen3.5 INT8 KV cache requires CPU or Metal with head_dim <= 256"});
+        return DType::I8;
+    }
+    const auto activation = context_->activation_dtype();
+    if (const auto requested = core::cache_dtype(kv_cache_precision_)) {
+        if (!device().capabilities().attention.accepts_cache(activation, *requested))
+            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "KV-cache precision " +
+                                                                     std::string(core::to_string(kv_cache_precision_)) +
+                                                                     " is unsupported by this model or backend"});
+        return *requested;
+    }
+    return activation;
+}
+
 auto Qwen3_5Impl::create_state(std::size_t capacity) -> Result<std::unique_ptr<LanguageModelState>> {
     try {
         if (!capacity || capacity > max_positions_)
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 cache capacity"});
         auto state = std::make_unique<Qwen3_5State>();
         state->capacity = capacity;
+        const auto cache_dtype = require(kv_cache_dtype(capacity));
+        const auto kv_width = static_cast<std::int64_t>(key_value_heads_) * head_width_;
+        const auto group_width = std::gcd(std::int32_t{32}, head_width_);
         const auto channels = 2 * shape_.linear_key_heads * shape_.linear_key_width +
                               shape_.linear_value_heads * shape_.linear_value_width;
         for (const auto& block : *blocks_) {
@@ -252,10 +276,19 @@ auto Qwen3_5Impl::create_state(std::size_t capacity) -> Result<std::unique_ptr<L
                     Tensor::zeros({shape_.linear_value_heads, shape_.linear_key_width, shape_.linear_value_width},
                                   DType::F32, device()));
             } else {
-                const std::vector<std::int64_t> shape{1, static_cast<std::int64_t>(capacity),
-                                                      key_value_heads_ * head_width_};
-                layer.cache.key = require(Tensor::zeros(shape, context_->activation_dtype(), device()));
-                layer.cache.value = require(Tensor::zeros(shape, context_->activation_dtype(), device()));
+                const std::vector<std::int64_t> shape{1, static_cast<std::int64_t>(capacity), kv_width};
+                layer.cache.key = require(Tensor::zeros(shape, cache_dtype, device()));
+                layer.cache.value = require(Tensor::zeros(shape, cache_dtype, device()));
+                if (cache_dtype == DType::I8) {
+                    const std::vector<std::int64_t> scale_shape{static_cast<std::int64_t>(capacity),
+                                                                kv_width / group_width};
+                    layer.cache.key_quantization = {
+                        .block_size = static_cast<std::size_t>(group_width),
+                        .dynamic_scales = require(Tensor::zeros(scale_shape, DType::F32, device()))};
+                    layer.cache.value_quantization = {
+                        .block_size = static_cast<std::size_t>(group_width),
+                        .dynamic_scales = require(Tensor::zeros(scale_shape, DType::F32, device()))};
+                }
             }
         }
         return std::unique_ptr<LanguageModelState>(std::move(state));
@@ -281,25 +314,31 @@ auto Qwen3_5Impl::grow_state(LanguageModelState& state, std::size_t capacity) ->
     if (capacity <= qwen->capacity) return {};
     try {
         const auto valid = static_cast<std::int64_t>(qwen->position);
-        const auto width = static_cast<std::int64_t>(key_value_heads_ * head_width_);
-        const auto enlarge = [&](const Tensor& cache) {
-            auto expanded =
-                require(Tensor::zeros({1, static_cast<std::int64_t>(capacity), width}, cache.dtype(), device()));
+        const auto enlarge = [&](const Tensor& cache, std::int64_t axis) {
+            if (!cache.defined()) return Tensor{};
+            auto shape = std::vector(cache.shape().begin(), cache.shape().end());
+            shape[axis] = static_cast<std::int64_t>(capacity);
+            auto expanded = require(Tensor::zeros(std::move(shape), cache.dtype(), device()));
             if (valid) {
-                const auto old_rows = static_cast<std::int64_t>(cache.size(1));
-                auto prefix = require(
-                    require(require(cache.reshape({old_rows, width})).narrow(0, 0, valid)).reshape({1, valid, width}));
-                context_->copy_slice_(expanded, prefix, 1, 0);
+                const auto old_rows = static_cast<std::int64_t>(cache.size(axis));
+                const auto width = static_cast<std::int64_t>(cache.size(-1));
+                auto prefix = require(require(cache.reshape({old_rows, width})).narrow(0, 0, valid));
+                if (axis == 1) prefix = require(prefix.reshape({1, valid, width}));
+                context_->copy_slice_(expanded, prefix, axis, 0);
             }
             return expanded;
         };
         for (auto& layer : qwen->layers) {
             if (!layer.cache.key.defined()) continue;
-            auto key = enlarge(layer.cache.key);
-            auto value = enlarge(layer.cache.value);
+            auto key = enlarge(layer.cache.key, 1);
+            auto value = enlarge(layer.cache.value, 1);
+            auto key_scales = enlarge(layer.cache.key_quantization.dynamic_scales, 0);
+            auto value_scales = enlarge(layer.cache.value_quantization.dynamic_scales, 0);
             context_->synchronize();
             layer.cache.key = std::move(key);
             layer.cache.value = std::move(value);
+            layer.cache.key_quantization.dynamic_scales = std::move(key_scales);
+            layer.cache.value_quantization.dynamic_scales = std::move(value_scales);
         }
         qwen->capacity = capacity;
         return {};
@@ -391,7 +430,16 @@ auto Qwen3_5Impl::run(std::span<const std::int32_t> tokens, Qwen3_5State& state,
                             : qwen_mrope_tables(rope_theta_, rotary_width_, mrope_,
                                                 qwen_mrope_positions(state.images, state.position, count), device());
     const auto masks = qwen_causal_mask(state.position, count, device());
-    const layers::Qwen3_5Step step{state.position, &masks, &rotary.cosine, &rotary.sine};
+    const bool byte_cache = std::ranges::any_of(state.layers, [](const auto& layer) {
+        return layer.cache.key.defined() && layer.cache.key.dtype() == DType::I8;
+    });
+    Tensor positions;
+    if (byte_cache) {
+        std::vector<std::int32_t> indices(count);
+        std::iota(indices.begin(), indices.end(), static_cast<std::int32_t>(state.position));
+        positions = require(Tensor::from_host({length}, std::span<const std::int32_t>(indices), device()));
+    }
+    const layers::Qwen3_5Step step{state.position, &masks, &rotary.cosine, &rotary.sine, &positions};
 
     auto values = tokens_->forward(context, tokens);
     apply_embedding_spans(context, values, state.images, state.position, hidden_);

@@ -18,6 +18,7 @@ struct Pipelines {
     id<MTLComputePipelineState> route_experts, residual_mix, short_convolution, l2_clip, relative_attention;
     id<MTLComputePipelineState> blend_prologue, blend_epilogue, slice_f32, concat_f32, cast_values;
     id<MTLComputePipelineState> quantize_cache_i8, causal_convolution, causal_convolution_state, gated_delta_rule;
+    id<MTLComputePipelineState> attention_i8;
 };
 auto pipelines() -> Result<std::shared_ptr<Pipelines>> {
     static std::mutex mutex;
@@ -70,12 +71,13 @@ auto pipelines() -> Result<std::shared_ptr<Pipelines>> {
         result->causal_convolution = create(@"causal_convolution");
         result->causal_convolution_state = create(@"causal_convolution_state");
         result->gated_delta_rule = create(@"gated_delta_rule");
+        result->attention_i8 = create(@"attention_i8");
         if (!result->rms || !result->pointwise || !result->round_to_half || !result->greedy_token ||
             !result->quantize_int8 || !result->audio_unfold || !result->snake_audio || !result->conv_transpose_fold ||
             !result->route_experts || !result->residual_mix || !result->short_convolution || !result->l2_clip ||
             !result->relative_attention || !result->blend_prologue || !result->blend_epilogue || !result->slice_f32 ||
             !result->concat_f32 || !result->cast_values || !result->quantize_cache_i8 || !result->causal_convolution ||
-            !result->causal_convolution_state || !result->gated_delta_rule)
+            !result->causal_convolution_state || !result->gated_delta_rule || !result->attention_i8)
             return std::unexpected(Error{ErrorCode::RUNTIME, "create eager Metal pipelines"});
         cached = result;
         return result;
@@ -316,7 +318,8 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, message});
     };
     for (std::size_t index = 0; index < inputs.size(); ++index) {
-        const bool kv_cache = operation == Operation::RELATIVE_ATTENTION && (index == 1 || index == 2);
+        const bool kv_cache = (operation == Operation::RELATIVE_ATTENTION || operation == Operation::ATTENTION) &&
+                              (index == 1 || index == 2);
         const auto dt = inputs[index].dtype();
         const bool ok = dt == DType::F32 || dt == DType::I32 || (kv_cache && (dt == DType::BF16 || dt == DType::I8));
         if (!ok) return invalid("fused Metal operands are F32");
@@ -528,6 +531,33 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
             groups(state.size(0), (value_width + 31) / 32, (key_width + 31) / 32 * 32);
             break;
         }
+        case Operation::ATTENTION: {
+            auto accelerated = encode_attention_i8_mpp(batch, attributes, epsilon, inputs, output);
+            if (!accelerated) return std::unexpected(std::move(accelerated.error()));
+            if (*accelerated) return {};
+            const auto tokens = inputs[0].size(1);
+            const auto heads = attributes[0], key_heads = attributes[1], key_start = attributes[2],
+                       extent = attributes[3];
+            const auto width = inputs[0].size(2) / heads;
+            if (width > 256) return invalid("Metal INT8 attention supports head widths up to 256");
+            const auto scale_stride = u32(inputs[4].size(1));
+            const auto scale_group = u32(inputs[1].size(2) / inputs[4].size(1));
+            const auto& mask = inputs[3];
+            const bool mask_rows = mask.dimensions() >= 2 && mask.size(-2) == tokens;
+            const struct {
+                std::uint32_t tokens, heads, key_heads, key_start, extent, width, key_stride, scale_stride, scale_group,
+                    mask_rows, mask_stride;
+                float scale;
+            } geometry{u32(tokens), u32(heads),          u32(key_heads),         u32(key_start),
+                       u32(extent), u32(width),          u32(inputs[1].size(2)), scale_stride,
+                       scale_group, mask_rows ? 1u : 0u, u32(mask.size(-1)),     epsilon};
+            [encoder setComputePipelineState:(*shared)->attention_i8];
+            for (std::size_t index = 0; index < 6; ++index) bind(inputs[index], index);
+            bind(output, 6);
+            [encoder setBytes:&geometry length:sizeof(geometry) atIndex:7];
+            groups(tokens, u32(heads), 256);
+            break;
+        }
         default:
             return std::unexpected(Error{ErrorCode::UNSUPPORTED, "unsupported fused Metal operation"});
     }
@@ -612,8 +642,8 @@ auto encode_quantize_cache_i8(CommandBatch& batch, const tensor::Tensor& input, 
                               tensor::Tensor& cache, tensor::Tensor& scales) -> Result<void> {
     if (input.dtype() != tensor::DType::F32 || positions.dtype() != tensor::DType::I32 ||
         cache.dtype() != tensor::DType::I8 || scales.dtype() != tensor::DType::F32 || cache.dimensions() != 3 ||
-        cache.size(0) != 1 || scales.dimensions() != 2 || scales.size(0) != cache.size(1) ||
-        cache.size(2) != scales.size(1) * 32)
+        cache.size(0) != 1 || scales.dimensions() != 2 || scales.size(0) != cache.size(1) || !scales.size(1) ||
+        cache.size(2) % scales.size(1) || cache.size(2) / scales.size(1) > 32)
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Metal INT8 KV cache update"});
     auto shared = pipelines();
     if (!shared) return std::unexpected(std::move(shared.error()));

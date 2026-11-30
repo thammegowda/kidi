@@ -469,3 +469,172 @@ kernel void packed_gemm_mpp(device const float* input [[buffer(0)]],
     }
 }
 
+struct AttentionI8Geometry {
+    uint tokens, heads, key_heads, key_start, extent, width, key_stride, scale_stride, scale_group, mask_rows,
+        mask_stride;
+    float scale;
+};
+
+inline void load_kv_32_i8(device const char* buf, device const float* scales, uint slot, uint col_base, uint stride,
+                          uint scale_stride, uint group_idx, threadgroup half* dst) {
+    const float s = scales[ulong(slot) * scale_stride + group_idx];
+    const device char4* ptr = (const device char4*)(buf + ulong(slot) * stride + col_base);
+#pragma unroll
+    for (uint v = 0; v < 8; ++v) {
+        const char4 w = ptr[v];
+        dst[4 * v + 0] = half(float(w.x) * s);
+        dst[4 * v + 1] = half(float(w.y) * s);
+        dst[4 * v + 2] = half(float(w.z) * s);
+        dst[4 * v + 3] = half(float(w.w) * s);
+    }
+}
+
+// Flash-style tiled masked GQA over group-32 INT8 KV caches (BQ=32, BK=16, D=256) using Metal 4 matmul2d.
+kernel void attention_i8_mpp(device const float* query [[buffer(0)]], device const char* key [[buffer(1)]],
+                             device const char* value [[buffer(2)]], device const float* mask [[buffer(3)]],
+                             device const float* key_scales [[buffer(4)]],
+                             device const float* value_scales [[buffer(5)]], device float* output [[buffer(6)]],
+                             constant AttentionI8Geometry& geometry [[buffer(7)]],
+                             uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                             uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr int BQ = 32, BK = 16, D = 256;
+    const uint q0 = group.x * BQ, head = group.y;
+    const uint m = min(uint(BQ), geometry.tokens - q0);
+    const uint key_head = head / (geometry.heads / geometry.key_heads);
+
+    threadgroup half Qs[BQ * D];       // 16 KB
+    threadgroup half KVs[BK * D];      // 8 KB
+    threadgroup float Scores[BQ * BK]; // 2 KB
+    threadgroup half Ps[BQ * BK];      // 1 KB
+    threadgroup float q_peak[BQ], q_total[BQ], q_decay[BQ];
+    threadgroup uint tile_active;
+
+    if (tid < BQ) {
+        q_peak[tid] = -1e30f;
+        q_total[tid] = 0.0f;
+        q_decay[tid] = 1.0f;
+    }
+
+    // Load Q[q0..q0+m-1, head, 0..255]: 128 threads x 2 groups of 32 = 256 groups = 32 x 256.
+    for (uint g = tid; g < BQ * 8; g += 128) {
+        const uint qr = g >> 3, qc = (g & 7u) * 32u;
+        threadgroup half* dst = Qs + qr * D + qc;
+        if (qr < m) {
+            const device packed_float4* qptr =
+                (const device packed_float4*)(query + ulong((q0 + qr) * geometry.heads + head) * D + qc);
+#pragma unroll
+            for (uint v = 0; v < 8; ++v) store_h4(dst + 4 * v, float4(qptr[v]) * geometry.scale);
+        } else {
+#pragma unroll
+            for (uint v = 0; v < 32; ++v) dst[v] = half(0.0f);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto tQ = tensor<threadgroup half, extents<int32_t, D, BQ>, tensor_inline>(Qs, extents<int32_t, D, BQ>());
+    auto tKV_k = tensor<threadgroup half, extents<int32_t, D, BK>, tensor_inline>(KVs, extents<int32_t, D, BK>());
+    auto tKV_v = tensor<threadgroup half, extents<int32_t, D, BK>, tensor_inline>(KVs, extents<int32_t, D, BK>());
+    auto tS = tensor<threadgroup float, extents<int32_t, BK, BQ>, tensor_inline>(Scores, extents<int32_t, BK, BQ>());
+    auto tP = tensor<threadgroup half, extents<int32_t, BK, BQ>, tensor_inline>(Ps, extents<int32_t, BK, BQ>());
+
+    constexpr auto desc_qk = matmul2d_descriptor(BQ, BK, D, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_pv = matmul2d_descriptor(BQ, D, BK, false, false, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
+    matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
+
+    auto cO = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV_v), float>();
+    auto cTmp = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV_v), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < cO.get_capacity(); ++i)
+        if (cO.is_valid_element(i)) cO[i] = 0.0f;
+
+    const uint kr = tid >> 3, kg = tid & 7u;
+    const uint kv_col_base = key_head * D + kg * 32u;
+    const uint scale_group_idx = key_head * 8u + kg;
+
+    for (uint k0 = 0; k0 < geometry.extent; k0 += BK) {
+        if (tid == 0) tile_active = 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bool any = false;
+        for (uint idx = tid; idx < m * BK; idx += 128) {
+            const uint qr = idx / BK, kl = k0 + (idx % BK);
+            if (kl < geometry.extent) {
+                const float bias = mask[ulong(geometry.mask_rows ? (q0 + qr) : 0u) * geometry.mask_stride + kl];
+                if (bias > -1e20f) any = true;
+            }
+        }
+        if (simd_any(any) && lane == 0) tile_active = 1u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!tile_active) continue;
+
+        const uint k_idx = k0 + kr;
+        const bool k_valid = k_idx < geometry.extent;
+        if (k_valid) {
+            load_kv_32_i8(key, key_scales, geometry.key_start + k_idx, kv_col_base, geometry.key_stride,
+                          geometry.scale_stride, scale_group_idx, KVs + kr * D + kg * 32u);
+        } else {
+            threadgroup half* dst = KVs + kr * D + kg * 32u;
+#pragma unroll
+            for (uint v = 0; v < 32; ++v) dst[v] = half(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        op_qk.run(tQ, tKV_k, tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (k_valid) {
+            load_kv_32_i8(value, value_scales, geometry.key_start + k_idx, kv_col_base, geometry.key_stride,
+                          geometry.scale_stride, scale_group_idx, KVs + kr * D + kg * 32u);
+        } else {
+            threadgroup half* dst = KVs + kr * D + kg * 32u;
+#pragma unroll
+            for (uint v = 0; v < 32; ++v) dst[v] = half(0.0f);
+        }
+
+        const uint kl = k0 + lane;
+        for (uint q = simd * 8; q < simd * 8 + 8; ++q) {
+            if (q < m) {
+                float bias = -1e30f;
+                if (lane < BK && kl < geometry.extent)
+                    bias = mask[ulong(geometry.mask_rows ? (q0 + q) : 0u) * geometry.mask_stride + kl];
+                const bool valid = bias > -1e20f;
+                const float logit = valid ? (Scores[q * BK + lane] + bias) : -1e30f;
+                const float bmax = simd_max(logit);
+                const float old_peak = q_peak[q];
+                const float next_peak = max(old_peak, bmax);
+                const float dec = precise::exp(old_peak - next_peak);
+                const float w = valid ? precise::exp(logit - next_peak) : 0.0f;
+                const float wsum = simd_sum(w);
+                if (lane == 0) {
+                    q_peak[q] = next_peak;
+                    q_total[q] = q_total[q] * dec + wsum;
+                    q_decay[q] = dec;
+                }
+                if (lane < BK) Ps[q * BK + lane] = half(w);
+            } else if (lane < BK) {
+                Ps[q * BK + lane] = half(0.0f);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        op_pv.run(tP, tKV_v, cTmp);
+#pragma unroll
+        for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+            if (cO.is_valid_element(i)) {
+                const uint q = cO.get_multidimensional_index(i)[1];
+                cO[i] = cO[i] * q_decay[q] + cTmp[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+#pragma unroll
+    for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+        if (cO.is_valid_element(i)) {
+            const auto idx = cO.get_multidimensional_index(i);
+            const uint col = idx[0], q = idx[1];
+            if (q < m) output[ulong((q0 + q) * geometry.heads + head) * D + col] = cO[i] / q_total[q];
+        }
+    }
+}
+

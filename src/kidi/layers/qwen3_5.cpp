@@ -93,8 +93,16 @@ auto Qwen3_5AttentionImpl::forward(ops::Context& context, const Tensor& input, Q
     const auto value = context.slice(projected, -1, query_width + key_width, key_width);
 
     auto& cache = state.cache;
-    context.copy_slice_(cache.key, key, 1, static_cast<std::int64_t>(step.position));
-    context.copy_slice_(cache.value, value, 1, static_cast<std::int64_t>(step.position));
+    const float scale = 1.F / std::sqrt(static_cast<float>(head_width_));
+    if (cache.key.dtype() == tensor::DType::I8) {
+        const auto key_rows = ops::require(key.reshape({tokens, key_value_heads_, head_width_}));
+        const auto value_rows = ops::require(value.reshape({tokens, key_value_heads_, head_width_}));
+        context.quantize_cache_(cache.key, cache.key_quantization.dynamic_scales, key_rows, *step.positions);
+        context.quantize_cache_(cache.value, cache.value_quantization.dynamic_scales, value_rows, *step.positions);
+    } else {
+        context.copy_slice_(cache.key, key, 1, static_cast<std::int64_t>(step.position));
+        context.copy_slice_(cache.value, value, 1, static_cast<std::int64_t>(step.position));
+    }
     const auto extent = static_cast<std::int64_t>(step.position) + tokens;
     const auto prefix = [&](const Tensor& memory) {
         return ops::require(
@@ -103,7 +111,7 @@ auto Qwen3_5AttentionImpl::forward(ops::Context& context, const Tensor& input, Q
     const auto keys = prefix(cache.key);
     const auto values = prefix(cache.value);
     const auto attended = context.grouped_query_attention(query, keys, values, heads_, key_value_heads_, *step.mask,
-                                                          1.F / std::sqrt(static_cast<float>(head_width_)));
+                                                          scale, 0, cache.key_quantization, cache.value_quantization);
     return output_->forward(context, context.sigmoid_multiply(gate, attended));
 }
 

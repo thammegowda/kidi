@@ -47,6 +47,10 @@ public:
     auto hidden_size() const noexcept -> std::int32_t override { return hidden_; }
     auto vocabulary_size() const noexcept -> std::int32_t override { return vocabulary_; }
     auto max_positions() const noexcept -> std::size_t override { return max_positions_; }
+    auto set_kv_cache_precision(core::KVCachePrecision precision) noexcept -> void override {
+        kv_cache_precision_ = precision;
+    }
+    auto kv_cache_dtype(std::size_t capacity) const -> Result<tensor::DType> override;
     auto supports_state_recycling() const noexcept -> bool override { return true; }
     auto create_state(std::size_t capacity) -> Result<std::unique_ptr<LanguageModelState>> override;
     auto grow_state(LanguageModelState& state, std::size_t capacity) -> Result<void> override;
@@ -75,6 +79,7 @@ private:
     layers::RmsNorm norm_;
     layers::Linear lm_head_;
     std::unique_ptr<ops::Context> context_;
+    core::KVCachePrecision kv_cache_precision_ = core::KVCachePrecision::AUTO;
 };
 
 } // namespace kidi::model

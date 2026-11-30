@@ -652,7 +652,7 @@ kernel void blend_epilogue(device const float* destination [[buffer(0)]], device
 struct QuantizeCacheGeometry {
     uint tokens, width, groups, capacity;
 };
-// Group-32 dynamic symmetric INT8 KV cache writer: 1 simdgroup (32 lanes) per (token, group).
+// Group dynamic symmetric INT8 KV cache writer: 1 simdgroup per (token, group), up to 32 columns/group.
 kernel void quantize_cache_i8(device const float* input [[buffer(0)]], device const int* positions [[buffer(1)]],
                               device char* cache [[buffer(2)]], device float* scales [[buffer(3)]],
                               constant QuantizeCacheGeometry& geom [[buffer(4)]],
@@ -662,13 +662,16 @@ kernel void quantize_cache_i8(device const float* input [[buffer(0)]], device co
     if (g >= geom.groups || t >= geom.tokens) return;
     const int pos = positions[t];
     if (pos < 0 || uint(pos) >= geom.capacity) return;
-    const uint col = g * 32 + lane;
-    const float v = input[ulong(t) * geom.width + col];
+    const uint group_size = geom.width / geom.groups;
+    const uint col = g * group_size + lane;
+    const float v = lane < group_size ? input[ulong(t) * geom.width + col] : 0.0f;
     const float peak = simd_max(abs(v));
     const float scale = peak > 0.0f ? (peak / 127.0f) : 1.0f;
-    const float q = clamp(rint(v / scale), -127.0f, 127.0f);
-    cache[ulong(pos) * geom.width + col] = char(int(q));
-    if (lane == 0) scales[ulong(pos) * geom.groups + g] = scale;
+    if (lane < group_size) {
+        const float q = clamp(rint(v / scale), -127.0f, 127.0f);
+        cache[ulong(pos) * geom.width + col] = char(int(q));
+        if (lane == 0) scales[ulong(pos) * geom.groups + g] = scale;
+    }
 }
 
 struct CausalConvolutionGeometry { uint count, channels, kernel_size; };
@@ -778,4 +781,127 @@ kernel void gated_delta_rule(device const float* mixed [[buffer(0)]], device con
     if (active)
         for (uint i = 0; i < 32; ++i)
             if (first + i < key_width) head_state[ulong(first + i) * value_width + column] = s[i];
+}
+
+struct AttentionI8Geometry {
+    uint tokens, heads, key_heads, key_start, extent, width, key_stride, scale_stride, scale_group, mask_rows,
+        mask_stride;
+    float scale;
+};
+// Masked GQA over group-scaled I8 KV caches: 1 threadgroup (8 simdgroups) per (token, head), width <= 256.
+kernel void attention_i8(device const float* query [[buffer(0)]], device const char* key [[buffer(1)]],
+                         device const char* value [[buffer(2)]], device const float* mask [[buffer(3)]],
+                         device const float* key_scales [[buffer(4)]], device const float* value_scales [[buffer(5)]],
+                         device float* output [[buffer(6)]], constant AttentionI8Geometry& geometry [[buffer(7)]],
+                         uint2 group [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint GROUPS = 8, VALUES = 8;
+    threadgroup float peaks[GROUPS], totals[GROUPS], partial[GROUPS][256];
+    const uint token = group.x, head = group.y, width = geometry.width;
+    const uint values = (width + 31) / 32;
+    const uint key_head = head / (geometry.heads / geometry.key_heads);
+    const uint row = token * geometry.heads + head;
+    device const float* mask_row = mask + ulong(geometry.mask_rows ? token : 0u) * geometry.mask_stride;
+    float peak = -1e30f, total = 0.0f;
+    if (width == 256 && geometry.scale_group == 32) {
+        const ulong qbase = ulong(row) * 256 + lane;
+        const float q0 = query[qbase + 0] * geometry.scale, q1 = query[qbase + 32] * geometry.scale;
+        const float q2 = query[qbase + 64] * geometry.scale, q3 = query[qbase + 96] * geometry.scale;
+        const float q4 = query[qbase + 128] * geometry.scale, q5 = query[qbase + 160] * geometry.scale;
+        const float q6 = query[qbase + 192] * geometry.scale, q7 = query[qbase + 224] * geometry.scale;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        const uint key_col = key_head * 256 + lane, s_col = key_head * 8;
+        for (uint k = simd; k < geometry.extent; k += GROUPS) {
+            const float bias = mask_row[k];
+            if (bias <= -1e20f) continue;
+            const uint slot = geometry.key_start + k;
+            const ulong kbase = ulong(slot) * geometry.key_stride + key_col;
+            const ulong sbase = ulong(slot) * geometry.scale_stride + s_col;
+            const float ks0 = key_scales[sbase + 0], ks1 = key_scales[sbase + 1];
+            const float ks2 = key_scales[sbase + 2], ks3 = key_scales[sbase + 3];
+            const float ks4 = key_scales[sbase + 4], ks5 = key_scales[sbase + 5];
+            const float ks6 = key_scales[sbase + 6], ks7 = key_scales[sbase + 7];
+            const float dot = q0 * (float(key[kbase + 0]) * ks0) + q1 * (float(key[kbase + 32]) * ks1) +
+                              q2 * (float(key[kbase + 64]) * ks2) + q3 * (float(key[kbase + 96]) * ks3) +
+                              q4 * (float(key[kbase + 128]) * ks4) + q5 * (float(key[kbase + 160]) * ks5) +
+                              q6 * (float(key[kbase + 192]) * ks6) + q7 * (float(key[kbase + 224]) * ks7);
+            const float logit = simd_sum(dot) + bias;
+            const float next = max(peak, logit);
+            const float decay = precise::exp(peak - next), weight = precise::exp(logit - next);
+            total = total * decay + weight;
+            const float vs0 = value_scales[sbase + 0], vs1 = value_scales[sbase + 1];
+            const float vs2 = value_scales[sbase + 2], vs3 = value_scales[sbase + 3];
+            const float vs4 = value_scales[sbase + 4], vs5 = value_scales[sbase + 5];
+            const float vs6 = value_scales[sbase + 6], vs7 = value_scales[sbase + 7];
+            a0 = a0 * decay + weight * (float(value[kbase + 0]) * vs0);
+            a1 = a1 * decay + weight * (float(value[kbase + 32]) * vs1);
+            a2 = a2 * decay + weight * (float(value[kbase + 64]) * vs2);
+            a3 = a3 * decay + weight * (float(value[kbase + 96]) * vs3);
+            a4 = a4 * decay + weight * (float(value[kbase + 128]) * vs4);
+            a5 = a5 * decay + weight * (float(value[kbase + 160]) * vs5);
+            a6 = a6 * decay + weight * (float(value[kbase + 192]) * vs6);
+            a7 = a7 * decay + weight * (float(value[kbase + 224]) * vs7);
+            peak = next;
+        }
+        if (lane == 0) peaks[simd] = peak, totals[simd] = total;
+        partial[simd][0 + lane] = a0;
+        partial[simd][32 + lane] = a1;
+        partial[simd][64 + lane] = a2;
+        partial[simd][96 + lane] = a3;
+        partial[simd][128 + lane] = a4;
+        partial[simd][160 + lane] = a5;
+        partial[simd][192 + lane] = a6;
+        partial[simd][224 + lane] = a7;
+    } else {
+        float q[VALUES], accumulator[VALUES];
+        for (uint i = 0; i < values; ++i) {
+            const uint c = i * 32 + lane;
+            q[i] = c < width ? query[ulong(row) * width + c] * geometry.scale : 0.0f;
+            accumulator[i] = 0.0f;
+        }
+        for (uint k = simd; k < geometry.extent; k += GROUPS) {
+            const float bias = mask_row[k];
+            if (bias <= -1e20f) continue;
+            const uint slot = geometry.key_start + k;
+            float dot = 0.0f;
+            for (uint i = 0; i < values; ++i) {
+                const uint c = i * 32 + lane;
+                if (c < width) {
+                    const uint col = key_head * width + c;
+                    const float ks = key_scales[ulong(slot) * geometry.scale_stride + col / geometry.scale_group];
+                    dot += q[i] * (float(key[ulong(slot) * geometry.key_stride + col]) * ks);
+                }
+            }
+            const float logit = simd_sum(dot) + bias;
+            const float next = max(peak, logit);
+            const float decay = precise::exp(peak - next), weight = precise::exp(logit - next);
+            total = total * decay + weight;
+            for (uint i = 0; i < values; ++i) {
+                const uint c = i * 32 + lane;
+                if (c < width) {
+                    const uint col = key_head * width + c;
+                    const float vs = value_scales[ulong(slot) * geometry.scale_stride + col / geometry.scale_group];
+                    accumulator[i] = accumulator[i] * decay +
+                                     weight * (float(value[ulong(slot) * geometry.key_stride + col]) * vs);
+                }
+            }
+            peak = next;
+        }
+        if (lane == 0) peaks[simd] = peak, totals[simd] = total;
+        for (uint i = 0; i < values; ++i) {
+            const uint c = i * 32 + lane;
+            if (c < width) partial[simd][c] = accumulator[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float combined = peaks[0];
+    for (uint i = 1; i < GROUPS; ++i) combined = max(combined, peaks[i]);
+    float denominator = 0.0f;
+    for (uint i = 0; i < GROUPS; ++i) denominator += totals[i] * precise::exp(peaks[i] - combined);
+    const float inv_denom = 1.0f / denominator;
+    for (uint col = thread_index; col < width; col += 256) {
+        float sum = 0.0f;
+        for (uint i = 0; i < GROUPS; ++i) sum += partial[i][col] * precise::exp(peaks[i] - combined);
+        output[ulong(row) * width + col] = sum * inv_denom;
+    }
 }

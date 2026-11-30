@@ -352,19 +352,17 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         const bool qat = checkpoint::native_qat(config["model"]);
         const bool speculative = !options.assistant_model.empty() || options.prompt_lookup;
         if (options.prompt_lookup && !options.assistant_model.empty())
-            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "choose either prompt lookup or an assistant model"});
-        if (options.prompt_lookup && config["model"]["type"].as<std::string>() != "inkling2")
-            throw ops::Failure({ErrorCode::UNSUPPORTED, "prompt lookup currently supports Inkling-2 targets only"});
-        if (!options.assistant_model.empty() && config["model"]["type"].as<std::string>() != "gemma4")
-            throw ops::Failure({ErrorCode::UNSUPPORTED, "the current assistant model supports Gemma 4 targets only"});
+            return std::unexpected(
+                Error{ErrorCode::INVALID_ARGUMENT, "choose either prompt lookup or an assistant model"});
         if (speculative && !options.device.capabilities().compute.host())
-            throw ops::Failure(
-                {ErrorCode::UNSUPPORTED, "speculative decoding currently requires CPU target execution"});
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "speculative decoding currently requires CPU target execution"});
         if (speculative && (!options.draft_tokens || options.draft_tokens > MAX_DRAFT_TOKENS))
-            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "speculative decoding requires 1 to 16 draft tokens"});
+            return std::unexpected(
+                Error{ErrorCode::INVALID_ARGUMENT, "speculative decoding requires 1 to 16 draft tokens"});
         if (!speculative && options.draft_tokens != 3)
-            throw ops::Failure(
-                {ErrorCode::INVALID_ARGUMENT, "draft tokens require an assistant model or prompt lookup"});
+            return std::unexpected(
+                Error{ErrorCode::INVALID_ARGUMENT, "draft tokens require an assistant model or prompt lookup"});
         std::filesystem::path lm_head_index;
         if (!options.dense_lm_head && options.device.capabilities().compute.host()) {
             const auto checkpoint_directory =
@@ -383,30 +381,25 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         const auto checkpoint_bf16 = !qat && options.precision == core::InferencePrecision::BF16;
         const auto vq_mode = options.precision == core::InferencePrecision::VQ3D_HYBRID;
         const auto model_type = config["model"]["type"].as<std::string>();
-        if (vq_mode && model_type != "inkling2")
-            throw ops::Failure({ErrorCode::UNSUPPORTED, "vq3d-hybrid is currently an Inkling-2 precision"});
         const auto cuda_w8a16 =
             options.device.kind == tensor::DeviceKind::CUDA && options.precision == core::InferencePrecision::Q8;
         if (options.precision == core::InferencePrecision::Q4 || options.precision == core::InferencePrecision::Q8) {
             // QAT weights keep their trained widths; only CUDA can run trained INT8 layers with BF16 activations.
             if (qat && !cuda_w8a16)
-                throw ops::Failure(
-                    {ErrorCode::UNSUPPORTED, "QAT checkpoints keep their trained precision; use checkpoint"});
+                return std::unexpected(
+                    Error{ErrorCode::UNSUPPORTED, "QAT checkpoints keep their trained precision; use checkpoint"});
             weight_bits = options.precision == core::InferencePrecision::Q4 ? 4 : (qat ? 0 : 8);
             group_size = 128;
         }
         const auto precision = runtime_precision(options.precision, options.device);
         if (options.precision == core::InferencePrecision::QAT_FP32 && !qat)
-            throw ops::Failure({ErrorCode::UNSUPPORTED, "qat-fp32 requires a native QAT checkpoint"});
+            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "qat-fp32 requires a native QAT checkpoint"});
         if (precision != core::InferencePrecision::CHECKPOINT && !checkpoint_bf16 && !cuda_w8a16 &&
             !(vq_mode &&
               (options.device.kind == tensor::DeviceKind::CPU || options.device.kind == tensor::DeviceKind::A_GPU)) &&
             !options.device.capabilities().compute.host())
-            throw ops::Failure(
-                {ErrorCode::UNSUPPORTED, "selected precision is currently implemented only by the CPU backend"});
-        if (options.kv_cache_precision == core::KVCachePrecision::INT8 && !qat && model_type != "inkling2")
-            throw ops::Failure(
-                {ErrorCode::UNSUPPORTED, "INT8 KV cache requires a calibrated QAT or Inkling-2 checkpoint"});
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "selected precision is currently implemented only by the CPU backend"});
         auto tokenizer = [&] {
             const core::MemoryScope memory("load:tokenizer");
             return require(text::Tokenizer::load(config["tokenizer_file"].as<std::string>()));
@@ -454,7 +447,7 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         const auto warmup = token_or("bos_token_id", tokenizer_tokens.bos);
         auto weights_path = std::filesystem::path(config["weights_file"].as<std::string>());
 #if !defined(__EMSCRIPTEN__)
-        if (vq_mode) {
+        if (vq_mode && model_type == "inkling2") {
             weights_path =
                 require(checkpoint::prepare(directory, model::Inkling2Impl::vq_preparation)) / "model.safetensors";
         } else if (options.device.kind == tensor::DeviceKind::CPU && model_type == "inkling2" &&
@@ -495,16 +488,25 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
             config["model"]["unpadded_vocab_size"] = tokenizer.vocabulary_size();
         auto model = require(model::create_model_as<model::CausalLanguageModel>(
             config["model"], {.device = device, .parameter_dtype = dtype}));
+        if (auto valid_precision = model->validate_precision(options.precision); !valid_precision)
+            return std::unexpected(std::move(valid_precision.error()));
+        if (options.prompt_lookup && !model->supports_prompt_lookup())
+            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "prompt lookup is not implemented for this model"});
+        if (!options.assistant_model.empty() && !model->supports_assistant_model())
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "assistant-model speculation is not implemented for this model"});
         if (static_cast<std::size_t>(model->vocabulary_size()) != tokenizer.vocabulary_size())
-            throw ops::Failure({ErrorCode::INVALID_MANIFEST,
-                                "model output vocabulary must match the tokenizer; "
-                                "padded embeddings require unpadded logits"});
+            return std::unexpected(Error{ErrorCode::INVALID_MANIFEST,
+                                         "model output vocabulary must match the tokenizer; "
+                                         "padded embeddings require unpadded logits"});
         {
             const core::MemoryScope memory("load:bind_weights");
-            require(model->set_checkpoint(weights, {.weight_bits = weight_bits,
-                                                    .group_size = group_size,
-                                                    .packed_prefill = options.packed_prefill,
-                                                    .precision = precision}));
+            if (auto bound = model->set_checkpoint(weights, {.weight_bits = weight_bits,
+                                                             .group_size = group_size,
+                                                             .packed_prefill = options.packed_prefill,
+                                                             .precision = precision});
+                !bound)
+                return std::unexpected(std::move(bound.error()));
         }
 #if !defined(__EMSCRIPTEN__)
         if (uses_padded_prefill(model)) {
@@ -514,12 +516,16 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
 #endif
         model->set_precision(precision);
         model->set_kv_cache_precision(options.kv_cache_precision);
-        require(model->kv_cache_dtype(1));
+        if (auto cache_dtype = model->kv_cache_dtype(1); !cache_dtype)
+            return std::unexpected(std::move(cache_dtype.error()));
         if (speculative && !model->accelerator().empty())
-            throw ops::Failure({ErrorCode::UNSUPPORTED, "speculative decoding requires a native CPU target"});
+            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "speculative decoding requires a native CPU target"});
         if (!lm_head_index.empty() && weight_bits)
-            throw ops::Failure({ErrorCode::UNSUPPORTED, "HNSW head does not support load-time weight packing"});
-        if (!lm_head_index.empty()) require(model->configure_lm_head(lm_head_index));
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "HNSW head does not support load-time weight packing"});
+        if (!lm_head_index.empty()) {
+            if (auto lm = model->configure_lm_head(lm_head_index); !lm) return std::unexpected(std::move(lm.error()));
+        }
         std::unique_ptr<DraftBackend> drafter;
         if (!options.assistant_model.empty())
             drafter = require(DraftBackend::load(options.assistant_model, config["model"], device));

@@ -242,6 +242,32 @@ TEST(Qwen3_5MetalTest, GrowStateAndMultipleRewindPointsMatchReference) {
     }
 }
 
+TEST(Qwen3_5MetalTest, Int8KvCachePrefillGrowAndDecodeMatchReference) {
+    const auto device = kidi::tensor::Device::apple_gpu();
+    if (!available(device)) GTEST_SKIP() << "Metal unavailable";
+    const std::filesystem::path directory(KIDI_QWEN3_5_FIXTURE);
+    const kidi::ModuleScope scope(kidi::tensor::DType::F32, true, device);
+    auto model = require(kidi::model::Qwen3_5Impl::create(YAML::LoadFile((directory / "config.json").string())));
+    require(model->set_checkpoint(require(kidi::checkpoint::Weights::load(directory / "model.safetensors"))));
+    model->set_kv_cache_precision(kidi::core::KVCachePrecision::INT8);
+    EXPECT_EQ(require(model->kv_cache_dtype(16)), kidi::tensor::DType::I8);
+
+    const auto reference = load_reference(directory / "reference.safetensors");
+    const auto vocabulary = static_cast<std::size_t>(model->vocabulary_size());
+    const auto row = [&](std::size_t token) {
+        return std::span(reference.logits).subspan(token * vocabulary, vocabulary);
+    };
+
+    auto state = require(model->create_state(4));
+    require(model->prefill(std::span(reference.tokens).first(3), *state));
+    require(model->grow_state(*state, 16));
+    for (std::size_t token = 3; token < reference.tokens.size(); ++token) {
+        const auto logits =
+            values_of<float>(require(model->forward(std::span(reference.tokens).subspan(token, 1), *state)));
+        EXPECT_LT(max_difference(logits, row(token)), 2e-2F) << "token " << token;
+    }
+}
+
 class Qwen3_5VisionTest : public ::testing::Test {
 protected:
     void SetUp() override {

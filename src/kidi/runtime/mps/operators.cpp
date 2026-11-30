@@ -374,11 +374,14 @@ public:
         const bool vq = operation == Operation::EXPERT_LINEAR && spec.attributes.size() == 7 &&
                         (spec.attributes[3] == static_cast<std::int64_t>(ops::BlockScaledFormat::VQ3D) ||
                          spec.attributes[3] == static_cast<std::int64_t>(ops::BlockScaledFormat::VQ4D));
+        const bool dynamic_i8_attention =
+            operation == Operation::ATTENTION && inputs.size() == 6 && inputs[1].dtype() == DType::I8;
         const bool fused = operation == Operation::ROUTE_EXPERTS || operation == Operation::RESIDUAL_MIX ||
                            operation == Operation::SHORT_CONVOLUTION || operation == Operation::L2_CLIP ||
                            operation == Operation::RELATIVE_ATTENTION || operation == Operation::QUANTIZE_CACHE ||
                            operation == Operation::BLEND_PROLOGUE || operation == Operation::BLEND_EPILOGUE ||
-                           operation == Operation::CAUSAL_CONVOLUTION || operation == Operation::GATED_DELTA_RULE;
+                           operation == Operation::CAUSAL_CONVOLUTION || operation == Operation::GATED_DELTA_RULE ||
+                           dynamic_i8_attention;
         if (!vq && !fused) return nullptr;
         const auto invalid = [](bool condition, const char* message) {
             if (condition) throw ops::Failure({ErrorCode::INVALID_ARGUMENT, message});
@@ -397,7 +400,8 @@ public:
                     (operation == Operation::SHORT_CONVOLUTION && spec.attributes.size() > 1 && index == 3) ||
                     (operation == Operation::RELATIVE_ATTENTION && index == 6) ||
                     (operation == Operation::QUANTIZE_CACHE && index == 1);
-                const bool kv_cache = operation == Operation::RELATIVE_ATTENTION && (index == 1 || index == 2);
+                const bool kv_cache =
+                    (operation == Operation::RELATIVE_ATTENTION || dynamic_i8_attention) && (index == 1 || index == 2);
                 const bool qcache_dst = operation == Operation::QUANTIZE_CACHE && index == 2;
                 if (kv_cache) {
                     invalid(inputs[index].dtype() != DType::F32 && inputs[index].dtype() != DType::BF16 &&

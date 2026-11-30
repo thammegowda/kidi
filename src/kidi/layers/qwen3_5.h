@@ -27,6 +27,7 @@ struct Qwen3_5Step {
     const Tensor* mask;   // F32 [1, 1, tokens, position + tokens]
     const Tensor* cosine; // F32 [1, tokens, 1, rotary_width / 2]
     const Tensor* sine;
+    const Tensor* positions; // I32 [tokens], populated for I8 KV cache
 };
 
 /// Gated DeltaNet mixer. `in_proj` fuses the checkpoint's qkv, z, b and a projections.

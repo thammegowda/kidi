@@ -162,15 +162,31 @@ auto validate_attention_quantization(const Tensor& key, const tensor::Device& de
                                      const BlockwiseQuantization& key_quantization,
                                      const BlockwiseQuantization& value_quantization) -> void {
     const auto quantized = key.dtype() == tensor::DType::I8;
-    if (quantized && !device.capabilities().attention.int8_cache_tokens)
+    const auto dynamic_scaled = [&] {
+        return key_quantization.dynamic_scales.defined() && value_quantization.dynamic_scales.defined();
+    };
+    if (quantized && !dynamic_scaled() && !device.capabilities().attention.int8_cache_tokens)
         throw Failure({ErrorCode::UNSUPPORTED, "INT8 attention caches are unsupported by this backend"});
-    const auto valid = [](const BlockwiseQuantization& metadata) {
-        return metadata.block_size > 0 && !metadata.scales.empty() &&
+    if (quantized && dynamic_scaled() && device.kind != tensor::DeviceKind::A_GPU &&
+        device.kind != tensor::DeviceKind::CPU)
+        throw Failure({ErrorCode::UNSUPPORTED, "dynamic INT8 attention caches require CPU or Metal"});
+    const auto valid_static = [](const BlockwiseQuantization& metadata) {
+        return !metadata.dynamic_scales.defined() && metadata.block_size > 0 && !metadata.scales.empty() &&
                metadata.scales.size() == metadata.zero_points.size() &&
                std::ranges::all_of(metadata.scales, [](float value) { return std::isfinite(value) && value > 0; });
     };
-    if (quantized != (valid(key_quantization) && valid(value_quantization)) ||
-        (!quantized && (!key_quantization.scales.empty() || !value_quantization.scales.empty())))
+    const auto valid_dynamic = [&](const BlockwiseQuantization& metadata) {
+        return metadata.scales.empty() && metadata.zero_points.empty() && metadata.block_size > 0 &&
+               metadata.dynamic_scales.defined() && metadata.dynamic_scales.dtype() == tensor::DType::F32 &&
+               metadata.dynamic_scales.dimensions() == 2 && metadata.dynamic_scales.size(0) >= key.size(1) &&
+               metadata.dynamic_scales.size(1) > 0 && key.size(2) % metadata.dynamic_scales.size(1) == 0;
+    };
+    const auto valid = (valid_static(key_quantization) && valid_static(value_quantization)) ||
+                       (valid_dynamic(key_quantization) && valid_dynamic(value_quantization));
+    const auto empty = [](const BlockwiseQuantization& metadata) {
+        return metadata.scales.empty() && metadata.zero_points.empty() && !metadata.dynamic_scales.defined();
+    };
+    if (quantized != valid || (!quantized && (!empty(key_quantization) || !empty(value_quantization))))
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid attention cache quantization metadata"});
 }
 } // namespace
@@ -443,7 +459,9 @@ struct Context::Impl {
                         "attention expects floating tensors with a backend-supported key/value cache dtype");
             }
             invalid(key.dtype() != value.dtype(), "attention key and value must share a dtype");
-            if (key.dtype() == tensor::DType::I8) {
+            const bool dynamic_byte_cache = key.dtype() == tensor::DType::I8 && inputs.size() == 6 &&
+                                            spec.quantization[0].scales.empty() && spec.quantization[1].scales.empty();
+            if (key.dtype() == tensor::DType::I8 && !dynamic_byte_cache) {
                 invalid(!capabilities.attention.int8_cache_tokens, "INT8 attention requires a supported backend");
                 const auto head_width = key.size(2) / key_heads;
                 for (const auto& quantization : spec.quantization)
@@ -453,7 +471,7 @@ struct Context::Impl {
                                     (head_width + quantization.block_size - 1) / quantization.block_size,
                             "INT8 attention requires complete blockwise quantization metadata");
             }
-            if (inputs.size() == 4) {
+            if (inputs.size() >= 4) {
                 const auto key_length =
                     spec.attributes.size() >= 4 ? static_cast<std::size_t>(spec.attributes[3]) : key.size(1);
                 const std::array<std::size_t, 4> scores{input.size(0), static_cast<std::size_t>(heads), input.size(1),
@@ -1669,12 +1687,15 @@ auto Context::relative_attention(const Tensor& query, const Tensor& key, const T
 }
 auto Context::quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input, const Tensor& positions) -> void {
     if (device().kind == tensor::DeviceKind::A_GPU || device().kind == tensor::DeviceKind::CUDA) {
+        const bool valid_groups = scales.size(1) > 0 && scales.size(1) % input.size(1) == 0 &&
+                                  cache.size(2) % scales.size(1) == 0 &&
+                                  (device().kind == tensor::DeviceKind::A_GPU ? cache.size(2) / scales.size(1) <= 32
+                                                                              : cache.size(2) == scales.size(1) * 32);
         if (input.dimensions() != 3 || cache.dimensions() != 3 || cache.size(0) != 1 || input.size(1) == 0 ||
             input.size(2) == 0 || cache.size(2) != input.size(1) * input.size(2) ||
             cache.dtype() != tensor::DType::I8 || scales.dimensions() != 2 || scales.size(0) != cache.size(1) ||
-            scales.size(1) == 0 || cache.size(2) != scales.size(1) * 32 || scales.dtype() != tensor::DType::F32 ||
-            positions.dtype() != tensor::DType::I32 || positions.dimensions() != 1 ||
-            positions.size(0) != input.size(0))
+            !valid_groups || scales.dtype() != tensor::DType::F32 || positions.dtype() != tensor::DType::I32 ||
+            positions.dimensions() != 1 || positions.size(0) != input.size(0))
             throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid GPU INT8 cache update"});
         auto flat = require(
             input.reshape({static_cast<std::int64_t>(input.size(0)), static_cast<std::int64_t>(cache.size(2))}));
@@ -1728,6 +1749,40 @@ auto Context::grouped_query_attention(const Tensor& query, const Tensor& key, co
         mask.size(-1) > key.size(1) - key_start)
         throw Failure({ErrorCode::INVALID_ARGUMENT, "grouped attention requires a mask and positive scale"});
     validate_attention_quantization(key, device(), key_quantization, value_quantization);
+    if (key.dtype() == tensor::DType::I8 && key_quantization.dynamic_scales.defined()) {
+        if (device().kind == tensor::DeviceKind::CPU) {
+            const auto extent = static_cast<std::int64_t>(key.size(1));
+            const auto kv_width = static_cast<std::int64_t>(key.size(2));
+            const auto groups = static_cast<std::int64_t>(key_quantization.dynamic_scales.size(1));
+            const auto group_width = kv_width / groups;
+            const auto dequantize = [&](const Tensor& cache, const Tensor& scales) {
+                const auto codes = require(cache.data<std::int8_t>());
+                const auto factors = require(scales.data<float>());
+                std::vector<float> values(static_cast<std::size_t>(extent * kv_width));
+                for (std::int64_t row = 0; row < extent; ++row)
+                    for (std::int64_t g = 0; g < groups; ++g) {
+                        const float factor = factors[row * groups + g];
+                        for (std::int64_t i = 0; i < group_width; ++i)
+                            values[static_cast<std::size_t>(row * kv_width + g * group_width + i)] =
+                                static_cast<float>(
+                                    codes[static_cast<std::size_t>(row * kv_width + g * group_width + i)]) *
+                                factor;
+                    }
+                return cpu_tensor(*this, {1, extent, kv_width}, values, tensor::DType::F32);
+            };
+            return grouped_query_attention(query, dequantize(key, key_quantization.dynamic_scales),
+                                           dequantize(value, value_quantization.dynamic_scales), heads, key_value_heads,
+                                           mask, scale, key_start);
+        }
+        if (key.size(2) / key_quantization.dynamic_scales.size(1) > 32)
+            throw Failure({ErrorCode::INVALID_ARGUMENT, "Metal INT8 attention supports up to 32 columns/group"});
+        const auto key_length = !key_start && mask.size(-1) == 1 ? key.size(1) : mask.size(-1);
+        const std::array<std::int64_t, 4> attributes{heads, key_value_heads, key_start,
+                                                     static_cast<std::int64_t>(key_length)};
+        return impl_->run(
+            {Operation::ATTENTION, attributes, query.dtype(), scale},
+            {&query, &key, &value, &mask, &key_quantization.dynamic_scales, &value_quantization.dynamic_scales});
+    }
     const auto key_length = !key_start && mask.size(-1) == 1 ? key.size(1) : mask.size(-1);
     const auto parity_math = impl_->precision == core::InferencePrecision::QAT_FP32;
     const std::array<std::int64_t, 5> attributes{heads, key_value_heads, key_start,
@@ -1748,7 +1803,8 @@ auto Context::grouped_query_attention_causal(const Tensor& query, const Tensor& 
         query_positions.dtype() != tensor::DType::I32 || query_positions.device() != device() ||
         query_positions.dimensions() != 4 || query_positions.size(0) != 1 || query_positions.size(1) != 1 ||
         query_positions.size(2) != query.size(1) || query_positions.size(3) != 1)
-        throw Failure({ErrorCode::INVALID_ARGUMENT, "causal attention requires CUDA query positions and a positive scale"});
+        throw Failure(
+            {ErrorCode::INVALID_ARGUMENT, "causal attention requires CUDA query positions and a positive scale"});
     validate_attention_quantization(key, device(), key_quantization, value_quantization);
     const auto parity_math = impl_->precision == core::InferencePrecision::QAT_FP32;
     const std::array<std::int64_t, 7> attributes{

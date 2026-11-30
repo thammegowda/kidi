@@ -57,6 +57,8 @@ struct BlockwiseQuantization {
     std::vector<float> scales;
     std::vector<std::int32_t> zero_points;
     std::size_t block_size = 0;
+    /// Per-position F32 group scales [capacity, key_heads * groups_per_head] for dynamically quantized KV caches.
+    Tensor dynamic_scales;
 };
 
 /// Work applied to a projection's input before it is quantized. CUDA prefill fuses it into the projection's
@@ -173,10 +175,9 @@ public:
                                  std::int64_t key_start = 0, const BlockwiseQuantization& key_quantization = {},
                                  const BlockwiseQuantization& value_quantization = {}) -> Tensor;
     /// CUDA causal attention uses I32 query positions shaped [1, 1, queries, 1]; window 0 means unbounded history.
-    auto grouped_query_attention_causal(const Tensor& query, const Tensor& key, const Tensor& value,
-                                        std::int32_t heads, std::int32_t key_value_heads,
-                                        const Tensor& query_positions, std::int64_t window, float scale = 1.F,
-                                        std::int64_t key_start = 0,
+    auto grouped_query_attention_causal(const Tensor& query, const Tensor& key, const Tensor& value, std::int32_t heads,
+                                        std::int32_t key_value_heads, const Tensor& query_positions,
+                                        std::int64_t window, float scale = 1.F, std::int64_t key_start = 0,
                                         const BlockwiseQuantization& key_quantization = {},
                                         const BlockwiseQuantization& value_quantization = {}) -> Tensor;
     auto rotary(const Tensor& input, const Tensor& cosine, const Tensor& sine) -> Tensor;
@@ -295,14 +296,16 @@ public:
                             const Tensor& positions = {}, const Tensor& key_scales = {},
                             const Tensor& value_scales = {}) -> Tensor;
     /// Quantizes [tokens, heads, width] into I8 cache [1, capacity, heads * width] at cache rows `positions`, with F32
-    /// scales [capacity, heads * groups_per_head] (32 columns per group on CUDA and Metal). Other rows are unchanged.
+    /// scales [capacity, heads * groups_per_head] (32 columns per group on CUDA, up to 32 on Metal). Other rows are
+    /// unchanged.
     auto quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input, const Tensor& positions) -> void;
-    /// Unit-RMS-normalizes `destination` and `message` [tokens, width] and writes concatenated BF16 [tokens, 2 * width].
+    /// Unit-RMS-normalizes `destination` and `message` [tokens, width] and writes concatenated BF16 [tokens, 2 *
+    /// width].
     auto blend_prologue(const Tensor& destination, const Tensor& message, float epsilon) -> Tensor;
     /// Computes mixed = destination * (1 + tanh(forget)) + message * tanh(gain) from [tokens, 2 * width]
     /// `gain_forget`, RMS-normalizes by `norm` [width], and writes BF16 [tokens, width].
-    auto blend_epilogue(const Tensor& destination, const Tensor& message, const Tensor& gain_forget,
-                        const Tensor& norm, float epsilon) -> Tensor;
+    auto blend_epilogue(const Tensor& destination, const Tensor& message, const Tensor& gain_forget, const Tensor& norm,
+                        float epsilon) -> Tensor;
     auto rms_norm(const Tensor& input, const Tensor& scale, float epsilon,
                   std::optional<tensor::DType> output_dtype = std::nullopt) -> Tensor;
     auto rms_rotary(const Tensor& input, const Tensor& scale, const Tensor& cosine, const Tensor& sine, float epsilon)

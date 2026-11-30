@@ -108,11 +108,26 @@ public:
         return std::unexpected(Error{ErrorCode::UNSUPPORTED, "model does not support external lm_head index"});
     }
     virtual auto set_precision(core::InferencePrecision) noexcept -> void {}
-    virtual auto set_kv_cache_precision(core::KVCachePrecision) noexcept -> void {}
+    virtual auto validate_precision(core::InferencePrecision precision) const -> Result<void> {
+        if (precision == core::InferencePrecision::VQ3D_HYBRID)
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "selected precision is not implemented for this model"});
+        return {};
+    }
+    virtual auto set_kv_cache_precision(core::KVCachePrecision precision) noexcept -> void {
+        kv_cache_precision_ = precision;
+    }
     /// Storage dtype `create_state(capacity)` would allocate for the selected KV-cache precision.
-    virtual auto kv_cache_dtype(std::size_t) const -> Result<tensor::DType> { return tensor::DType::F32; }
+    virtual auto kv_cache_dtype(std::size_t) const -> Result<tensor::DType> {
+        if (kv_cache_precision_ == core::KVCachePrecision::AUTO || kv_cache_precision_ == core::KVCachePrecision::FP32)
+            return tensor::DType::F32;
+        return std::unexpected(
+            Error{ErrorCode::UNSUPPORTED, "selected KV-cache precision is not implemented for this model"});
+    }
     /// Whether a completed request state can be reset and reused for a new request.
     virtual auto supports_state_recycling() const noexcept -> bool { return false; }
+    virtual auto supports_prompt_lookup() const noexcept -> bool { return false; }
+    virtual auto supports_assistant_model() const noexcept -> bool { return false; }
 
     virtual auto rewind(LanguageModelState& state, std::size_t position) -> Result<void>;
     /// Records the state's current position as a rewind target (for models whose rewind is otherwise limited).
@@ -131,6 +146,9 @@ public:
 
     auto forward_token(std::span<const std::int32_t> tokens, LanguageModelState& state,
                        tensor::Tensor* hidden = nullptr) -> Result<std::int32_t>;
+
+private:
+    core::KVCachePrecision kv_cache_precision_ = core::KVCachePrecision::AUTO;
 };
 
 /// Decoder-only (and multimodal soft-token) causal language models -> driven by `inference::Generator`.
