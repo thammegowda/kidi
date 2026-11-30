@@ -2,7 +2,7 @@
 #include "kidi/layers/gemma4.h"
 #include "kidi/layers/audio.h"
 #include "cuda/runtime.h"
-#include "kidi_ops/backend.h"
+#include "runtime/backend.h"
 #include <algorithm>
 #include <array>
 #include <bit>

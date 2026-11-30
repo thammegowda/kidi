@@ -38,11 +38,11 @@ auto benchmark(std::int64_t width, std::int64_t columns, int bits, int group, st
     std::vector<double> host, gpu;
     for (int iteration = -4; iteration < 15; ++iteration) {
         const auto started = std::chrono::steady_clock::now();
-        auto batch = require(runtime::mps::CommandBatch::create());
+        auto batch = require(metal::CommandBatch::create());
         MPSCommandBuffer* wrapper = (__bridge MPSCommandBuffer*)batch.native_handle();
         id<MTLCommandBuffer> command = wrapper.commandBuffer;
         for (int invocation = 0; invocation < 16; ++invocation)
-            require(runtime::mps::encode_packed_linear(batch, input, packed.values, packed.scales, output, bits, group,
+            require(metal::encode_packed_linear(batch, input, packed.values, packed.scales, output, bits, group,
                                                        0.F, output_scale));
         require(batch.finish());
         if (iteration >= 0) {
@@ -80,12 +80,12 @@ auto benchmark(std::int64_t width, std::int64_t columns, int bits, int group, st
         std::vector<double> quantized_host, quantized_gpu;
         for (int iteration = -4; iteration < 15; ++iteration) {
             const auto started = std::chrono::steady_clock::now();
-            auto batch = require(runtime::mps::CommandBatch::create());
+            auto batch = require(metal::CommandBatch::create());
             MPSCommandBuffer* wrapper = (__bridge MPSCommandBuffer*)batch.native_handle();
             id<MTLCommandBuffer> command = wrapper.commandBuffer;
             for (int invocation = 0; invocation < 16; ++invocation) {
-                require(runtime::mps::encode_quantize_int8(batch, input_scale, input, quantized));
-                require(runtime::mps::encode_packed_linear(batch, quantized, packed.values, packed.scales, output, bits,
+                require(metal::encode_quantize_int8(batch, input_scale, input, quantized));
+                require(metal::encode_packed_linear(batch, quantized, packed.values, packed.scales, output, bits,
                                                            group, input_scale, output_scale));
             }
             require(batch.finish());
@@ -167,22 +167,22 @@ auto benchmark_gate_up(std::int64_t rows, std::int64_t width, std::int64_t colum
     const auto run = [&](bool fused) {
         std::vector<double> times;
         for (int iteration = -3; iteration < 10; ++iteration) {
-            auto batch = require(runtime::mps::CommandBatch::create());
+            auto batch = require(metal::CommandBatch::create());
             MPSCommandBuffer* wrapper = (__bridge MPSCommandBuffer*)batch.native_handle();
             id<MTLCommandBuffer> command = wrapper.commandBuffer;
             for (int invocation = 0; invocation < 8; ++invocation) {
-                require(runtime::mps::encode_quantize_int8(batch, INPUT_SCALE, input, quantized));
+                require(metal::encode_quantize_int8(batch, INPUT_SCALE, input, quantized));
                 if (fused) {
-                    require(runtime::mps::encode_packed_gate_up(batch, quantized, gate_up_weight, gate_up_scales,
+                    require(metal::encode_packed_gate_up(batch, quantized, gate_up_weight, gate_up_scales,
                                                                 actual, INPUT_SCALE, output_scales[0], HIDDEN_SCALE));
                 } else {
-                    require(runtime::mps::encode_packed_linear(batch, quantized, weights[0], scales[0], gate_output, 8,
+                    require(metal::encode_packed_linear(batch, quantized, weights[0], scales[0], gate_output, 8,
                                                                width, INPUT_SCALE, output_scales[0]));
-                    require(runtime::mps::encode_packed_linear(batch, quantized, weights[1], scales[1], up_output, 8,
+                    require(metal::encode_packed_linear(batch, quantized, weights[1], scales[1], up_output, 8,
                                                                width, INPUT_SCALE, output_scales[1]));
-                    require(runtime::mps::encode_eager(batch, runtime::Operation::GELU_MULTIPLY, 0,
+                    require(metal::encode_eager(batch, runtime::Operation::GELU_MULTIPLY, 0,
                                                        {&gate_output, &up_output}, hidden));
-                    require(runtime::mps::encode_quantize_int8(batch, HIDDEN_SCALE, hidden, expected));
+                    require(metal::encode_quantize_int8(batch, HIDDEN_SCALE, hidden, expected));
                 }
             }
             require(batch.finish());
@@ -212,7 +212,7 @@ auto cache_benchmark(std::int64_t rows) -> void {
     for (bool contiguous : {false, true}) {
         std::vector<double> times;
         for (int iteration = -2; iteration < 7; ++iteration) {
-            auto batch = require(runtime::mps::CommandBatch::create());
+            auto batch = require(metal::CommandBatch::create());
             MPSCommandBuffer* wrapper = (__bridge MPSCommandBuffer*)batch.native_handle();
             id<MTLCommandBuffer> command = wrapper.commandBuffer;
             for (int invocation = 0; invocation < 16; ++invocation) {

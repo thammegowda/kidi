@@ -1,5 +1,5 @@
 #include "kidi/tensor/backend.h"
-#include "kidi/tensor/metal.h"
+#include "metal/storage.h"
 #include "kidi/tensor/tensor.h"
 
 #import <Metal/Metal.h>
@@ -10,8 +10,14 @@
 #include <utility>
 #include <unistd.h>
 
-namespace kidi::tensor {
+namespace kidi::metal {
 namespace {
+using tensor::Backend;
+using tensor::Device;
+using tensor::DeviceKind;
+using tensor::element_size;
+using tensor::Storage;
+using tensor::Tensor;
 
 class MetalStorage final : public Storage {
 public:
@@ -160,24 +166,24 @@ private:
 
 } // namespace
 
-auto make_metal_backend() -> std::shared_ptr<Backend> { return std::make_shared<MetalBackend>(); }
-
-auto metal_memory_stats() -> MetalMemoryStats {
+auto memory_stats() -> MemoryStats {
     auto device = MTLCreateSystemDefaultDevice();
     return {device.currentAllocatedSize, device.recommendedMaxWorkingSetSize};
 }
 
-auto metal_buffer(const Tensor& tensor) -> Result<MetalBufferView> {
+auto buffer_view(const tensor::Tensor& tensor) -> Result<BufferView> {
     if (!tensor.defined() || tensor.device().kind != DeviceKind::A_GPU || !tensor.is_contiguous()) {
         return std::unexpected(
             Error{ErrorCode::INVALID_ARGUMENT, "Metal execution requires a contiguous Apple GPU tensor"});
     }
     auto storage = metal_storage(std::as_const(*tensor.storage_));
     if (!storage) return std::unexpected(std::move(storage.error()));
-    return MetalBufferView{
+    return BufferView{
         .handle = (__bridge void*)(*storage)->buffer(),
         .offset_bytes = static_cast<std::size_t>(tensor.storage_offset_) * element_size(tensor.dtype_),
     };
 }
 
-} // namespace kidi::tensor
+} // namespace kidi::metal
+
+auto kidi::tensor::make_metal_backend() -> std::shared_ptr<Backend> { return std::make_shared<metal::MetalBackend>(); }

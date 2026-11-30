@@ -3,7 +3,7 @@
 #include "metal/quantized_linear.h"
 #include "metal/eager_kernels.h"
 #include "kidi/ops/context.h"
-#include "kidi/tensor/metal.h"
+#include "metal/storage.h"
 #include <array>
 #include <bit>
 #include <map>
@@ -14,9 +14,16 @@
 #include <iostream>
 #include <unordered_set>
 
-namespace kidi::runtime {
+namespace kidi::metal {
 namespace {
 using ops::require;
+using runtime::AllocationStats;
+using runtime::Operation;
+using runtime::Operator;
+using runtime::OperatorBackend;
+using runtime::OperatorSpec;
+using runtime::OutputPool;
+using runtime::TensorInputs;
 using tensor::DType;
 using tensor::Tensor;
 auto input_major_weight(const Tensor& weight) -> Tensor {
@@ -31,7 +38,7 @@ auto input_major_weight(const Tensor& weight) -> Tensor {
                                      std::span<const std::int8_t>(values)));
 }
 struct Stream {
-    std::optional<mps::CommandBatch> batch;
+    std::optional<metal::CommandBatch> batch;
     std::vector<Tensor> pending;
     std::vector<const void*> pool_storages;
     std::vector<const void*> retained_storages;
@@ -156,9 +163,9 @@ struct Stream {
         return {std::move(output), reusable};
     }
     auto invalidate_packed_input(const Tensor& tensor) -> void { invalidate_cached_source(tensor); }
-    auto commands() -> mps::CommandBatch& {
+    auto commands() -> metal::CommandBatch& {
         if (!batch)
-            batch = require(mps::CommandBatch::create());
+            batch = require(metal::CommandBatch::create());
         else
             require(batch->restart());
         return *batch;
@@ -166,7 +173,7 @@ struct Stream {
     auto synchronize() -> void {
         if (batch) require(batch->finish());
         if (profile_memory) {
-            const auto memory = tensor::metal_memory_stats();
+            const auto memory = metal::memory_stats();
             observed_device_bytes = std::max(observed_device_bytes, memory.allocated_bytes);
             recommended_working_set_bytes = memory.recommended_working_set_bytes;
         }
@@ -181,15 +188,15 @@ public:
     enum class AudioMode { NONE, CONV1D, SNAKE_CONV1D, SNAKE_LINEAR, CONV_TRANSPOSE_FOLD, SNAKE };
 
     Stream& stream;
-    std::optional<mps::Executable> executable;
-    std::optional<mps::QuantizedLinear> quantized;
+    std::optional<metal::Executable> executable;
+    std::optional<metal::QuantizedLinear> quantized;
     Tensor packed_weight, packed_scales;
     Tensor ffn_gate_up_weight, ffn_gate_up_scales, ffn_down_weight, ffn_down_scales;
     float ffn_gate_up_output_scale = 0;
     float ffn_down_input_scale = 0, ffn_down_output_scale = 0;
     Tensor prefill_weight;
     Tensor audio_constant;
-    std::shared_ptr<const mps::Executable> prefill_executable;
+    std::shared_ptr<const metal::Executable> prefill_executable;
     std::int32_t packed_bits = 0, packed_group = 0;
     float packed_input_scale = 0, packed_output_scale = 0;
     std::vector<std::int64_t> shape;
@@ -219,35 +226,35 @@ public:
                                              static_cast<std::int64_t>((inputs[0].size(-1) + 1023) / 1024),
                                              std::int64_t{2}};
             auto scratch = stream.acquire(temporary_shape, DType::F32);
-            require(mps::encode_greedy_token(stream.commands(), inputs[0], scratch, output));
+            require(metal::encode_greedy_token(stream.commands(), inputs[0], scratch, output));
         } else if (quantize_int8) {
-            require(mps::encode_quantize_int8(stream.commands(), epsilon, inputs[0], output));
+            require(metal::encode_quantize_int8(stream.commands(), epsilon, inputs[0], output));
         } else if (audio_mode == AudioMode::CONV1D || audio_mode == AudioMode::SNAKE_CONV1D) {
             auto columns = stream.acquire(audio_intermediate_shape, DType::F32);
             const auto* alpha = audio_mode == AudioMode::SNAKE_CONV1D ? &audio_constant : nullptr;
-            require(mps::encode_audio_unfold(stream.commands(), inputs[0], alpha, columns, audio_attributes[0],
+            require(metal::encode_audio_unfold(stream.commands(), inputs[0], alpha, columns, audio_attributes[0],
                                              audio_attributes[1], audio_attributes[2], audio_attributes[3]));
             require(quantized->encode(stream.commands(), columns, output));
         } else if (audio_mode == AudioMode::SNAKE_LINEAR) {
             auto activated = stream.acquire(inputs[0].shape(), DType::F32);
-            require(mps::encode_snake(stream.commands(), inputs[0], audio_constant, activated));
+            require(metal::encode_snake(stream.commands(), inputs[0], audio_constant, activated));
             require(quantized->encode(stream.commands(), activated, output));
         } else if (audio_mode == AudioMode::CONV_TRANSPOSE_FOLD) {
-            require(mps::encode_conv_transpose_fold(stream.commands(), inputs[0], audio_constant, output,
+            require(metal::encode_conv_transpose_fold(stream.commands(), inputs[0], audio_constant, output,
                                                     audio_attributes[0], audio_attributes[1], audio_attributes[2],
                                                     audio_attributes[3]));
         } else if (audio_mode == AudioMode::SNAKE) {
-            require(mps::encode_snake(stream.commands(), inputs[0], audio_constant, output));
+            require(metal::encode_snake(stream.commands(), inputs[0], audio_constant, output));
         } else if (eager)
-            require(mps::encode_eager(stream.commands(), operation, epsilon, inputs, output, attributes));
+            require(metal::encode_eager(stream.commands(), operation, epsilon, inputs, output, attributes));
         else if (fused) {
             if (operation == Operation::QUANTIZE_CACHE) {
                 auto cache = inputs[2];
                 auto scales = inputs[3];
                 require(
-                    mps::encode_quantize_cache_i8(stream.commands(), inputs[0], inputs[1], cache, scales, attributes));
+                    metal::encode_quantize_cache_i8(stream.commands(), inputs[0], inputs[1], cache, scales, attributes));
             } else {
-                require(mps::encode_fused(stream.commands(), operation, attributes, epsilon, inputs, output));
+                require(metal::encode_fused(stream.commands(), operation, attributes, epsilon, inputs, output));
             }
         } else if (vq != VqMode::NONE) {
             const bool gated = vq == VqMode::EXPERT_GATE;
@@ -265,9 +272,9 @@ public:
             const auto rows = tiled ? inputs[1].size(1) * 64 : inputs[1].size(1);
             if (tiled) {
                 constexpr std::size_t MAX_PREFILL_FLOATS = (64 << 20) / sizeof(float);
-                if (tokens >= 16 && mps::supports_mpp() && inputs[1].storage_offset() % 16 == 0 &&
+                if (tokens >= 16 && metal::supports_mpp() && inputs[1].storage_offset() % 16 == 0 &&
                     (gated || tokens * top <= MAX_PREFILL_FLOATS / rows)) {
-                    const auto route_words = mps::vq_expert_route_words(tokens, top, inputs[1].size(0));
+                    const auto route_words = metal::vq_expert_route_words(tokens, top, inputs[1].size(0));
                     if (route_words) {
                         route_scratch = stream.acquire(std::array{route_words}, DType::I32);
                         if (!gated) {
@@ -282,7 +289,7 @@ public:
                     const auto packed_width = k_pad / group * 64;
                     constexpr std::size_t MAX_PREFILL_FLOATS = (64 << 20) / sizeof(float);
                     if (in_rows <= MAX_PREFILL_FLOATS / packed_width && tokens * top <= MAX_PREFILL_FLOATS / rows) {
-                        const auto route_words = mps::vq_expert_route_words(tokens, top, inputs[1].size(0));
+                        const auto route_words = metal::vq_expert_route_words(tokens, top, inputs[1].size(0));
                         if (route_words) {
                             route_scratch = stream.acquire(std::array{route_words}, DType::I32);
                             interleaved = stream.acquire(
@@ -296,21 +303,21 @@ public:
                     pair_scratch = stream.acquire(projection_shape, DType::F32);
                 }
             }
-            require(mps::encode_vq_experts(stream.commands(), inputs[0], inputs[1], inputs[2], inputs[3], routes, x_rot,
+            require(metal::encode_vq_experts(stream.commands(), inputs[0], inputs[1], inputs[2], inputs[3], routes, x_rot,
                                            interleaved, pair_scratch, route_scratch, output, vq_dim, gated, gate_cap,
                                            up_cap));
         } else if (quantized)
             require(quantized->encode(stream.commands(), inputs[0], output));
         else if (gated_feed_forward) {
             auto [packed, reusable] = stream.packed_input(inputs[0], packed_input_scale);
-            if (!reusable) require(mps::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0], packed));
+            if (!reusable) require(metal::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0], packed));
             auto hidden_shape = std::vector<std::int64_t>(inputs[0].shape().begin(), inputs[0].shape().end());
             hidden_shape.back() = ffn_gate_up_weight.size(0) / 2;
             auto hidden = stream.packed_intermediate(hidden_shape);
-            require(mps::encode_packed_gate_up(stream.commands(), packed, ffn_gate_up_weight, ffn_gate_up_scales,
+            require(metal::encode_packed_gate_up(stream.commands(), packed, ffn_gate_up_weight, ffn_gate_up_scales,
                                                hidden, packed_input_scale, ffn_gate_up_output_scale,
                                                ffn_down_input_scale));
-            require(mps::encode_packed_linear(stream.commands(), hidden, ffn_down_weight, ffn_down_scales, output,
+            require(metal::encode_packed_linear(stream.commands(), hidden, ffn_down_weight, ffn_down_scales, output,
                                               packed_bits, static_cast<std::int32_t>(hidden.size(-1)),
                                               ffn_down_input_scale, ffn_down_output_scale, false));
         } else if (packed_bits) {
@@ -319,23 +326,23 @@ public:
                                     packed_group == inputs[0].size(-1) && packed_input_scale > 0;
             const bool mpp_f16_i8 = !prefill_executable && !vector_projection && rows >= 4 && packed_bits == 8 &&
                                     packed_group == inputs[0].size(-1) && packed_input_scale == 0.F &&
-                                    inputs[0].dtype() == DType::F32 && mps::supports_mpp();
+                                    inputs[0].dtype() == DType::F32 && metal::supports_mpp();
             Tensor calibrated_input;
             if (integer_w8) {
                 auto [packed, reusable] = stream.packed_input(inputs[0], packed_input_scale);
                 calibrated_input = std::move(packed);
                 if (!reusable)
                     require(
-                        mps::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0], calibrated_input));
+                        metal::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0], calibrated_input));
             } else if (mpp_f16_i8) {
                 auto [half, reusable] = stream.half_input(inputs[0]);
                 calibrated_input = std::move(half);
                 if (!reusable)
                     require(
-                        mps::encode_eager(stream.commands(), Operation::CAST, 0.F, inputs.first(1), calibrated_input));
+                        metal::encode_eager(stream.commands(), Operation::CAST, 0.F, inputs.first(1), calibrated_input));
             } else if (packed_input_scale > 0) {
                 calibrated_input = stream.acquire(inputs[0].shape(), prefill_executable ? DType::F16 : DType::F32);
-                require(mps::encode_eager(stream.commands(), Operation::STATIC_ROUND, packed_input_scale,
+                require(metal::encode_eager(stream.commands(), Operation::STATIC_ROUND, packed_input_scale,
                                           inputs.first(1), calibrated_input));
             }
             if (prefill_executable) {
@@ -344,7 +351,7 @@ public:
                     const std::array<std::int64_t, 2> matrix_shape{static_cast<std::int64_t>(packed_weight.size(0)),
                                                                    static_cast<std::int64_t>(inputs[0].size(-1))};
                     weight = stream.acquire(matrix_shape, DType::F16);
-                    require(mps::encode_expand_packed_weight(stream.commands(), packed_weight, packed_scales, weight,
+                    require(metal::encode_expand_packed_weight(stream.commands(), packed_weight, packed_scales, weight,
                                                              packed_bits, packed_group));
                 }
                 const std::array feeds{calibrated_input.defined() ? calibrated_input : inputs[0], weight};
@@ -352,10 +359,10 @@ public:
                 std::array outputs{projected};
                 require(prefill_executable->encode(stream.commands(), feeds, outputs));
                 if (packed_output_scale > 0)
-                    require(mps::encode_eager(stream.commands(), Operation::STATIC_ROUND, packed_output_scale,
+                    require(metal::encode_eager(stream.commands(), Operation::STATIC_ROUND, packed_output_scale,
                                               {&projected}, output));
             } else {
-                require(mps::encode_packed_linear(
+                require(metal::encode_packed_linear(
                     stream.commands(), calibrated_input.defined() ? calibrated_input : inputs[0], packed_weight,
                     packed_scales, output, packed_bits, packed_group, integer_w8 ? packed_input_scale : 0.F,
                     packed_output_scale, vector_projection));
@@ -682,7 +689,7 @@ public:
             if (snake) result->audio_constant = require(inputs[1].to(tensor::Device::apple_gpu()));
             const auto weight = input_major_weight(inputs[weight_index]);
             result->quantized =
-                require(mps::QuantizedLinear::create(weight, inputs[weight_index + 1], inputs[weight_index + 2]));
+                require(metal::QuantizedLinear::create(weight, inputs[weight_index + 1], inputs[weight_index + 2]));
             auto prepared =
                 require(Tensor::empty(result->audio_intermediate_shape, DType::F32, tensor::Device::apple_gpu()));
             require(result->quantized->prepare(prepared));
@@ -700,7 +707,7 @@ public:
             result->dtype = DType::F32;
             result->dynamic_count = 1;
             const auto weight = input_major_weight(inputs[2]);
-            result->quantized = require(mps::QuantizedLinear::create(weight, inputs[3], inputs[4]));
+            result->quantized = require(metal::QuantizedLinear::create(weight, inputs[3], inputs[4]));
             require(result->quantized->prepare(inputs[0]));
             return result;
         }
@@ -765,7 +772,7 @@ public:
                     stream_.retain(device_weight);
                     stream_.retain(device_scales);
                     stream_.retain(expanded);
-                    require(mps::encode_expand_packed_weight(stream_.commands(), device_weight, device_scales, expanded,
+                    require(metal::encode_expand_packed_weight(stream_.commands(), device_weight, device_scales, expanded,
                                                              8, result->packed_group));
                     found =
                         prefill_weights_.emplace(key, PrefillWeight{inputs[1], inputs[2], std::move(expanded)}).first;
@@ -777,12 +784,12 @@ public:
                 program_key.push_back(-8);
                 auto program = prefill_programs_.find(program_key);
                 if (program == prefill_programs_.end()) {
-                    auto graph = require(mps::Graph::create());
+                    auto graph = require(metal::Graph::create());
                     const std::array feeds{graph.placeholder(inputs[0].shape(), DType::F32),
                                            graph.placeholder(matrix_shape, DType::F16)};
                     const auto hidden = graph.matmul(graph.cast(feeds[0], DType::F16), feeds[1], false, true);
                     const std::array outputs{graph.cast(hidden, DType::F32)};
-                    auto executable = std::make_shared<mps::Executable>(require(graph.compile(feeds, outputs)));
+                    auto executable = std::make_shared<metal::Executable>(require(graph.compile(feeds, outputs)));
                     if (prefill_programs_.size() >= 128) prefill_programs_.clear();
                     program = prefill_programs_.emplace(std::move(program_key), std::move(executable)).first;
                 }
@@ -791,7 +798,7 @@ public:
             }
             result->dynamic_count = 1;
             const auto weight = spec.attributes[0] ? input_major_weight(inputs[1]) : inputs[1];
-            result->quantized = require(mps::QuantizedLinear::create(weight, inputs[2], inputs[3]));
+            result->quantized = require(metal::QuantizedLinear::create(weight, inputs[2], inputs[3]));
             require(result->quantized->prepare(inputs[0]));
             result->shape.assign(inputs[0].shape().begin(), inputs[0].shape().end());
             result->shape.back() = inputs[1].size(spec.attributes[0] ? 0 : 1);
@@ -844,7 +851,7 @@ public:
                         stream_.retain(result->packed_weight);
                         stream_.retain(result->packed_scales);
                         stream_.retain(expanded);
-                        require(mps::encode_expand_packed_weight(stream_.commands(), result->packed_weight,
+                        require(metal::encode_expand_packed_weight(stream_.commands(), result->packed_weight,
                                                                  result->packed_scales, expanded, result->packed_bits,
                                                                  result->packed_group));
                         found = prefill_weights_.emplace(key, PrefillWeight{inputs[1], inputs[2], std::move(expanded)})
@@ -858,13 +865,13 @@ public:
                 program_key.push_back(spec.epsilon > 0);
                 auto program = prefill_programs_.find(program_key);
                 if (program == prefill_programs_.end()) {
-                    auto graph = require(mps::Graph::create());
+                    auto graph = require(metal::Graph::create());
                     const std::array feeds{
                         graph.placeholder(inputs[0].shape(), spec.epsilon > 0 ? DType::F16 : DType::F32),
                         graph.placeholder(matrix_shape, DType::F16)};
                     const auto hidden = graph.matmul(graph.cast(feeds[0], DType::F16), feeds[1], false, true);
                     const std::array outputs{graph.cast(hidden, DType::F32)};
-                    auto executable = std::make_shared<mps::Executable>(require(graph.compile(feeds, outputs)));
+                    auto executable = std::make_shared<metal::Executable>(require(graph.compile(feeds, outputs)));
                     if (prefill_programs_.size() >= 128) prefill_programs_.clear();
                     program = prefill_programs_.emplace(std::move(program_key), std::move(executable)).first;
                 }
@@ -872,8 +879,8 @@ public:
             }
             return result;
         }
-        auto graph = require(mps::Graph::create());
-        std::vector<mps::Value> operands, feeds;
+        auto graph = require(metal::Graph::create());
+        std::vector<metal::Value> operands, feeds;
         const bool paired = spec.operation == Operation::RESIDUAL_NORM;
         const auto constant = !spec.dynamic_parameters &&
                               (spec.operation == Operation::LINEAR || spec.operation == Operation::LAYER_NORM ||
@@ -889,8 +896,8 @@ public:
             }
         }
         result->dynamic_count = feeds.size();
-        mps::Value output;
-        mps::Value residual;
+        metal::Value output;
+        metal::Value residual;
         const std::array<std::int64_t, 1> axis{static_cast<std::int64_t>(inputs[0].dimensions()) - 1};
         switch (spec.operation) {
             case Operation::GELU_MULTIPLY:
@@ -1084,9 +1091,12 @@ private:
     };
     std::map<std::tuple<const std::byte*, const std::byte*, std::int32_t, std::int32_t>, PrefillWeight>
         prefill_weights_;
-    std::map<std::vector<std::int64_t>, std::shared_ptr<const mps::Executable>> prefill_programs_;
+    std::map<std::vector<std::int64_t>, std::shared_ptr<const metal::Executable>> prefill_programs_;
     Stream stream_;
 };
 } // namespace
-auto metal_operators() -> std::unique_ptr<OperatorBackend> { return std::make_unique<MetalBackend>(); }
-} // namespace kidi::runtime
+} // namespace kidi::metal
+
+auto kidi::runtime::metal_operators() -> std::unique_ptr<OperatorBackend> {
+    return std::make_unique<metal::MetalBackend>();
+}

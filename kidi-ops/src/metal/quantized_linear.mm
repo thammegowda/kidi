@@ -1,5 +1,5 @@
 #include "metal/quantized_linear.h"
-#include "kidi/tensor/metal.h"
+#include "metal/storage.h"
 #include "quantized_linear_metal_source.h"
 #include "vq_kernels_metal_source.h"
 #include "mpp_kernels_metal_source.h"
@@ -21,7 +21,8 @@
 #include <string>
 #include <utility>
 
-namespace kidi::runtime::mps {
+namespace kidi::metal {
+using runtime::TensorInputs;
 namespace {
 using tensor::Device;
 using tensor::DType;
@@ -115,7 +116,7 @@ auto packed_pipelines(std::uint32_t bits, std::uint32_t group_size, bool output_
     return result;
 }
 auto bind(id<MTLComputeCommandEncoder> encoder, const Tensor& tensor, NSUInteger index) -> Result<void> {
-    auto buffer = tensor::metal_buffer(tensor);
+    auto buffer = metal::buffer_view(tensor);
     if (!buffer) return std::unexpected(std::move(buffer.error()));
     [encoder setBuffer:(__bridge id<MTLBuffer>)buffer->handle offset:buffer->offset_bytes atIndex:index];
     return {};
@@ -943,4 +944,4 @@ auto QuantizedLinear::run(const Tensor& input, Tensor& output) -> Result<void> {
     if (!status) return status;
     return batch->finish();
 }
-} // namespace kidi::runtime::mps
+} // namespace kidi::metal

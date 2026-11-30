@@ -14,7 +14,7 @@
 #include "kidi/tensor/tensor.h"
 #include "kidi/runtime/operator.h"
 
-namespace kidi::runtime::mps {
+namespace kidi::metal {
 
 class CommandBatch;
 
@@ -42,7 +42,8 @@ public:
     Executable(const Executable&) = delete;
     auto operator=(const Executable&) -> Executable& = delete;
 
-    auto encode(CommandBatch& batch, TensorInputs inputs, std::span<tensor::Tensor> outputs) const -> Result<void>;
+    auto encode(CommandBatch& batch, runtime::TensorInputs inputs, std::span<tensor::Tensor> outputs) const
+        -> Result<void>;
     auto output_shapes() const -> Result<std::vector<std::vector<std::int64_t>>>;
 
 private:
@@ -112,4 +113,4 @@ private:
     std::shared_ptr<Impl> impl_;
 };
 
-} // namespace kidi::runtime::mps
+} // namespace kidi::metal

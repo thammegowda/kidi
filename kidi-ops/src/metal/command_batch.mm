@@ -1,6 +1,6 @@
 #include "metal/command_batch.h"
 #include "kidi/tensor/tensor.h"
-#include "kidi/tensor/metal.h"
+#include "metal/storage.h"
 #include "command_batch_metal_source.h"
 
 #import <Foundation/Foundation.h>
@@ -16,7 +16,7 @@
 #include <limits>
 #include <vector>
 
-namespace kidi::runtime::mps {
+namespace kidi::metal {
 namespace {
 auto command_queue() -> id<MTLCommandQueue> {
     static id<MTLCommandQueue> queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
@@ -117,7 +117,7 @@ auto CommandBatch::copy_(const tensor::Tensor& source, tensor::Tensor& destinati
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid in-place Metal copy"});
     auto writable = destination.host_bytes();
     if (!writable) return std::unexpected(std::move(writable.error()));
-    auto from = tensor::metal_buffer(source), to = tensor::metal_buffer(destination);
+    auto from = metal::buffer_view(source), to = metal::buffer_view(destination);
     if (!from) return std::unexpected(std::move(from.error()));
     if (!to) return std::unexpected(std::move(to.error()));
     if (from->handle == to->handle && from->offset_bytes < to->offset_bytes + destination.nbytes() &&
@@ -144,7 +144,7 @@ auto CommandBatch::copy_slice_(const tensor::Tensor& source, tensor::Tensor& des
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Metal contiguous slice copy"});
     auto writable = destination.host_bytes();
     if (!writable) return std::unexpected(std::move(writable.error()));
-    auto from = tensor::metal_buffer(source), to = tensor::metal_buffer(destination);
+    auto from = metal::buffer_view(source), to = metal::buffer_view(destination);
     if (!from) return std::unexpected(std::move(from.error()));
     if (!to) return std::unexpected(std::move(to.error()));
     tensor::Tensor snapshot;
@@ -156,7 +156,7 @@ auto CommandBatch::copy_slice_(const tensor::Tensor& source, tensor::Tensor& des
         snapshot = std::move(*temporary);
         auto status = copy_(source, snapshot);
         if (!status) return status;
-        from = tensor::metal_buffer(snapshot);
+        from = metal::buffer_view(snapshot);
         if (!from) return std::unexpected(std::move(from.error()));
     }
     impl_->end_compute();
@@ -180,8 +180,8 @@ auto CommandBatch::scatter_(tensor::Tensor& destination, const tensor::Tensor& u
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid in-place Metal scatter"});
     auto writable = destination.host_bytes();
     if (!writable) return std::unexpected(std::move(writable.error()));
-    auto target = tensor::metal_buffer(destination), source = tensor::metal_buffer(updates),
-         slots = tensor::metal_buffer(indices);
+    auto target = metal::buffer_view(destination), source = metal::buffer_view(updates),
+         slots = metal::buffer_view(indices);
     if (!target) return std::unexpected(std::move(target.error()));
     if (!source) return std::unexpected(std::move(source.error()));
     if (!slots) return std::unexpected(std::move(slots.error()));
@@ -197,7 +197,7 @@ auto CommandBatch::scatter_(tensor::Tensor& destination, const tensor::Tensor& u
         update_snapshot = std::move(*snapshot);
         auto copied = copy_(updates, update_snapshot);
         if (!copied) return copied;
-        source = tensor::metal_buffer(update_snapshot);
+        source = metal::buffer_view(update_snapshot);
         if (!source) return std::unexpected(std::move(source.error()));
     }
     if (slots->handle == target->handle && slots->offset_bytes < target->offset_bytes + destination.nbytes() &&
@@ -208,7 +208,7 @@ auto CommandBatch::scatter_(tensor::Tensor& destination, const tensor::Tensor& u
         index_snapshot = std::move(*snapshot);
         auto copied = copy_(indices, index_snapshot);
         if (!copied) return copied;
-        slots = tensor::metal_buffer(index_snapshot);
+        slots = metal::buffer_view(index_snapshot);
         if (!slots) return std::unexpected(std::move(slots.error()));
     }
     auto error = index_error_buffer();
@@ -288,4 +288,4 @@ auto CommandBatch::finish() -> Result<void> {
     }
     return {};
 }
-} // namespace kidi::runtime::mps
+} // namespace kidi::metal

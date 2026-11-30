@@ -198,6 +198,14 @@ endif()
 option(KIDI_ENABLE_VULKAN "Build the Vulkan GPU backend" ${ANDROID})
 option(KIDI_ENABLE_QNN "Build the Qualcomm NPU step compiler (loads QNN at runtime)" ${ANDROID})
 set(KIDI_QNN_SDK "" CACHE PATH "QAIRT SDK root providing QNN headers for the NPU backend and benchmarks")
+
+function(kidi_embed_text input output symbol)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${input}")
+    file(READ "${input}" KIDI_EMBEDDED_TEXT)
+    set(KIDI_EMBEDDED_SYMBOL "${symbol}")
+    configure_file("${kidi_SOURCE_DIR}/cmake/embed_text.h.in" "${output}" @ONLY)
+endfunction()
+
 add_subdirectory(kidi-ops)
 if(KIDI_ENABLE_VULKAN)
     include(cmake/vulkan.cmake)
@@ -305,13 +313,6 @@ if(KIDI_BUILD_BENCHMARKS)
     endif()
 endif()
 
-function(kidi_embed_text input output symbol)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${input}")
-    file(READ "${input}" KIDI_EMBEDDED_TEXT)
-    set(KIDI_EMBEDDED_SYMBOL "${symbol}")
-    configure_file("${kidi_SOURCE_DIR}/cmake/embed_text.h.in" "${output}" @ONLY)
-endfunction()
-
 set(KIDI_CHECKPOINT_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/generated/checkpoint")
 file(MAKE_DIRECTORY "${KIDI_CHECKPOINT_GENERATED}")
 kidi_embed_text(
@@ -342,42 +343,6 @@ target_link_libraries(kidi
         kidi::zlib
         ${CMAKE_DL_LIBS}
 )
-
-if(APPLE)
-    enable_language(OBJCXX)
-    find_library(KIDI_FOUNDATION_FRAMEWORK Foundation REQUIRED)
-    find_library(KIDI_METAL_FRAMEWORK Metal REQUIRED)
-    find_library(KIDI_MPS_FRAMEWORK MetalPerformanceShaders REQUIRED)
-    find_library(KIDI_MPSGRAPH_FRAMEWORK MetalPerformanceShadersGraph REQUIRED)
-    find_library(KIDI_ACCELERATE_FRAMEWORK Accelerate REQUIRED)
-    add_subdirectory(kidi-ops/src/metal)
-    target_compile_definitions(kidi PRIVATE KIDI_HAS_METAL=1)
-    target_link_libraries(kidi
-        PRIVATE
-            ${KIDI_FOUNDATION_FRAMEWORK}
-            ${KIDI_METAL_FRAMEWORK}
-            ${KIDI_MPS_FRAMEWORK}
-            ${KIDI_MPSGRAPH_FRAMEWORK}
-            ${KIDI_ACCELERATE_FRAMEWORK}
-    )
-
-    if(KIDI_BUILD_BENCHMARKS)
-        add_executable(kidi_metal_packed_bench benchmarks/metal/packed_linear_bench.mm)
-        set_source_files_properties(benchmarks/metal/packed_linear_bench.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-        target_link_libraries(kidi_metal_packed_bench PRIVATE kidi::kidi ${KIDI_METAL_FRAMEWORK} ${KIDI_MPS_FRAMEWORK})
-        add_executable(kidi_metal_int8_bench benchmarks/metal/int8_linear_bench.cpp)
-        target_link_libraries(kidi_metal_int8_bench PRIVATE kidi::kidi)
-        add_executable(kidi_metal_lowering_bench benchmarks/metal/lowering_bench.mm)
-        set_source_files_properties(benchmarks/metal/lowering_bench.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-        target_link_libraries(kidi_metal_lowering_bench
-            PRIVATE
-                kidi::kidi
-                ${KIDI_FOUNDATION_FRAMEWORK}
-                ${KIDI_METAL_FRAMEWORK}
-                ${KIDI_MPSGRAPH_FRAMEWORK}
-        )
-    endif()
-endif()
 
 if(NOT EMSCRIPTEN)
     set(LITEAPP_BUILD_TESTS OFF CACHE BOOL "Build LiteApp's GoogleTest suite" FORCE)

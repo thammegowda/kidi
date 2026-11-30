@@ -12,9 +12,10 @@
 #include <string>
 #include <utility>
 
-#include "kidi/tensor/metal.h"
+#include "metal/storage.h"
 
-namespace kidi::runtime::mps {
+namespace kidi::metal {
+using runtime::TensorInputs;
 namespace {
 
 auto ns_string(std::string_view value) -> NSString* {
@@ -112,7 +113,7 @@ struct Graph::Impl {
 
 struct Executable::Impl {
     struct BindingView {
-        tensor::MetalBufferView buffer;
+        metal::BufferView buffer;
         tensor::DType dtype;
         std::vector<std::int64_t> shape;
     };
@@ -547,7 +548,7 @@ auto Executable::encode(CommandBatch& batch, TensorInputs inputs, std::span<tens
                     if (current[index].dtype() != previous[index].dtype ||
                         !std::ranges::equal(current[index].shape(), previous[index].shape))
                         return false;
-                    auto buffer = tensor::metal_buffer(current[index]);
+                    auto buffer = metal::buffer_view(current[index]);
                     const auto& old_buffer = previous[index].buffer;
                     if (!buffer || buffer->handle != old_buffer.handle ||
                         buffer->offset_bytes != old_buffer.offset_bytes)
@@ -563,7 +564,7 @@ auto Executable::encode(CommandBatch& batch, TensorInputs inputs, std::span<tens
                 NSMutableArray<MPSGraphTensorData*>* input_data = [NSMutableArray arrayWithCapacity:inputs.size()];
                 for (const auto index : impl_->input_order) {
                     const auto& input = inputs[index];
-                    auto buffer = tensor::metal_buffer(input);
+                    auto buffer = metal::buffer_view(input);
                     auto type = mps_type(input.dtype());
                     if (!buffer) return std::unexpected(std::move(buffer.error()));
                     if (!type) return std::unexpected(std::move(type.error()));
@@ -579,7 +580,7 @@ auto Executable::encode(CommandBatch& batch, TensorInputs inputs, std::span<tens
                 NSMutableArray<MPSGraphTensorData*>* output_data = [NSMutableArray arrayWithCapacity:outputs.size()];
                 for (const auto index : impl_->output_order) {
                     auto& output = outputs[index];
-                    auto buffer = tensor::metal_buffer(output);
+                    auto buffer = metal::buffer_view(output);
                     auto type = mps_type(output.dtype());
                     if (!buffer) return std::unexpected(std::move(buffer.error()));
                     if (!type) return std::unexpected(std::move(type.error()));
@@ -597,13 +598,13 @@ auto Executable::encode(CommandBatch& batch, TensorInputs inputs, std::span<tens
                 input_views.reserve(inputs.size());
                 output_views.reserve(outputs.size());
                 for (std::size_t index = 0; index < inputs.size(); ++index) {
-                    auto buffer = tensor::metal_buffer(inputs[index]);
+                    auto buffer = metal::buffer_view(inputs[index]);
                     if (!buffer) return std::unexpected(std::move(buffer.error()));
                     input_views.push_back(
                         {*buffer, inputs[index].dtype(), {inputs[index].shape().begin(), inputs[index].shape().end()}});
                 }
                 for (const auto& output : outputs) {
-                    auto buffer = tensor::metal_buffer(output);
+                    auto buffer = metal::buffer_view(output);
                     if (!buffer) return std::unexpected(std::move(buffer.error()));
                     output_views.push_back({*buffer, output.dtype(), {output.shape().begin(), output.shape().end()}});
                 }
@@ -633,4 +634,4 @@ auto Executable::encode(CommandBatch& batch, TensorInputs inputs, std::span<tens
     }
 }
 
-} // namespace kidi::runtime::mps
+} // namespace kidi::metal

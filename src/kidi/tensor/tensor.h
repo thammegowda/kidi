@@ -22,6 +22,11 @@ struct BufferView;
 auto buffer_view(const tensor::Tensor& tensor) -> Result<BufferView>;
 } // namespace kidi::cuda
 
+namespace kidi::metal {
+struct BufferView;
+auto buffer_view(const tensor::Tensor& tensor) -> Result<BufferView>;
+} // namespace kidi::metal
+
 namespace kidi::tensor {
 
 namespace detail {
@@ -75,7 +80,6 @@ private:
 };
 } // namespace detail
 
-struct MetalBufferView;
 struct WebGpuBufferView;
 class RowSource;
 auto external_tensor(std::vector<std::int64_t> shape, DType dtype, std::shared_ptr<const RowSource> source)
@@ -165,7 +169,7 @@ private:
     Tensor(std::shared_ptr<Backend> backend, std::shared_ptr<Storage> storage, DType dtype, detail::Dimensions shape,
            detail::Dimensions strides, std::int64_t storage_offset) noexcept;
 
-    friend auto metal_buffer(const Tensor& tensor) -> Result<MetalBufferView>;
+    friend auto metal::buffer_view(const Tensor& tensor) -> Result<metal::BufferView>;
     friend auto cuda::buffer_view(const Tensor& tensor) -> Result<cuda::BufferView>;
     friend auto web_gpu_buffer(const Tensor& tensor) -> Result<WebGpuBufferView>;
     friend auto adopt_web_gpu_buffer(std::uint32_t handle, std::vector<std::int64_t> shape, DType dtype,

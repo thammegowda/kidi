@@ -1,6 +1,6 @@
 #include "metal/eager_kernels.h"
 #include "metal/quantized_linear.h"
-#include "kidi/tensor/metal.h"
+#include "metal/storage.h"
 #include "eager_kernels_metal_source.h"
 
 #import <Foundation/Foundation.h>
@@ -10,7 +10,9 @@
 #include <bit>
 #include <mutex>
 
-namespace kidi::runtime::mps {
+namespace kidi::metal {
+using runtime::Operation;
+using runtime::TensorInputs;
 namespace {
 struct Pipelines {
     id<MTLComputePipelineState> rms, pointwise, round_to_half, greedy_token, quantize_int8;
@@ -91,7 +93,7 @@ struct AudioGeometry {
 };
 
 auto bind_audio(id<MTLComputeCommandEncoder> encoder, const tensor::Tensor& tensor, NSUInteger index) -> Result<void> {
-    auto view = tensor::metal_buffer(tensor);
+    auto view = metal::buffer_view(tensor);
     if (!view) return std::unexpected(std::move(view.error()));
     [encoder setBuffer:(__bridge id<MTLBuffer>)view->handle offset:view->offset_bytes atIndex:index];
     return {};
@@ -117,8 +119,8 @@ auto encode_greedy_token(CommandBatch& batch, const tensor::Tensor& input, tenso
                          tensor::Tensor& output) -> Result<void> {
     auto shared = pipelines();
     if (!shared) return std::unexpected(std::move(shared.error()));
-    auto source = tensor::metal_buffer(input), temporary = tensor::metal_buffer(scratch),
-         target = tensor::metal_buffer(output);
+    auto source = metal::buffer_view(input), temporary = metal::buffer_view(scratch),
+         target = metal::buffer_view(output);
     if (!source) return std::unexpected(std::move(source.error()));
     if (!temporary) return std::unexpected(std::move(temporary.error()));
     if (!target) return std::unexpected(std::move(target.error()));
@@ -145,7 +147,7 @@ auto encode_quantize_int8(CommandBatch& batch, float scale, const tensor::Tensor
     -> Result<void> {
     auto shared = pipelines();
     if (!shared) return std::unexpected(std::move(shared.error()));
-    auto source = tensor::metal_buffer(input), target = tensor::metal_buffer(output);
+    auto source = metal::buffer_view(input), target = metal::buffer_view(output);
     if (!source) return std::unexpected(std::move(source.error()));
     if (!target) return std::unexpected(std::move(target.error()));
     const struct {
@@ -173,7 +175,7 @@ auto encode_eager(CommandBatch& batch, Operation operation, float epsilon, Tenso
     id<MTLComputeCommandEncoder> encoder = (__bridge id<MTLComputeCommandEncoder>)*handle;
     const auto bind_to = [&](id<MTLComputeCommandEncoder> enc, const tensor::Tensor& tensor,
                              NSUInteger index) -> Result<void> {
-        auto view = tensor::metal_buffer(tensor);
+        auto view = metal::buffer_view(tensor);
         if (!view) return std::unexpected(std::move(view.error()));
         [enc setBuffer:(__bridge id<MTLBuffer>)view->handle offset:view->offset_bytes atIndex:index];
         return {};
@@ -287,7 +289,7 @@ auto encode_eager(CommandBatch& batch, Operation operation, float epsilon, Tenso
                attribute_float(0),
                attribute_float(1)};
     const auto bind = [&](const tensor::Tensor& tensor, NSUInteger index) -> Result<void> {
-        auto view = tensor::metal_buffer(tensor);
+        auto view = metal::buffer_view(tensor);
         if (!view) return std::unexpected(std::move(view.error()));
         [encoder setBuffer:(__bridge id<MTLBuffer>)view->handle offset:view->offset_bytes atIndex:index];
         return {};
@@ -337,7 +339,7 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
     Result<void> status;
     const auto bind = [&](const tensor::Tensor& tensor, NSUInteger index) {
         if (!status) return;
-        auto view = tensor::metal_buffer(tensor);
+        auto view = metal::buffer_view(tensor);
         if (!view) {
             status = std::unexpected(std::move(view.error()));
             return;
@@ -684,4 +686,4 @@ auto encode_quantize_cache_i8(CommandBatch& batch, const tensor::Tensor& input, 
     }
     return status;
 }
-} // namespace kidi::runtime::mps
+} // namespace kidi::metal

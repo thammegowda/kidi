@@ -3,7 +3,7 @@
 #include "kidi/graph/compiler.h"
 #include "kidi/graph/session.h"
 #include "kidi/runtime/operator.h"
-#include "kidi_ops/backend.h"
+#include "runtime/backend.h"
 
 #include "kidi/ops/quantization.h"
 #include "kidi/ops/cpu_kernels.h"

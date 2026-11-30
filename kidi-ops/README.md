@@ -10,7 +10,7 @@ layout in `tests/`. Benchmark sources live with the backend they measure.
 | [`src/metal`](src/metal) | Storage, prepared operators, and Metal graph execution | Metal kernels and command batching |
 | [`src/qnn`](src/qnn) | QNN captured-step compiler and runtime loading | Standalone Qualcomm HTP op package and config under [`htp/`](src/qnn/htp) |
 
-Tests live in [`tests/cuda`](tests/cuda) and [`tests/qnn`](tests/qnn), with
+Tests live in [`tests/cuda`](tests/cuda), [`tests/metal`](tests/metal), and [`tests/qnn`](tests/qnn), with
 SDK-independent math tests and simulator tests under [`tests/qnn/htp`](tests/qnn/htp).
 
 For a new accelerator, gate its subdirectory on its enable option and use
@@ -22,7 +22,7 @@ and SDK-specific types inside that module. Reuse Kidi core's
 accelerator such as QNN needs only the captured-step interface. YNNPACK owns
 CPU kernels.
 
-[`accelerator_operators`](src/kidi_ops/backend.h) selects the common
+[`accelerator_operators`](src/runtime/backend.h) selects the common
 `runtime::OperatorBackend` interface for CUDA and Metal. Its `prepare` method
 throws for unsupported operations. QNN's direct eager interface currently
 returns an unsupported error; its existing graph compiler remains available.
@@ -38,7 +38,7 @@ separate from inference.
 ## Metal
 
 The Metal module owns Apple GPU storage, prepared operators, command batching,
-and Metal kernels. It is built on Apple platforms.
+Metal kernels, and benchmarks. It is built on Apple platforms.
 
 ## Qualcomm QNN
 

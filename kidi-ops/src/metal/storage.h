@@ -5,20 +5,21 @@
 #include "kidi/core/error.h"
 
 namespace kidi::tensor {
-
 class Tensor;
+}
 
-struct MetalBufferView {
+namespace kidi::metal {
+struct BufferView {
     void* handle;
     std::size_t offset_bytes;
 };
 
-struct MetalMemoryStats {
+struct MemoryStats {
     std::size_t allocated_bytes = 0;
     std::size_t recommended_working_set_bytes = 0;
 };
 
-auto metal_buffer(const Tensor& tensor) -> Result<MetalBufferView>;
-auto metal_memory_stats() -> MetalMemoryStats;
+auto buffer_view(const tensor::Tensor& tensor) -> Result<BufferView>;
+auto memory_stats() -> MemoryStats;
 
-} // namespace kidi::tensor
+} // namespace kidi::metal

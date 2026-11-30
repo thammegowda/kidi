@@ -7,7 +7,7 @@
 #include "kidi/runtime/operator.h"
 #include "metal/command_batch.h"
 
-namespace kidi::runtime::mps {
+namespace kidi::metal {
 auto encode_expand_packed_weight(CommandBatch& batch, const tensor::Tensor& weight, const tensor::Tensor& scales,
                                  tensor::Tensor& output, std::int32_t bits, std::int32_t group_size) -> Result<void>;
 auto encode_packed_linear(CommandBatch& batch, const tensor::Tensor& input, const tensor::Tensor& weight,
@@ -28,10 +28,10 @@ auto encode_vq_experts(CommandBatch& batch, const tensor::Tensor& input, const t
                        float gate_cap, float up_cap) -> Result<void>;
 /// Metal 4 Flash-style tiled relative attention (head width 128, tokens >= 16); returns false when Metal 4 is
 /// unavailable so callers fall back to the Metal 3 kernel.
-auto encode_relative_attention_mpp(CommandBatch& batch, std::span<const std::int64_t> attributes, TensorInputs inputs,
-                                   tensor::Tensor& output) -> Result<bool>;
+auto encode_relative_attention_mpp(CommandBatch& batch, std::span<const std::int64_t> attributes,
+                                   runtime::TensorInputs inputs, tensor::Tensor& output) -> Result<bool>;
 auto encode_attention_i8_mpp(CommandBatch& batch, std::span<const std::int64_t> attributes, float scale,
-                             TensorInputs inputs, tensor::Tensor& output) -> Result<bool>;
+                             runtime::TensorInputs inputs, tensor::Tensor& output) -> Result<bool>;
 auto supports_mpp() -> bool;
 
 class QuantizedLinear {
@@ -50,4 +50,4 @@ private:
     explicit QuantizedLinear(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
 };
-} // namespace kidi::runtime::mps
+} // namespace kidi::metal

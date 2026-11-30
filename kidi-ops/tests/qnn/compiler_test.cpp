@@ -1,7 +1,7 @@
 #include "kidi/graph/compiler.h"
 #include "kidi/ops/context.h"
 #include "kidi/runtime/operator.h"
-#include "kidi_ops/backend.h"
+#include "runtime/backend.h"
 
 #include <algorithm>
 #include <array>

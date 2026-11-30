@@ -9,7 +9,7 @@ namespace kidi::tensor {
 class Tensor;
 }
 
-namespace kidi::runtime::mps {
+namespace kidi::metal {
 class CommandBatch {
 public:
     CommandBatch(CommandBatch&&) noexcept;
@@ -33,4 +33,4 @@ private:
     explicit CommandBatch(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
 };
-} // namespace kidi::runtime::mps
+} // namespace kidi::metal

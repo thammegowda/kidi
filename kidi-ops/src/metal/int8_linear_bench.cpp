@@ -42,7 +42,7 @@ auto benchmark(std::int64_t width, std::int64_t columns, std::int64_t rows) -> v
     auto bias_tensor = take(Tensor::from_host({columns}, std::span<const float>(bias)));
     auto input = take(Tensor::from_host({rows, width}, std::span<const float>(inputs), Device::apple_gpu()));
     auto output = take(Tensor::empty({rows, columns}, DType::F32, Device::apple_gpu()));
-    auto kernel = take(kidi::runtime::mps::QuantizedLinear::create(weight_tensor, scale_tensor, bias_tensor));
+    auto kernel = take(kidi::metal::QuantizedLinear::create(weight_tensor, scale_tensor, bias_tensor));
     check(kernel.prepare(input));
     for (int warmup = 0; warmup < 20; ++warmup) check(kernel.run(input, output));
     auto values = take(output.data<float>());
@@ -63,7 +63,7 @@ auto benchmark(std::int64_t width, std::int64_t columns, std::int64_t rows) -> v
         check(kernel.run(input, output));
         sync.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
         start = Clock::now();
-        auto batch = take(kidi::runtime::mps::CommandBatch::create());
+        auto batch = take(kidi::metal::CommandBatch::create());
         for (int invocation = 0; invocation < 16; ++invocation) check(kernel.encode(batch, input, output));
         check(batch.finish());
         queued.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count() / 16);
