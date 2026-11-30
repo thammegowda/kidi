@@ -238,22 +238,30 @@ auto Qwen3_5Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQuan
 }
 
 auto Qwen3_5Impl::kv_cache_dtype(std::size_t capacity) const -> Result<tensor::DType> {
+    if (!capacity || capacity > max_positions_)
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 cache capacity"});
+    const bool int8_supported =
+        (device().kind == tensor::DeviceKind::A_GPU || device().kind == tensor::DeviceKind::CPU) && head_width_ <= 256;
+    const auto activation = context_->activation_dtype();
+    const bool bf16_supported = device().capabilities().attention.accepts_cache(activation, DType::BF16);
     if (kv_cache_precision_ == core::KVCachePrecision::INT8) {
-        if ((device().kind != tensor::DeviceKind::A_GPU && device().kind != tensor::DeviceKind::CPU) ||
-            head_width_ > 256 || !capacity || capacity > max_positions_)
+        if (!int8_supported)
             return std::unexpected(
                 Error{ErrorCode::UNSUPPORTED, "Qwen3.5 INT8 KV cache requires CPU or Metal with head_dim <= 256"});
         return DType::I8;
     }
-    const auto activation = context_->activation_dtype();
-    if (const auto requested = core::cache_dtype(kv_cache_precision_)) {
-        if (!device().capabilities().attention.accepts_cache(activation, *requested))
-            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "KV-cache precision " +
-                                                                     std::string(core::to_string(kv_cache_precision_)) +
-                                                                     " is unsupported by this model or backend"});
-        return *requested;
+    if (kv_cache_precision_ == core::KVCachePrecision::BF16) {
+        if (!bf16_supported)
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "Qwen3.5 BF16 KV cache is unsupported on this backend"});
+        return DType::BF16;
     }
-    return activation;
+    if (kv_cache_precision_ != core::KVCachePrecision::AUTO)
+        return std::unexpected(
+            Error{ErrorCode::UNSUPPORTED, "Qwen3.5 KV cache requires INT8 or BF16; FP32 is disabled"});
+    if (int8_supported) return DType::I8;
+    if (bf16_supported) return DType::BF16;
+    return std::unexpected(Error{ErrorCode::UNSUPPORTED, "Qwen3.5 requires INT8 or BF16 KV-cache support"});
 }
 
 auto Qwen3_5Impl::create_state(std::size_t capacity) -> Result<std::unique_ptr<LanguageModelState>> {

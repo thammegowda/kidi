@@ -79,10 +79,11 @@ protected:
 };
 
 TEST_F(Qwen3_5Test, PrefillMatchesReference) {
+    EXPECT_EQ(require(model->kv_cache_dtype(16)), kidi::tensor::DType::I8);
     auto state = require(model->create_state(16));
     const auto logits = values_of<float>(require(model->forward(reference.tokens, *state, true)));
     ASSERT_EQ(logits.size(), reference.logits.size()) << "logits must be narrowed to the unpadded vocabulary";
-    EXPECT_LT(max_difference(logits, reference.logits), 1e-4F);
+    EXPECT_LT(max_difference(logits, reference.logits), 1e-2F);
 }
 
 TEST_F(Qwen3_5Test, ChunkedPrefillMatchesReference) {
@@ -93,7 +94,7 @@ TEST_F(Qwen3_5Test, ChunkedPrefillMatchesReference) {
         values_of<float>(require(model->forward(std::span(reference.tokens).subspan(PREFIX), *state, true)));
     const auto expected = std::span(reference.logits).subspan(PREFIX * vocabulary);
     ASSERT_EQ(logits.size(), expected.size());
-    EXPECT_LT(max_difference(logits, expected), 1e-4F);
+    EXPECT_LT(max_difference(logits, expected), 1e-2F);
 }
 
 TEST_F(Qwen3_5Test, LowBitPrefillAndDecodeUseTheSameWeights) {
@@ -125,7 +126,7 @@ TEST_F(Qwen3_5Test, DecodeAndRewindMatchReference) {
     require(model->mark_rewind_point(*state));
     for (auto pass = 0; pass < 2; ++pass) {
         for (auto token = PROMPT; token < reference.tokens.size(); ++token)
-            EXPECT_LT(max_difference(step(*state, token), row(token)), 1e-4F) << "pass " << pass << " token " << token;
+            EXPECT_LT(max_difference(step(*state, token), row(token)), 1e-2F) << "pass " << pass << " token " << token;
         EXPECT_EQ(model->rewind_floor(*state, PROMPT + 1), PROMPT);
         require(model->rewind(*state, PROMPT));
     }
@@ -133,7 +134,7 @@ TEST_F(Qwen3_5Test, DecodeAndRewindMatchReference) {
     EXPECT_FALSE(model->rewind(*state, PROMPT - 1)) << "linear attention cannot rewind to an unmarked position";
     require(model->rewind(*state, 0));
     for (std::size_t token = 0; token < reference.tokens.size(); ++token)
-        EXPECT_LT(max_difference(step(*state, token), row(token)), 1e-4F) << "after reset, token " << token;
+        EXPECT_LT(max_difference(step(*state, token), row(token)), 1e-2F) << "after reset, token " << token;
 }
 
 auto available(kidi::tensor::Device device) -> bool {
@@ -154,7 +155,7 @@ auto expect_device_matches_reference(kidi::tensor::Device device) -> void {
     auto full = require(model->create_state(16));
     EXPECT_LT(
         max_difference(values_of<float>(require(model->forward(reference.tokens, *full, true))), reference.logits),
-        1e-4F);
+        1e-2F);
 
     constexpr std::size_t PROMPT = 3;
     auto state = require(model->create_state(16));
@@ -164,7 +165,7 @@ auto expect_device_matches_reference(kidi::tensor::Device device) -> void {
         for (auto token = PROMPT; token < reference.tokens.size(); ++token) {
             const auto logits =
                 values_of<float>(require(model->forward(std::span(reference.tokens).subspan(token, 1), *state)));
-            EXPECT_LT(max_difference(logits, row(token)), 1e-4F) << "pass " << pass << " token " << token;
+            EXPECT_LT(max_difference(logits, row(token)), 1e-2F) << "pass " << pass << " token " << token;
         }
         require(model->rewind(*state, PROMPT));
     }
@@ -238,7 +239,7 @@ TEST(Qwen3_5MetalTest, GrowStateAndMultipleRewindPointsMatchReference) {
     for (std::size_t token = 2; token < reference.tokens.size(); ++token) {
         const auto logits =
             values_of<float>(require(model->forward(std::span(reference.tokens).subspan(token, 1), *state)));
-        EXPECT_LT(max_difference(logits, row(token)), 1e-4F) << "token " << token;
+        EXPECT_LT(max_difference(logits, row(token)), 1e-2F) << "token " << token;
     }
 }
 
@@ -249,6 +250,9 @@ TEST(Qwen3_5MetalTest, Int8KvCachePrefillGrowAndDecodeMatchReference) {
     const kidi::ModuleScope scope(kidi::tensor::DType::F32, true, device);
     auto model = require(kidi::model::Qwen3_5Impl::create(YAML::LoadFile((directory / "config.json").string())));
     require(model->set_checkpoint(require(kidi::checkpoint::Weights::load(directory / "model.safetensors"))));
+    EXPECT_EQ(require(model->kv_cache_dtype(16)), kidi::tensor::DType::I8);
+    model->set_kv_cache_precision(kidi::core::KVCachePrecision::FP32);
+    EXPECT_FALSE(model->kv_cache_dtype(16).has_value());
     model->set_kv_cache_precision(kidi::core::KVCachePrecision::INT8);
     EXPECT_EQ(require(model->kv_cache_dtype(16)), kidi::tensor::DType::I8);
 
@@ -371,7 +375,7 @@ TEST_F(Qwen3_5VisionTest, ImagePromptLogitsMatchReference) {
         require(state->attach_embeddings({span}));
         const auto logits = values_of<float>(require(model->forward(tokens, *state, true)));
         ASSERT_EQ(logits.size(), expected.size());
-        EXPECT_LT(max_difference(logits, expected), 1e-4F);
+        EXPECT_LT(max_difference(logits, expected), 1e-2F);
     }
     // Chunks split the image span, and the text after it decodes one token at a time with shifted positions.
     auto state = require(model->create_state(tokens.size()));
@@ -381,10 +385,10 @@ TEST_F(Qwen3_5VisionTest, ImagePromptLogitsMatchReference) {
     const auto chunk =
         values_of<float>(require(model->forward(std::span(tokens).subspan(split, decoded - split), *state, true)));
     EXPECT_LT(max_difference(chunk, std::span(expected).subspan(split * vocabulary, (decoded - split) * vocabulary)),
-              1e-4F);
+              1e-2F);
     for (auto token = decoded; token < tokens.size(); ++token) {
         const auto logits = values_of<float>(require(model->forward(std::span(tokens).subspan(token, 1), *state)));
-        EXPECT_LT(max_difference(logits, std::span(expected).subspan(token * vocabulary, vocabulary)), 1e-4F)
+        EXPECT_LT(max_difference(logits, std::span(expected).subspan(token * vocabulary, vocabulary)), 1e-2F)
             << "token " << token;
     }
 }

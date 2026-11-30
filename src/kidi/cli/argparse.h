@@ -222,6 +222,7 @@ public:
     auto operator=(ArgumentParser&&) -> ArgumentParser& = delete;
 
     auto description(std::string value) -> ArgumentParser&;
+    auto epilog(std::string value) -> ArgumentParser&;
     auto version(std::string value) -> ArgumentParser&;
 
     template <typename... Names>
@@ -254,6 +255,7 @@ private:
 
     std::string program_;
     std::string description_;
+    std::string epilog_;
     std::optional<std::string> version_;
     std::vector<std::unique_ptr<Argument>> arguments_;
     std::unordered_map<std::string, Argument*> options_;

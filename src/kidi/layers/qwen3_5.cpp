@@ -100,8 +100,10 @@ auto Qwen3_5AttentionImpl::forward(ops::Context& context, const Tensor& input, Q
         context.quantize_cache_(cache.key, cache.key_quantization.dynamic_scales, key_rows, *step.positions);
         context.quantize_cache_(cache.value, cache.value_quantization.dynamic_scales, value_rows, *step.positions);
     } else {
-        context.copy_slice_(cache.key, key, 1, static_cast<std::int64_t>(step.position));
-        context.copy_slice_(cache.value, value, 1, static_cast<std::int64_t>(step.position));
+        auto key_store = key.dtype() == cache.key.dtype() ? key : context.cast(key, cache.key.dtype());
+        auto value_store = value.dtype() == cache.value.dtype() ? value : context.cast(value, cache.value.dtype());
+        context.copy_slice_(cache.key, key_store, 1, static_cast<std::int64_t>(step.position));
+        context.copy_slice_(cache.value, value_store, 1, static_cast<std::int64_t>(step.position));
     }
     const auto extent = static_cast<std::int64_t>(step.position) + tokens;
     const auto prefix = [&](const Tensor& memory) {

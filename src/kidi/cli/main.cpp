@@ -263,9 +263,8 @@ auto load_session(const kidi::cli::Namespace& arguments, const std::filesystem::
         return std::unexpected(kidi::Error{kidi::ErrorCode::INVALID_ARGUMENT, "invalid KV-cache precision"});
     const auto prompt_lookup = arguments.get<bool>("prompt_lookup");
     if (arguments.contains("draft_tokens") && assistant_directory.empty() && !prompt_lookup)
-        return std::unexpected(
-            kidi::Error{kidi::ErrorCode::INVALID_ARGUMENT,
-                        "--draft-tokens requires --assistant-model or --prompt-lookup"});
+        return std::unexpected(kidi::Error{kidi::ErrorCode::INVALID_ARGUMENT,
+                                           "--draft-tokens requires --assistant-model or --prompt-lookup"});
     const auto draft_tokens =
         arguments.contains("draft_tokens") ? arguments.get<std::size_t>("draft_tokens") : std::size_t{3};
     if (arguments.contains("metal_prefill_cache_mib"))
@@ -273,15 +272,14 @@ auto load_session(const kidi::cli::Namespace& arguments, const std::filesystem::
                                                           std::numeric_limits<std::size_t>::max() >> 20)
                                                  << 20);
     const auto started = std::chrono::steady_clock::now();
-    auto loaded =
-        kidi::inference::Generator::load(directory, {.device = device,
-                                                     .precision = *precision,
-                                                     .kv_cache_precision = *kv_cache_precision,
-                                                     .packed_prefill = arguments.get<bool>("packed_prefill"),
-                                                     .dense_lm_head = arguments.get<bool>("dense_lm_head"),
-                                                     .assistant_model = assistant_directory,
-                                                     .prompt_lookup = prompt_lookup,
-                                                     .draft_tokens = draft_tokens});
+    auto loaded = kidi::inference::Generator::load(directory, {.device = device,
+                                                               .precision = *precision,
+                                                               .kv_cache_precision = *kv_cache_precision,
+                                                               .packed_prefill = arguments.get<bool>("packed_prefill"),
+                                                               .dense_lm_head = arguments.get<bool>("dense_lm_head"),
+                                                               .assistant_model = assistant_directory,
+                                                               .prompt_lookup = prompt_lookup,
+                                                               .draft_tokens = draft_tokens});
     if (!loaded) return std::unexpected(std::move(loaded.error()));
     const auto load_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
@@ -843,12 +841,27 @@ auto synthesize_command(const kidi::cli::Namespace& arguments, const std::filesy
     return 0;
 }
 
+auto format_model_examples(std::string_view task = {}) -> std::string {
+    const auto groups = kidi::checkpoint::package_examples(task);
+    if (groups.empty()) return {};
+    std::string output = "example --model IDs:\n";
+    for (const auto& group : groups) {
+        output += "  " + group.type;
+        const std::size_t pad = group.type.size() < 20 ? 20 - group.type.size() : 2;
+        for (std::size_t i = 0; i < group.examples.size(); ++i) {
+            output += std::string(i == 0 ? pad : 22, ' ') + group.examples[i] + "\n";
+        }
+    }
+    return output;
+}
+
 } // namespace
 
 auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const Launcher& launcher) -> int {
     kidi::cli::log::set_level(kidi::cli::log::Level::INFO);
     kidi::cli::ArgumentParser parser("kidi", "Run translation, transcription, text generation and TTS models.");
     parser.version("kidi " + std::string(kidi::version()));
+    parser.epilog(format_model_examples());
     parser.add_argument("--log-level")
         .dest("log_level")
         .default_value(std::string("info"))
@@ -859,15 +872,20 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
     auto& agent_parser = commands.add_parser(
         "agent", "local agent shell for chat and workspace tasks, with shared background inference");
     kidi::cli::configure_managed_agent_parser(agent_parser);
+    agent_parser.epilog(format_model_examples("chat"));
 #endif
     auto& index_parser = commands.add_parser("index", "build a reusable CPU HNSW index for a model");
     kidi::cli::configure_index_parser(index_parser);
+    index_parser.epilog(format_model_examples("chat"));
     auto& translate_parser = commands.add_parser("translate", "translate one Moses-tokenized line per input line");
     translate_parser.description("Translate with an RTG model. Output preserves input order.");
+    translate_parser.epilog(format_model_examples("translation"));
     auto& generate_parser = commands.add_parser("generate", "generate one reply per JSONL chat request");
     generate_parser.description("Generate with a chat model reading JSONL messages. Output preserves input order.");
+    generate_parser.epilog(format_model_examples("chat"));
     auto& serve_parser = commands.add_parser("serve", "serve an OpenAI-compatible chat completions API");
     serve_parser.description("Serve /v1/chat/completions with streaming, reasoning, and tool calls over HTTP.");
+    serve_parser.epilog(format_model_examples("chat"));
     serve_parser.add_argument("--host").default_value(std::string("127.0.0.1"));
     serve_parser.add_argument("--port").default_value<std::int32_t>(8000);
     serve_parser.add_argument("--served-model-name")
@@ -888,8 +906,10 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
         "Transcribe or translate speech with Whisper Tiny, Base, Small, Large-v3, or Large-v3-Turbo. Long WAV files "
         "are processed "
         "in bounded windows with one loaded model.");
+    transcribe_parser.epilog(format_model_examples("asr"));
     auto& synthesize_parser = commands.add_parser("synthesize", "synthesize speech from text");
     synthesize_parser.description("Synthesize a mono WAV file with a TTS model.");
+    synthesize_parser.epilog(format_model_examples("tts"));
     generate_parser.add_argument("--max-active")
         .dest("max_active")
         .type<std::size_t>()
@@ -1015,6 +1035,7 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
 
     auto& inspect_parser = commands.add_parser("inspect", "inspect a model package");
     inspect_parser.description("Inspect an RTG, Gemma 4, OmniVoice, Kokoro, or direct Whisper model package.");
+    inspect_parser.epilog(format_model_examples());
     inspect_parser.add_argument("-m", "--model")
         .type<std::filesystem::path>()
         .required()

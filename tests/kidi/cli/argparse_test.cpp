@@ -132,4 +132,12 @@ TEST_F(ArgparseTest, RejectsMissingRequired) {
     }
 }
 
+TEST_F(ArgparseTest, AppendsEpilogToHelp) {
+    parser.epilog("example --model IDs:\n  demo  @org/model\n");
+    constexpr std::array<std::string_view, 1> HELP_ARGUMENTS = {"--help"};
+    const auto help = parser.parse_args(HELP_ARGUMENTS);
+    EXPECT_EQ(help.status(), kidi::cli::ParseStatus::HELP);
+    EXPECT_TRUE(help.output().ends_with("\nexample --model IDs:\n  demo  @org/model\n"));
+}
+
 } // namespace

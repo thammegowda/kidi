@@ -50,8 +50,9 @@ const auto RTG_MANIFEST = R"({
 class ConfigTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        directory = std::filesystem::temp_directory_path() /
-                    (std::string("kidi-config-test-") + ::testing::UnitTest::GetInstance()->current_test_info()->name());
+        directory =
+            std::filesystem::temp_directory_path() /
+            (std::string("kidi-config-test-") + ::testing::UnitTest::GetInstance()->current_test_info()->name());
         std::filesystem::remove_all(directory);
         std::filesystem::create_directories(directory);
         write(directory / "model.safetensors");
@@ -99,7 +100,7 @@ TEST_F(ConfigTest, RejectsInvalidManifestPaths) {
             auto result = kidi::checkpoint::load_config(directory / "invalid.json");
             ASSERT_FALSE(result);
             EXPECT_EQ(result.error().code, std::string_view(bad_path) == "missing" ? kidi::ErrorCode::IO
-                                                                                 : kidi::ErrorCode::INVALID_MANIFEST);
+                                                                                   : kidi::ErrorCode::INVALID_MANIFEST);
         }
     }
 }
@@ -220,9 +221,9 @@ TEST_F(ConfigTest, ImportsGemmaHubConfig) {
                 document["quantization_config"] = YAML::Null;
             write(directory / "config.json", YAML::Dump(document));
             const auto imported = kidi::checkpoint::load_config(directory);
-            SCOPED_TRACE(::testing::Message() << "Gemma runtime import failed for hidden=" << hidden
-                                              << " quantized=" << quantized << ": "
-                                              << (imported ? YAML::Dump(*imported) : imported.error().message));
+            SCOPED_TRACE(::testing::Message()
+                         << "Gemma runtime import failed for hidden=" << hidden << " quantized=" << quantized << ": "
+                         << (imported ? YAML::Dump(*imported) : imported.error().message));
             ASSERT_TRUE(imported.has_value());
             EXPECT_EQ((*imported)["model"]["type"].as<std::string>(), "gemma4");
             EXPECT_EQ((*imported)["model"]["hidden_size"].as<int>(), hidden);
@@ -373,8 +374,8 @@ TEST_F(ConfigTest, ConcurrentProcessesSharePreparedCheckpoint) {
     const auto policy = [](const YAML::Node& config) -> kidi::Result<kidi::checkpoint::Preparation> {
         auto result = FixtureModel::preparation(config);
         if (!result) return result;
-        result->convert = [](const YAML::Node& model, const kidi::checkpoint::Weights& weights)
-            -> kidi::Result<kidi::StateDict> {
+        result->convert = [](const YAML::Node& model,
+                             const kidi::checkpoint::Weights& weights) -> kidi::Result<kidi::StateDict> {
             std::ofstream(model["marker"].as<std::string>(), std::ios::app) << "converted\n";
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             return weights.state_dict();
@@ -400,5 +401,18 @@ TEST_F(ConfigTest, ConcurrentProcessesSharePreparedCheckpoint) {
     EXPECT_FALSE(std::getline(marker, line)) << "concurrent callers must not convert twice";
 }
 #endif
+
+TEST(PackageExamplesTest, ListsExampleIdsByTask) {
+    const auto all = kidi::checkpoint::package_examples();
+    EXPECT_FALSE(all.empty());
+    for (const auto& entry : all) {
+        EXPECT_FALSE(entry.type.empty());
+        EXPECT_FALSE(entry.examples.empty());
+        for (const auto& id : entry.examples) EXPECT_TRUE(id.starts_with('@')) << id;
+    }
+    const auto chat = kidi::checkpoint::package_examples("chat");
+    EXPECT_TRUE(std::ranges::any_of(chat, [](const auto& entry) { return entry.type == "qwen3_5"; }));
+    EXPECT_FALSE(std::ranges::any_of(chat, [](const auto& entry) { return entry.type == "whisper"; }));
+}
 
 } // namespace

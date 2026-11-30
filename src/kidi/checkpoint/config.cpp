@@ -24,6 +24,7 @@ struct PackageSpec {
     std::vector<std::string> files;
     std::vector<std::string> sidecars;
     std::vector<std::string> stop_tokens;
+    std::vector<std::string> examples;
 };
 
 auto string_list(const YAML::Node& node) -> std::vector<std::string> {
@@ -53,6 +54,7 @@ auto package_specs() -> const std::vector<PackageSpec>& {
             spec.files = string_list(node["files"]);
             spec.sidecars = string_list(node["sidecars"]);
             spec.stop_tokens = string_list(node["stop_tokens"]);
+            spec.examples = string_list(node["examples"]);
             parsed.push_back(std::move(spec));
         }
         return parsed;
@@ -125,8 +127,7 @@ auto resolve_weights(const std::filesystem::path& directory, const std::filesyst
         }
     }
     if (source.empty() || !std::filesystem::is_regular_file(source))
-        return std::unexpected(
-            Error{ErrorCode::IO, "checkpoint weights not found in " + directory.string()});
+        return std::unexpected(Error{ErrorCode::IO, "checkpoint weights not found in " + directory.string()});
     YAML::Node result;
     result["path"] = source.string();
     std::ifstream stream(source, std::ios::binary);
@@ -174,6 +175,22 @@ auto is_weight_file(std::string_view name) -> bool {
 auto native_qat(const YAML::Node& model_config) -> bool {
     const auto quantization = model_config["quantization_config"];
     return quantization && quantization.IsMap() && quantization["quant_method"].as<std::string>("") == "gemma";
+}
+
+auto package_examples(std::string_view task) -> std::vector<PackageExample> {
+    std::vector<PackageExample> result;
+    for (const auto& spec : package_specs()) {
+        if (spec.examples.empty()) continue;
+        if (!task.empty() && spec.task != task) continue;
+        auto found = std::ranges::find(result, spec.type, &PackageExample::type);
+        if (found == result.end()) {
+            result.push_back({spec.type, spec.task, spec.examples});
+        } else {
+            for (const auto& example : spec.examples)
+                if (!std::ranges::contains(found->examples, example)) found->examples.push_back(example);
+        }
+    }
+    return result;
 }
 
 auto hub_files(const YAML::Node& document, bool all_weights) -> Result<std::vector<std::string>> {
@@ -300,8 +317,7 @@ auto load_config(const std::filesystem::path& path) -> Result<YAML::Node> {
                 (!config["model"]["quantization_config"] || config["model"]["quantization_config"].IsNull()))
                 config["model"]["quantization_config"] = YAML::Clone(quantization);
         }
-        if (const auto model_quant = config["model"]["quantization_config"];
-            model_quant && model_quant.IsNull())
+        if (const auto model_quant = config["model"]["quantization_config"]; model_quant && model_quant.IsNull())
             config["model"].remove("quantization_config");
         if (spec->task == "chat") {
             config["generation"] = YAML::Node(YAML::NodeType::Map);
