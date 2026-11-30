@@ -252,6 +252,8 @@ CUDA_VISIBLE_DEVICES= ./build-release/kidi agent --restart \
 ```
 
 Q4 and Q8 quantize weights in memory at startup and use packed CPU projections for prefill and decode.
+On Apple silicon, `--backend mps --precision q8` (or `q4`) runs the same model on Metal with packed GPU
+projections; it is several times faster than the CPU backend for both prefill and decode.
 Use `--precision q8` for less weight-quantization error; neither mode modifies the original checkpoint.
 Runtime operator preparation can still make the first request slower. When benchmarking with
 `kidi generate --profile`, warm up first and measure the phases separately: prefill throughput is

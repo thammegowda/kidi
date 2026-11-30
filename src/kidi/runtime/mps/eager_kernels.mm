@@ -17,7 +17,7 @@ struct Pipelines {
     id<MTLComputePipelineState> audio_unfold, snake_audio, conv_transpose_fold;
     id<MTLComputePipelineState> route_experts, residual_mix, short_convolution, l2_clip, relative_attention;
     id<MTLComputePipelineState> blend_prologue, blend_epilogue, slice_f32, concat_f32, cast_values;
-    id<MTLComputePipelineState> quantize_cache_i8;
+    id<MTLComputePipelineState> quantize_cache_i8, causal_convolution, causal_convolution_state, gated_delta_rule;
 };
 auto pipelines() -> Result<std::shared_ptr<Pipelines>> {
     static std::mutex mutex;
@@ -67,11 +67,15 @@ auto pipelines() -> Result<std::shared_ptr<Pipelines>> {
         result->concat_f32 = create(@"concat_f32");
         result->cast_values = create(@"cast_values");
         result->quantize_cache_i8 = create(@"quantize_cache_i8");
+        result->causal_convolution = create(@"causal_convolution");
+        result->causal_convolution_state = create(@"causal_convolution_state");
+        result->gated_delta_rule = create(@"gated_delta_rule");
         if (!result->rms || !result->pointwise || !result->round_to_half || !result->greedy_token ||
             !result->quantize_int8 || !result->audio_unfold || !result->snake_audio || !result->conv_transpose_fold ||
             !result->route_experts || !result->residual_mix || !result->short_convolution || !result->l2_clip ||
             !result->relative_attention || !result->blend_prologue || !result->blend_epilogue || !result->slice_f32 ||
-            !result->concat_f32 || !result->cast_values || !result->quantize_cache_i8)
+            !result->concat_f32 || !result->cast_values || !result->quantize_cache_i8 || !result->causal_convolution ||
+            !result->causal_convolution_state || !result->gated_delta_rule)
             return std::unexpected(Error{ErrorCode::RUNTIME, "create eager Metal pipelines"});
         cached = result;
         return result;
@@ -265,6 +269,7 @@ auto encode_eager(CommandBatch& batch, Operation operation, float epsilon, Tenso
                                                    : 1),
                capped                                      ? 13u
                : axial                                     ? 10u
+               : operation == Operation::SIGMOID_MULTIPLY  ? 14u
                : operation == Operation::SILU_GATE         ? 12u
                : operation == Operation::SILU_MULTIPLY     ? 11u
                : operation == Operation::GELU_MULTIPLY     ? 9u
@@ -488,6 +493,39 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
             bind(output, 4);
             [encoder setBytes:&geometry length:sizeof(geometry) atIndex:5];
             groups(inputs[0].size(0), 1, 256);
+            break;
+        }
+        case Operation::CAUSAL_CONVOLUTION: {
+            const auto channels = inputs[2].size(1);
+            const struct {
+                std::uint32_t count, channels, kernel;
+            } geometry{u32(output.numel()), u32(channels), u32(inputs[1].size(1))};
+            [encoder setComputePipelineState:(*shared)->causal_convolution];
+            for (std::size_t index = 0; index < 3; ++index) bind(inputs[index], index);
+            bind(output, 3);
+            [encoder setBytes:&geometry length:sizeof(geometry) atIndex:4];
+            if (status)
+                [encoder dispatchThreads:MTLSizeMake(geometry.count, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            // Serial dispatch orders the state update after every read of the previous history.
+            [encoder setComputePipelineState:(*shared)->causal_convolution_state];
+            if (status)
+                [encoder dispatchThreads:MTLSizeMake(channels, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            break;
+        }
+        case Operation::GATED_DELTA_RULE: {
+            const auto& state = inputs[5];
+            const auto key_width = state.size(1), value_width = state.size(2);
+            if (key_width > 256) return invalid("Metal gated delta rule supports key widths up to 256");
+            const struct {
+                std::uint32_t tokens, key_heads, value_heads, key_width, value_width;
+            } geometry{u32(inputs[0].numel() / inputs[0].size(-1)), u32(attributes[0]), u32(state.size(0)),
+                       u32(key_width), u32(value_width)};
+            [encoder setComputePipelineState:(*shared)->gated_delta_rule];
+            for (std::size_t index = 0; index < 6; ++index) bind(inputs[index], index);
+            bind(output, 6);
+            [encoder setBytes:&geometry length:sizeof(geometry) atIndex:7];
+            groups(state.size(0), (value_width + 31) / 32, (key_width + 31) / 32 * 32);
             break;
         }
         default:

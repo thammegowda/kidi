@@ -1622,10 +1622,23 @@ auto Generator::step() -> Result<GenerationStep> {
             prefill_after_ = request.id;
             const auto length = chunk_length(request);
             const auto start_position = request.state->sequence_position();
-            const auto input = std::span(request.prompt).subspan(start_position, length);
+            auto input = std::span(request.prompt).subspan(start_position, length);
             const bool final_chunk = start_position + length == request.prompt.size();
             const auto started = Clock::now();
             const auto prepared = model_->preparation_ns();
+            if (final_chunk && request.options.prefix_cache_bytes && model_->supports_sparse_rewind() &&
+                !uses_padded_prefill(model_) && !drafter_) {
+                // Keep a fallback checkpoint just before chat-template generation tags, which often shift on the next
+                // turn.
+                constexpr std::size_t REWIND_TAIL = 12;
+                if (length > REWIND_TAIL) {
+                    require(model_->prefill(input.first(length - REWIND_TAIL), *request.state));
+                    require(model_->mark_rewind_point(*request.state));
+                    input = input.last(REWIND_TAIL);
+                } else if (start_position > 0) {
+                    require(model_->mark_rewind_point(*request.state));
+                }
+            }
             std::optional<std::int32_t> selected;
             const bool deferred = final_chunk && serving_->deferred_tokens && !sampled(request.options);
             if (final_chunk && sampled(request.options))

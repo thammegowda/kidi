@@ -252,6 +252,16 @@ auto main(int argc, char** argv) -> int {
             benchmark(3072, 768, 8, 3072, 2304);
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "qwen3_5") {
+            benchmark(2560, 18432, 8, 2560);
+            benchmark(9216, 2560, 8, 9216);
+            benchmark(2560, 248070, 8, 2560);
+            for (auto rows : {18, 128, 512}) {
+                benchmark(2560, 18432, 8, 2560, rows);
+                benchmark(9216, 2560, 8, 9216, rows);
+            }
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "vision-ffn") {
             benchmark_gate_up(2304, 768, 3072);
             return 0;

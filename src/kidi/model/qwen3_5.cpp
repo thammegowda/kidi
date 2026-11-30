@@ -1,5 +1,6 @@
 #include "kidi/model/qwen3_5.h"
 #include "kidi/model/qwen_utils.h"
+#include "kidi/ops/quantization.h"
 
 #include <algorithm>
 #include <cmath>
@@ -190,12 +191,36 @@ auto Qwen3_5Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQuan
             value = require(Tensor::from_host({value.shape().begin(), value.shape().end()},
                                               std::span<const float>(shifted), value.device()));
         }
-        require(set_state(state));
+        // Accelerators pack projections straight from the host checkpoint so their full-precision copies never
+        // occupy device memory; prefill then runs the packed kernels too.
+        const bool device_packing = bits && !device().capabilities().compute.host();
+        std::vector<std::pair<layers::LinearImpl*, ops::PackedWeight>> packed;
+        if (device_packing)
+            visit_modules([&](const std::string& name, core::Module& module) {
+                auto* linear = dynamic_cast<layers::LinearImpl*>(&module);
+                if (!linear) return;
+                const auto found = state.find(name + ".weight");
+                if (found == state.end()) return;
+                const auto& weight = found->second;
+                const bool grouped = bits == 4 && weight.size(1) % quantization.group_size == 0;
+                const auto host = weight.is_host_accessible() ? weight : require(weight.to(tensor::Device::cpu()));
+                auto values = require(
+                    ops::pack_weight(host, grouped ? 4 : 8,
+                                     grouped ? quantization.group_size : static_cast<std::int32_t>(weight.size(1))));
+                values.values = require(values.values.to(device()));
+                values.scales = require(values.scales.to(device()));
+                packed.emplace_back(linear, std::move(values));
+                state.erase(found);
+            });
+        require(set_state(state, !device_packing));
+        for (auto& [linear, weight] : packed)
+            linear->set_packed_weights(std::move(weight.values), std::move(weight.scales), weight.bits,
+                                       weight.group_size);
         const bool low_bit = quantization.precision == core::InferencePrecision::Q4 ||
                              quantization.precision == core::InferencePrecision::Q8;
-        const bool packed_prefill = low_bit || quantization.packed_prefill;
+        const bool packed_prefill = low_bit || quantization.packed_prefill || device_packing;
         context_ = std::make_unique<ops::Context>(device(), packed_prefill, std::nullopt, parameter_dtype_);
-        if (bits)
+        if (bits && !device_packing)
             for (const auto& [name, weight] : state_dict())
                 if (weight.dimensions() == 2 && name != "embed_tokens.weight") {
                     const bool grouped = bits == 4 && weight.size(1) % quantization.group_size == 0;
@@ -249,53 +274,105 @@ auto Qwen3_5Impl::linear_states(Qwen3_5State& state) const -> std::vector<Tensor
     return result;
 }
 
+auto Qwen3_5Impl::grow_state(LanguageModelState& state, std::size_t capacity) -> Result<void> {
+    auto* qwen = dynamic_cast<Qwen3_5State*>(&state);
+    if (!qwen || !capacity || qwen->position > qwen->capacity || capacity > max_positions_)
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 cache growth"});
+    if (capacity <= qwen->capacity) return {};
+    try {
+        const auto valid = static_cast<std::int64_t>(qwen->position);
+        const auto width = static_cast<std::int64_t>(key_value_heads_ * head_width_);
+        const auto enlarge = [&](const Tensor& cache) {
+            auto expanded =
+                require(Tensor::zeros({1, static_cast<std::int64_t>(capacity), width}, cache.dtype(), device()));
+            if (valid) {
+                const auto old_rows = static_cast<std::int64_t>(cache.size(1));
+                auto prefix = require(
+                    require(require(cache.reshape({old_rows, width})).narrow(0, 0, valid)).reshape({1, valid, width}));
+                context_->copy_slice_(expanded, prefix, 1, 0);
+            }
+            return expanded;
+        };
+        for (auto& layer : qwen->layers) {
+            if (!layer.cache.key.defined()) continue;
+            auto key = enlarge(layer.cache.key);
+            auto value = enlarge(layer.cache.value);
+            context_->synchronize();
+            layer.cache.key = std::move(key);
+            layer.cache.value = std::move(value);
+        }
+        qwen->capacity = capacity;
+        return {};
+    } catch (const ops::Failure& error) {
+        return std::unexpected(error.error());
+    }
+}
+
 auto Qwen3_5Impl::rewind(LanguageModelState& state, std::size_t position) -> Result<void> {
     auto* qwen = dynamic_cast<Qwen3_5State*>(&state);
     if (!qwen || position > qwen->position)
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 rewind"});
     if (position == qwen->position) return {};
-    // Pending kernels may still update the recurrent states.
-    context_->synchronize();
     const auto states = linear_states(*qwen);
     if (position == 0) {
+        // Pending kernels may still update the recurrent states before zeroing directly on the buffer.
+        context_->synchronize();
         for (auto* value : states) require(value->zero_());
-    } else if (position == qwen->rewind_position && qwen->rewind_states.size() == states.size()) {
-        for (std::size_t index = 0; index < states.size(); ++index)
-            require(states[index]->copy_from_host(require(std::as_const(qwen->rewind_states[index]).host_bytes())));
     } else {
-        return std::unexpected(
-            Error{ErrorCode::UNSUPPORTED, "Qwen3.5 linear attention can rewind only to 0 or a marked point"});
+        const auto found =
+            std::ranges::find_if(qwen->rewind_points, [&](const auto& point) { return point.position == position; });
+        if (found == qwen->rewind_points.end() || found->states.size() != states.size())
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "Qwen3.5 linear attention can rewind only to 0 or a marked point"});
+        for (std::size_t index = 0; index < states.size(); ++index)
+            context_->copy_slice_(*states[index], found->states[index], 0, 0);
     }
     qwen->position = position;
     std::erase_if(qwen->images, [&](const EmbeddingSpan& span) { return span.position >= position; });
-    if (qwen->rewind_position > position) {
-        qwen->rewind_position = 0;
-        qwen->rewind_states.clear();
-    }
+    std::erase_if(qwen->rewind_points, [&](const auto& point) { return point.position > position; });
     return {};
 }
 
 auto Qwen3_5Impl::mark_rewind_point(LanguageModelState& state) -> Result<void> {
     auto* qwen = dynamic_cast<Qwen3_5State*>(&state);
     if (!qwen) return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 state"});
-    context_->synchronize();
+    if (!qwen->position) return {};
     const auto states = linear_states(*qwen);
-    qwen->rewind_states.resize(states.size());
+    auto found =
+        std::ranges::find_if(qwen->rewind_points, [&](const auto& point) { return point.position == qwen->position; });
+    Qwen3_5State::RewindPoint* target = nullptr;
+    if (found != qwen->rewind_points.end()) {
+        target = &*found;
+    } else {
+        constexpr std::size_t MAX_REWIND_POINTS = 2;
+        if (qwen->rewind_points.size() >= MAX_REWIND_POINTS) {
+            auto recycled = std::move(qwen->rewind_points.front());
+            qwen->rewind_points.erase(qwen->rewind_points.begin());
+            qwen->rewind_points.push_back(std::move(recycled));
+        } else {
+            qwen->rewind_points.emplace_back();
+        }
+        target = &qwen->rewind_points.back();
+        target->position = qwen->position;
+    }
+    target->states.resize(states.size());
     for (std::size_t index = 0; index < states.size(); ++index) {
         const auto& source = *states[index];
-        auto& saved = qwen->rewind_states[index];
-        if (!saved.defined() || !std::ranges::equal(saved.shape(), source.shape()))
-            saved = require(Tensor::empty({source.shape().begin(), source.shape().end()}, DType::F32));
-        require(saved.copy_from_host(require(source.copy_to_host())));
+        auto& saved = target->states[index];
+        if (!saved.defined() || !std::ranges::equal(saved.shape(), source.shape()) || saved.device() != device())
+            saved = require(Tensor::empty({source.shape().begin(), source.shape().end()}, DType::F32, device()));
+        context_->copy_slice_(saved, source, 0, 0);
     }
-    qwen->rewind_position = qwen->position;
     return {};
 }
 
 auto Qwen3_5Impl::rewind_floor(const LanguageModelState& state, std::size_t position) const -> std::size_t {
     const auto* qwen = dynamic_cast<const Qwen3_5State*>(&state);
     if (!qwen || position >= qwen->position) return position;
-    return qwen->rewind_position && qwen->rewind_position <= position ? qwen->rewind_position : 0;
+    std::size_t best = 0;
+    for (const auto& point : qwen->rewind_points)
+        if (point.position <= position && point.position > best) best = point.position;
+    return best;
 }
 
 auto Qwen3_5Impl::run(std::span<const std::int32_t> tokens, Qwen3_5State& state, bool head, bool all_logits,

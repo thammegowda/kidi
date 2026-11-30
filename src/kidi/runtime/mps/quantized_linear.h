@@ -30,6 +30,7 @@ auto encode_vq_experts(CommandBatch& batch, const tensor::Tensor& input, const t
 /// unavailable so callers fall back to the Metal 3 kernel.
 auto encode_relative_attention_mpp(CommandBatch& batch, std::span<const std::int64_t> attributes, TensorInputs inputs,
                                    tensor::Tensor& output) -> Result<bool>;
+auto supports_mpp() -> bool;
 
 class QuantizedLinear {
 public:

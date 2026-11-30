@@ -12,11 +12,15 @@
 namespace kidi::model {
 
 struct Qwen3_5State : LanguageModelState {
+    struct RewindPoint {
+        std::size_t position = 0;
+        std::vector<tensor::Tensor> states;
+    };
+
     std::vector<layers::Qwen3_5LayerState> layers;
     std::size_t position = 0, capacity = 0;
-    /// Linear-attention states saved at `rewind_position` (0: none), so a prompt boundary can be restored.
-    std::vector<tensor::Tensor> rewind_states;
-    std::size_t rewind_position = 0;
+    /// Linear-attention states saved at marked prompt boundaries so multi-turn chats can resume across tail edits.
+    std::vector<RewindPoint> rewind_points;
     /// Vision soft tokens replacing placeholder embeddings; their grids drive M-RoPE positions.
     std::vector<EmbeddingSpan> images;
 
@@ -27,8 +31,9 @@ struct Qwen3_5State : LanguageModelState {
 };
 
 /// Qwen3.5 text decoder (`qwen3_5`): Gated DeltaNet linear-attention layers interleaved with gated full
-/// attention. Currently CPU only; vision soft tokens arrive as attached embedding spans; linear-attention states make
-/// rewind possible only to 0 or a marked point.
+/// attention. Runs on CPU, CUDA and Metal; on accelerators, load-time Q4/Q8 replaces projection weights with packed
+/// device weights. Vision soft tokens arrive as attached embedding spans; linear-attention states make rewind possible
+/// only to 0 or a marked point.
 KIDI_MODULE(Qwen3_5);
 class Qwen3_5Impl : public CausalLanguageModel {
 public:
@@ -44,9 +49,11 @@ public:
     auto max_positions() const noexcept -> std::size_t override { return max_positions_; }
     auto supports_state_recycling() const noexcept -> bool override { return true; }
     auto create_state(std::size_t capacity) -> Result<std::unique_ptr<LanguageModelState>> override;
+    auto grow_state(LanguageModelState& state, std::size_t capacity) -> Result<void> override;
     auto rewind(LanguageModelState& state, std::size_t position) -> Result<void> override;
     auto mark_rewind_point(LanguageModelState& state) -> Result<void> override;
     auto rewind_floor(const LanguageModelState& state, std::size_t position) const -> std::size_t override;
+    auto supports_sparse_rewind() const noexcept -> bool override { return true; }
     auto prefill(std::span<const std::int32_t> tokens, LanguageModelState& state) -> Result<void> override;
     auto forward(std::span<const std::int32_t> tokens, LanguageModelState& state, bool all_logits = false,
                  tensor::Tensor* hidden = nullptr) -> Result<tensor::Tensor> override;

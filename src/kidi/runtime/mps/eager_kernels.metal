@@ -126,6 +126,7 @@ kernel void pointwise(device const float* input [[buffer(0)]], device const floa
     }
     else if (geometry.mode == 3) output[index] = tanh(clamp(value, -10.0f, 10.0f));
     else if (geometry.mode == 11) output[index] = precise::divide(value, 1.0f + precise::exp(-value)) * other[index];
+    else if (geometry.mode == 14) output[index] = precise::divide(other[index], 1.0f + precise::exp(-value));
     else if (geometry.mode == 12) {
         uint half_width = geometry.width / 2;
         uint row = index / half_width;
@@ -668,4 +669,113 @@ kernel void quantize_cache_i8(device const float* input [[buffer(0)]], device co
     const float q = clamp(rint(v / scale), -127.0f, 127.0f);
     cache[ulong(pos) * geom.width + col] = char(int(q));
     if (lane == 0) scales[ulong(pos) * geom.groups + g] = scale;
+}
+
+struct CausalConvolutionGeometry { uint count, channels, kernel_size; };
+// Depthwise causal convolution with SiLU over input [tokens, channels] and weight [channels, kernel]; rows before
+// token 0 come from `state` [kernel - 1, channels], oldest first.
+kernel void causal_convolution(device const float* input [[buffer(0)]], device const float* weight [[buffer(1)]],
+                               device const float* state [[buffer(2)]], device float* output [[buffer(3)]],
+                               constant CausalConvolutionGeometry& geometry [[buffer(4)]],
+                               uint index [[thread_position_in_grid]]) {
+    if (index >= geometry.count) return;
+    const uint channels = geometry.channels, kernel_size = geometry.kernel_size;
+    const int history = int(kernel_size) - 1, token = int(index / channels);
+    const uint channel = index % channels;
+    float sum = 0;
+    for (uint tap = 0; tap < kernel_size; ++tap) {
+        const int source = token - history + int(tap);
+        const float value = source < 0 ? state[uint(history + source) * channels + channel]
+                                       : input[uint(source) * channels + channel];
+        sum += weight[channel * kernel_size + tap] * value;
+    }
+    output[index] = sum / (1.0f + exp(-sum));
+}
+// Keeps the last kernel - 1 inputs in `state`; dispatched after causal_convolution has read it.
+kernel void causal_convolution_state(device const float* input [[buffer(0)]], device float* state [[buffer(2)]],
+                                     constant CausalConvolutionGeometry& geometry [[buffer(4)]],
+                                     uint channel [[thread_position_in_grid]]) {
+    const uint channels = geometry.channels;
+    if (channel >= channels) return;
+    const int history = int(geometry.kernel_size) - 1, tokens = int(geometry.count / channels);
+    // Ascending rows only read later rows, which are still unmodified.
+    for (int row = 0; row < history; ++row) {
+        const int source = tokens - history + row;
+        state[uint(row) * channels + channel] = source < 0 ? state[uint(history + source) * channels + channel]
+                                                           : input[uint(source) * channels + channel];
+    }
+}
+
+struct GatedDeltaGeometry { uint tokens, key_heads, value_heads, key_width, value_width; };
+// Gated DeltaNet recurrence (see cpu::gated_delta_rule). A threadgroup owns 32 value columns of one value head; each
+// simdgroup keeps 32 key rows of those state columns in registers across tokens and partial dot products over key
+// rows meet in threadgroup memory.
+kernel void gated_delta_rule(device const float* mixed [[buffer(0)]], device const float* a [[buffer(1)]],
+                             device const float* b [[buffer(2)]], device const float* a_log [[buffer(3)]],
+                             device const float* dt_bias [[buffer(4)]], device float* state [[buffer(5)]],
+                             device float* output [[buffer(6)]], constant GatedDeltaGeometry& geometry [[buffer(7)]],
+                             uint2 group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                             uint simds [[simdgroups_per_threadgroup]]) {
+    threadgroup float query[256], key[256];
+    threadgroup float query_squares[8], key_squares[8];
+    threadgroup float partial[8][32];
+    const uint value_heads = geometry.value_heads, key_width = geometry.key_width, value_width = geometry.value_width;
+    const uint head = group.x, column = group.y * 32 + lane, first = simd * 32;
+    const bool active = column < value_width;
+    const uint key_dim = geometry.key_heads * key_width, stride = 2 * key_dim + value_heads * value_width;
+    const uint key_offset = head / (value_heads / geometry.key_heads) * key_width;
+    device float* head_state = state + ulong(head) * key_width * value_width;
+    float s[32];
+    for (uint i = 0; i < 32; ++i)
+        s[i] = active && first + i < key_width ? head_state[ulong(first + i) * value_width + column] : 0.0f;
+    const float rate = exp(a_log[head]), bias = dt_bias[head];
+    const float query_scale = rsqrt(float(key_width));
+    for (uint token = 0; token < geometry.tokens; ++token) {
+        const ulong row = ulong(token) * stride;
+        const uint r = first + lane;
+        const float q = r < key_width ? mixed[row + key_offset + r] : 0.0f;
+        const float k = r < key_width ? mixed[row + key_dim + key_offset + r] : 0.0f;
+        query[r] = q;
+        key[r] = k;
+        const float q_sum = simd_sum(q * q), k_sum = simd_sum(k * k);
+        if (lane == 0) {
+            query_squares[simd] = q_sum;
+            key_squares[simd] = k_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float q_total = 0, k_total = 0;
+        for (uint index = 0; index < simds; ++index) {
+            q_total += query_squares[index];
+            k_total += key_squares[index];
+        }
+        const float query_norm = query_scale * rsqrt(q_total + 1e-6f), key_norm = rsqrt(k_total + 1e-6f);
+        const float x = a[token * value_heads + head] + bias;
+        const float decay = exp(-rate * (x > 20.0f ? x : log(1.0f + exp(x))));
+        const float beta = 1.0f / (1.0f + exp(-b[token * value_heads + head]));
+        float dot = 0;
+        for (uint i = 0; i < 32; ++i) dot += s[i] * key[first + i];
+        partial[simd][lane] = dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float projected = 0;
+        for (uint index = 0; index < simds; ++index) projected += partial[index][lane];
+        const float value = active ? mixed[row + 2 * key_dim + head * value_width + column] : 0.0f;
+        const float delta = (value - decay * projected * key_norm) * beta * key_norm;
+        float out = 0;
+        for (uint i = 0; i < 32; ++i) {
+            s[i] = s[i] * decay + key[first + i] * delta;
+            out += s[i] * query[first + i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        partial[simd][lane] = out;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd == 0 && active) {
+            float total = 0;
+            for (uint index = 0; index < simds; ++index) total += partial[index][lane];
+            output[(ulong(token) * value_heads + head) * value_width + column] = total * query_norm;
+        }
+    }
+    if (active)
+        for (uint i = 0; i < 32; ++i)
+            if (first + i < key_width) head_state[ulong(first + i) * value_width + column] = s[i];
 }

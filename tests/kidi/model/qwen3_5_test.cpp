@@ -136,11 +136,12 @@ TEST_F(Qwen3_5Test, DecodeAndRewindMatchReference) {
         EXPECT_LT(max_difference(step(*state, token), row(token)), 1e-4F) << "after reset, token " << token;
 }
 
-TEST(Qwen3_5CudaTest, PrefillDecodeAndRewindMatchReference) {
-    const auto device = kidi::tensor::Device::cuda();
+auto available(kidi::tensor::Device device) -> bool {
     const auto backend = kidi::tensor::BackendRegistry::instance().backend(device);
-    if (!backend || !(*backend)->is_available(device) || !(*backend)->supports_execution())
-        GTEST_SKIP() << "CUDA unavailable";
+    return backend && (*backend)->is_available(device) && (*backend)->supports_execution();
+}
+
+auto expect_device_matches_reference(kidi::tensor::Device device) -> void {
     const std::filesystem::path directory(KIDI_QWEN3_5_FIXTURE);
     const kidi::ModuleScope scope(kidi::tensor::DType::F32, true, device);
     auto model = require(kidi::model::Qwen3_5Impl::create(YAML::LoadFile((directory / "config.json").string())));
@@ -151,8 +152,9 @@ TEST(Qwen3_5CudaTest, PrefillDecodeAndRewindMatchReference) {
         return std::span(reference.logits).subspan(token * vocabulary, vocabulary);
     };
     auto full = require(model->create_state(16));
-    EXPECT_LT(max_difference(values_of<float>(require(model->forward(reference.tokens, *full, true))), reference.logits),
-              1e-4F);
+    EXPECT_LT(
+        max_difference(values_of<float>(require(model->forward(reference.tokens, *full, true))), reference.logits),
+        1e-4F);
 
     constexpr std::size_t PROMPT = 3;
     auto state = require(model->create_state(16));
@@ -165,6 +167,78 @@ TEST(Qwen3_5CudaTest, PrefillDecodeAndRewindMatchReference) {
             EXPECT_LT(max_difference(logits, row(token)), 1e-4F) << "pass " << pass << " token " << token;
         }
         require(model->rewind(*state, PROMPT));
+    }
+}
+
+TEST(Qwen3_5CudaTest, PrefillDecodeAndRewindMatchReference) {
+    if (!available(kidi::tensor::Device::cuda())) GTEST_SKIP() << "CUDA unavailable";
+    expect_device_matches_reference(kidi::tensor::Device::cuda());
+}
+
+TEST(Qwen3_5MetalTest, PrefillDecodeAndRewindMatchReference) {
+    if (!available(kidi::tensor::Device::apple_gpu())) GTEST_SKIP() << "Metal unavailable";
+    expect_device_matches_reference(kidi::tensor::Device::apple_gpu());
+}
+
+TEST(Qwen3_5MetalTest, PackedPrefillAndDecodeUseTheSameWeights) {
+    const auto device = kidi::tensor::Device::apple_gpu();
+    if (!available(device)) GTEST_SKIP() << "Metal unavailable";
+    const std::filesystem::path directory(KIDI_QWEN3_5_FIXTURE);
+    const kidi::ModuleScope scope(kidi::tensor::DType::F32, true, device);
+    auto model = require(kidi::model::Qwen3_5Impl::create(YAML::LoadFile((directory / "config.json").string())));
+    const auto weights = require(kidi::checkpoint::Weights::load(directory / "model.safetensors"));
+    const auto reference = load_reference(directory / "reference.safetensors");
+    const auto vocabulary = static_cast<std::size_t>(model->vocabulary_size());
+    for (const auto bits : {4, 8}) {
+        SCOPED_TRACE(bits);
+        // The generator maps Q4/Q8 to checkpoint execution on Metal; packing happens at load time.
+        require(model->set_checkpoint(weights, {.weight_bits = bits, .group_size = 4}));
+        for (const auto& [name, value] : model->state_dict())
+            if (name.ends_with("proj.weight") || name == "lm_head.weight")
+                EXPECT_EQ(value.dtype(), kidi::tensor::DType::U8) << name << " kept full-precision device weights";
+        auto full = require(model->create_state(16));
+        const auto logits = values_of<float>(require(model->forward(reference.tokens, *full, true)));
+        ASSERT_EQ(logits.size(), reference.logits.size());
+        EXPECT_TRUE(std::ranges::all_of(logits, [](float value) { return std::isfinite(value); }));
+        auto decoded = require(model->create_state(16));
+        for (std::size_t token = 0; token < reference.tokens.size(); ++token) {
+            const auto actual =
+                values_of<float>(require(model->forward(std::span(reference.tokens).subspan(token, 1), *decoded)));
+            // Multi-row packed prefill tiles activations in FP16; single-row decode accumulates in FP32.
+            EXPECT_LT(max_difference(actual, std::span(logits).subspan(token * vocabulary, vocabulary)), 3e-2F)
+                << "token " << token;
+        }
+    }
+}
+
+TEST(Qwen3_5MetalTest, GrowStateAndMultipleRewindPointsMatchReference) {
+    const auto device = kidi::tensor::Device::apple_gpu();
+    if (!available(device)) GTEST_SKIP() << "Metal unavailable";
+    const std::filesystem::path directory(KIDI_QWEN3_5_FIXTURE);
+    const kidi::ModuleScope scope(kidi::tensor::DType::F32, true, device);
+    auto model = require(kidi::model::Qwen3_5Impl::create(YAML::LoadFile((directory / "config.json").string())));
+    require(model->set_checkpoint(require(kidi::checkpoint::Weights::load(directory / "model.safetensors"))));
+    const auto reference = load_reference(directory / "reference.safetensors");
+    const auto vocabulary = static_cast<std::size_t>(model->vocabulary_size());
+    const auto row = [&](std::size_t token) {
+        return std::span(reference.logits).subspan(token * vocabulary, vocabulary);
+    };
+
+    auto state = require(model->create_state(4));
+    require(model->prefill(std::span(reference.tokens).first(2), *state));
+    require(model->mark_rewind_point(*state));
+    require(model->prefill(std::span(reference.tokens).subspan(2, 2), *state));
+    require(model->mark_rewind_point(*state));
+    require(model->grow_state(*state, 16));
+    EXPECT_EQ(state->sequence_capacity(), 16U);
+
+    // Querying before the second mark falls back to the first marked point rather than resetting to 0.
+    EXPECT_EQ(model->rewind_floor(*state, 3), 2U);
+    require(model->rewind(*state, 2));
+    for (std::size_t token = 2; token < reference.tokens.size(); ++token) {
+        const auto logits =
+            values_of<float>(require(model->forward(std::span(reference.tokens).subspan(token, 1), *state)));
+        EXPECT_LT(max_difference(logits, row(token)), 1e-4F) << "token " << token;
     }
 }
 

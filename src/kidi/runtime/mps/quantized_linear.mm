@@ -223,6 +223,29 @@ auto mpp_pipeline(id<MTLLibrary> library, const char* kernel) -> Result<id<MTLCo
     cache.emplace(key, pipeline);
     return pipeline;
 }
+auto mpp_packed_pipeline(std::uint32_t bits, std::uint32_t group_size, bool output_scale, NSString* name)
+    -> id<MTLComputePipelineState> {
+    id<MTLLibrary> library = mpp_library();
+    if (!library) return nil;
+    static std::mutex mutex;
+    static std::map<std::tuple<std::uint32_t, std::uint32_t, bool, std::string>, id<MTLComputePipelineState>> cache;
+    std::scoped_lock lock(mutex);
+    const auto key = std::tuple{bits, group_size, output_scale, std::string(name.UTF8String)};
+    if (const auto found = cache.find(key); found != cache.end()) return found->second;
+    MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
+    [constants setConstantValue:&bits type:MTLDataTypeUInt atIndex:0];
+    [constants setConstantValue:&group_size type:MTLDataTypeUInt atIndex:1];
+    [constants setConstantValue:&output_scale type:MTLDataTypeBool atIndex:2];
+    NSError* error = nil;
+    id<MTLFunction> function = [library newFunctionWithName:name constantValues:constants error:&error];
+    id<MTLComputePipelineState> pipeline =
+        function ? [[library device] newComputePipelineStateWithFunction:function error:&error] : nil;
+    if (!pipeline && error)
+        std::fprintf(stderr, "[kidi] Metal 4 packed pipeline %s unavailable: %s\n", name.UTF8String,
+                     error.localizedDescription.UTF8String);
+    cache.emplace(key, pipeline);
+    return pipeline;
+}
 
 struct HadamardGeometry {
     std::uint32_t rows, src_cols, dst_cols, block;
@@ -402,6 +425,8 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
     return status;
 }
 
+auto supports_mpp() -> bool { return mpp_library() != nil; }
+
 auto encode_relative_attention_mpp(CommandBatch& batch, std::span<const std::int64_t> attributes, TensorInputs inputs,
                                    Tensor& output) -> Result<bool> {
     id<MTLLibrary> mpp = mpp_library();
@@ -516,8 +541,11 @@ auto encode_packed_linear(CommandBatch& batch, const Tensor& input, const Tensor
                           Tensor& output, std::int32_t bits, std::int32_t group_size, float input_scale,
                           float output_scale, bool vector_projection) -> Result<void> {
     const bool quantized_input = input.dtype() == DType::I8;
+    const bool half_input = input.dtype() == DType::F16;
     if (!input.defined() || input.dimensions() < 2 || !input.size(-1) ||
-        (input.dtype() != DType::F32 && !quantized_input) || (!quantized_input && input_scale != 0) ||
+        (input.dtype() != DType::F32 && !quantized_input && !half_input) || (!quantized_input && input_scale != 0) ||
+        (half_input &&
+         (bits != 8 || group_size != input.size(-1) || vector_projection || input.numel() / input.size(-1) < 4)) ||
         (quantized_input && (bits != 8 || group_size != input.size(-1) || input_scale <= 0 || vector_projection ||
                              input.numel() / input.size(-1) < 4)))
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid packed Metal linear input"});
@@ -528,7 +556,7 @@ auto encode_packed_linear(CommandBatch& batch, const Tensor& input, const Tensor
         auto shared = pipelines();
         if (!shared) return std::unexpected(std::move(shared.error()));
         gemm = (*shared)->packed_i8w8;
-    } else {
+    } else if (!half_input) {
         auto shared = packed_pipelines(bits, group_size, output_scale > 0);
         if (!shared) return std::unexpected(std::move(shared.error()));
         gemv = (*shared)->gemv;
@@ -544,8 +572,20 @@ auto encode_packed_linear(CommandBatch& batch, const Tensor& input, const Tensor
     if (!encoder) return std::unexpected(Error{ErrorCode::RUNTIME, "create packed projection encoder"});
     const bool tiled = geometry.rows >= 4 && !vector_projection;
     const bool wide_tiled = tiled && quantized_input;
-    const auto columns_per_group = wide_tiled ? 64u : tiled ? 32u : 4u;
-    [encoder setComputePipelineState:tiled ? gemm : gemv];
+    const bool direct_i8 = tiled && !quantized_input && bits == 8 && group_size == geometry.width;
+    id<MTLComputePipelineState> mpp_gemm = tiled && !quantized_input
+                                               ? mpp_packed_pipeline(bits, group_size, output_scale > 0,
+                                                                     half_input  ? @"packed_gemm_mpp_f16i8"
+                                                                     : direct_i8 ? @"packed_gemm_mpp_i8"
+                                                                                 : @"packed_gemm_mpp")
+                                               : nil;
+    if (half_input && !mpp_gemm) {
+        [encoder endEncoding];
+        return std::unexpected(Error{ErrorCode::UNSUPPORTED, "F16 packed projection requires Metal 4"});
+    }
+    const auto columns_per_group = (wide_tiled || mpp_gemm) ? 64u : tiled ? 32u : 4u;
+    const auto rows_per_group = (wide_tiled || mpp_gemm) ? 64u : tiled ? 32u : 1u;
+    [encoder setComputePipelineState:mpp_gemm ? mpp_gemm : tiled ? gemm : gemv];
     auto status = bind(encoder, input, 0);
     if (status) status = bind(encoder, weight, 1);
     if (status) status = bind(encoder, scales, 2);
@@ -553,10 +593,7 @@ auto encode_packed_linear(CommandBatch& batch, const Tensor& input, const Tensor
     [encoder setBytes:&geometry length:sizeof(geometry) atIndex:4];
     if (status)
         [encoder dispatchThreadgroups:MTLSizeMake((geometry.columns + columns_per_group - 1) / columns_per_group,
-                                                  wide_tiled ? (geometry.rows + 63) / 64
-                                                  : tiled    ? (geometry.rows + 31) / 32
-                                                             : geometry.rows,
-                                                  1)
+                                                  (geometry.rows + rows_per_group - 1) / rows_per_group, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, wide_tiled ? 16 : 4, 1)];
     [encoder endEncoding];
     return status;

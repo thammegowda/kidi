@@ -151,6 +151,33 @@ TEST_F(FusedMetalTest, ShortConvolutionMatchesCpu) {
     expect_close(state_gpu, cpu_state, 0.F);
 }
 
+TEST_F(FusedMetalTest, GatedDeltaNetOperatorsMatchCpu) {
+    // Widths off the 32-lane grid exercise partial simdgroups and inactive value columns.
+    constexpr std::int64_t KEY_HEADS = 2, VALUE_HEADS = 4, KEY_WIDTH = 48, VALUE_WIDTH = 40, KERNEL = 4;
+    constexpr std::int64_t CHANNELS = 2 * KEY_HEADS * KEY_WIDTH + VALUE_HEADS * VALUE_WIDTH;
+    const auto [gate, gate_gpu] = pair({3, 70}, 3.F);
+    const auto [value, value_gpu] = pair({3, 70});
+    expect_close(gpu.sigmoid_multiply(gate_gpu, value_gpu), cpu.sigmoid_multiply(gate, value), 1e-5F);
+
+    const auto [weight, weight_gpu] = pair({CHANNELS, KERNEL}, 0.5F);
+    const auto [a_log, a_log_gpu] = pair({VALUE_HEADS}, 0.5F);
+    const auto [dt_bias, dt_bias_gpu] = pair({VALUE_HEADS});
+    auto [history, history_gpu] = pair({KERNEL - 1, CHANNELS});
+    auto [recurrent, recurrent_gpu] = pair({VALUE_HEADS, KEY_WIDTH, VALUE_WIDTH}, 0.1F);
+    for (const std::int64_t tokens : {5, 1, 1}) {
+        const auto [input, input_gpu] = pair({1, tokens, CHANNELS});
+        const auto [a, a_gpu] = pair({1, tokens, VALUE_HEADS});
+        const auto [b, b_gpu] = pair({1, tokens, VALUE_HEADS});
+        const auto mixed = cpu.causal_convolution_silu(input, weight, history);
+        const auto mixed_gpu = gpu.causal_convolution_silu(input_gpu, weight_gpu, history_gpu);
+        expect_close(mixed_gpu, mixed, 1e-5F);
+        expect_close(history_gpu, history, 0.F);
+        expect_close(gpu.gated_delta_rule(mixed_gpu, a_gpu, b_gpu, a_log_gpu, dt_bias_gpu, recurrent_gpu, KEY_HEADS),
+                     cpu.gated_delta_rule(mixed, a, b, a_log, dt_bias, recurrent, KEY_HEADS), 1e-4F);
+        expect_close(recurrent_gpu, recurrent, 1e-4F);
+    }
+}
+
 TEST_F(FusedMetalTest, RelativeAttentionMatchesCpu) {
     constexpr std::int64_t TOKENS = 3, HEADS = 4, KEY_HEADS = 2, WIDTH = 64, EXTENT = 5, CAPACITY = 40;
     const auto [query, query_gpu] = pair({TOKENS, HEADS * WIDTH});
