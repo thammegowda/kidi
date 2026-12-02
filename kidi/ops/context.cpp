@@ -676,12 +676,8 @@ Context::Context(tensor::Device device, bool packed_prefill, std::optional<bool>
     if (device == tensor::Device::cpu())
         impl_->backend = runtime::cpu_operators();
     else if (device.kind == tensor::DeviceKind::CUDA || device.kind == tensor::DeviceKind::A_GPU ||
-             device.kind == tensor::DeviceKind::Q_NPU)
+             device.kind == tensor::DeviceKind::Q_NPU || device.kind == tensor::DeviceKind::WEB_GPU)
         impl_->backend = require(runtime::accelerator_operators(device));
-#if defined(KIDI_HAS_WEBGPU)
-    else if (device == tensor::Device::web_gpu())
-        impl_->backend = runtime::web_gpu_operators();
-#endif
 #if defined(KIDI_HAS_VULKAN)
     else if (device == tensor::Device::vulkan())
         impl_->backend = runtime::vulkan_operators();

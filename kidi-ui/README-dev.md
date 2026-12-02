@@ -1124,7 +1124,7 @@ cmake --build build-webgpu --target kidi_webgpu_test -j8
 python3 -m http.server 8081 --bind 127.0.0.1 --directory .
 ```
 
-Open `http://127.0.0.1:8081/tests/browser/backend_test.html?run=1` in the integrated
+Open `http://127.0.0.1:8081/kidi-ops/tests/webgpu/backend_test.html?run=1` in the integrated
 browser. Unlike the app, this developer test links JSPI (so it needs a browser
 with JSPI, such as current Chromium): its checks read GPU results inline through
 a test-only `set_web_gpu_wait` hook. Disable HTTP caching when iterating on shader modules. Checks cover

@@ -26,8 +26,10 @@ export async function packageSite(destination, runtimes = {
     }
     for (const file of ['backend.js', 'inference-worker.mjs', 'asr-worker.mjs',
         'tts-worker.mjs', 'speech.mjs', 'model-cache.mjs', 'voice-prompt-cache.mjs',
-        'webgpu.mjs', 'webgpu-kernels.mjs', 'scoped-model.mjs', 'runtime-scheduler.mjs', 'browser-epub.js'])
+        'scoped-model.mjs', 'runtime-scheduler.mjs', 'browser-epub.js'])
         await copyFile(join(root, 'kidi-ui/hosts/wasm', file), join(destination, file));
+    for (const file of ['webgpu.mjs', 'webgpu-kernels.mjs'])
+        await copyFile(join(root, 'kidi-ops/src/webgpu', file), join(destination, file));
     await writeFile(join(destination, 'app-config.mjs'),
         (await readFile(join(root, 'kidi-ui/hosts/wasm/app-config.mjs'), 'utf8'))
             .replace('../../libs/js-yaml/', './libs/js-yaml/'));
@@ -60,9 +62,9 @@ export async function packageSite(destination, runtimes = {
     }
     const sharedIndex = await readFile(join(root, 'kidi-ui/ui/index.html'), 'utf8');
     await copyFile(join(root, 'benchmarks/browser/runtime_bench.mjs'), join(destination, 'runtime-bench.mjs'));
-    const numericalChecks = await readFile(join(root, 'tests/browser/webgpu_numerical.mjs'), 'utf8');
+    const numericalChecks = await readFile(join(root, 'kidi-ops/tests/webgpu/numerical.mjs'), 'utf8');
     await writeFile(join(destination, 'webgpu-checks.mjs'),
-        numericalChecks.replace('../../kidi-ui/hosts/wasm/', './'));
+        numericalChecks.replace('../../src/webgpu/', './'));
     const integrationChecks = await readFile(join(root, 'tests/browser/gpu_runtime_integration.mjs'), 'utf8');
     await writeFile(join(destination, 'gpu-runtime-checks.mjs'),
         integrationChecks.replace('../../kidi-ui/hosts/wasm/', './'));
