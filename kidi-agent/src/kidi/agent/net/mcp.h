@@ -13,27 +13,34 @@
 namespace kidi::agent::net {
 
 struct McpToolResult {
-    std::string text;               // the text content blocks, joined
-    Json structured;                // structuredContent, when the server sent it
-    bool is_error = false;          // the tool reported failure
+    std::string text;                // the text content blocks, joined
+    std::vector<std::string> images; // image content blocks as data:<mime>;base64,... URLs
+    Json structured;                 // structuredContent, when the server sent it
+    bool is_error = false;           // the tool reported failure
 };
 
 struct McpServerOptions {
-    std::string url;                // the server's MCP endpoint (Streamable HTTP)
-    std::string service;            // the name users know, such as "TinyFish"
-    HttpTransport transport;        // default: curl_transport()
+    std::string url;                              // remote Streamable HTTP MCP endpoint
+    std::vector<std::string> command;             // local stdio MCP argv (mutually exclusive with url)
+    std::filesystem::path working_directory;      // optional cwd for stdio servers
+    std::string service;                          // the name users know, such as "TinyFish" or "Playwright"
+    HttpTransport transport;                      // default: curl_transport()
     std::shared_ptr<CredentialStore> credentials; // default: the user's credential store
     std::string client_name = "Kidi Agent";
 };
 
-// A remote MCP server over Streamable HTTP. It signs in with OAuth through the user's browser (see setup()),
-// keeps and renews the tokens in the credential store, and lists and calls the server's tools.
+// An MCP server over Streamable HTTP (with OAuth) or a local stdio child process.
+// Stdio servers start lazily on the first request and terminate their process group on destruction.
+struct StdioMcpProcess;
+
 class McpServer : public std::enable_shared_from_this<McpServer> {
 public:
     static auto create(McpServerOptions options) -> std::shared_ptr<McpServer>;
+    ~McpServer();
 
-    // The sign-in step for tools that use this server; it is needed until the user has signed in.
+    // The sign-in step for HTTP servers; null for local stdio servers.
     auto setup() -> std::shared_ptr<const ToolSetup>;
+    auto is_stdio() const -> bool { return !options_.command.empty(); }
     auto signed_in() const -> bool;
     auto sign_in(const BrowserSignIn& browser, std::stop_token stop) -> Result<void>;
     auto list_tools(std::stop_token stop) -> Result<Json>;
@@ -48,6 +55,8 @@ private:
         -> Result<HttpResponse>;
     auto request(const std::string& method, Json params, std::stop_token stop, std::chrono::seconds timeout)
         -> Result<Json>;
+    auto stdio_request(const std::string& method, Json params, std::stop_token stop, std::chrono::seconds timeout)
+        -> Result<Json>;
     auto initialize(std::stop_token stop) -> Result<void>;
 
     McpServerOptions options_;
@@ -56,6 +65,7 @@ private:
     std::string protocol_version_;
     bool initialized_ = false;
     std::uint64_t next_id_ = 1;
+    std::unique_ptr<StdioMcpProcess> stdio_;
 };
 
 // The agent's MCP servers by their agent.yaml key. Connections and sign-ins happen on first use.
@@ -83,9 +93,17 @@ using ToolDiscovery = std::function<std::vector<Tool>(const DiscoveryPrompts& pr
                                                       const std::vector<std::string>& taken_names,
                                                       std::stop_token stop)>;
 // Tool lists are cached for 12 hours, so conversations usually start without asking the server (and without
-// signing in: a cached tool asks to connect when first called). `cache` defaults to $XDG_CACHE_HOME/kidi/
-// mcp-tools.json, else ~/.cache/kidi/mcp-tools.json.
+// signing in or spawning stdio processes: a cached tool connects/starts when first called).
+// Stdio servers are instantiated fresh per discovery call so each session owns an isolated child process.
+struct DiscoveryOptions {
+    std::shared_ptr<CredentialStore> cache;
+    std::filesystem::path workspace; // cwd for per-session stdio servers
+    bool allow_network = true;
+    bool allow_execute = true;
+};
 auto mcp_tool_discovery(std::map<std::string, McpServerConfig, std::less<>> config, McpServers servers,
                         std::shared_ptr<CredentialStore> cache = {}) -> ToolDiscovery;
+auto mcp_tool_discovery(std::map<std::string, McpServerConfig, std::less<>> config, McpServers servers,
+                        DiscoveryOptions options) -> ToolDiscovery;
 
 } // namespace kidi::agent::net

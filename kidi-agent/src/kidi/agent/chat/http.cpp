@@ -193,16 +193,44 @@ auto http_completion(const ChatClientOptions& options, std::string payload, std:
     return body;
 }
 
+auto http_supports_vision(const ChatClientOptions& options) -> bool {
+    const auto path = options.base_url.find('/', 7);
+    if (!options.base_url.starts_with("http://") || path == std::string::npos || path == 7) return false;
+    httplib::Client http(options.base_url.substr(0, path));
+    http.set_connection_timeout(std::chrono::milliseconds(500));
+    http.set_read_timeout(std::chrono::milliseconds(1000));
+    http.set_payload_max_length(64 * 1024);
+    const auto reply = http.Get(options.base_url.substr(path) + "/models");
+    if (!reply || reply->status != 200) return false;
+    const auto json = Json::parse(reply->body, nullptr, false);
+    if (!json.is_object() || !json.contains("data") || !json["data"].is_array() || json["data"].empty()) return false;
+    for (const auto& entry : json["data"]) {
+        if (!entry.is_object()) continue;
+        if (!options.model.empty() && options.model != "kidi-local" && entry.value("id", "") != options.model) continue;
+        if (const auto caps = entry.find("capabilities"); caps != entry.end() && caps->is_object())
+            return caps->value("vision", false);
+    }
+    const auto& first = json["data"][0];
+    if (first.is_object()) {
+        if (const auto caps = first.find("capabilities"); caps != first.end() && caps->is_object())
+            return caps->value("vision", false);
+    }
+    return false;
+}
+
 auto http_provider(ChatClientOptions options) -> Result<Provider> {
     while (options.base_url.ends_with('/')) options.base_url.pop_back();
     const auto path = options.base_url.find('/', 7);
     if (!options.base_url.starts_with("http://") || path == std::string::npos || path == 7 ||
         options.base_url.substr(path) != "/v1" || options.base_url.find_first_of("@?# \t\r\n") != std::string::npos)
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "expected a Kidi server URL: http://host:port/v1"});
-    return completion_provider(std::move(options), [](const ChatClientOptions& config, std::string payload,
-                                                      std::stop_token stop, std::string_view route) {
+    const bool vision = http_supports_vision(options);
+    auto provider = completion_provider(std::move(options), [](const ChatClientOptions& config, std::string payload,
+                                                               std::stop_token stop, std::string_view route) {
         return http_completion(config, std::move(payload), stop, 0, route);
     });
+    if (provider) provider->vision = vision;
+    return provider;
 }
 
 } // namespace kidi::agent::chat

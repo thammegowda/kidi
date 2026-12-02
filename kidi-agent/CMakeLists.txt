@@ -66,7 +66,7 @@ add_library(kidi::agent ALIAS kidi_agent)
 target_compile_features(kidi_agent PUBLIC cxx_std_23)
 target_include_directories(kidi_agent PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" "${KIDI_AGENT_ROOT}")
 target_include_directories(kidi_agent PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_link_libraries(kidi_agent PUBLIC nlohmann_json::nlohmann_json PRIVATE yaml-cpp::yaml-cpp liteapp::workspace kidi::files)
+target_link_libraries(kidi_agent PUBLIC nlohmann_json::nlohmann_json liteapp::workspace PRIVATE yaml-cpp::yaml-cpp kidi::files)
 
 add_library(kidi_agent_http src/kidi/agent/chat/http.cpp)
 add_library(kidi::agent_http ALIAS kidi_agent_http)

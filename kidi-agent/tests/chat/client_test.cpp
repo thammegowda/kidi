@@ -334,10 +334,10 @@ TEST_F(ChatClientTest, HttpToolRoundTrip) {
     int executions = 0;
     Tool tool{{"lookup", "lookup a key", {{"type", "object"}}},
               Capability::READ,
-              [&](const Json& args, std::stop_token) -> Result<std::string> {
+              [&](const Json& args, std::stop_token) -> Result<ToolOutput> {
                   EXPECT_EQ(args["key"], "value");
                   ++executions;
-                  return std::string("found");
+                  return ToolOutput{"found"};
               }};
     std::vector<Message> history;
     auto result = run_turn(*provider, std::span(&tool, 1), history, "look up key");
@@ -453,6 +453,17 @@ TEST_F(ChatClientTest, CancelsPendingRequest) {
     const auto result = http_completion({.base_url = base_url_}, "{}", source.get_token());
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().message, "cancelled");
+}
+
+TEST_F(ChatClientTest, DetectsVisionCapabilityFromModels) {
+    server_.Get("/v1/models", [](const auto&, auto& reply) {
+        reply.set_content(R"({"object":"list","data":[{"id":"qwen","capabilities":{"vision":true}}]})",
+                          "application/json");
+    });
+    start();
+    auto provider = http_provider({.base_url = base_url_, .model = "qwen"});
+    ASSERT_TRUE(provider);
+    EXPECT_TRUE(provider->vision);
 }
 
 TEST(AgentProvider, RejectsInvalidConfig) {

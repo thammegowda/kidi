@@ -52,7 +52,18 @@ struct Message {
     // User messages only: images as data:image/...;base64 URLs, sent to vision models as image_url parts.
     std::vector<std::string> images;
     bool is_summary = false;
+    // Synthetic user message carrying images returned by the preceding tool batch; skipped as task in compaction.
+    bool attachment = false;
     std::optional<TokenUsage> usage;
+};
+
+struct ToolOutput {
+    std::string text;
+    std::vector<std::string> images; // optional data:image/...;base64 URLs (decoded size <= 2 MiB each)
+
+    ToolOutput() = default;
+    ToolOutput(std::string text) : text(std::move(text)) {}
+    ToolOutput(std::string text, std::vector<std::string> images) : text(std::move(text)), images(std::move(images)) {}
 };
 
 struct ToolSpec {
@@ -79,15 +90,14 @@ struct ToolSetup {
 struct Tool {
     ToolSpec spec;
     Capability capability = Capability::CUSTOM;
-    std::function<Result<std::string>(const Json&, std::stop_token)> invoke;
+    std::function<Result<ToolOutput>(const Json&, std::stop_token)> invoke;
     // Optional precondition on the call and the conversation so far, checked before approval; its error is the
     // tool result. web_fetch uses it to open only addresses that the user or a tool result supplied.
     std::function<Result<void>(const ToolCall&, std::span<const Message>)> check;
     std::shared_ptr<const ToolSetup> setup; // optional
-    // Called when the owning conversation ends, to release session-scoped resources.
-    std::function<void()> close;
-    // Requests that a currently running tool return while its work continues, when supported.
-    std::function<bool()> background;
+    // When true, Access::ASK proceeds without prompting (Access::DENY still denies and hides the tool).
+    // Used by job_output/job_stop, which act only on jobs this session already got approval to start.
+    bool skip_approval = false;
 };
 
 struct Permissions {
@@ -114,7 +124,7 @@ struct RunOptions {
     std::size_t max_summary_calls = 16;
 };
 
-enum class EventKind { MODEL_START, TOOL_START, TOOL_FINISH, COMPACT_START, COMPACT_FINISH };
+enum class EventKind { MODEL_START, TOOL_START, TOOL_FINISH, ATTACHMENT, COMPACT_START, COMPACT_FINISH };
 
 struct Event {
     EventKind kind;
@@ -122,6 +132,7 @@ struct Event {
     std::string call_id;
     std::string detail;
     bool is_error = false;
+    std::vector<std::string> images;
 };
 
 struct Callbacks {
@@ -148,6 +159,7 @@ struct Provider {
     std::function<Result<ContextUsage>(std::span<const Message>, std::stop_token)> summary_context;
     std::function<Result<Message>(std::span<const Message>, std::size_t, std::stop_token)> summarize;
     std::string model;
+    bool vision = false;
 
     Provider() = default;
     template <class F>

@@ -351,7 +351,8 @@ auto managed_provider(agent::chat::ChatClientOptions options, const Namespace& a
     if (!endpoint) return std::unexpected(endpoint.error());
     options.base_url = "http://127.0.0.1:" + std::to_string(endpoint->port) + "/v1";
 
-    return agent::chat::completion_provider(
+    const bool vision = agent::chat::http_supports_vision(options);
+    auto provider = agent::chat::completion_provider(
         std::move(options),
         [lease = std::move(lease), dir, endpoint = *endpoint](const agent::chat::ChatClientOptions& http_options,
                                                               std::string payload, std::stop_token stop,
@@ -360,6 +361,8 @@ auto managed_provider(agent::chat::ChatClientOptions options, const Namespace& a
             if (!result) result.error().message += "; see " + (dir / "serve.log").string();
             return result;
         });
+    if (provider) provider->vision = vision;
+    return provider;
 }
 
 /// Largest context that fits in three quarters of free device memory, leaving the rest for activations, other

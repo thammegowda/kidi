@@ -15,14 +15,16 @@ struct ToolRegistration {
     Json config = Json::object(); // the entry's optional `config` mapping, interpreted by its handler
 };
 
-// An agent.yaml `mcp_servers` entry: a remote MCP server that tools refer to by its key.
+// An agent.yaml `mcp_servers` entry: either a remote Streamable HTTP server (`url`) or a local stdio server
+// (`command`).
 struct McpServerConfig {
-    std::string name;        // what users call it, such as "TinyFish"; the key when unset
-    std::string url;         // its MCP endpoint (Streamable HTTP)
+    std::string name; // what users call it, such as "TinyFish" or "Playwright"; the key when unset
+    std::string url;  // remote Streamable HTTP MCP endpoint (mutually exclusive with command)
     // The server's tools the agent may use, by exact name (`include: [a, b]`), or all of them (`include: all`).
     // Without include, the server only backs built-in tools such as web_search.
     std::vector<std::string> include;
     bool include_all = false;
+    std::vector<std::string> command; // local stdio MCP argv (mutually exclusive with url)
 };
 
 struct AgentConfig {

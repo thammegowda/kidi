@@ -110,12 +110,13 @@ Kidi adds the conversation, approvals, images, speech and settings in [`web/`](w
 
 | Tool | Operation |
 | --- | --- |
-| `read_file` | Read UTF-8 text in pages (4 KiB by default; `offset` and `max_bytes` select a section) |
+| `read_file` | Read UTF-8 text in pages (4 KiB by default) or PNG/JPEG images (up to 2 MiB) |
 | `list_files` | List one directory; `.` is the workspace root |
 | `write_file` | Atomically replace or create a UTF-8 file |
 | `make_directory` | Create one directory |
 | `run_command` | Run `/bin/sh -c` in the workspace root; use `background` for servers |
-| `job_output`, `job_input`, `job_stop`, `job_list` | Read output, send stdin, stop and list jobs |
+| `job_output`, `job_stop` | List jobs, read output from an offset, and stop a session's jobs |
+| `agent_run`, `agent_read`, `agent_stop` | Delegate focused depth-1 subtasks (at most 2 concurrent; `ASK` becomes `DENY`) |
 | `web_search` | Search the web; returns up to 10 results as title, URL and snippet |
 | `web_fetch` | Read a web page as compact Markdown, about 1,500 tokens per part, with an offset for the next part |
 
@@ -132,12 +133,12 @@ One-shot tasks never read approvals from stdin, so operations that need approval
 unattended commands only in a trusted, disposable environment.
 
 Commands wait up to 120 seconds by default (`timeout_ms` can be 1–600000). A command still running at the timeout
-continues as a job; `background: true` returns immediately. Use `job_output` and its `next_offset` to read output,
-and `job_stop` to stop it. Set `interactive: true` to send stdin with `job_input`; this is not a terminal.
-The first 32 KiB is returned inline and the complete output is saved in a private temporary log until the
-conversation ends. Jobs are stopped and logs removed when the conversation ends. In the terminal, `/jobs` lists jobs
-and `/job-stop ID` stops one; Ctrl-B moves a running foreground command into the background. Do not use shell `&`
-for servers: use `background: true`. Logs can grow as long as a job runs, so stop noisy jobs to avoid filling disk.
+continues as a job; `background: true` returns immediately. Use `job_output` (omit `job_id` to list jobs, or pass
+`job_id` and `next_offset` to read output) and `job_stop` to stop it (SIGTERM with a 2-second grace period before
+SIGKILL). The first 32 KiB is returned inline and full output is kept in a private temporary log (capped at 64 MiB;
+the newest 16 exited jobs are retained) until the session ends. Destroying a session stops its jobs and removes
+their logs. In the terminal, `/jobs` lists jobs and `/job-stop ID` stops one; Ctrl-B moves a running foreground
+command into the background. Do not use shell `&` for servers: use `background: true`.
 
 **Permissions are not an OS sandbox.** File handlers reject absolute paths, `..`, `.git`, symlinks and special files,
 but `run_command` runs with your privileges. Remove it from the registry to disable it, or run the standalone client

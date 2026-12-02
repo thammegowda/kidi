@@ -113,12 +113,11 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
     if (arguments.contains("base_url")) {
         options_http.base_url = arguments.get<std::string>("base_url");
     }
+    const auto workspace_path = arguments.get<std::filesystem::path>("workspace");
     auto servers = net::mcp_servers(config->mcp_servers);
-    auto tools = tools::workspace_tools(arguments.get<std::filesystem::path>("workspace"), *config, {}, servers);
-    if (!tools) {
-        std::cerr << "kidi-agent: " << terminal_text(tools.error().message) << '\n';
-        return 1;
-    }
+    auto make_tools = [workspace_path, config = *config, servers]() -> Result<SessionTools> {
+        return tools::open_workspace_tools(workspace_path, config, {}, servers);
+    };
     if (!options_http.max_tokens || options_http.timeout.count() <= 0) {
         std::cerr << "kidi-agent: positive --max-tokens and --timeout-ms are required\n";
         return 1;
@@ -134,25 +133,41 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
     options.permissions.execute = read_only ? Access::DENY : mode == "full-access" ? Access::ALLOW : Access::ASK;
     // Web requests send queries and addresses off this computer, so they are approved unless access is full.
     options.permissions.network = mode == "none" ? Access::DENY : mode == "full-access" ? Access::ALLOW : Access::ASK;
-    const auto offered = [&](const Tool& tool) { return options.permissions.access(tool.capability) != Access::DENY; };
-    if (!config->tools_prompt.empty() && std::ranges::any_of(*tools, offered)) {
+    bool has_offered_tools = false;
+    {
+        auto probe_tools = make_tools();
+        if (!probe_tools) {
+            std::cerr << "kidi-agent: " << terminal_text(probe_tools.error().message) << '\n';
+            return 1;
+        }
+        has_offered_tools = std::ranges::any_of(probe_tools->tools, [&](const Tool& tool) {
+            return options.permissions.access(tool.capability) != Access::DENY;
+        });
+    }
+    if (!config->tools_prompt.empty() && has_offered_tools) {
         if (!config->system_prompt.ends_with('\n')) config->system_prompt += '\n';
         config->system_prompt += config->tools_prompt;
     }
     const auto& prompt = arguments.get<std::string>("prompt");
     const bool interactive = prompt.empty();
     // Listing a server's tools is itself a request, so --permissions none never contacts MCP servers.
-    auto discover_tools = options.permissions.network == Access::DENY
-                              ? net::ToolDiscovery{}
-                              : net::mcp_tool_discovery(config->mcp_servers, servers);
+    const bool allow_network = options.permissions.network != Access::DENY;
+    const bool allow_execute = options.permissions.execute != Access::DENY;
+    auto discover_tools =
+        (!allow_network && !allow_execute)
+            ? net::ToolDiscovery{}
+            : net::mcp_tool_discovery(
+                  config->mcp_servers, servers,
+                  {.workspace = workspace_path, .allow_network = allow_network, .allow_execute = allow_execute});
     SessionOptions session_options{.chat = std::move(options_http),
                                    .run = std::move(options),
-                                   .tools = std::move(*tools),
+                                   .make_tools = std::move(make_tools),
                                    .system_prompt = config->system_prompt,
-                                   .workspace = arguments.get<std::filesystem::path>("workspace"),
+                                   .workspace = workspace_path,
                                    .mode = mode,
                                    .save = !arguments.get<bool>("no_save"),
                                    .announce_transcript = interactive,
+                                   .allow_subagents = mode != "none",
                                    .create_provider = std::move(create_provider),
                                    .discover_tools = std::move(discover_tools)};
 #if defined(KIDI_AGENT_WEB)
@@ -336,27 +351,42 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
             }
             if (line == "/jobs" || line.starts_with("/job-stop ")) {
                 const bool list = line == "/jobs";
-                const auto name = list ? "job_list" : "job_stop";
-                const auto tool =
-                    std::ranges::find_if(session->tools(), [&](const Tool& item) { return item.spec.name == name; });
-                if (tool == session->tools().end()) {
-                    terminal.write("Job control is not configured.\n", TerminalTone::WARNING);
+                auto session_jobs = session->jobs();
+                if (!session_jobs) {
+                    terminal.write(list ? "No jobs.\n" : "No jobs running.\n", TerminalTone::CONTEXT);
                     continue;
                 }
-                Json arguments = Json::object();
-                if (!list) {
+                if (list) {
+                    auto listed = session_jobs->list();
+                    if (!listed) {
+                        terminal.write(terminal_text(listed.error().message) + "\n", TerminalTone::ERROR);
+                        continue;
+                    }
+                    if (listed->empty()) {
+                        terminal.write("No jobs.\n", TerminalTone::CONTEXT);
+                        continue;
+                    }
+                    for (const auto& job : *listed) {
+                        const auto cmd = job.arguments.size() == 3 && job.arguments[0] == "/bin/sh"
+                                             ? job.arguments[2]
+                                             : (job.arguments.empty() ? std::string{} : job.arguments.front());
+                        const auto status =
+                            job.exit_code ? "exited(" + std::to_string(*job.exit_code) + ")" : "running";
+                        terminal.write("#" + std::to_string(job.id) + " [" + status + "] " + terminal_text(cmd) + "\n",
+                                       TerminalTone::CONTEXT);
+                    }
+                } else {
                     const auto id = Json::parse(line.substr(10), nullptr, false);
                     if (!id.is_number_unsigned() || id == 0) {
                         terminal.write("Usage: /job-stop ID\n", TerminalTone::WARNING);
                         continue;
                     }
-                    arguments["job_id"] = id;
+                    auto stopped = session_jobs->stop(id.get<std::int64_t>());
+                    if (stopped)
+                        terminal.write("job stopped\n", TerminalTone::CONTEXT);
+                    else
+                        terminal.write(terminal_text(stopped.error().message) + "\n", TerminalTone::ERROR);
                 }
-                auto result = tool->invoke(arguments, {});
-                if (result)
-                    terminal.write(terminal_text(*result) + "\n", TerminalTone::CONTEXT);
-                else
-                    terminal.write(terminal_text(result.error().message) + "\n", TerminalTone::ERROR);
                 continue;
             }
             if (line == "/compact") {

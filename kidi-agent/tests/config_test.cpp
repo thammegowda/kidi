@@ -116,16 +116,16 @@ TEST(AgentConfig, BindsOnlyListedHandlers) {
     std::vector<Tool> handlers{
         {{.name = "native_read"},
          Capability::READ,
-         [&](const Json& args, std::stop_token) -> Result<std::string> {
+         [&](const Json& args, std::stop_token) -> Result<ToolOutput> {
              ++calls;
              EXPECT_EQ(args["path"], "file");
-             return std::string("contents");
+             return ToolOutput{"contents"};
          }},
         {{.name = "unlisted"},
          Capability::WRITE,
-         [](const Json&, std::stop_token) -> Result<std::string> {
+         [](const Json&, std::stop_token) -> Result<ToolOutput> {
              ADD_FAILURE() << "unlisted handler executed";
-             return std::string{};
+             return ToolOutput{};
          }},
     };
     auto tools = configure_tools(*config, handlers);
@@ -135,22 +135,24 @@ TEST(AgentConfig, BindsOnlyListedHandlers) {
     EXPECT_EQ(tools->front().capability, Capability::READ);
     auto output = tools->front().invoke({{"path", "file"}}, {});
     ASSERT_TRUE(output);
-    EXPECT_EQ(*output, "contents");
+    EXPECT_EQ(output->text, "contents");
     EXPECT_EQ(calls, 1);
     config->tools.front().config = {{"mode", "fast"}};
     auto configured = configure_tools(*config, handlers);
     ASSERT_FALSE(configured) << "a handler without config rejects one";
     EXPECT_NE(configured.error().message.find("takes no config"), std::string::npos);
-    const std::vector<ToolHandler> factories{{"native_read", [](const Json& settings) -> Result<Tool> {
-        return Tool{{.name = "native_read"}, Capability::READ,
-                    [mode = settings.value("mode", "")](const Json&, std::stop_token) -> Result<std::string> {
-                        return mode;
-                    }};
-    }}};
+    const std::vector<ToolHandler> factories{
+        {"native_read", [](const Json& settings) -> Result<Tool> {
+             return Tool{{.name = "native_read"},
+                         Capability::READ,
+                         [mode = settings.value("mode", "")](const Json&, std::stop_token) -> Result<ToolOutput> {
+                             return ToolOutput{mode};
+                         }};
+         }}};
     configured = configure_tools(*config, factories);
     ASSERT_TRUE(configured) << configured.error().message;
     EXPECT_EQ(configured->front().spec.name, "inspect");
-    EXPECT_EQ(*configured->front().invoke({}, {}), "fast");
+    EXPECT_EQ(configured->front().invoke({}, {})->text, "fast");
     config->tools.clear();
     tools = configure_tools(*config, handlers);
     ASSERT_TRUE(tools);
@@ -191,14 +193,52 @@ TEST(AgentConfig, RejectsInvalidRegistry) {
         EXPECT_EQ(result.error().code, ErrorCode::INVALID_MANIFEST);
     }
     EXPECT_FALSE(parse_agent_config(std::string(256 * 1024 + 1, ' ')));
+
+    // Stdio MCP servers require command (nonempty string list) and are mutually exclusive with url.
+    auto stdio_ok = parse_agent_config(R"(
+version: 1
+prompts: {system: Hi}
+mcp_servers:
+  browser:
+    name: Browser
+    command: [npx, -y, "@playwright/mcp@0.0.1", --headless, --isolated]
+    include: [browser_navigate, browser_take_screenshot]
+tools: []
+)");
+    ASSERT_TRUE(stdio_ok) << stdio_ok.error().message;
+    ASSERT_TRUE(stdio_ok->mcp_servers.contains("browser"));
+    EXPECT_EQ(stdio_ok->mcp_servers["browser"].command.size(), 5u);
+    EXPECT_TRUE(stdio_ok->mcp_servers["browser"].url.empty());
+
+    EXPECT_FALSE(parse_agent_config(R"(
+version: 1
+prompts: {system: Hi}
+mcp_servers:
+  both: {url: https://x.test/mcp, command: [echo, hi]}
+tools: []
+)"));
+    EXPECT_FALSE(parse_agent_config(R"(
+version: 1
+prompts: {system: Hi}
+mcp_servers:
+  neither: {name: Empty}
+tools: []
+)"));
+    EXPECT_FALSE(parse_agent_config(R"(
+version: 1
+prompts: {system: Hi}
+mcp_servers:
+  empty_cmd: {command: []}
+tools: []
+)"));
 }
 
 TEST(AgentConfig, RejectsUnboundHandlers) {
     auto config = parse_agent_config(CUSTOM_CONFIG);
     ASSERT_TRUE(config);
     EXPECT_FALSE(configure_tools(*config, std::span<const Tool>{}));
-    Tool handler{{.name = "native_read"}, Capability::WRITE, [](const Json&, std::stop_token) -> Result<std::string> {
-                     return std::string("write");
+    Tool handler{{.name = "native_read"}, Capability::WRITE, [](const Json&, std::stop_token) -> Result<ToolOutput> {
+                     return ToolOutput{"write"};
                  }};
     const std::vector<Tool> duplicates{handler, handler};
     EXPECT_FALSE(configure_tools(*config, duplicates));

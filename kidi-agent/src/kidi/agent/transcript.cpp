@@ -62,6 +62,7 @@ auto transcript_message(const Message& message) -> Json {
     if (!message.reasoning_content.empty()) record["reasoning_content"] = message.reasoning_content;
     if (!message.tool_call_id.empty()) record["tool_call_id"] = message.tool_call_id;
     if (message.is_summary) record["is_summary"] = true;
+    if (message.attachment) record["attachment"] = true;
     if (!message.images.empty()) record["images"] = message.images;
     if (!message.tool_calls.empty()) {
         record["tool_calls"] = Json::array();
@@ -172,6 +173,7 @@ auto message_from_record(const Json& record) -> Result<Message> {
     message.reasoning_content = record.value("reasoning_content", "");
     message.tool_call_id = record.value("tool_call_id", "");
     message.is_summary = record.value("is_summary", false);
+    message.attachment = record.value("attachment", false);
     if (const auto images = record.find("images"); images != record.end()) {
         if (!images->is_array() || !std::ranges::all_of(*images, [](const Json& image) { return image.is_string(); }))
             return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "transcript: invalid images"});

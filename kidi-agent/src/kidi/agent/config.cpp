@@ -130,12 +130,33 @@ auto parse_mcp_servers(const Json& servers) -> Result<std::map<std::string, McpS
     std::map<std::string, McpServerConfig, std::less<>> result;
     for (const auto& [key, server] : servers.items()) {
         if (!valid_name(key)) return invalid("mcp_servers names must be 1-64 ASCII letters, digits, '_' or '-'");
-        if (auto valid = fields(server, {"url"}, {"name", "include"}); !valid)
+        if (auto valid = fields(server, {}, {"url", "command", "name", "include"}); !valid)
             return invalid("mcp_servers." + key + ": " + valid.error().message.substr(14));
+        const bool has_url = server.contains("url");
+        const bool has_command = server.contains("command");
+        if (has_url == has_command) return invalid("mcp_servers." + key + " must set exactly one of url or command");
         for (const auto* field : {"url", "name"})
             if (server.contains(field) && !nonempty_string(server[field]))
                 return invalid("mcp_servers." + key + "." + field + " must be a nonempty string");
-        McpServerConfig entry{server.value("name", key), server["url"].get<std::string>(), {}, false};
+        McpServerConfig entry;
+        entry.name = server.value("name", key);
+        if (has_url) {
+            entry.url = server["url"].get<std::string>();
+            // Sign-ins travel only over HTTPS, except to a server on this computer.
+            if (!entry.url.starts_with("https://") && !entry.url.starts_with("http://127.0.0.1") &&
+                !entry.url.starts_with("http://localhost"))
+                return invalid("mcp_servers." + key + ".url must be an https:// address");
+        } else {
+            const auto& command = server["command"];
+            if (!command.is_array() || command.empty())
+                return invalid("mcp_servers." + key + ".command must be a nonempty list of strings");
+            for (const auto& arg : command) {
+                if (!arg.is_string() || arg.get_ref<const std::string&>().empty() ||
+                    arg.get_ref<const std::string&>().find('\0') != std::string::npos)
+                    return invalid("mcp_servers." + key + ".command entries must be nonempty strings without NUL");
+                entry.command.push_back(arg.get<std::string>());
+            }
+        }
         if (server.contains("include")) {
             const auto& include = server["include"];
             if (include == "all") {
@@ -150,10 +171,6 @@ auto parse_mcp_servers(const Json& servers) -> Result<std::map<std::string, McpS
                 return invalid("mcp_servers." + key + ".include must be all or a list of tool names");
             }
         }
-        // Sign-ins travel only over HTTPS, except to a server on this computer.
-        if (!entry.url.starts_with("https://") && !entry.url.starts_with("http://127.0.0.1") &&
-            !entry.url.starts_with("http://localhost"))
-            return invalid("mcp_servers." + key + ".url must be an https:// address");
         result.emplace(key, std::move(entry));
     }
     return result;

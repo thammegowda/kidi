@@ -2,6 +2,7 @@
 
 #include "kidi/agent/chat/client.h"
 #include "kidi/agent/net/mcp.h"
+#include "kidi/agent/tools/workspace.h"
 #include "kidi/agent/transcript.h"
 
 #include <filesystem>
@@ -54,11 +55,15 @@ struct SessionOptions {
     chat::ChatClientOptions chat;
     RunOptions run;
     std::vector<Tool> tools;
+    // Builds this session's tools and Jobs lazily in prepare() (preferred over pre-built `tools` so each
+    // session owns its own Jobs and stdio MCP processes).
+    std::function<Result<SessionTools>()> make_tools;
     std::string system_prompt;
     std::filesystem::path workspace;
     std::string mode; // the --permissions mode name, for display
     bool save = true;
     bool announce_transcript = false;
+    bool allow_subagents = false; // top-level sessions enable depth-1 subagents; child sessions force false
     ProviderFactory create_provider;
     // Tools found at the start of each conversation, such as an MCP server's included tools.
     net::ToolDiscovery discover_tools;
@@ -98,6 +103,7 @@ public:
     auto revoke_grants() -> void;
     auto mode() const -> const std::string&;
     auto tools() const -> const std::vector<Tool>&;
+    auto jobs() const -> std::shared_ptr<liteapp::workspace::Jobs>;
     auto transcript_path() const -> std::optional<std::filesystem::path>;
     // True once the model cannot start or the transcript cannot be written; the session cannot continue.
     auto failed() const -> bool;
