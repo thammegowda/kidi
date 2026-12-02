@@ -70,7 +70,7 @@ web-test-deps: setup-node
 	node kidi-ui/tools/prepare-libs.mjs --tests
 
 web-test: web-deps
-	node --test tests/browser/*_test.mjs kidi-libs/liteapp/tests/browser/*_test.mjs
+	node --test tests/browser/*_test.mjs kidi-ops/tests/webgpu/*_test.mjs kidi-libs/liteapp/tests/browser/*_test.mjs
 
 web-smoke-test: web-test-deps
 	npm --prefix kidi-ui run test:pages -- "$(abspath $(WEB_DIR))"

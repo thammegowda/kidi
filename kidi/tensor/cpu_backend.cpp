@@ -16,10 +16,6 @@
 #endif
 
 namespace kidi::tensor {
-auto ComputeCapabilities::host_supports_native_calibrated_packed(std::int32_t bits) noexcept -> bool {
-    return ::ynn::is_symmetric_linear_supported(bits);
-}
-
 namespace {
 
 constexpr std::size_t YNNPACK_ALIGNMENT = 256;
@@ -158,6 +154,13 @@ public:
     auto is_host_accessible(Device device) const noexcept -> bool override { return is_available(device); }
     auto supports_execution() const noexcept -> bool override { return true; }
     auto unavailable_reason(Device) const -> std::string override { return "YNNPACK supports cpu:0 only"; }
+    auto configure_profile(DeviceProfile& profile) const -> void override {
+        std::uint16_t bits = 0;
+        for (const int width : {2, 4, 8})
+            if (::ynn::is_symmetric_linear_supported(width))
+                bits |= static_cast<std::uint16_t>(std::uint16_t{1} << width);
+        profile.native_packed_bits = bits;
+    }
     auto free_memory(Device device) const noexcept -> std::size_t override {
         if (!is_available(device)) return 0;
         // MemAvailable counts reclaimable page cache, which mapped checkpoints fill quickly.

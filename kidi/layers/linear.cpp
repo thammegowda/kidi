@@ -149,7 +149,7 @@ auto LinearImpl::check_hnsw_binding() const -> void {
 
 auto LinearImpl::bind_hnsw(const std::filesystem::path& path, const Tensor& packed_zero) -> Result<void> {
     try {
-        if (path.empty() || !transpose_ || has_bias_ || qstate_ || !device().capabilities().compute.host())
+        if (path.empty() || !transpose_ || has_bias_ || qstate_ || !device().profile().host)
             throw ops::Failure({ErrorCode::UNSUPPORTED, "HNSW linear requires a transposed bias-free CPU projection"});
         auto index = [&]() -> search::HnswIndex {
             if (packed_bits_) {
@@ -199,7 +199,7 @@ auto LinearImpl::forward(ops::Context& context, const Tensor& input, const ops::
 auto LinearImpl::select(ops::Context& context, const Tensor& query, ops::TokenOutput output) const -> Tensor {
     if (!hnsw_) return context.greedy_token(forward(context, query), output);
     check_hnsw_binding();
-    if (!context.device().capabilities().compute.host() || query.device() != context.device() || !query.defined() ||
+    if (!context.device().profile().host || query.device() != context.device() || !query.defined() ||
         !query.is_contiguous() || query.dimensions() < 2 || query.size(-1) != input_size_ || !query.numel() ||
         (query.dtype() != DType::F32 && query.dtype() != DType::BF16))
         throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "HNSW linear query shape, dtype, or device mismatch"});

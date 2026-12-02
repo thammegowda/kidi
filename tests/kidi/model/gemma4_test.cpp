@@ -371,7 +371,7 @@ auto check_serving_cache(const std::filesystem::path& fixture, const YAML::Node&
     bounded.context_size = 1024;
     require(compact.enqueue(prompts[0], bounded));
     const auto step = require(compact.step());
-    const auto byte_limit = device.capabilities().attention.int8_cache_tokens;
+    const auto byte_limit = device.profile().int8_cache_tokens;
     const auto expected_capacity =
         byte_limit < 1024 ? std::bit_ceil(std::max<std::size_t>(byte_limit + 1, 128)) : std::size_t{128};
     ASSERT_EQ(step.reserved_cache_tokens, expected_capacity)
@@ -582,7 +582,7 @@ void check_hnsw_head(kidi::model::Gemma4& network, const kidi::tensor::Tensor& w
                                                    .candidates = weights.size(0),
                                                    .ef_search = weights.size(0)}));
     require(index.save(path));
-    if (!network->device().capabilities().compute.host()) {
+    if (!network->device().profile().host) {
         EXPECT_FALSE(network->configure_lm_head(path)) << "non-CPU inference accepted a host-synchronized HNSW head";
         return;
     }
@@ -785,9 +785,9 @@ auto devices() -> std::vector<kidi::tensor::Device> {
 
 // QAT checkpoints default to an INT8 KV cache unless the device cannot hold `capacity` tokens.
 auto expected_cache_dtype(bool qat, kidi::tensor::Device device, std::size_t capacity) -> kidi::tensor::DType {
-    const auto& capabilities = device.capabilities();
-    return qat && capabilities.compute.supports(kidi::tensor::TransformerSupport::QUANTIZED) &&
-                   capabilities.attention.int8_cache_tokens && capacity <= capabilities.attention.int8_cache_tokens
+    const auto& profile = device.profile();
+    return qat && profile.supports(kidi::tensor::TransformerSupport::QUANTIZED) && profile.int8_cache_tokens &&
+                   capacity <= profile.int8_cache_tokens
                ? kidi::tensor::DType::I8
                : kidi::tensor::DType::F32;
 }

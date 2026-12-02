@@ -48,7 +48,7 @@ Transcriber::Transcriber(YAML::Node config, YAML::Node generation, audio::Whispe
 
 auto Transcriber::load(const std::filesystem::path& directory, tensor::Device device) -> Result<Transcriber> {
     try {
-        if (!device.capabilities().supports_audio_transformer())
+        if (!device.profile().supports_audio_transformer())
             throw ops::Failure({ErrorCode::UNSUPPORTED, "device lacks the operations required for Whisper inference"});
         auto config = require(checkpoint::load_config(directory));
         require(model::WhisperImpl::validate_config(config["model"]));
@@ -125,7 +125,7 @@ auto Transcriber::warm_up() -> Result<void> {
 
 auto Transcriber::transcribe(std::span<const float> waveform, std::uint32_t sample_rate,
                              const TranscriptionOptions& options) -> Result<Transcription> {
-    if (model_->device().capabilities().memory.deferred())
+    if (model_->device().profile().deferred_transfers())
         return std::unexpected(Error{ErrorCode::UNSUPPORTED, "WebGPU transcription requires a stepped session"});
     auto pending = start(waveform, sample_rate, options);
     if (!pending) return std::unexpected(std::move(pending.error()));
@@ -153,7 +153,7 @@ auto Transcriber::transcription_session_(std::vector<float> waveform, std::uint3
         const auto feature_start = Clock::now();
         const auto features = require(extractor_.extract(waveform, sample_rate));
         const auto feature_ns = elapsed(feature_start);
-        const auto gpu = model_->device().capabilities().sampling.supports(tensor::TokenSelection::DEVICE);
+        const auto gpu = model_->device().profile().supports(tensor::TokenSelection::DEVICE);
         tensor::Tensor normal_mask, begin_mask, language_ids;
         std::vector<std::string> language_names;
         const auto detect_language = options.language == "auto" || options.language.find(',') != std::string::npos;

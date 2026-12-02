@@ -49,7 +49,7 @@ async function waitFor(predicate, message = 'Timed out waiting for test state') 
     throw new Error(message);
 }
 
-async function withBackend(action, {ready = true} = {}) {
+async function withBackend(action, {ready = true, saved = {backend: 'cpu'}} = {}) {
     const workers = [], events = [], cacheEntries = new Map();
     class Worker {
         constructor(url) {
@@ -82,7 +82,7 @@ async function withBackend(action, {ready = true} = {}) {
         Worker,
         navigator: {hardwareConcurrency: 1},
         crossOriginIsolated: false,
-        localStorage: {getItem: () => JSON.stringify({backend: 'cpu'}), setItem() {}},
+        localStorage: {getItem: () => JSON.stringify(saved), setItem() {}},
         caches: {
             open: async name => ({
                 match: async key => cacheEntries.get(`${name}:${key}`)?.clone(),
@@ -118,6 +118,16 @@ async function withBackend(action, {ready = true} = {}) {
             else delete globalThis[key];
     }
 }
+
+test('legacy saved default model IDs resolve as Hub IDs without changing custom paths', async () => {
+    for (const [saved, expected] of [['google/test', '@google/test'], ['./models/chat.json', './models/chat.json']]) {
+        await withBackend(async ({backend, workers, connect}) => {
+            connect({});
+            backend.send('runtime.load', 'load', {model: (await backend.status()).runtime.model_id, backend: 'cpu'});
+            assert.equal(workers[0].calls[0].manifest, expected);
+        }, {saved: {model: saved, backend: 'cpu'}});
+    }
+});
 
 test('browser PCM is Float32 and completion waits for transferable audio delivery', async () => {
     await withBackend(async ({backend, workers, events, connect}) => {

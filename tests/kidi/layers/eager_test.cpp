@@ -585,7 +585,7 @@ TEST_P(EagerTest, RotaryGqa) {
 }
 
 TEST_P(EagerTest, Int8CacheAttention) {
-    if (!device.capabilities().attention.int8_cache_tokens)
+    if (!device.profile().int8_cache_tokens)
         GTEST_SKIP() << "device does not support int8 cache attention";
     constexpr std::int64_t HEADS = 4, KEY_HEADS = 2, WIDTH = 40, QUERIES = 3, KEYS = 259, START = 5;
     constexpr float KEY_SCALE = 0.05F, VALUE_SCALE = 0.02F;

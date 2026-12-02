@@ -13,7 +13,7 @@ namespace {
 auto audio_parameter_device() -> tensor::Device { return module_device.parameter_device(tensor::ParameterRole::AUDIO); }
 
 auto require_cpu(const Tensor& input, std::int32_t channels, std::string_view operation) -> void {
-    if (!input.device().capabilities().compute.host() || input.dtype() != tensor::DType::F32 ||
+    if (!input.device().profile().host || input.dtype() != tensor::DType::F32 ||
         input.dimensions() != 3 || input.size(0) != 1 || input.size(2) != channels)
         throw ops::Failure(
             {ErrorCode::UNSUPPORTED, std::string(operation) + " requires FP32 [1, time, channels] CPU input"});
@@ -71,7 +71,7 @@ auto Conv1dImpl::bias() const -> const Tensor& {
 }
 
 auto Conv1dImpl::forward(ops::Context& context, const Tensor& input) const -> Tensor {
-    if (context.device().capabilities().compute.native_audio())
+    if (context.device().profile().native_audio())
         return context.conv1d(input, weight_, qstate_ ? qstate_->scale : Tensor{}, bias(),
                                kernel_size_, stride_, padding_, dilation_);
     require_cpu(input, input_channels_, "Conv1d");
@@ -151,7 +151,7 @@ auto ConvTranspose1dImpl::bias() const -> const Tensor& {
 }
 
 auto ConvTranspose1dImpl::forward(ops::Context& context, const Tensor& input) const -> Tensor {
-    if (context.device().capabilities().compute.native_audio()) {
+    if (context.device().profile().native_audio()) {
         const auto projected = qstate_
             ? context.quantized_linear(input, weight_, qstate_->scale, projection_bias_, true)
             : context.linear(input, weight_, projection_bias_, true);
@@ -219,7 +219,7 @@ auto Snake1dImpl::alpha() const -> const Tensor& {
 }
 
 auto Snake1dImpl::forward(ops::Context& context, const Tensor& input) const -> Tensor {
-    if (context.device().capabilities().compute.native_audio()) return context.snake(input, alpha());
+    if (context.device().profile().native_audio()) return context.snake(input, alpha());
     require_cpu(input, channels_, "Snake1d");
     context.synchronize();
     const auto source = require(input.data<float>());
@@ -241,14 +241,13 @@ auto Snake1dImpl::forward(ops::Context& context, const Tensor& input) const -> T
 }
 
 auto Snake1dImpl::forward(ops::Context& context, const Tensor& input, const Conv1d& convolution) const -> Tensor {
-    if (context.device().capabilities().compute.native_audio())
+    if (context.device().profile().native_audio())
         return convolution->forward_snake(context, input, alpha());
     return convolution->forward(context, forward(context, input));
 }
-
 auto Snake1dImpl::forward(ops::Context& context, const Tensor& input, const ConvTranspose1d& convolution) const
     -> Tensor {
-    if (context.device().capabilities().compute.native_audio())
+    if (context.device().profile().native_audio())
         return convolution->forward_snake(context, input, alpha());
     return convolution->forward(context, forward(context, input));
 }

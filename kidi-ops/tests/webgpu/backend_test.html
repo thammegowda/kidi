@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Kidi WebGPU Checks</title>
-    <link rel="stylesheet" href="../../kidi-ui/ui/style.css">
+    <link rel="stylesheet" href="../../../kidi-ui/ui/style.css">
     <style>
         body { display: block; overflow: auto; }
         main { max-width: 960px; margin: 0 auto; padding: 24px; }
@@ -16,7 +16,7 @@
 </head>
 <body>
     <main>
-        <header><img src="../../docs/kidi-logo-small.png" width="48" height="48" alt="Kidi"><h1>WebGPU Backend Checks</h1></header>
+        <header><img src="../../../docs/kidi-logo-small.png" width="48" height="48" alt="Kidi"><h1>WebGPU Backend Checks</h1></header>
         <button id="run" class="primary" type="button">Run Checks</button>
         <button id="benchmark" type="button">Benchmark Projections</button>
         <button id="benchmark-ffn" type="button">Benchmark FFN</button>
@@ -35,9 +35,9 @@
             delete document.body.dataset.result;
             let gpu;
             try {
-                const {default:create}=await import('../../build-webgpu/kidi_webgpu_test.mjs?run='+Date.now());
-                const {createWebGpu}=await import('../../kidi-ui/hosts/wasm/webgpu.mjs');
-                const {makeProgram}=await import('../../kidi-ui/hosts/wasm/webgpu-kernels.mjs');
+                const {default:create}=await import('../../../build-webgpu/kidi_webgpu_test.mjs?run='+Date.now());
+                const {createWebGpu}=await import('../../src/webgpu/webgpu.mjs');
+                const {makeProgram}=await import('../../src/webgpu/webgpu-kernels.mjs');
                 for (const spec of [
                     {operation:'add',dtype:10,epsilon:0,attributes:[],inputs:[{shape:[4],dtype:10},{shape:[4],dtype:10}]},
                     {operation:'packed_linear',dtype:11,epsilon:0.25,attributes:[2,32,0],
@@ -49,7 +49,7 @@
                 }
                 const module=await create({print:log,printErr:log});
                 module.FS.mkdir('/fixtures');
-                const logo=await fetch('../../docs/kidi-logo-small.png');
+                const logo=await fetch('../../../docs/kidi-logo-small.png');
                 const bitmap=await createImageBitmap(await logo.blob());
                 const canvas=new OffscreenCanvas(bitmap.width,bitmap.height);
                 canvas.getContext('2d').drawImage(bitmap,0,0);bitmap.close();
@@ -60,12 +60,13 @@
                 for(const fixture of ['gemma4','gemma4-qat']) {
                     module.FS.mkdir('/fixtures/'+fixture);
                     for(const file of ['config.json','model.safetensors','reference.safetensors']) {
-                        const response=await fetch('../data/'+fixture+'/'+file);
+                        const response=await fetch('../../../tests/data/'+fixture+'/'+file);
                         if(!response.ok)throw new Error(`Fixture HTTP ${response.status}: ${fixture}/${file}`);
                         module.FS.writeFile('/fixtures/'+fixture+'/'+file,new Uint8Array(await response.arrayBuffer()));
                     }
                 }
                 gpu=await createWebGpu(module);
+                if(new URLSearchParams(location.search).has('portable'))gpu.features.delete('shader-f16');
                 log(`Adapter: ${gpu.adapter.vendor} / ${gpu.adapter.architecture}`);
                 status.textContent='Running C++ numerical checks';
                 const started=performance.now();
@@ -129,7 +130,7 @@
             status.textContent='Benchmarking real projection geometries';
             let gpu;
             try{
-                const {createWebGpu}=await import('../../kidi-ui/hosts/wasm/webgpu.mjs');
+                const {createWebGpu}=await import('../../src/webgpu/webgpu.mjs');
                 gpu=await createWebGpu({HEAPU8:new Uint8Array(4)},{profile:true});
                 if(!gpu.stats.gpuMilliseconds)throw new Error('GPU timestamp queries unavailable');
                 const measurements=[];
@@ -165,12 +166,12 @@
             globalThis.ffnMeasurements=[];
             let gpu;
             try{
-                const {createWebGpu}=await import('../../kidi-ui/hosts/wasm/webgpu.mjs');
-                const module={HEAPU8:new Uint8Array(32*1536*8)};
+                const {createWebGpu}=await import('../../src/webgpu/webgpu.mjs');
+                const module={HEAPU8:new Uint8Array(256*1536*8)};
                 gpu=await createWebGpu(module,{profile:true});
                 const floatBits=value=>new Uint32Array(new Float32Array([value]).buffer)[0];
                 const operand=(shape,dtype=11)=>({shape,dtype});
-                for(const [bits,intermediate] of [[2,6144],[2,12288],[4,6144]])for(const rows of [1,32]){
+                for(const [bits,intermediate] of [[2,6144],[2,12288],[4,6144]])for(const rows of [1,32,128,256]){
                     const width=1536,shape=[1,rows,width],hidden=[1,rows,intermediate],projected=[1,rows,2*intermediate];
                     const specs=[operand(shape),operand([2*intermediate,width*bits/8],1),operand([2*intermediate,1]),
                         operand([width,intermediate*bits/8],1),operand([width,1])];

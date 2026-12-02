@@ -39,7 +39,7 @@ auto decoder_shape(const YAML::Node& config) -> layers::HiggsDecoderShape {
 }
 
 auto codec_device(tensor::Device device) -> tensor::Device {
-    return device.capabilities().compute.native_audio() ? device : tensor::Device::cpu();
+    return device.profile().native_audio() ? device : tensor::Device::cpu();
 }
 auto decoder_module(const YAML::Node& config, tensor::Device device) -> layers::HiggsDecoder {
     const ModuleScope scope(codec_device(device));
@@ -155,7 +155,7 @@ auto unsupported_value(std::string_view key, std::string_view value) -> std::une
 
 auto generator_replay(tensor::Device device) -> std::optional<bool> {
 #if defined(__ANDROID__)
-    if (device.policy().replay.eager_generator) return false;
+    if (device.profile().eager_generator) return false;
 #endif
     return std::nullopt;
 }
@@ -185,14 +185,14 @@ struct OmniVoiceImpl::State {
           audio_embeddings(codebooks * audio_vocabulary, llm->hidden_size(), 1.F),
           audio_heads(llm->hidden_size(), codebooks * audio_vocabulary, true, false),
           audio_tokenizer(decoder_module(config, device)) {
-        if (device.policy().replay.region_layers) decoder_context.set_replay_capacity(7);
+        if (device.profile().region_layers) decoder_context.set_replay_capacity(7);
     }
 
     auto embed_audio(const tensor::Tensor& tokens) -> tensor::Tensor {
         if (tokens.dtype() != tensor::DType::I32 || tokens.dimensions() != 2 ||
             tokens.size(0) != static_cast<std::size_t>(codebooks) || !tokens.size(1))
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid OmniVoice audio token dimensions"});
-        if (context.device().capabilities().compute.embedding_sum)
+        if (context.device().profile().embedding_sum)
             return audio_embeddings->forward_sum(context, require(tokens.to(context.device())));
         const auto length = tokens.size(1);
         const auto codes = require(tokens.data<std::int32_t>());
@@ -261,7 +261,7 @@ OmniVoiceImpl::OmniVoiceImpl(const YAML::Node& config) {
     auto valid = validate_config(config);
     if (!valid) throw ops::Failure(valid.error());
     if (module_dtype != tensor::DType::I8 ||
-        !device().capabilities().compute.supports(tensor::TransformerSupport::QUANTIZED))
+        !device().profile().supports(tensor::TransformerSupport::QUANTIZED))
         throw ops::Failure(
             {ErrorCode::UNSUPPORTED, "OmniVoice requires INT8 parameters and quantized projection support"});
     impl_ = std::make_unique<State>(config, device());
@@ -287,7 +287,7 @@ auto OmniVoiceImpl::create(const YAML::Node& config) -> Result<OmniVoice> {
 
 auto OmniVoiceImpl::load(YAML::Node package, tensor::Device device) -> Result<OmniVoice> {
     try {
-        if (!device.capabilities().compute.supports(tensor::TransformerSupport::QUANTIZED))
+        if (!device.profile().supports(tensor::TransformerSupport::QUANTIZED))
             throw ops::Failure({ErrorCode::UNSUPPORTED, "OmniVoice requires quantized projection support"});
         auto tokenizer = require(text::Tokenizer::load(package["tokenizer_file"].as<std::string>(),
                                                        {{"synthesis", package["template_file"].as<std::string>()}}));
@@ -423,7 +423,7 @@ auto OmniVoiceImpl::set_checkpoint(const checkpoint::Weights& weights) -> Result
 
 auto OmniVoiceImpl::decode(const tensor::Tensor& tokens, bool normalize) -> Result<std::vector<float>> {
     try {
-        if (impl_->decoder_context.device().capabilities().memory.deferred())
+        if (impl_->decoder_context.device().profile().deferred_transfers())
             throw ops::Failure({ErrorCode::UNSUPPORTED, "deferred codec output requires stepped synthesis"});
         const auto codes = require(tokens.to(impl_->decoder_context.device()));
         auto decoded = impl_->audio_tokenizer->forward(impl_->decoder_context, codes);
@@ -560,7 +560,7 @@ auto OmniVoiceImpl::synthesis_session_(std::string text, inference::SynthesisOpt
         const auto packed_length = conditional_length + target;
         const auto guidance = options.guidance_scale != 0.F;
         const auto automatic_batch =
-            !impl_->context.device().capabilities().compute.host() && target >= BATCH_GUIDANCE_MIN_TOKENS;
+            !impl_->context.device().profile().host && target >= BATCH_GUIDANCE_MIN_TOKENS;
         const auto batch_guidance = guidance &&
                                     conditional_length <= static_cast<std::size_t>(impl_->llm->maximum_position()) &&
                                     automatic_batch;
@@ -606,7 +606,7 @@ auto OmniVoiceImpl::synthesis_session_(std::string text, inference::SynthesisOpt
         std::uniform_real_distribution<float> uniform(std::nextafter(0.F, 1.F), 1.F);
         std::vector<float> conditional_copy;
         std::vector<float> logits_host;
-        const auto device_diffusion = impl_->context.device().capabilities().supports_diffusion_feedback();
+        const auto device_diffusion = impl_->context.device().profile().supports_diffusion_feedback();
         tensor::Tensor device_tokens, device_candidates, reference_embedding;
         if (device_diffusion) device_tokens = require(host_tokens.to(impl_->context.device()));
         if (reference)
@@ -755,7 +755,7 @@ auto OmniVoiceImpl::synthesis_session_(std::string text, inference::SynthesisOpt
         if (device_diffusion) {
             impl_->context.synchronize();
             require(device_tokens.copy_to_host_later(std::as_writable_bytes(tokens)));
-            if (device_tokens.device().capabilities().memory.deferred()) {
+            if (device_tokens.device().profile().deferred_transfers()) {
                 impl_->context.synchronize();
                 co_yield std::monostate{};
             }
@@ -770,7 +770,7 @@ auto OmniVoiceImpl::synthesis_session_(std::string text, inference::SynthesisOpt
         const auto decode_start = std::chrono::steady_clock::now();
         std::vector<float> samples;
         const auto& codes = device_diffusion ? device_tokens : host_tokens;
-        if (impl_->decoder_context.device().capabilities().memory.deferred()) {
+        if (impl_->decoder_context.device().profile().deferred_transfers()) {
             const auto decoded = impl_->audio_tokenizer->forward(impl_->decoder_context, codes);
             samples.resize(decoded.numel());
             require(decoded.copy_to_host_later(std::as_writable_bytes(std::span(samples))));
@@ -807,15 +807,15 @@ auto OmniVoiceImpl::preparation_ns() const noexcept -> std::uint64_t {
     return impl_->context.preparation_ns() + impl_->decoder_context.preparation_ns();
 }
 auto OmniVoiceImpl::release_workspaces() -> void {
-    if (impl_->context.device().policy().replay.region_layers)
+    if (impl_->context.device().profile().region_layers)
         impl_->context.trim_workspaces();
     else
         impl_->context.release_workspaces();
-    if (impl_->decoder_context.device().policy().replay.region_layers)
+    if (impl_->decoder_context.device().profile().region_layers)
         impl_->decoder_context.trim_workspaces();
     else
         impl_->decoder_context.release_workspaces();
-    if (!impl_->context.device().policy().replay.region_layers) impl_->llm->clear_attention();
+    if (!impl_->context.device().profile().region_layers) impl_->llm->clear_attention();
 }
 
 } // namespace kidi::model

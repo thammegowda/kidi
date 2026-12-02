@@ -1786,7 +1786,7 @@ function renderRuntime() {
   renderLoadButton($('load-wasm-model'), 'LLM', modelLoading);
   $('onboarding-load-model').disabled = modelLoading || !state.socketReady || state.ready;
   renderLoadButton($('onboarding-load-model'), 'LLM', modelLoading, state.ready);
-  $('model-onboarding-name').textContent = state.components.chat?.model_id ||
+  $('model-onboarding-name').textContent = state.runtime.model_id || state.components.chat?.model_id ||
     state.components.chat?.directory || state.model || 'Configured chat model';
   $('model-onboarding-asr-name').textContent = state.components.asr?.model_id ||
     state.components.asr?.directory || 'Configured speech model';
@@ -3393,7 +3393,10 @@ function requestModelLoad() {
   });
 }
 $('load-wasm-model').addEventListener('click', requestModelLoad);
-$('onboarding-load-model').addEventListener('click', requestModelLoad);
+$('onboarding-load-model').addEventListener('click', () => {
+  renderConfig();
+  requestModelLoad();
+});
 function requestSpeechModelLoad(kind) {
   const load = speechModelLoads[kind];
   if (load.id || state.components[kind]?.loaded || !state.socketReady) return;

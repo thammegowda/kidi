@@ -15,11 +15,11 @@
 
 namespace {
 static_assert(
-    kidi::tensor::Device::cuda().capabilities().sampling.supports(kidi::tensor::TokenSelection::CHAINED_DEVICE));
+    kidi::tensor::Device::cuda().default_profile().supports(kidi::tensor::TokenSelection::CHAINED_DEVICE));
 static_assert(
-    !kidi::tensor::Device::cuda().capabilities().sampling.supports(kidi::tensor::TokenSelection::BATCHED_DEVICE));
+    !kidi::tensor::Device::cuda().default_profile().supports(kidi::tensor::TokenSelection::BATCHED_DEVICE));
 static_assert(
-    !kidi::tensor::Device::apple_gpu().capabilities().sampling.supports(kidi::tensor::TokenSelection::CHAINED_DEVICE));
+    !kidi::tensor::Device::apple_gpu().default_profile().supports(kidi::tensor::TokenSelection::CHAINED_DEVICE));
 
 class CudaOpsTest : public ::testing::Test {
 protected:

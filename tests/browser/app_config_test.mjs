@@ -128,7 +128,7 @@ test('first-run browser UI requests model loading and exposes progress', async (
   assert.match(app, /function requestModelLoad\(\)/);
   assert.match(app, /container\.append\(modelOnboarding\);\s+modelOnboarding\.hidden = !needsOnboarding/);
   assert.match(app, /\$\('load-wasm-model'\)\.addEventListener\('click', requestModelLoad\)/);
-  assert.match(app, /\$\('onboarding-load-model'\)\.addEventListener\('click', requestModelLoad\)/);
+  assert.match(app, /\$\('onboarding-load-model'\)\.addEventListener\('click', \(\) => \{\s+renderConfig\(\);\s+requestModelLoad\(\);/);
   assert.match(app, /\$\('onboarding-load-asr'\)\.addEventListener\('click'/);
   assert.match(app, /\$\('onboarding-load-tts'\)\.addEventListener\('click'/);
   assert.match(app, /\$\('dismiss-model-onboarding'\)\.addEventListener\('click', dismissModelSetup\)/);

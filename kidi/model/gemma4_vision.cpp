@@ -24,14 +24,13 @@ constexpr std::int64_t VISION_ROWS = 256;
 constexpr std::int64_t VISION_ROWS = 32;
 #endif
 auto slice_rows(const ops::Context& context, bool attention) -> std::int64_t {
-    const auto& capabilities = context.device().capabilities();
-    if (capabilities.compute.host()) {
+    const auto& profile = context.device().profile();
+    if (profile.host) {
         if (attention && context.precision() == core::InferencePrecision::QAT_FP32)
             return std::numeric_limits<std::int64_t>::max();
         return VISION_ROWS;
     }
-    if (attention && !capabilities.attention.fused())
-        return static_cast<std::int64_t>(context.device().policy().transformer.attention_query_rows);
+    if (attention && !profile.fused_attention) return static_cast<std::int64_t>(profile.attention_query_rows);
     return std::numeric_limits<std::int64_t>::max();
 }
 
@@ -305,7 +304,7 @@ struct Gemma4VisionImpl::State {
           theta(config["rope_parameters"]["rope_theta"].as<float>()),
           tower(config, quantized),
           projection(hidden, text_width, config["rms_norm_eps"].as<float>()) {
-        if (const auto region_layers = context.device().policy().replay.region_layers; region_layers)
+        if (const auto region_layers = context.device().profile().region_layers; region_layers)
             context.set_replay_capacity(std::max<std::size_t>(
                 1, (config["num_hidden_layers"].as<std::size_t>() + region_layers - 1) / region_layers));
     }
@@ -337,7 +336,7 @@ auto Gemma4VisionImpl::set_precision(core::InferencePrecision precision) noexcep
     impl_->context.set_precision(precision);
 }
 auto Gemma4VisionImpl::release_workspaces() -> void {
-    if (device().policy().replay.region_layers)
+    if (device().profile().region_layers)
         impl_->context.trim_workspaces();
     else impl_->context.release_workspaces();
 }
@@ -439,7 +438,7 @@ auto Gemma4VisionImpl::forward(const image::Gemma4Image& image, const BlockObser
         const auto mask = require(Tensor::zeros({1, 1, 1, length}, DType::F32, device()));
         auto hidden = context.add(project_rows(context, state.tower->patch->projection, patches), positions);
         const auto& layers = *state.tower->encoder->layers;
-        const auto region_layers = context.device().policy().replay.region_layers;
+        const auto region_layers = context.device().profile().region_layers;
         if (region_layers && !block_observer && !stage_observer) {
             std::size_t region = 0;
             for (auto first = layers.begin(); first != layers.end(); ++region) {

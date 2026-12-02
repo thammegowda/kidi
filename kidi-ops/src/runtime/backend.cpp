@@ -22,6 +22,14 @@ auto accelerator_operators(tensor::Device device) -> Result<std::unique_ptr<Oper
 #endif
         case tensor::DeviceKind::Q_NPU:
             return std::unexpected(Error{ErrorCode::UNSUPPORTED, "QNN eager kernels are not implemented"});
+        case tensor::DeviceKind::WEB_GPU:
+            if (device.index != 0)
+                return std::unexpected(Error{ErrorCode::UNSUPPORTED, "WebGPU supports only device index 0"});
+#if defined(KIDI_HAS_WEBGPU)
+            return web_gpu_operators();
+#else
+            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "WebGPU backend is not built"});
+#endif
         default:
             return std::unexpected(Error{ErrorCode::UNSUPPORTED, "device is not a KidiOps accelerator"});
     }

@@ -71,7 +71,7 @@ test('Gemma heap layout drops audio, keeps per-layer embeddings outside, and joi
 });
 
 test('packed weights interleave like the C++ WebGPU path', () => {
-    // Reference rule from runtime/webgpu/operators.cpp: value `slot` moves to byte slot % 4 at bit bits * (slot / 4).
+    // Reference rule from kidi-ops/src/webgpu/operators.cpp: value `slot` moves to byte slot % 4 at bit bits * (slot / 4).
     const reference = (word, bits) => {
         let output = 0;
         for (let slot = 0; slot < 32 / bits; slot++)

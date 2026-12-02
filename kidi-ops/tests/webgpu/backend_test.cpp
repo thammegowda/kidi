@@ -21,6 +21,7 @@ EM_ASYNC_JS(int, wait_now, (), {
         return -1;
     }
 });
+EM_JS(int, has_shader_f16, (), { return Module.kidiGpu && Module.kidiGpu.features.has('shader-f16') ? 1 : 0; });
 // clang-format on
 [[maybe_unused]] const bool WAITER = (kidi::tensor::set_web_gpu_wait(wait_now), true);
 } // namespace
@@ -28,6 +29,9 @@ EM_ASYNC_JS(int, wait_now, (), {
 extern "C" EMSCRIPTEN_KEEPALIVE auto kidi_gpu_test() -> int {
     try {
         using namespace kidi;
+        const int expected_prefill_max_width = has_shader_f16() ? 16384 : 0;
+        if (tensor::Device::web_gpu().profile().gelu_low_bit_prefill_max_width != expected_prefill_max_width)
+            throw std::runtime_error("WebGPU runtime device profile did not adapt to shader-f16");
         for (const auto* format : {"png", "jpeg"}) {
             std::ifstream stream(std::string("/fixtures/image.") + format, std::ios::binary);
             const std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(stream),
@@ -289,12 +293,15 @@ extern "C" EMSCRIPTEN_KEEPALIVE auto kidi_gpu_test() -> int {
                 auto down_weight = ops::require(packed(width, intermediate, 93).to(weight_device));
                 auto gate_scale = ops::require(scales(intermediate * 2).to(weight_device));
                 auto down_scale = ops::require(scales(width).to(weight_device));
-                for (const int rows : {1, 3, 4, 32, 33}) {
+                for (const int rows : {1, 3, 4, 32, 33, 65, 128, 256}) {
                     int captures = 0;
                     for (int iteration = 0; iteration < 4; ++iteration) {
                         std::vector<float> values(rows * width);
                         for (std::size_t index = 0; index < values.size(); ++index)
-                            values[index] = (static_cast<int>((index * 17 + iteration * 7) % 67) - 33) * 0.125F;
+                            values[index] =
+                                iteration == 3
+                                    ? (index % 2 ? -32.F : 31.75F)
+                                    : (static_cast<int>((index * 17 + iteration * 7) % 67) * 0.125F - 4.125F);
                         auto input = ops::require(tensor::Tensor::from_host(
                             {1, rows, width}, std::span<const float>(values), tensor::Device::web_gpu()));
                         const auto projected =
@@ -319,6 +326,41 @@ extern "C" EMSCRIPTEN_KEEPALIVE auto kidi_gpu_test() -> int {
                 }
             }
         }
+        for (const int bits : {2, 4}) {
+            for (const int width : {16384, 16512}) {
+                const int rows = 33, intermediate = 32;
+                const std::vector<float> values(rows * width, -128.F);
+                const std::vector<std::uint8_t> gate_bytes(2 * intermediate * width * bits / 8,
+                                                           bits == 2 ? 0xaa : 0x88);
+                const std::vector<std::uint8_t> down_bytes(width * intermediate * bits / 8, bits == 2 ? 0x55 : 0x11);
+                const std::vector<float> gate_scales(2 * intermediate, 1.F / (width * 128.F * (1 << (bits - 1))));
+                const std::vector<float> down_scales(width, 1.F);
+                const auto input = ops::require(tensor::Tensor::from_host(
+                    {1, rows, width}, std::span<const float>(values), tensor::Device::web_gpu()));
+                const auto gate_weight = ops::require(tensor::Tensor::from_host(
+                    {2 * intermediate, width * bits / 8}, std::span<const std::uint8_t>(gate_bytes)));
+                const auto down_weight = ops::require(tensor::Tensor::from_host(
+                    {width, intermediate * bits / 8}, std::span<const std::uint8_t>(down_bytes)));
+                const auto gate_scale =
+                    ops::require(tensor::Tensor::from_host({2 * intermediate, 1}, std::span<const float>(gate_scales)));
+                const auto down_scale =
+                    ops::require(tensor::Tensor::from_host({width, 1}, std::span<const float>(down_scales)));
+                const auto projected =
+                    context.packed_linear(input, gate_weight, gate_scale, bits, width, 1.F, 1.F / 128);
+                const auto hidden = context.gelu_multiply(context.slice(projected, -1, 0, intermediate),
+                                                          context.slice(projected, -1, intermediate, intermediate));
+                const auto expected =
+                    context.packed_linear(hidden, down_weight, down_scale, bits, intermediate, 1.F / 128, 1.F / 128);
+                const auto actual =
+                    context.gated_feed_forward(input, gate_weight, gate_scale, down_weight, down_scale, bits, width,
+                                               intermediate, 1.F, 1.F / 128, 1.F / 128, 1.F / 128);
+                auto host_expected = ops::require(expected.to(tensor::Device::cpu()));
+                if (ops::require(host_expected.data<float>())[0] == 0.F)
+                    throw std::runtime_error("wide fused FFN test has zero output");
+                compare(host_expected, actual, 0.F);
+            }
+        }
+        std::cout << "Wide fused FFN accumulation and fallback parity passed\n";
         std::cout << "Fused Q2/Q4/Q8 FFN decode/prefill and replay parity passed\n";
         {
             std::ifstream stream("/fixtures/image.jpeg", std::ios::binary);

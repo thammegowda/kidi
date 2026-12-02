@@ -72,7 +72,7 @@ TEST(TransformerTest, DefaultModuleDevice) {
     for (const auto& backend : tensor::BackendRegistry::instance().backends())
         if (backend.device_kind == tensor::DeviceKind::A_GPU && backend.execution_available)
             EXPECT_EQ(default_device, tensor::Device::apple_gpu()) << "an available Apple GPU is the default device";
-    EXPECT_TRUE(core::default_module_device().capabilities().compute.supports(tensor::TransformerSupport::GENERAL));
+    EXPECT_TRUE(core::default_module_device().profile().supports(tensor::TransformerSupport::GENERAL));
 }
 
 TEST(TransformerTest, ModuleScopes) {

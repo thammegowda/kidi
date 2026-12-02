@@ -362,7 +362,7 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         if (options.prompt_lookup && !options.assistant_model.empty())
             return std::unexpected(
                 Error{ErrorCode::INVALID_ARGUMENT, "choose either prompt lookup or an assistant model"});
-        if (speculative && !options.device.capabilities().compute.host())
+        if (speculative && !options.device.profile().host)
             return std::unexpected(
                 Error{ErrorCode::UNSUPPORTED, "speculative decoding currently requires CPU target execution"});
         if (speculative && (!options.draft_tokens || options.draft_tokens > MAX_DRAFT_TOKENS))
@@ -372,7 +372,7 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
             return std::unexpected(
                 Error{ErrorCode::INVALID_ARGUMENT, "draft tokens require an assistant model or prompt lookup"});
         std::filesystem::path lm_head_index;
-        if (!options.dense_lm_head && options.device.capabilities().compute.host()) {
+        if (!options.dense_lm_head && options.device.profile().host) {
             const auto checkpoint_directory =
                 std::filesystem::is_directory(directory) ? directory : directory.parent_path();
             const auto index = checkpoint_directory / "lm_head.hnsw";
@@ -406,7 +406,7 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
             !(vq_mode &&
               (options.device.kind == tensor::DeviceKind::CPU || options.device.kind == tensor::DeviceKind::CUDA ||
                options.device.kind == tensor::DeviceKind::A_GPU)) &&
-            !options.device.capabilities().compute.host())
+            !options.device.profile().host)
             return std::unexpected(
                 Error{ErrorCode::UNSUPPORTED, "selected precision is currently implemented only by the CPU backend"});
         auto tokenizer = [&] {
@@ -654,7 +654,7 @@ auto Generator::warm_up(std::size_t prefill_chunk_size, std::size_t context_size
             const std::array tokens{token};
             // The selected token is never read, so devices that finish asynchronously need no wait here.
             require(model_->select_token(tokens, *state));
-            if (model_->accelerator().empty() && !model_->device().capabilities().memory.deferred())
+            if (model_->accelerator().empty() && !model_->device().profile().deferred_transfers())
                 model_->trim_workspaces();
             if (reusable) {
                 require(model_->rewind(*state, 0));
@@ -718,7 +718,7 @@ auto Generator::user_prompt(std::string_view prompt) const -> std::string {
         tokenizer_.format_chat(nlohmann::ordered_json::array({{{"role", "user"}, {"content", std::string(prompt)}}})));
 }
 auto Generator::require_immediate_tokens() const -> void {
-    if (model_->device().capabilities().memory.deferred())
+    if (model_->device().profile().deferred_transfers())
         throw ops::Failure({ErrorCode::UNSUPPORTED,
                             "this device reports tokens on a later call; use serving with "
                             "deferred_tokens"});
@@ -735,7 +735,7 @@ auto Generator::generate(std::string_view prompt, GenerationOptions options) -> 
             throw ops::Failure(
                 {ErrorCode::UNSUPPORTED, "serial speculative prefix caching is not implemented; use the serving API"});
         const auto decode_ahead =
-            serving_ ? serving_->decode_ahead_tokens : model_->device().policy().transformer.decode_ahead_tokens;
+            serving_ ? serving_->decode_ahead_tokens : model_->device().profile().decode_ahead_tokens;
         if (drafter_ || (decode_ahead > 1 && !options.prefix_cache_bytes && model_->supports_device_tokens())) {
             struct Restore {
                 std::optional<ServingOptions>& target;
@@ -805,7 +805,7 @@ auto Generator::generate(std::string_view prompt, GenerationOptions options) -> 
         tensor::Tensor storage;
         std::optional<std::int32_t> selected;
         result.stats.device_selection =
-            model_->device().capabilities().sampling.supports(tensor::TokenSelection::DEVICE);
+            model_->device().profile().supports(tensor::TokenSelection::DEVICE);
         const auto project = [&](std::span<const std::int32_t> input) -> Result<void> {
             if (result.stats.device_selection) {
                 auto token = model_->forward_token(input, *state);
@@ -908,7 +908,7 @@ auto Generator::generate_batch(std::span<const std::string> prompts, GenerationO
             stats.tokenize_ns = elapsed(tokenizing);
             stats.prompt_tokens = tokens.size();
             stats.device_selection =
-                model_->device().capabilities().sampling.supports(tensor::TokenSelection::BATCHED_DEVICE);
+                model_->device().profile().supports(tensor::TokenSelection::BATCHED_DEVICE);
             stats.last_token_prefill = model_->last_token_prefill();
             stats.shared_prefill_tail = model_->shared_prefill_tail();
             if (!maximum || tokens.empty() || tokens.size() >= capacity || maximum > capacity - tokens.size())
@@ -972,7 +972,7 @@ auto Generator::configure_serving(ServingOptions options) -> Result<void> {
     try {
         reap_retired();
         if (!options.decode_ahead_tokens)
-            options.decode_ahead_tokens = model_->device().policy().transformer.decode_ahead_tokens;
+            options.decode_ahead_tokens = model_->device().profile().decode_ahead_tokens;
         if (drafter_ && (options.maximum_active != 1 || options.deferred_tokens || options.decode_ahead_tokens > 1))
             throw ops::Failure(
                 {ErrorCode::UNSUPPORTED,
@@ -1025,7 +1025,7 @@ auto Generator::add_image(std::string encoded, const GenerationOptions& options,
         embeddings = cached->embeddings;
         grid = cached->grid;
     } else {
-        if (model_->device().capabilities().compute.host() && model_->accelerator().empty()) {
+        if (model_->device().profile().host && model_->accelerator().empty()) {
             model_->release_workspaces();
             if (vision_) vision_->release_workspaces();
         }
@@ -1044,7 +1044,7 @@ auto Generator::add_image(std::string encoded, const GenerationOptions& options,
         if (options.on_image_progress) options.on_image_progress("Encoding images");
         const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size());
         auto span = vision_->encode_image(bytes, {options.image_tokens, options.image_max_pixels});
-        if (vision_->device().capabilities().compute.host()) vision_->release_workspaces();
+        if (vision_->device().profile().host) vision_->release_workspaces();
         auto encoded_span = require(std::move(span));
         embeddings = require(encoded_span.embeddings.to(model_->device()));
         grid = encoded_span.grid;
@@ -1230,7 +1230,7 @@ auto Generator::enqueue(std::string_view prompt, GenerationOptions options) -> R
         options.maximum_new_tokens = maximum;
         if (serving_->compact_cache) {
             auto required = tokens.size() + maximum;
-            const auto byte_cache_limit = model_->device().capabilities().attention.int8_cache_tokens;
+            const auto byte_cache_limit = model_->device().profile().int8_cache_tokens;
             if (capacity > byte_cache_limit) required = std::max(required, byte_cache_limit + 1);
             // Power-of-two buckets let growing conversations reuse states and captured decode graphs.
             capacity = std::min(capacity, std::bit_ceil(std::max<std::size_t>(required, 128)));
@@ -1246,7 +1246,7 @@ auto Generator::enqueue(std::string_view prompt, GenerationOptions options) -> R
         GenerationStats stats;
         stats.tokenize_ns = elapsed(started);
         stats.prompt_tokens = tokens.size();
-        stats.device_selection = model_->device().capabilities().sampling.supports(tensor::TokenSelection::DEVICE);
+        stats.device_selection = model_->device().profile().supports(tensor::TokenSelection::DEVICE);
         stats.last_token_prefill = model_->last_token_prefill();
         stats.shared_prefill_tail = model_->shared_prefill_tail();
         stats.speculative = static_cast<bool>(drafter_) && !sampled(options);

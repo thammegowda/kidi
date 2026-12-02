@@ -9,8 +9,10 @@ layout in `tests/`. Benchmark sources live with the backend they measure.
 | [`src/cuda`](src/cuda) | Storage, prepared operators, and graph replay | CUDA runtime and kernels, projection benchmark, and optional cuVS helper |
 | [`src/metal`](src/metal) | Storage, prepared operators, and Metal graph execution | Metal kernels and command batching |
 | [`src/qnn`](src/qnn) | QNN captured-step compiler and runtime loading | Standalone Qualcomm HTP op package and config under [`htp/`](src/qnn/htp) |
+| [`src/webgpu`](src/webgpu) | Emscripten storage and prepared-operator bridge | Browser WebGPU runtime (`webgpu.mjs`) and WGSL kernel generator (`webgpu-kernels.mjs`) |
 
-Tests live in [`tests/cuda`](tests/cuda), [`tests/metal`](tests/metal), and [`tests/qnn`](tests/qnn), with
+Tests live in [`tests/cuda`](tests/cuda), [`tests/metal`](tests/metal),
+[`tests/qnn`](tests/qnn), and [`tests/webgpu`](tests/webgpu), with
 SDK-independent math tests and simulator tests under [`tests/qnn/htp`](tests/qnn/htp).
 
 For a new accelerator, gate its subdirectory on its enable option and use
@@ -23,8 +25,8 @@ accelerator such as QNN needs only the captured-step interface. YNNPACK owns
 CPU kernels.
 
 [`accelerator_operators`](src/runtime/backend.h) selects the common
-`runtime::OperatorBackend` interface for CUDA and Metal. Its `prepare` method
-throws for unsupported operations. QNN's direct eager interface currently
+`runtime::OperatorBackend` interface for CUDA, Metal, and WebGPU. Its `prepare`
+method throws for unsupported operations. QNN's direct eager interface currently
 returns an unsupported error; its existing graph compiler remains available.
 
 ## CUDA

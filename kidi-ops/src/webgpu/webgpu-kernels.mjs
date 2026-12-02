@@ -44,9 +44,10 @@ fn invocation_index(id:vec3<u32>)->u32{return id.x+id.y*param(63u)*128u;}
 const TILE = {m: 4, n: 4}, TILE_ROWS = 16 * TILE.m, TILE_COLUMNS = 16 * TILE.n;
 // `prelude` defines a_entry(row,e), b_entry(column,e) (entry e covers depth 4e..4e+3) and put_out(row,column,value);
 // `setup` defines row_start, column_start, rows, columns and depth_entries from the workgroup index `tile`.
-function tiledProduct({prelude, setup, type, accumulator, zero, mac, entries}) {
+function tiledProduct({prelude, setup, type, accumulator, zero, mac, entries, gated = false}) {
     const {m, n} = TILE, bytes = type === 'u32' ? 4 : type === 'vec4<f16>' ? 8 : 16, stride = entries + 1;
-    if (16 * (m + n) * stride * bytes > 16384) throw new Error('Tiled product exceeds 16 KiB of workgroup memory');
+    if (16 * (m + n) * stride * bytes + (gated === true ? 8192 : 0) > 16384)
+        throw new Error('Tiled product exceeds 16 KiB of workgroup memory');
     const load = (tileName, count, start, limit, entry) => `
     for(var index=lane;index<${count}u;index+=256u){
         let r=index/${entries}u;let w=index%${entries}u;let e=base+w;var value=${zero};
@@ -56,8 +57,29 @@ function tiledProduct({prelude, setup, type, accumulator, zero, mac, entries}) {
     // Fully unrolled with one named register per accumulator and operand: indexed private arrays may spill to memory.
     const each = (count, body) => Array.from({length: count}, (_, index) => body(index)).join('');
     const pairs = body => each(m, i => each(n, j => body(i, j)));
+    const epilogue = gated ? `
+${each(m, i => each(n / 2, j => `{
+    let row=ty+${16 * i}u;let channel=tx+${16 * j}u;let column=column_start/2u+channel;
+    var value=0u;
+    if(row_start+row<rows&&column<columns/2u){
+        let gate=calibrated(f32(acc_${i}_${2 * j})*scalar(20u)*load2(column),scalar(21u));
+        let up=calibrated(f32(acc_${i}_${2 * j + 1})*scalar(20u)*load2(columns/2u+column),scalar(21u));
+        value=gated_byte(gate,up);
+    }
+    ffn_values[row*32u+channel]=value;
+}`))}
+workgroupBarrier();
+for(var index=lane;index<512u;index+=256u){
+    let row=index/8u;let word=index%8u;
+    if(row_start+row<rows&&column_start/2u+word*4u<columns/2u){
+        let first=row*32u+word*4u;
+        output[param(8u)/4u+(row_start+row)*(columns/8u)+column_start/8u+word]=
+            ffn_values[first]|(ffn_values[first+1u]<<8u)|(ffn_values[first+2u]<<16u)|(ffn_values[first+3u]<<24u);
+    }
+}` : pairs((i, j) => `if(row_start+ty+${16 * i}u<rows&&column_start+tx+${16 * j}u<columns){put_out(row_start+ty+${16 * i}u,column_start+tx+${16 * j}u,acc_${i}_${j});}\n`);
     return `${prelude}
 var<workgroup> a_tile:array<${type},${16 * m * stride}>;var<workgroup> b_tile:array<${type},${16 * n * stride}>;
+${gated === true ? 'var<workgroup> ffn_values:array<u32,2048>;' : ''}
 @compute @workgroup_size(256) fn main(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32){
 let tile=group_index(group);
 ${setup}
@@ -72,7 +94,7 @@ for(var base=0u;base<depth_entries;base+=${entries}u){${load('a_tile', 16 * m * 
     }
     workgroupBarrier();
 }
-${pairs((i, j) => `if(row_start+ty+${16 * i}u<rows&&column_start+tx+${16 * j}u<columns){put_out(row_start+ty+${16 * i}u,column_start+tx+${16 * j}u,acc_${i}_${j});}\n`)}}`;
+${epilogue}}`;
 }
 // Calibrated low-bit projections of one to three rows (decode). GPUs without an int8 dot instruction (Apple) emulate
 // dot4I8Packed, so weights are decoded into floats with one mask each: flipping every field's sign bit makes it the
@@ -344,6 +366,8 @@ ${value}store(index,value);`)}}`;
         const gatedByte=ffnGate?`fn gated_byte(gate:f32,up:f32)->u32{
     let value=0.5*gate*(1.0+stable_tanh(0.7978845608028654*(gate+0.044715*gate*gate*gate)))*up;
     return u32(i32(round_even(clamp(value/scalar(25u),-128.0,127.0))))&255u;}`:'';
+        // Q2/Q4 integer products and their sums are exactly representable in FP32 up to this width.
+        const halfGate=ffnGate&&bits<8&&width<=16384&&features.has('shader-f16');
         const decode=quantized&&rows<4?decodeProduct({bits,width,columns,rows,ffnGate,prequantized:spec.prequantized,
             dtypes:operands.map(operand=>operand.dtype),uniforms,gatedByte}):null;
         // The decode kernel quantizes its own input; the tiled kernels read int8 activations from a scratch pass.
@@ -355,7 +379,7 @@ for(var component=0u;component<4u;component++){var value=0i;if(first+component<p
         }
         if(decode){
             ({code,groups}=decode);
-        } else if(quantized && (rows<32 || ffnGate)){
+        } else if(quantized && (rows<32 || (ffnGate&&!halfGate))){
             // Few rows, and decode shapes the decode kernel does not cover: 8x32 output tiles of packed dots.
             uniforms[23]=Math.ceil(columns/32);
             code=header(3,'requires packed_4x8_integer_dot_product;')+gatedByte+`
@@ -387,11 +411,17 @@ output[param(8u)/4u+row*(param(17u)/8u)+column_start/8u+local_column]=packed;}`:
         } else if(quantized){
             // Prefill: register-blocked tiles so every shared word feeds several packed dots.
             uniforms[23]=Math.ceil(columns/TILE_COLUMNS);
-            code=tiledProduct({type:'u32',accumulator:'i32',zero:'0u',entries:16,mac:(a,b)=>`dot4I8Packed(${a},${b})`,
-                setup:matrixSetup,prelude:header(3,'requires packed_4x8_integer_dot_product;')+`
+            code=tiledProduct({type:halfGate?'vec4<f16>':'u32',accumulator:halfGate?'f32':'i32',
+                zero:halfGate?'vec4<f16>()':'0u',entries:halfGate?7:16,gated:halfGate,
+                mac:(a,b)=>halfGate?`dot(vec4<f32>(${a}),vec4<f32>(${b}))`:`dot4I8Packed(${a},${b})`,
+                setup:matrixSetup,prelude:header(3,halfGate?'enable f16;':'requires packed_4x8_integer_dot_product;')+gatedByte+`
 fn weight(index:u32)->i32 {let word=input1[param(1u)/4u+index/${32/bits}u];let slot=index%${32/bits}u;return i32(((word>>(8u*(slot%4u)+${bits}u*(slot/4u)))&${(1<<bits)-1}u)<<${32-bits}u)>>${32-bits}u;}
-fn a_entry(row:u32,e:u32)->u32{return input0[param(0u)/4u+row*(param(22u)/4u)+e];}
-fn b_entry(column:u32,e:u32)->u32{let width=param(16u);let channel=e*4u;${packFour}return packed;}
+${halfGate?`fn unpack(word:u32)->vec4<f16>{return vec4<f16>(vec4<i32>(
+bitcast<i32>(word<<24u)>>24u,bitcast<i32>(word<<16u)>>24u,bitcast<i32>(word<<8u)>>24u,bitcast<i32>(word)>>24u));}`:''}
+fn a_entry(row:u32,e:u32)->${halfGate?'vec4<f16>':'u32'}{let word=input0[param(0u)/4u+row*(param(22u)/4u)+e];return ${halfGate?'unpack(word)':'word'};}
+fn b_entry(logical_column:u32,e:u32)->${halfGate?'vec4<f16>':'u32'}{let width=param(16u);let channel=e*4u;
+let column=${ffnGate?'(logical_column/32u)*16u+logical_column%16u+select(0u,param(17u)/2u,(logical_column%32u)>=16u)':'logical_column'};
+${packFour}return ${halfGate?'unpack(packed)':'packed'};}
 fn put_out(row:u32,column:u32,value:i32){store(row*param(17u)+column,calibrated(f32(value)*scalar(20u)*load2(column),scalar(21u)));}`});
             groups=Math.ceil(rows/TILE_ROWS)*Math.ceil(columns/TILE_COLUMNS);
         } else {

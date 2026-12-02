@@ -46,59 +46,117 @@ auto values_tensor() -> Tensor {
     return *std::move(tensor);
 }
 
-TEST(TensorTest, DeviceCapabilitiesAndPolicies) {
-    static_assert(&Device::cuda().capabilities() == &Device::cuda(7).capabilities());
-    static_assert(&Device::cuda().policy() == &Device::cuda(7).policy());
-    static_assert(Device::cpu().capabilities().supports_audio_transformer());
-    static_assert(Device::cuda().capabilities().supports_audio_transformer());
-    static_assert(Device::web_gpu().capabilities().supports_audio_transformer());
-    static_assert(!Device::apple_gpu().capabilities().supports_audio_transformer());
-    static_assert(!Device::vulkan().capabilities().supports_audio_transformer());
-    static_assert(!Device::qualcomm_npu().capabilities().supports_audio_transformer());
-    static_assert(Device::web_gpu().capabilities().memory.deferred());
-    static_assert(!Device::web_gpu().capabilities().memory.requires_staging());
-    static_assert(Device::cuda().capabilities().memory.requires_staging());
-    static_assert(Device::cpu().capabilities().compute.host());
-    static_assert(!Device::cuda().capabilities().compute.host());
-    static_assert(Device::cuda().capabilities().sampling.diffusion);
-    static_assert(Device::cuda().capabilities().compute.embedding_sum);
-    static_assert(Device::web_gpu().capabilities().compute.embedding_sum);
-    static_assert(Device::cuda().capabilities().supports_diffusion_feedback());
-    static_assert(Device::web_gpu().capabilities().supports_diffusion_feedback());
-    static_assert(!Device::cpu().capabilities().supports_diffusion_feedback());
-    static_assert(!Device::apple_gpu().capabilities().supports_diffusion_feedback());
-    static_assert(!Device::vulkan().capabilities().supports_diffusion_feedback());
-    constexpr kidi::tensor::DeviceCapabilities DIFFUSION_ONLY{.sampling = {.diffusion = true}};
-    constexpr kidi::tensor::DeviceCapabilities EMBEDDINGS_ONLY{.compute = {.embedding_sum = true}};
+TEST(TensorTest, DeviceProfileDefaultsAndRuntimeAdaptation) {
+    static_assert(&Device::cuda().default_profile() == &Device::cuda(7).default_profile());
+    EXPECT_EQ(&Device::cuda().profile(), &Device::cuda(7).profile());
+    static_assert(Device::cpu().default_profile().supports_audio_transformer());
+    static_assert(Device::cuda().default_profile().supports_audio_transformer());
+    static_assert(Device::web_gpu().default_profile().supports_audio_transformer());
+    static_assert(!Device::apple_gpu().default_profile().supports_audio_transformer());
+    static_assert(!Device::vulkan().default_profile().supports_audio_transformer());
+    static_assert(!Device::qualcomm_npu().default_profile().supports_audio_transformer());
+    static_assert(Device::web_gpu().default_profile().deferred_transfers());
+    static_assert(!Device::web_gpu().default_profile().requires_staging());
+    static_assert(Device::cuda().default_profile().requires_staging());
+    static_assert(Device::cpu().default_profile().host);
+    static_assert(!Device::cuda().default_profile().host);
+    static_assert(Device::cuda().default_profile().diffusion);
+    static_assert(Device::cuda().default_profile().embedding_sum);
+    static_assert(Device::web_gpu().default_profile().embedding_sum);
+    static_assert(Device::cuda().default_profile().supports_diffusion_feedback());
+    static_assert(Device::web_gpu().default_profile().supports_diffusion_feedback());
+    static_assert(!Device::cpu().default_profile().supports_diffusion_feedback());
+    static_assert(!Device::apple_gpu().default_profile().supports_diffusion_feedback());
+    static_assert(!Device::vulkan().default_profile().supports_diffusion_feedback());
+    constexpr kidi::tensor::DeviceProfile DIFFUSION_ONLY{.diffusion = true};
+    constexpr kidi::tensor::DeviceProfile EMBEDDINGS_ONLY{.embedding_sum = true};
     static_assert(!DIFFUSION_ONLY.supports_diffusion_feedback());
     static_assert(!EMBEDDINGS_ONLY.supports_diffusion_feedback());
-    static_assert(Device::apple_gpu().policy().audio.codec_tokens == kidi::tensor::CodecTokenInput::HOST_STAGED);
-    static_assert(Device::cpu().policy().audio.codec_tokens == kidi::tensor::CodecTokenInput::DEVICE);
-    static_assert(Device::cuda().policy().audio.codec_tokens == kidi::tensor::CodecTokenInput::DEVICE);
-    static_assert(Device::web_gpu().policy().audio.codec_tokens == kidi::tensor::CodecTokenInput::DEVICE);
-    static_assert(Device::vulkan().policy().audio.codec_tokens == kidi::tensor::CodecTokenInput::DEVICE);
-    static_assert(Device::cuda().policy().transformer.prefill == kidi::tensor::PrefillStrategy::FULL);
-    static_assert(Device::apple_gpu().policy().transformer.prefill == kidi::tensor::PrefillStrategy::SHARED_KV_TAIL);
-    static_assert(Device::cuda().parameter_device(kidi::tensor::ParameterRole::AUDIO) == Device::cpu());
-    static_assert(Device::cuda(7).parameter_device(kidi::tensor::ParameterRole::EMBEDDING) == Device::cuda(7));
-    static_assert(Device::cuda(7).parameter_device(kidi::tensor::ParameterRole::PROJECTION) == Device::cuda(7));
-    static_assert(!Device::cuda().capabilities().sampling.supports(kidi::tensor::TokenSelection::BATCHED_DEVICE));
-    static_assert(Device::apple_gpu().capabilities().sampling.supports(kidi::tensor::TokenSelection::BATCHED_DEVICE));
-    static_assert(Device::apple_gpu().capabilities().sampling.supports(kidi::tensor::TokenSelection::DEVICE));
-    static_assert(!Device::cpu().capabilities().sampling.supports(kidi::tensor::TokenSelection::DEVICE));
-    static_assert(!Device::cuda().capabilities().compute.supports(kidi::tensor::TransformerSupport::GENERAL));
-    static_assert(Device::apple_gpu().capabilities().compute.supports(kidi::tensor::TransformerSupport::GENERAL));
-    static_assert(Device::apple_gpu().capabilities().compute.supports(kidi::tensor::TransformerSupport::QUANTIZED));
-    static_assert(!Device::cuda().capabilities().compute.supports_native_calibrated_packed(8));
-    static_assert(!Device::apple_gpu().capabilities().compute.supports_native_calibrated_packed(4));
-    static_assert(Device::apple_gpu().capabilities().compute.supports_native_calibrated_packed(8));
-    static_assert(Device::web_gpu().capabilities().compute.supports_native_calibrated_packed(2));
-    static_assert(!Device::web_gpu().capabilities().compute.supports_native_calibrated_packed(3));
-    static_assert(Device::vulkan().capabilities().compute.supports_native_calibrated_packed(4));
-    static_assert(Device::apple_gpu().parameter_device(kidi::tensor::ParameterRole::EMBEDDING) == Device::cpu());
-    static_assert(Device::apple_gpu().parameter_device(kidi::tensor::ParameterRole::PROJECTION,
-                                                       kidi::tensor::ParameterKind::QUANTIZED) == Device::cpu());
-    static_assert(Device::apple_gpu().parameter_device(kidi::tensor::ParameterRole::PROJECTION) == Device::apple_gpu());
+    static_assert(Device::apple_gpu().default_profile().host_staged_codec_tokens);
+    static_assert(!Device::cpu().default_profile().host_staged_codec_tokens);
+    static_assert(!Device::cuda().default_profile().host_staged_codec_tokens);
+    static_assert(!Device::web_gpu().default_profile().host_staged_codec_tokens);
+    static_assert(!Device::vulkan().default_profile().host_staged_codec_tokens);
+    static_assert(Device::cuda().default_profile().prefill == kidi::tensor::PrefillStrategy::FULL);
+    static_assert(Device::apple_gpu().default_profile().prefill == kidi::tensor::PrefillStrategy::SHARED_KV_TAIL);
+    EXPECT_EQ(Device::cuda().parameter_device(kidi::tensor::ParameterRole::AUDIO), Device::cpu());
+    EXPECT_EQ(Device::cuda(7).parameter_device(kidi::tensor::ParameterRole::EMBEDDING), Device::cuda(7));
+    EXPECT_EQ(Device::cuda(7).parameter_device(kidi::tensor::ParameterRole::PROJECTION), Device::cuda(7));
+    static_assert(!Device::cuda().default_profile().supports(kidi::tensor::TokenSelection::BATCHED_DEVICE));
+    static_assert(Device::apple_gpu().default_profile().supports(kidi::tensor::TokenSelection::BATCHED_DEVICE));
+    static_assert(Device::apple_gpu().default_profile().supports(kidi::tensor::TokenSelection::DEVICE));
+    static_assert(!Device::cpu().default_profile().supports(kidi::tensor::TokenSelection::DEVICE));
+    static_assert(!Device::cuda().default_profile().supports(kidi::tensor::TransformerSupport::GENERAL));
+    static_assert(Device::apple_gpu().default_profile().supports(kidi::tensor::TransformerSupport::GENERAL));
+    static_assert(Device::apple_gpu().default_profile().supports(kidi::tensor::TransformerSupport::QUANTIZED));
+    static_assert(!Device::cuda().default_profile().supports_native_calibrated_packed(8));
+    static_assert(!Device::apple_gpu().default_profile().supports_native_calibrated_packed(4));
+    static_assert(Device::apple_gpu().default_profile().supports_native_calibrated_packed(8));
+    static_assert(Device::web_gpu().default_profile().supports_native_calibrated_packed(2));
+    static_assert(!Device::web_gpu().default_profile().supports_native_calibrated_packed(3));
+    static_assert(Device::vulkan().default_profile().supports_native_calibrated_packed(4));
+    EXPECT_EQ(Device::apple_gpu().parameter_device(kidi::tensor::ParameterRole::EMBEDDING), Device::cpu());
+    EXPECT_EQ(Device::apple_gpu().parameter_device(kidi::tensor::ParameterRole::PROJECTION,
+                                                   kidi::tensor::ParameterKind::QUANTIZED),
+              Device::cpu());
+    EXPECT_EQ(Device::apple_gpu().parameter_device(kidi::tensor::ParameterRole::PROJECTION), Device::apple_gpu());
+
+    // Runtime profile adapts from registered backend once available, and resets when re-registered.
+    class CustomNpuBackend final : public kidi::tensor::Backend {
+    public:
+        explicit CustomNpuBackend(std::int32_t max_width) : max_width_(max_width) {}
+        auto name() const noexcept -> std::string_view override { return "test-npu"; }
+        auto device_kind() const noexcept -> DeviceKind override { return DeviceKind::Q_NPU; }
+        auto is_available(Device) const noexcept -> bool override { return available; }
+        auto is_host_accessible(Device) const noexcept -> bool override { return false; }
+        auto supports_execution() const noexcept -> bool override { return available; }
+        auto unavailable_reason(Device) const -> std::string override { return "unavailable"; }
+        auto configure_profile(kidi::tensor::DeviceProfile& profile) const -> void override {
+            profile.gelu_low_bit_prefill_max_width = max_width_;
+            ++configure_calls;
+        }
+        auto allocate(Device, std::size_t, std::size_t) const
+            -> kidi::Result<std::shared_ptr<kidi::tensor::Storage>> override {
+            return std::unexpected(kidi::Error{kidi::ErrorCode::UNSUPPORTED, "test"});
+        }
+        auto wrap_host(Device, std::span<const std::byte>, std::shared_ptr<const void>) const
+            -> kidi::Result<std::shared_ptr<kidi::tensor::Storage>> override {
+            return std::unexpected(kidi::Error{kidi::ErrorCode::UNSUPPORTED, "test"});
+        }
+        auto copy_from_host(kidi::tensor::Storage&, std::size_t, std::span<const std::byte>) const
+            -> kidi::Result<void> override {
+            return std::unexpected(kidi::Error{kidi::ErrorCode::UNSUPPORTED, "test"});
+        }
+        auto copy_to_host(const kidi::tensor::Storage&, std::size_t, std::span<std::byte>) const
+            -> kidi::Result<void> override {
+            return std::unexpected(kidi::Error{kidi::ErrorCode::UNSUPPORTED, "test"});
+        }
+        auto host_view(kidi::tensor::Storage&) const -> kidi::Result<std::span<std::byte>> override {
+            return std::unexpected(kidi::Error{kidi::ErrorCode::UNSUPPORTED, "test"});
+        }
+        auto host_view(const kidi::tensor::Storage&) const -> kidi::Result<std::span<const std::byte>> override {
+            return std::unexpected(kidi::Error{kidi::ErrorCode::UNSUPPORTED, "test"});
+        }
+        auto synchronize(Device) const -> kidi::Result<void> override { return {}; }
+        bool available = false;
+        mutable int configure_calls = 0;
+
+    private:
+        std::int32_t max_width_;
+    };
+
+    auto previous = BackendRegistry::instance().backend(Device::qualcomm_npu());
+    ASSERT_TRUE(previous.has_value());
+    auto custom = std::make_shared<CustomNpuBackend>(16384);
+    ASSERT_TRUE(BackendRegistry::instance().register_backend(custom).has_value());
+    EXPECT_EQ(Device::qualcomm_npu().profile().gelu_low_bit_prefill_max_width, 0);
+    EXPECT_EQ(custom->configure_calls, 0);
+    custom->available = true;
+    EXPECT_EQ(Device::qualcomm_npu().profile().gelu_low_bit_prefill_max_width, 16384);
+    EXPECT_EQ(Device::qualcomm_npu().profile().gelu_low_bit_prefill_max_width, 16384);
+    EXPECT_EQ(custom->configure_calls, 1);
+    ASSERT_TRUE(BackendRegistry::instance().register_backend(*previous).has_value());
+    EXPECT_EQ(Device::qualcomm_npu().profile().gelu_low_bit_prefill_max_width, 0);
 }
 
 TEST(TensorTest, BackendRegistry) {

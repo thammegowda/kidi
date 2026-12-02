@@ -235,7 +235,7 @@ auto Synthesizer::load(const std::filesystem::path& directory, tensor::Device de
 }
 
 auto Synthesizer::synthesize(std::string_view text, const SynthesisOptions& options) const -> Result<Synthesis> {
-    if (impl_->device.capabilities().memory.deferred())
+    if (impl_->device.profile().deferred_transfers())
         return std::unexpected(Error{ErrorCode::UNSUPPORTED, "deferred synthesis requires a stepped session"});
     auto session = create_session(text, options, false);
     if (!session) return std::unexpected(std::move(session.error()));

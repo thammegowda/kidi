@@ -11,7 +11,7 @@ namespace {
 template <typename Layers, typename Step>
 auto replay_regions(ops::Context& context, std::string_view key, std::span<const tensor::Tensor> inputs,
                     const Layers& layers, const Step& step) -> tensor::Tensor {
-    const auto region_layers = context.device().policy().replay.region_layers;
+    const auto region_layers = context.device().profile().region_layers;
     const auto count = static_cast<std::size_t>(std::distance(layers.begin(), layers.end()));
     if (!region_layers || count <= region_layers)
         return context.replay(key, inputs, [&](std::span<const tensor::Tensor> operands) {
@@ -71,7 +71,7 @@ Qwen3Impl::Qwen3Impl(const YAML::Node& config)
     const auto valid = validate_config(config);
     if (!valid) throw ops::Failure(valid.error());
     if (module_dtype != tensor::DType::I8 ||
-        !device().capabilities().compute.supports(tensor::TransformerSupport::QUANTIZED))
+        !device().profile().supports(tensor::TransformerSupport::QUANTIZED))
         throw ops::Failure({ErrorCode::UNSUPPORTED, "Qwen3 requires INT8 parameters and quantized projection support"});
     auto shape = qwen_shape(config);
     shape.packed_bits =
