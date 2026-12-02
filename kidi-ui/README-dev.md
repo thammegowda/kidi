@@ -516,10 +516,22 @@ no separate quantization dispatch is needed. Calibrated packed WebGPU FFNs with
 aligned decode shapes use two dispatches: the fused gate/up projection plus
 GELU-product/requantization, and the down projection. The first stage writes
 INT8 activations directly.
-Prefill keeps the existing projection path because the measured fused prefill
-kernel was slower. Unsupported fusion shapes and uncalibrated models retain
-their existing operators. The backend test page's **Benchmark FFN** control
-compares both paths with exact output checks and GPU timestamps.
+For calibrated GELU FFNs, WebGPU prefill fuses gate/up projection and
+requantization at 32 or more rows when `shader-f16` is available, weights are
+Q2/Q4 with per-channel scales, the input width is a multiple of 128 and at most
+16384, and the intermediate width is a multiple of 32. The tiled kernel stages
+integer-valued activations and weights in FP16 and accumulates in FP32; within
+that width bound the integer sums are exact. Unsupported shapes, activations,
+and adapters keep the existing projection path. The backend test page's
+**Benchmark FFN** control compares both paths with exact output checks and GPU
+timestamps.
+On the tested Apple GPU, 256-row FFN samples improved by 26% (Q2 1536→6144:
+11.559→8.536 ms; Q2 1536→12288: 23.028→17.048 ms; Q4 1536→6144:
+11.575→8.569 ms). In a full-model comparison, the median generation time minus
+decode time fell from approximately 679 to 563 ms (~17%); median decode stayed
+near 204 ms and output tokens matched. This remainder includes first-token and
+other generation overhead. These hardware-specific timings are preliminary:
+the machine had substantial swap in use immediately afterward.
 On the tested Apple GPU, the full-model short-prompt comparison improved warm
 decode from 36.85 to 40.04 tokens/s with identical output tokens. A 145-token
 prompt's single sample was unchanged; this is not a general throughput guarantee.

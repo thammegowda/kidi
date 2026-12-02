@@ -6,6 +6,9 @@ namespace kidi::tensor {
 namespace {
 // clang-format off
 EM_JS(int, available, (), { return Module.kidiGpu && !Module.kidiGpu.failure ? 1 : 0; });
+EM_JS(int, fast_gated_prefill, (), {
+    return Module.kidiGpu && Module.kidiGpu.features.has('shader-f16') ? 1 : 0;
+});
 EM_JS(int, allocate_buffer, (std::size_t bytes), {
     try {
         return Module.kidiGpu.allocate(Number(bytes));
@@ -115,8 +118,8 @@ public:
         if (!wait_for_gpu)
             return std::unexpected(Error{ErrorCode::UNSUPPORTED,
                                          "WebGPU results reach the host only after JavaScript awaits submitted work"});
-        if (queue_read(static_cast<int>(static_cast<const WebGpuStorage&>(source).handle()), offset,
-                       destination.data(), destination.size()) ||
+        if (queue_read(static_cast<int>(static_cast<const WebGpuStorage&>(source).handle()), offset, destination.data(),
+                       destination.size()) ||
             finish_work() || wait_for_gpu())
             return std::unexpected(web_gpu_error());
         return {};
@@ -137,6 +140,9 @@ public:
         return std::unexpected(Error{ErrorCode::UNSUPPORTED, "WebGPU storage requires an explicit host transfer"});
     }
     auto synchronize(Device) const -> Result<void> override { return web_gpu_synchronize(); }
+    auto configure_profile(DeviceProfile& profile) const -> void override {
+        profile.gelu_low_bit_prefill_max_width = fast_gated_prefill() ? 16384 : 0;
+    }
 };
 } // namespace
 auto web_gpu_error() -> Error {
