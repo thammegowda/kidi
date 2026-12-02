@@ -94,7 +94,7 @@ auto TokenEmbeddingImpl::forward(ops::Context& context, std::span<const std::int
     if (!weight_.defined() || tokens.empty())
         throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "uninitialized embedding or empty tokens"});
     const bool outside = external();
-    if (!outside && context.device().capabilities().compute.embedding)
+    if (!outside && context.device().profile().embedding)
         return forward(
             context, require(Tensor::from_host({static_cast<std::int64_t>(tokens.size())}, tokens, context.device())));
     for (auto token : tokens)
@@ -153,7 +153,7 @@ auto TokenEmbeddingImpl::forward(ops::Context& context, const Tensor& tokens) co
         const auto bytes = require(tokens.copy_to_host());
         return forward(context, std::span(reinterpret_cast<const std::int32_t*>(bytes.data()), tokens.numel()));
     }
-    if (!context.device().capabilities().compute.embedding) {
+    if (!context.device().profile().embedding) {
         context.synchronize();
         return forward(context, require(tokens.data<std::int32_t>()));
     }
@@ -177,8 +177,8 @@ auto GatedFeedForwardImpl::forward(ops::Context& context, const Tensor& input) c
 }
 auto GatedFeedForwardImpl::forward(ops::Context& context, const Tensor& input,
                                    const ops::ProjectionPrologue& prologue) const -> Tensor {
-    const auto& policy = context.device().policy().transformer;
-    const auto kernel = activation_ == GatedActivation::GELU ? policy.gelu : policy.silu;
+    const auto& profile = context.device().profile();
+    const auto kernel = activation_ == GatedActivation::GELU ? profile.gelu_kernel : profile.silu_kernel;
     const bool fused_silu = activation_ == GatedActivation::SILU;
     if (kernel == tensor::FeedForwardKernel::PACKED_GATE &&
         (fused_silu || input.dtype() == tensor::DType::BF16 || context.device().kind == tensor::DeviceKind::CUDA)) {
@@ -191,10 +191,16 @@ auto GatedFeedForwardImpl::forward(ops::Context& context, const Tensor& input,
         return forward(context, context.apply(input, prologue), {});
     const auto rows = input.numel() / input.size(-1);
     const bool per_channel = gate_up_->group_size_ == gate_up_->input_size_ && down_->group_size_ == down_->input_size_;
-    const bool small_fusion = kernel == tensor::FeedForwardKernel::PACKED_SMALL && rows < 4 && per_channel &&
-                              gate_up_->input_size_ % 128 == 0 && down_->input_size_ % 32 == 0;
-    const bool large_fusion = kernel == tensor::FeedForwardKernel::PACKED_LARGE && per_channel &&
-                              rows >= (activation_ == GatedActivation::GELU ? 32 : 4);
+    const bool aligned_packed = per_channel && gate_up_->input_size_ % 128 == 0 && down_->input_size_ % 32 == 0;
+    const bool small_fusion = kernel == tensor::FeedForwardKernel::PACKED_SMALL && rows < 4 && aligned_packed;
+    const bool low_bit_prefill = activation_ == GatedActivation::GELU && profile.gelu_low_bit_prefill_max_width > 0 &&
+                                 rows >= 32 && aligned_packed &&
+                                 gate_up_->input_size_ <= profile.gelu_low_bit_prefill_max_width &&
+                                 (gate_up_->packed_bits_ == 2 || gate_up_->packed_bits_ == 4);
+    const bool large_fusion =
+        (kernel == tensor::FeedForwardKernel::PACKED_LARGE && per_channel &&
+         rows >= (activation_ == GatedActivation::GELU ? 32 : 4)) ||
+        low_bit_prefill;
     const bool packed_fusion =
         kernel == tensor::FeedForwardKernel::PACKED_INT8 && rows >= 4 && per_channel && gate_up_->packed_bits_ == 8;
     if ((large_fusion || small_fusion || packed_fusion) && gate_up_->packed_bits_ &&
@@ -315,7 +321,7 @@ auto Gemma4AttentionImpl::forward_segments(ops::Context& context, const Tensor& 
     if (key_value_) {
         const auto kv_width = static_cast<std::int64_t>(key_heads_ * head_width_);
         const auto kv = key_value_->forward(context, input, prologue);
-        if (context.device().capabilities().compute.host()) {
+        if (context.device().profile().host) {
             key = key_norm_->forward_rotary_slice(context, kv, cosine, sine, key_heads_, head_width_, 0, 0, length);
         } else {
             key = key_norm_->forward_rotary(context, reshape(context.slice(kv, -1, 0, kv_width), key_heads_), cosine,

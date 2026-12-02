@@ -2,12 +2,31 @@
 
 #include <array>
 #include <atomic>
+#include <deque>
 #include <utility>
 
 namespace kidi::tensor {
 namespace {
 std::atomic<std::uint64_t> registry_version{1};
+std::array<std::atomic<const DeviceProfile*>, static_cast<std::size_t>(DeviceKind::COUNT)> active_profiles{};
+std::mutex profile_mutex;
+std::deque<DeviceProfile> stored_profiles;
 } // namespace
+
+auto device_profile(DeviceKind kind) -> const DeviceProfile& {
+    const auto index = static_cast<std::size_t>(kind);
+    if (index >= static_cast<std::size_t>(DeviceKind::COUNT)) return DEFAULT_DEVICE_PROFILES[0];
+    if (const auto* active = active_profiles[index].load(std::memory_order_acquire)) return *active;
+    auto backend = BackendRegistry::instance().backend(Device{kind, 0});
+    if (!backend || !(*backend)->is_available(Device{kind, 0})) return DEFAULT_DEVICE_PROFILES[index];
+    std::scoped_lock lock(profile_mutex);
+    if (const auto* active = active_profiles[index].load(std::memory_order_relaxed)) return *active;
+    DeviceProfile adapted = DEFAULT_DEVICE_PROFILES[index];
+    (*backend)->configure_profile(adapted);
+    const auto& stored = stored_profiles.emplace_back(adapted);
+    active_profiles[index].store(&stored, std::memory_order_release);
+    return stored;
+}
 auto Backend::wrap_host_mutable(Device, std::span<std::byte>, std::shared_ptr<void>) const
     -> Result<std::shared_ptr<Storage>> {
     return std::unexpected(Error{ErrorCode::UNSUPPORTED, "backend cannot wrap mutable host storage"});
@@ -93,8 +112,7 @@ auto Backend::clear(Storage& storage) const -> Result<void> {
 
 auto Backend::copy_batch_from_host(Device, std::span<const HostTransfer> transfers) const -> Result<void> {
     for (const auto& transfer : transfers) {
-        if (auto status = copy_from_host(*transfer.destination, transfer.destination_offset, transfer.source);
-            !status)
+        if (auto status = copy_from_host(*transfer.destination, transfer.destination_offset, transfer.source); !status)
             return std::unexpected(std::move(status.error()));
     }
     return {};
@@ -152,9 +170,17 @@ auto BackendRegistry::register_backend(std::shared_ptr<Backend> backend) -> Resu
     if (!backend || backend->name().empty()) {
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "cannot register an empty tensor backend"});
     }
-    std::scoped_lock lock(mutex_);
-    backends_.insert_or_assign(backend->device_kind(), std::move(backend));
-    registry_version.fetch_add(1, std::memory_order_release);
+    const auto kind = backend->device_kind();
+    {
+        std::scoped_lock lock(mutex_);
+        backends_.insert_or_assign(kind, std::move(backend));
+        registry_version.fetch_add(1, std::memory_order_release);
+    }
+    const auto index = static_cast<std::size_t>(kind);
+    if (index < active_profiles.size()) {
+        std::scoped_lock lock(profile_mutex);
+        active_profiles[index].store(nullptr, std::memory_order_release);
+    }
     return {};
 }
 

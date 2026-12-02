@@ -23,7 +23,7 @@ auto scalar(float value, tensor::Device device) -> Tensor {
 }
 /// Reuses `tensor` as a step input when its layout matches, reallocating only when the shape changes.
 auto step_input(Tensor& tensor, std::vector<std::int64_t> shape, DType dtype, tensor::Device device) -> Tensor& {
-    if (device.capabilities().memory.deferred()) device = tensor::Device::cpu();
+    if (device.profile().deferred_transfers()) device = tensor::Device::cpu();
     if (!tensor.defined() || tensor.dtype() != dtype || tensor.device() != device ||
         !std::ranges::equal(tensor.shape(), shape))
         tensor = require(Tensor::empty(std::move(shape), dtype, device));
@@ -516,7 +516,7 @@ auto Gemma4Impl::set_kv_cache_precision(core::KVCachePrecision precision) noexce
 }
 auto Gemma4Impl::configure_lm_head(const std::filesystem::path& path) -> Result<void> {
     try {
-        if (path.empty() || !device().capabilities().compute.host() || !impl_->context.accelerator().empty())
+        if (path.empty() || !device().profile().host || !impl_->context.accelerator().empty())
             throw ops::Failure(
                 {ErrorCode::UNSUPPORTED, "HNSW head requires CPU inference without an external accelerator"});
         require(impl_->lm_head->bind_hnsw(path, impl_->lm_head_zero));
@@ -528,17 +528,16 @@ auto Gemma4Impl::configure_lm_head(const std::filesystem::path& path) -> Result<
     }
 }
 auto Gemma4Impl::kv_cache_dtype(std::size_t capacity) const -> Result<DType> {
-    const auto& capabilities = device().capabilities();
+    const auto& profile = device().profile();
     const auto activation = impl_->context.activation_dtype();
     // The QAT path already rounds cache rows onto an INT8 grid, so bytes cost no accuracy and a quarter the reads.
-    auto byte_cache_supported = impl_->qat && capabilities.compute.supports(tensor::TransformerSupport::QUANTIZED) &&
-                                capabilities.attention.int8_cache_tokens &&
-                                capacity <= capabilities.attention.int8_cache_tokens && impl_->shared_begin > 0;
+    auto byte_cache_supported = impl_->qat && profile.supports(tensor::TransformerSupport::QUANTIZED) &&
+                                profile.int8_cache_tokens && capacity <= profile.int8_cache_tokens &&
+                                impl_->shared_begin > 0;
     for (int index = 0; byte_cache_supported && index < impl_->shared_begin; ++index)
         byte_cache_supported = impl_->layers->at(static_cast<std::size_t>(index))->has_cache_scales();
     if (const auto requested = core::cache_dtype(impl_->kv_cache_precision)) {
-        if (*requested == DType::I8 ? !byte_cache_supported
-                                    : !capabilities.attention.accepts_cache(activation, *requested))
+        if (*requested == DType::I8 ? !byte_cache_supported : !profile.accepts_cache(activation, *requested))
             return std::unexpected(Error{ErrorCode::UNSUPPORTED,
                                          "KV-cache precision " + std::string(core::to_string(impl_->kv_cache_precision)) +
                                              " is unsupported by this model or backend"});
@@ -547,7 +546,7 @@ auto Gemma4Impl::kv_cache_dtype(std::size_t capacity) const -> Result<DType> {
     if (byte_cache_supported) return DType::I8;
     // AUTO never picks a lossy FP8/FP4 cache; those stay explicit opt-ins.
     for (const auto candidate : {DType::BF16, DType::F32})
-        if (capabilities.attention.accepts_cache(activation, candidate)) return candidate;
+        if (profile.accepts_cache(activation, candidate)) return candidate;
     return activation;
 }
 auto Gemma4Impl::create_state(std::size_t capacity) -> Result<std::unique_ptr<LanguageModelState>> {
@@ -678,7 +677,7 @@ auto Gemma4Impl::forward_device_token(const Tensor& token, LanguageModelState& s
         if (!can_decode_step(*gemma_state))
             throw ops::Failure({ErrorCode::UNSUPPORTED, "token tensor decoding needs host-writable step inputs"});
         const bool chained = supports_device_tokens();
-        if (!chained && device().capabilities().memory.deferred())
+        if (!chained && device().profile().deferred_transfers())
             throw ops::Failure(
                 {ErrorCode::UNSUPPORTED, "this backend cannot chain token tensors without a host await"});
         auto& context = impl_->context;
@@ -784,7 +783,7 @@ auto Gemma4Impl::attention_inputs(Gemma4State& state, std::span<LanguageModelSta
                 require(Tensor::from_host({1, 1, static_cast<std::int64_t>(step_count), 1},
                                           std::span<const std::int32_t>(positions), device()));
         }
-        const auto crop_device = device().policy().transformer.crop_history;
+        const auto crop_device = device().profile().crop_history;
         result.key_starts[row] = {request.crop_local_attention && crop_device &&
                                           request.position + 1 > static_cast<std::size_t>(impl_->window)
                                       ? ((request.position + 1 - impl_->window) / 128) * 128
@@ -849,7 +848,7 @@ auto Gemma4Impl::captured_step(const Tensor& tokens, Gemma4State& state, Gemma4S
     impl_->lm_head->check_hnsw_binding();
     auto& context = impl_->context;
     const auto device = context.device();
-    const auto staging_device = device.capabilities().memory.requires_staging() ? tensor::Device::cpu() : device;
+    const auto staging_device = device.profile().requires_staging() ? tensor::Device::cpu() : device;
     const auto position = state.position, length = tokens.numel();
     auto index = require(
         step_input(inputs.index, {static_cast<std::int64_t>(length)}, DType::I32, staging_device).data<std::int32_t>());
@@ -858,8 +857,7 @@ auto Gemma4Impl::captured_step(const Tensor& tokens, Gemma4State& state, Gemma4S
     // WebGPU, coarser fixed shapes when an accelerator compiles the step.
     const auto extent = context.step_extent(position + length, state.capacity);
     const bool structured_mask = device.kind == tensor::DeviceKind::CUDA;
-    const bool crop =
-        state.crop_local_attention && device.policy().transformer.crop_history && context.crop_local_attention();
+    const bool crop = state.crop_local_attention && device.profile().crop_history && context.crop_local_attention();
     const std::array<std::size_t, 2> key_starts{crop && position + 1 > static_cast<std::size_t>(impl_->window)
                                                     ? ((position + 1 - impl_->window) / 128) * 128
                                                     : 0,
@@ -1079,7 +1077,7 @@ auto Gemma4Impl::project(std::span<const std::int32_t> tokens, Gemma4State& stat
             context.profile_phase(state.prefilling ? "prefill_body" : "decode_body");
             auto& token =
                 step_input(state.step.token, {static_cast<std::int64_t>(token_count)}, DType::I32,
-                           device().capabilities().memory.requires_staging() ? tensor::Device::cpu() : device());
+                           device().profile().requires_staging() ? tensor::Device::cpu() : device());
             std::ranges::copy(tokens, require(token.data<std::int32_t>()).begin());
             auto output = decode_step(token, state, select, ops::TokenOutput::HOST, output_hidden);
             context.synchronize();
@@ -1170,16 +1168,15 @@ auto Gemma4Impl::prefill_chunk_size(std::size_t requested) const -> std::size_t 
     return impl_->context.prefill_chunk_size(requested);
 }
 auto Gemma4Impl::last_token_prefill() const -> bool {
-    return (impl_->qat || impl_->weight_bits != 0) &&
-           device().policy().transformer.prefill == tensor::PrefillStrategy::LAST_TOKEN;
+    return (impl_->qat || impl_->weight_bits != 0) && device().profile().prefill == tensor::PrefillStrategy::LAST_TOKEN;
 }
 auto Gemma4Impl::shared_prefill_tail() const -> bool {
-    return impl_->qat && device().policy().transformer.prefill == tensor::PrefillStrategy::SHARED_KV_TAIL &&
+    return impl_->qat && device().profile().prefill == tensor::PrefillStrategy::SHARED_KV_TAIL &&
            !impl_->packed_prefill;
 }
 auto Gemma4Impl::supports_device_tokens() const -> bool {
-    return device().capabilities().compute.embedding &&
-           device().capabilities().sampling.supports(tensor::TokenSelection::CHAINED_DEVICE) &&
-           !impl_->tokens->external() && !impl_->per_layer_tokens->external();
+    const auto& profile = device().profile();
+    return profile.embedding && profile.supports(tensor::TokenSelection::CHAINED_DEVICE) && !impl_->tokens->external() &&
+           !impl_->per_layer_tokens->external();
 }
 } // namespace kidi::model

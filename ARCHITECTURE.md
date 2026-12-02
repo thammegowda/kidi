@@ -845,38 +845,35 @@ Device identity belongs at application selection, backend registration, and
 runtime implementation boundaries. Model and layer equations must not enumerate
 CPU, CUDA, Metal, WebGPU, Vulkan, or NPU alternatives. During construction, infer
 placement from `module_device`; during execution, use the captured model device,
-input tensor, or execution context. The central `tensor::DEVICE_PROFILES` dictionary
-keeps supported contracts separate from execution choices. Lookup is independent
-of the device index; allocation and dispatch retain the complete indexed device.
+input tensor, or execution context. The flat `tensor::DeviceProfile` struct holds
+both capabilities and execution policy; defaults live in
+`tensor::DEFAULT_DEVICE_PROFILES` and each registered backend adapts its profile
+at runtime via `Backend::configure_profile(DeviceProfile&)` once available.
+Lookup via `device.profile()` is independent of the device index; allocation and
+dispatch retain the complete indexed device.
 
-`device.capabilities()` exposes four cohesive groups:
-
-- `compute`: transformer support, native or lowered audio, and embedding execution.
-- `sampling`: a host/device/batched token-selection mode and device diffusion.
-- `attention`: the supported attention pipeline and INT8 cache extent.
-- `memory`: direct, explicit, or deferred host access and offset-view support.
-
-Requirements spanning operations are derived from these groups, for example
-`supports_audio_transformer()`, rather than adding a flag for each model or branch.
-Token-selection and transformer support modes encode their supported subsets.
-An INT8 cache limit of zero denotes unsupported, without a second support flag.
-
-`device.policy()` owns parameter residency, transformer kernel/prefill strategies,
-replay granularity and cache budgets, and parameter-binding/dispatch preferences.
-These are not capabilities. Use enums for mutually exclusive strategies instead
-of independent booleans. Constructors call `device.parameter_device(role, kind)`
-to resolve storage; they do not duplicate placement rules. Host preparation of
-audio parameters does not imply host placement of projection weights, embedding
-tables, or normalization vectors. Prepared operators own any resident copies
-needed for compute. A host-prepared constant is
-not permission to run a mismatched activation on another backend: context input
-validation rejects that mismatch rather than silently transferring or falling back.
-Initialize device parameters through tensor transfers, not direct host pointers.
+`device.profile()` exposes flat capability and policy fields covering compute
+support (transformer support, native or lowered audio, embedding execution,
+native packed bit-widths), sampling (token-selection mode and device diffusion),
+attention (fused attention, mixed cache dtypes, INT8 cache extent — zero denotes
+unsupported), memory (direct, explicit, or deferred host access and offset-view
+support), parameter residency, transformer kernel/prefill strategies, replay
+granularity/cache budgets, and dispatch preferences. Requirements spanning
+operations are derived via helpers such as `supports_audio_transformer()`, rather
+than adding a flag for each model or branch. Constructors call
+`device.parameter_device(role, kind)` to resolve storage; they do not duplicate
+placement rules. Host preparation of audio parameters does not imply host
+placement of projection weights, embedding tables, or normalization vectors.
+Prepared operators own any resident copies needed for compute. A host-prepared
+constant is not permission to run a mismatched activation on another backend:
+context input validation rejects that mismatch rather than silently transferring
+or falling back. Initialize device parameters through tensor transfers, not
+direct host pointers.
 
 Host output is also a tensor/backend contract. `Tensor::copy_to_host_later`
 completes immediately on synchronous backends and queues readback on deferred
 backends. The source and destination must remain alive until work completes.
-Callers inspect `capabilities().memory.deferred()` and return/yield so the embedder can await
+Callers inspect `profile().deferred_transfers()` and return/yield so the embedder can await
 submitted work before reading the destination; model code does not call a
 backend-specific readback API. `Context::execution()` owns execution reporting.
 

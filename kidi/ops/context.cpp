@@ -166,7 +166,7 @@ auto validate_attention_quantization(const Tensor& key, const tensor::Device& de
     const auto dynamic_scaled = [&] {
         return key_quantization.dynamic_scales.defined() && value_quantization.dynamic_scales.defined();
     };
-    if (quantized && !dynamic_scaled() && !device.capabilities().attention.int8_cache_tokens)
+    if (quantized && !dynamic_scaled() && !device.profile().int8_cache_tokens)
         throw Failure({ErrorCode::UNSUPPORTED, "INT8 attention caches are unsupported by this backend"});
     if (quantized && dynamic_scaled() && device.kind != tensor::DeviceKind::A_GPU &&
         device.kind != tensor::DeviceKind::CPU)
@@ -274,14 +274,13 @@ struct Context::Impl {
     auto run(OperatorSpec spec, TensorInputs inputs, Tensor* residual = nullptr, Tensor* destination = nullptr)
         -> Tensor {
         const InplaceScope mode(destination != nullptr);
-        const auto& capabilities = device.capabilities();
-        const auto& dispatch = device.policy().dispatch;
+        const auto& device_profile = device.profile();
         spec.packed_prefill = packed_prefill;
         spec.vector_projection =
             (decode_projections && spec.operation == Operation::PACKED_LINEAR &&
-             dispatch.projection == tensor::ProjectionDispatch::VECTOR_DECODE && inputs[0].dimensions() > 0 &&
-             inputs[0].size(-1) && inputs[0].numel() / inputs[0].size(-1) >= 4) ||
-            (decode_attention && spec.operation == Operation::ATTENTION && device.capabilities().compute.host());
+             device_profile.vector_decode_projection && inputs[0].dimensions() > 0 && inputs[0].size(-1) &&
+             inputs[0].numel() / inputs[0].size(-1) >= 4) ||
+            (decode_attention && spec.operation == Operation::ATTENTION && device_profile.host);
         if (is_inplace && destination->is_host_accessible()) require(destination->host_bytes());
         const auto entered = profiling ? Clock::now() : Clock::time_point{};
         const auto preparation_before = preparation;
@@ -311,10 +310,11 @@ struct Context::Impl {
         // Packed projections bake an interleaved copy of their weights, so each weight needs its own program.
         spec.dynamic_parameters =
             spec.operation == Operation::RMS_NORM ||
-            (spec.operation == Operation::LINEAR && dispatch.parameters == tensor::ParameterBinding::DYNAMIC_LINEAR) ||
+            (spec.operation == Operation::LINEAR &&
+             device_profile.parameter_binding == tensor::ParameterBinding::DYNAMIC_LINEAR) ||
             (constant_parameters && spec.operation != Operation::PACKED_LINEAR &&
              spec.operation != Operation::GATED_FEED_FORWARD &&
-             dispatch.parameters == tensor::ParameterBinding::DYNAMIC);
+             device_profile.parameter_binding == tensor::ParameterBinding::DYNAMIC);
         for (std::size_t index = parameter_start; index < inputs.size(); ++index)
             spec.dynamic_parameters = spec.dynamic_parameters && inputs[index].device() == device;
         key.push_back(spec.dynamic_parameters);
@@ -455,15 +455,15 @@ struct Context::Impl {
                 const auto position_operand = index == 3 && dtype == tensor::DType::I32 && causal_positions &&
                                               device.kind == tensor::DeviceKind::CUDA;
                 invalid(!floating(dtype) && !position_operand &&
-                            !(cache_operand && (dtype == tensor::DType::I8 ||
-                                                capabilities.attention.accepts_cache(input.dtype(), dtype))),
+                            !(cache_operand &&
+                              (dtype == tensor::DType::I8 || device_profile.accepts_cache(input.dtype(), dtype))),
                         "attention expects floating tensors with a backend-supported key/value cache dtype");
             }
             invalid(key.dtype() != value.dtype(), "attention key and value must share a dtype");
             const bool dynamic_byte_cache = key.dtype() == tensor::DType::I8 && inputs.size() == 6 &&
                                             spec.quantization[0].scales.empty() && spec.quantization[1].scales.empty();
             if (key.dtype() == tensor::DType::I8 && !dynamic_byte_cache) {
-                invalid(!capabilities.attention.int8_cache_tokens, "INT8 attention requires a supported backend");
+                invalid(!device_profile.int8_cache_tokens, "INT8 attention requires a supported backend");
                 const auto head_width = key.size(2) / key_heads;
                 for (const auto& quantization : spec.quantization)
                     invalid(quantization.block_size == 0 || quantization.scales.empty() ||
@@ -551,7 +551,7 @@ struct Context::Impl {
         if (spec.operation == Operation::SCATTER)
             invalid(input.dimensions() != 3 || inputs[1].dimensions() != 3 || input.size(0) != inputs[1].size(0) ||
                         input.size(2) != inputs[1].size(2) ||
-                        !capabilities.attention.accepts_cache(inputs[1].dtype(), input.dtype()) ||
+                        !device_profile.accepts_cache(inputs[1].dtype(), input.dtype()) ||
                         inputs[2].dtype() != tensor::DType::I32 || inputs[2].dimensions() != 1 ||
                         inputs[2].size(0) != inputs[1].size(1),
                     "cache scatter shape or dtype mismatch");
@@ -664,9 +664,9 @@ Context::Context(tensor::Device device, bool packed_prefill, std::optional<bool>
     impl_->device = device;
     impl_->packed_prefill = packed_prefill;
     impl_->dispatch_key.reserve(128);
-    impl_->operator_capacity = device.policy().dispatch.cache_capacity;
+    impl_->operator_capacity = device.profile().operator_cache_capacity;
     graph::SessionOptions options;
-    options.capacity = device.policy().replay.cache_capacity;
+    options.capacity = device.profile().replay_cache_capacity;
     const auto profile = profile_options();
     impl_->profiling = profile.mode == ProfileMode::HOST || profile.mode == ProfileMode::SYNC;
     impl_->profile_requested = impl_->profiling;
@@ -690,7 +690,7 @@ Context::Context(tensor::Device device, bool packed_prefill, std::optional<bool>
         throw Failure({ErrorCode::UNSUPPORTED, "no eager backend for requested device"});
     impl_->parameter_dtype = parameter_dtype;
     impl_->activation_dtype = impl_->backend->activation_dtype(parameter_dtype);
-    if (device.capabilities().compute.host()) impl_->compiler = default_compiler;
+    if (device.profile().host) impl_->compiler = default_compiler;
     const auto accelerator_replay = impl_->compiler && impl_->compiler->captures_prefill();
     options.enabled =
         !eager_steps && impl_->backend->supports_replay() && (replay_enabled.value_or(true) || accelerator_replay);
@@ -732,7 +732,7 @@ auto Context::set_precision(core::InferencePrecision precision) noexcept -> void
     impl_->precision = precision;
     const auto effective_dtype =
         (precision == core::InferencePrecision::BF16 || precision == core::InferencePrecision::Q8) &&
-                !device().capabilities().compute.host()
+                !device().profile().host
             ? tensor::DType::BF16
             : impl_->parameter_dtype;
     impl_->activation_dtype = impl_->backend->activation_dtype(effective_dtype);
@@ -765,18 +765,23 @@ auto Context::accelerator() const noexcept -> std::string_view {
 }
 auto Context::execution() const -> std::string {
     if (const auto name = accelerator(); !name.empty()) return "cpu+" + std::string(name);
-    if (device().kind == tensor::DeviceKind::CUDA) return tensor::to_string(device());
-    static constexpr tensor::EnumMap<tensor::DeviceKind, std::string_view,
-                                     static_cast<std::size_t>(tensor::DeviceKind::COUNT)>
-        NAMES{std::array{
-            std::pair{tensor::DeviceKind::CPU, std::string_view{"ynnpack"}},
-            std::pair{tensor::DeviceKind::Q_NPU, std::string_view{"qnn"}},
-            std::pair{tensor::DeviceKind::CUDA, std::string_view{"cuda"}},
-            std::pair{tensor::DeviceKind::A_GPU, std::string_view{"mps+ynnpack"}},
-            std::pair{tensor::DeviceKind::WEB_GPU, std::string_view{"webgpu"}},
-            std::pair{tensor::DeviceKind::VULKAN, std::string_view{"vulkan+ynnpack"}},
-        }};
-    return std::string(NAMES[device().kind]);
+    switch (device().kind) {
+        case tensor::DeviceKind::CPU:
+            return "ynnpack";
+        case tensor::DeviceKind::Q_NPU:
+            return "qnn";
+        case tensor::DeviceKind::CUDA:
+            return tensor::to_string(device());
+        case tensor::DeviceKind::A_GPU:
+            return "mps+ynnpack";
+        case tensor::DeviceKind::WEB_GPU:
+            return "webgpu";
+        case tensor::DeviceKind::VULKAN:
+            return "vulkan+ynnpack";
+        case tensor::DeviceKind::COUNT:
+            break;
+    }
+    return "unknown";
 }
 auto Context::step_compiler() const noexcept -> std::shared_ptr<graph::Compiler> { return impl_->compiler; }
 auto Context::step_extent(std::size_t required, std::size_t capacity) const -> std::size_t {
@@ -795,7 +800,7 @@ auto Context::replay(std::string_view key, std::span<const Tensor> inputs, const
     const auto started = impl.profiling ? Clock::now() : Clock::time_point{};
     const auto result = impl.replays.replay(key, inputs, step, validate_structure, [&] {
         // Release one-time eager operator pools once a compiled graph owns its planned intermediate buffers.
-        if (impl.device.policy().replay.region_layers || impl.device.kind == tensor::DeviceKind::CUDA)
+        if (impl.device.profile().region_layers || impl.device.kind == tensor::DeviceKind::CUDA)
             trim_workspaces();
     });
     if (impl.profiling && result.mode != graph::ReplayMode::EAGER) {
@@ -836,7 +841,7 @@ auto Context::add_(Tensor& left, const Tensor& right) -> Tensor& {
 }
 auto Context::embedding_sum(const Tensor& tokens, const Tensor& weight, const Tensor& scales, std::int32_t width,
                             std::int32_t bits, float multiplier) -> Tensor {
-    if (!device().capabilities().compute.embedding_sum || tokens.dtype() != tensor::DType::I32 ||
+    if (!device().profile().embedding_sum || tokens.dtype() != tensor::DType::I32 ||
         tokens.dimensions() != 2 || !tokens.size(0) || !tokens.size(1) || weight.dimensions() != 2 ||
         weight.size(0) % tokens.size(0) || (bits != 0 && bits != 2 && bits != 4 && bits != 8))
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid device embedding sum"});
@@ -849,7 +854,7 @@ auto Context::embedding_sum(const Tensor& tokens, const Tensor& weight, const Te
 }
 auto Context::diffusion_candidates(const Tensor& logits, std::size_t target, std::int32_t codebooks,
                                    std::int32_t vocabulary, std::int32_t mask, float guidance) -> Tensor {
-    if (!device().capabilities().sampling.diffusion || logits.dtype() != tensor::DType::F32 ||
+    if (!device().profile().diffusion || logits.dtype() != tensor::DType::F32 ||
         logits.dimensions() != 3 || logits.size(0) != 1 || !target || codebooks <= 0 || vocabulary <= 1 || mask < 0 ||
         mask >= vocabulary || logits.size(2) != static_cast<std::size_t>(codebooks) * vocabulary ||
         (logits.size(1) != target && logits.size(1) != 2 * target) || !std::isfinite(guidance))
@@ -859,7 +864,7 @@ auto Context::diffusion_candidates(const Tensor& logits, std::size_t target, std
 }
 auto Context::diffusion_update(const Tensor& tokens, const Tensor& candidates, const Tensor& noise, std::size_t count,
                                std::int32_t mask, float penalty, float temperature) -> Tensor {
-    if (!device().capabilities().sampling.diffusion || tokens.dtype() != tensor::DType::I32 ||
+    if (!device().profile().diffusion || tokens.dtype() != tensor::DType::I32 ||
         tokens.dimensions() != 2 || !tokens.numel() || candidates.dtype() != tensor::DType::F32 ||
         candidates.numel() != tokens.numel() * 2 || noise.dtype() != tensor::DType::F32 || !noise.numel() ||
         count > tokens.numel() || !std::isfinite(penalty) || !std::isfinite(temperature) || temperature < 0)
@@ -871,7 +876,7 @@ auto Context::diffusion_update(const Tensor& tokens, const Tensor& candidates, c
 }
 auto Context::conv1d(const Tensor& input, const Tensor& weight, const Tensor& scales, const Tensor& bias,
                      std::int32_t kernel, std::int32_t stride, std::int32_t padding, std::int32_t dilation) -> Tensor {
-    if (!device().capabilities().compute.native_audio() || input.dtype() != tensor::DType::F32 ||
+    if (!device().profile().native_audio() || input.dtype() != tensor::DType::F32 ||
         input.dimensions() != 3 || input.size(0) != 1 || kernel <= 0 || stride <= 0 || padding < 0 || dilation <= 0 ||
         weight.dimensions() != 2 || weight.size(1) != input.size(2) * kernel || bias.dtype() != tensor::DType::F32 ||
         bias.numel() != weight.size(0))
@@ -883,7 +888,7 @@ auto Context::conv1d(const Tensor& input, const Tensor& weight, const Tensor& sc
 auto Context::snake_conv1d(const Tensor& input, const Tensor& alpha, const Tensor& weight, const Tensor& scales,
                            const Tensor& bias, std::int32_t kernel, std::int32_t stride, std::int32_t padding,
                            std::int32_t dilation) -> Tensor {
-    if (!device().capabilities().compute.native_audio() || input.dtype() != tensor::DType::F32 ||
+    if (!device().profile().native_audio() || input.dtype() != tensor::DType::F32 ||
         input.dimensions() != 3 || input.size(0) != 1 || alpha.dtype() != tensor::DType::F32 ||
         alpha.dimensions() != 1 || alpha.numel() != input.size(2) || kernel <= 0 || stride <= 0 || padding < 0 ||
         dilation <= 0 || weight.dimensions() != 2 || weight.size(1) != input.size(2) * kernel ||
@@ -896,7 +901,7 @@ auto Context::snake_conv1d(const Tensor& input, const Tensor& alpha, const Tenso
 }
 auto Context::snake_quantized_linear(const Tensor& input, const Tensor& alpha, const Tensor& weight,
                                      const Tensor& scale, const Tensor& bias, bool transpose_weight) -> Tensor {
-    if (!device().capabilities().compute.native_audio() || input.dtype() != tensor::DType::F32 ||
+    if (!device().profile().native_audio() || input.dtype() != tensor::DType::F32 ||
         input.dimensions() != 3 || input.size(0) != 1 || alpha.dtype() != tensor::DType::F32 ||
         alpha.dimensions() != 1 || alpha.numel() != input.size(2))
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid device Snake projection"});
@@ -905,7 +910,7 @@ auto Context::snake_quantized_linear(const Tensor& input, const Tensor& alpha, c
 }
 auto Context::conv_transpose_fold(const Tensor& projected, const Tensor& bias, std::int32_t kernel, std::int32_t stride,
                                   std::int32_t padding, std::int32_t output_padding, std::int32_t dilation) -> Tensor {
-    if (!device().capabilities().compute.native_audio() || projected.dtype() != tensor::DType::F32 ||
+    if (!device().profile().native_audio() || projected.dtype() != tensor::DType::F32 ||
         projected.dimensions() != 3 || projected.size(0) != 1 || kernel <= 0 || stride <= 0 || padding < 0 ||
         output_padding < 0 || output_padding >= stride || dilation <= 0 || projected.size(2) % kernel ||
         bias.dtype() != tensor::DType::F32 || bias.numel() != projected.size(2) / kernel)
@@ -914,7 +919,7 @@ auto Context::conv_transpose_fold(const Tensor& projected, const Tensor& bias, s
     return impl_->run({Operation::CONV_TRANSPOSE_FOLD, attributes}, {&projected, &bias});
 }
 auto Context::snake(const Tensor& input, const Tensor& alpha) -> Tensor {
-    if (!device().capabilities().compute.native_audio() || input.dtype() != tensor::DType::F32 ||
+    if (!device().profile().native_audio() || input.dtype() != tensor::DType::F32 ||
         input.dimensions() != 3 || alpha.dtype() != tensor::DType::F32 || alpha.dimensions() != 1 ||
         alpha.numel() != input.size(2))
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid device Snake activation"});
@@ -933,7 +938,7 @@ auto Context::cast(const Tensor& input, tensor::DType dtype, float scale) -> Ten
     if (scale != 0) {
         if (!std::isfinite(scale) || scale < 0 || dtype != tensor::DType::I8 || input.dtype() != tensor::DType::F32)
             throw Failure({ErrorCode::INVALID_ARGUMENT, "a scaled cast rounds FP32 into INT8 with a positive scale"});
-        if (!device().capabilities().compute.supports(tensor::TransformerSupport::QUANTIZED))
+        if (!device().profile().supports(tensor::TransformerSupport::QUANTIZED))
             throw Failure({ErrorCode::UNSUPPORTED, "scaled INT8 casts are unsupported by this backend"});
     }
     if (input.dtype() == dtype) return input;
@@ -1103,7 +1108,7 @@ auto Context::packed_linear(const Tensor& input, const Tensor& weight, const Ten
         const auto values_per_byte = valid_bits ? 8 / bits : 0;
         const auto width = weight.dimensions() == 2 ? weight.size(1) * values_per_byte : 0;
         const auto groups = group_size > 0 ? width / group_size : 0;
-        if (!device().capabilities().compute.host() || !valid_bits || input.dimensions() == 0 || group_size <= 0 ||
+        if (!device().profile().host || !valid_bits || input.dimensions() == 0 || group_size <= 0 ||
             width != input.size(-1) || width % group_size || weight.dimensions() != 2 ||
             (weight.dtype() != tensor::DType::U8 && weight.dtype() != tensor::DType::I8) ||
             scales.dtype() != tensor::DType::F32 || scales.numel() != weight.size(0) * groups)
@@ -1307,7 +1312,7 @@ auto Context::gated_feed_forward(const Tensor& input, const Tensor& gate_up_weig
                                  float gate_up_output_scale, float down_input_scale, float down_output_scale, bool silu)
     -> Tensor {
     if (impl_->precision != core::InferencePrecision::CHECKPOINT ||
-        !device().capabilities().compute.supports_native_calibrated_packed(bits)) {
+        !device().profile().supports_native_calibrated_packed(bits)) {
         const auto gate_up = packed_linear(input, gate_up_weight, gate_up_scales, bits, input_size, gate_up_input_scale,
                                            gate_up_output_scale);
         const auto gate = slice(gate_up, -1, 0, intermediate_size);
@@ -1962,7 +1967,7 @@ auto Context::rms_axial_rotary(const Tensor& input, const Tensor& scale, const T
         if (angle->dimensions() != 4 || angle->size(0) != 2 || angle->size(1) != input.size(1) || angle->size(2) != 1 ||
             angle->size(3) != input.size(3) / 4 || angle->dtype() != tensor::DType::F32)
             throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid axial RMS rotary angles"});
-    if (!device().capabilities().attention.fused()) {
+    if (!device().profile().fused_attention) {
         const auto normalized = rms_norm(input, scale, epsilon);
         std::array<Tensor, 2> axes;
         for (int axis = 0; axis < 2; ++axis)
@@ -2018,7 +2023,7 @@ auto Context::transpose(const Tensor& input, std::span<const std::int64_t> axes)
 auto Context::slice(const Tensor& input, std::int64_t axis, std::int64_t start, std::int64_t length) -> Tensor {
     if (input.device() != device()) throw Failure({ErrorCode::INVALID_ARGUMENT, "slice operand device mismatch"});
     auto view = require(input.narrow(axis, start, length));
-    if (view.is_contiguous() && (device().capabilities().memory.offset_views || view.storage_offset() == 0))
+    if (view.is_contiguous() && (device().profile().offset_views || view.storage_offset() == 0))
         return view;
     const std::array attributes{axis, start, length};
     return impl_->run({Operation::SLICE, attributes, input.dtype()}, {&input});

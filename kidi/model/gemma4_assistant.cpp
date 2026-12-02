@@ -162,7 +162,7 @@ auto Gemma4AssistantImpl::validate_config(const YAML::Node& config, const YAML::
 }
 Gemma4AssistantImpl::Gemma4AssistantImpl(const YAML::Node& config, const YAML::Node& target_config) {
     require(validate_config(config, target_config));
-    if (!device().capabilities().compute.host() || module_dtype != DType::F32)
+    if (!device().profile().host || module_dtype != DType::F32)
         throw ops::Failure({ErrorCode::UNSUPPORTED, "Gemma MTP assistant currently requires CPU FP32 execution"});
     impl_ = std::make_unique<State>(config);
     register_module("pre_projection", impl_->pre_projection);

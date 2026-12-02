@@ -237,7 +237,7 @@ auto WhisperImpl::encode_audio(const audio::WhisperFeatures& features, std::size
                                const std::function<bool()>& cancelled) -> Result<std::shared_ptr<EncoderMemory>> {
     try {
         if (!frames) frames = features.frames;
-        if (!device().capabilities().supports_audio_transformer() ||
+        if (!device().profile().supports_audio_transformer() ||
             features.bins != static_cast<std::size_t>(impl_->mel_bins) || features.frames != 3000 ||
             features.values.size() != features.bins * features.frames || frames % 2 || frames > features.frames)
             throw ops::Failure(
@@ -250,7 +250,7 @@ auto WhisperImpl::encode_audio(const audio::WhisperFeatures& features, std::size
             require(Tensor::from_host({1, static_cast<std::int64_t>(frames), static_cast<std::int64_t>(features.bins)},
                                       std::span<const float>(values), device()));
         auto result = std::make_shared<WhisperEncoderState>();
-        if (device().policy().replay.region_layers) {
+        if (device().profile().region_layers) {
             const auto outputs = impl_->context.replay(
                 "whisper_encoder:" + std::to_string(frames), std::array{input},
                 [&](std::span<const Tensor> inputs) {

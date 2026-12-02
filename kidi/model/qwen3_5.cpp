@@ -195,7 +195,7 @@ auto Qwen3_5Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQuan
         }
         // Accelerators pack projections straight from the host checkpoint so their full-precision copies never
         // occupy device memory; prefill then runs the packed kernels too.
-        const bool device_packing = bits && !device().capabilities().compute.host();
+        const bool device_packing = bits && !device().profile().host;
         std::vector<std::pair<layers::LinearImpl*, ops::PackedWeight>> packed;
         if (device_packing)
             visit_modules([&](const std::string& name, core::Module& module) {
@@ -243,7 +243,7 @@ auto Qwen3_5Impl::kv_cache_dtype(std::size_t capacity) const -> Result<tensor::D
     const bool int8_supported =
         (device().kind == tensor::DeviceKind::A_GPU || device().kind == tensor::DeviceKind::CPU) && head_width_ <= 256;
     const auto activation = context_->activation_dtype();
-    const bool bf16_supported = device().capabilities().attention.accepts_cache(activation, DType::BF16);
+    const bool bf16_supported = device().profile().accepts_cache(activation, DType::BF16);
     if (kv_cache_precision_ == core::KVCachePrecision::INT8) {
         if (!int8_supported)
             return std::unexpected(

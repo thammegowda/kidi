@@ -50,12 +50,12 @@ to kidi-owned C++ code. Code under `third_party/` follows its upstream project.
   state after construction; same-device buffers are shared, cross-device buffers are
   transferred. Respect parameter ties and atomic loading on failure.
 - Infer execution placement from the captured model, input tensor, or context.
-  Query the compute, sampling, attention, and memory groups in
-  `device.capabilities()` for supported operation contracts. Derive composite
-  requirements rather than adding a flag for each branch or model. Keep placement,
-  fusion, prefill, replay, and dispatch choices in `device.policy()`, not in the
-  capabilities. Prefer typed strategies over overlapping booleans. Both are
-  declared in the central `tensor::DEVICE_PROFILES` dictionary; parameter placement
+  Query `device.profile()` for runtime-adapted device capabilities and execution
+  policy (compute, sampling, attention, memory, placement, fusion, prefill,
+  replay, and dispatch). Derive composite requirements rather than adding a flag
+  for each branch or model, and prefer typed strategies for multi-state choices.
+  Defaults live in `tensor::DEFAULT_DEVICE_PROFILES` and backends adapt them at
+  runtime via `Backend::configure_profile(DeviceProfile&)`; parameter placement
   is resolved by `device.parameter_device(role, kind)`.
   Do not enumerate backend identities in model/layer equations. Backend selection,
   registration, and backend implementations may identify devices explicitly.

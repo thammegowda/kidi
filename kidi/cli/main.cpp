@@ -46,7 +46,7 @@ auto auto_inference_device(std::span<const tensor::BackendInfo> backends, tensor
                            bool allow_metal) -> tensor::Device {
     for (const auto device : {tensor::Device::cuda(), tensor::Device::apple_gpu()}) {
         if (device.kind == tensor::DeviceKind::A_GPU && !allow_metal) continue;
-        if (!device.capabilities().compute.supports(required)) continue;
+        if (!device.profile().supports(required)) continue;
         if (std::ranges::any_of(backends, [&](const auto& backend) {
                 return backend.device_kind == device.kind && backend.storage_available && backend.execution_available;
             }))

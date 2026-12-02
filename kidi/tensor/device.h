@@ -24,186 +24,101 @@ enum class DeviceKind {
 };
 
 enum class TokenSelection { HOST, DEVICE, BATCHED_DEVICE, CHAINED_DEVICE };
-
-struct SamplingCapabilities {
-    TokenSelection tokens = TokenSelection::HOST;
-    bool diffusion = false;
-
-    constexpr auto supports(TokenSelection selection) const noexcept -> bool {
-        if (selection == TokenSelection::HOST) return true;
-        if (selection == TokenSelection::DEVICE) return tokens != TokenSelection::HOST;
-        return tokens == selection;
-    }
-};
-
-enum class ExecutionDomain { HOST, DEVICE };
 enum class TransformerSupport { NONE, QUANTIZED, GENERAL };
 enum class AudioExecution { NONE, LOWERED, NATIVE };
-enum class CalibratedPackedCompute { NONE, INT8, LOW_BIT, HOST_DISPATCH };
 enum class HostAccess { DIRECT, EXPLICIT_TRANSFER, DEFERRED_TRANSFER };
-enum class AttentionExecution { STANDARD, FUSED };
+enum class ParameterResidency { DEVICE, HOST, HOST_QUANTIZED };
+enum class ParameterRole { PROJECTION, EMBEDDING, NORMALIZATION, AUDIO };
+enum class ParameterKind { FLOAT, QUANTIZED, PREPARED_VECTOR };
+enum class FeedForwardKernel { COMPOSED, PACKED_GATE, PACKED_SMALL, PACKED_LARGE, PACKED_INT8 };
+enum class PrefillStrategy { FULL, LAST_TOKEN, SHARED_KV_TAIL };
+enum class ParameterBinding { PREPARED, DYNAMIC_LINEAR, DYNAMIC };
 
-struct ComputeCapabilities {
-    ExecutionDomain execution = ExecutionDomain::DEVICE;
+inline constexpr std::uint16_t PACKED_INT8 = std::uint16_t{1} << 8;
+inline constexpr std::uint16_t PACKED_LOW_BIT =
+    (std::uint16_t{1} << 2) | (std::uint16_t{1} << 4) | (std::uint16_t{1} << 8);
+
+struct DeviceProfile {
+    // Compute & sampling capabilities
+    bool host = false;
     TransformerSupport transformer = TransformerSupport::NONE;
     AudioExecution audio = AudioExecution::NONE;
     bool embedding = false;
     bool embedding_sum = false;
-    CalibratedPackedCompute calibrated_packed = CalibratedPackedCompute::NONE;
+    std::uint16_t native_packed_bits = 0;
+    TokenSelection token_selection = TokenSelection::HOST;
+    bool diffusion = false;
 
-    constexpr auto host() const noexcept -> bool { return execution == ExecutionDomain::HOST; }
-    constexpr auto supports(TransformerSupport required) const noexcept -> bool { return transformer >= required; }
-    constexpr auto native_audio() const noexcept -> bool { return audio == AudioExecution::NATIVE; }
-    constexpr auto supports_native_calibrated_packed(std::int32_t bits) const noexcept -> bool {
-        switch (calibrated_packed) {
-            case CalibratedPackedCompute::NONE:
-                return false;
-            case CalibratedPackedCompute::INT8:
-                return bits == 8;
-            case CalibratedPackedCompute::LOW_BIT:
-                return bits == 2 || bits == 4 || bits == 8;
-            case CalibratedPackedCompute::HOST_DISPATCH:
-                return host_supports_native_calibrated_packed(bits);
-        }
-        std::unreachable();
-    }
-
-private:
-    static auto host_supports_native_calibrated_packed(std::int32_t bits) noexcept -> bool;
-};
-
-struct AttentionCapabilities {
+    // Attention & memory capabilities
     std::size_t int8_cache_tokens = 0;
-    AttentionExecution execution = AttentionExecution::STANDARD;
+    bool fused_attention = false;
     /// Floating KV-cache dtypes that scatter writes and attention reads directly from FP32 activations.
     DTypeSet mixed_cache_dtypes{};
-
-    constexpr auto fused() const noexcept -> bool { return execution == AttentionExecution::FUSED; }
-    /// Whether a floating KV cache stored as `cache` can serve `activation` keys, values, and queries.
-    constexpr auto accepts_cache(DType activation, DType cache) const noexcept -> bool {
-        return activation == cache || (activation == DType::F32 && mixed_cache_dtypes.contains(cache));
-    }
-};
-
-struct MemoryCapabilities {
-    HostAccess access = HostAccess::EXPLICIT_TRANSFER;
+    HostAccess host_access = HostAccess::EXPLICIT_TRANSFER;
     bool offset_views = false;
 
-    constexpr auto deferred() const noexcept -> bool { return access == HostAccess::DEFERRED_TRANSFER; }
-    constexpr auto requires_staging() const noexcept -> bool { return access == HostAccess::EXPLICIT_TRANSFER; }
-};
+    // Parameter residency
+    ParameterResidency projection_residency = ParameterResidency::DEVICE;
+    ParameterResidency embedding_residency = ParameterResidency::DEVICE;
+    ParameterResidency normalization_residency = ParameterResidency::DEVICE;
+    ParameterResidency audio_residency = ParameterResidency::DEVICE;
+    ParameterResidency vector_residency = ParameterResidency::DEVICE;
 
-struct DeviceCapabilities {
-    ComputeCapabilities compute{};
-    SamplingCapabilities sampling{};
-    AttentionCapabilities attention{};
-    MemoryCapabilities memory{};
-
-    constexpr auto supports_audio_transformer() const noexcept -> bool {
-        return compute.supports(TransformerSupport::QUANTIZED) && compute.embedding &&
-               compute.audio != AudioExecution::NONE;
-    }
-
-    constexpr auto supports_diffusion_feedback() const noexcept -> bool {
-        return compute.embedding_sum && sampling.diffusion;
-    }
-};
-
-enum class ParameterResidency { DEVICE, HOST, HOST_QUANTIZED };
-enum class ParameterRole { PROJECTION, EMBEDDING, NORMALIZATION, AUDIO };
-enum class ParameterKind { FLOAT, QUANTIZED, PREPARED_VECTOR };
-
-struct ParameterPolicy {
-    ParameterResidency projections = ParameterResidency::DEVICE;
-    ParameterResidency embeddings = ParameterResidency::DEVICE;
-    ParameterResidency normalization = ParameterResidency::DEVICE;
-    ParameterResidency audio = ParameterResidency::DEVICE;
-    ParameterResidency vectors = ParameterResidency::DEVICE;
-
-    constexpr auto on_host(ParameterRole role, ParameterKind kind) const noexcept -> bool {
-        auto residency = [&] {
-            switch (role) {
-                case ParameterRole::PROJECTION:
-                    return projections;
-                case ParameterRole::EMBEDDING:
-                    return embeddings;
-                case ParameterRole::NORMALIZATION:
-                    return normalization;
-                case ParameterRole::AUDIO:
-                    return audio;
-            }
-            std::unreachable();
-        }();
-        if (kind == ParameterKind::PREPARED_VECTOR && vectors != ParameterResidency::DEVICE) residency = vectors;
-        return residency == ParameterResidency::HOST ||
-               (residency == ParameterResidency::HOST_QUANTIZED && kind != ParameterKind::FLOAT);
-    }
-};
-
-enum class FeedForwardKernel { COMPOSED, PACKED_GATE, PACKED_SMALL, PACKED_LARGE, PACKED_INT8 };
-enum class PrefillStrategy { FULL, LAST_TOKEN, SHARED_KV_TAIL };
-enum class ParameterBinding { PREPARED, DYNAMIC_LINEAR, DYNAMIC };
-enum class ProjectionDispatch { DEFAULT, VECTOR_DECODE };
-enum class CodecTokenInput { DEVICE, HOST_STAGED };
-
-struct TransformerPolicy {
-    FeedForwardKernel gelu = FeedForwardKernel::COMPOSED;
-    FeedForwardKernel silu = FeedForwardKernel::COMPOSED;
+    // Execution policy
+    FeedForwardKernel gelu_kernel = FeedForwardKernel::COMPOSED;
+    FeedForwardKernel silu_kernel = FeedForwardKernel::COMPOSED;
+    std::int32_t gelu_low_bit_prefill_max_width = 0;
     PrefillStrategy prefill = PrefillStrategy::FULL;
     bool crop_history = false;
     std::size_t attention_query_rows = 512;
     std::size_t decode_ahead_tokens = 1;
-};
-
-struct AudioPolicy {
-    CodecTokenInput codec_tokens = CodecTokenInput::DEVICE;
-};
-
-struct ReplayPolicy {
+    bool host_staged_codec_tokens = false;
     std::size_t region_layers = 0;
-    std::size_t cache_capacity = 8;
+    std::size_t replay_cache_capacity = 8;
     bool eager_generator = false; ///< Android OmniVoice generator steps run eagerly.
-};
+    ParameterBinding parameter_binding = ParameterBinding::PREPARED;
+    bool vector_decode_projection = false;
+    std::size_t operator_cache_capacity = 4096;
 
-struct DispatchPolicy {
-    ParameterBinding parameters = ParameterBinding::PREPARED;
-    ProjectionDispatch projection = ProjectionDispatch::DEFAULT;
-    std::size_t cache_capacity = 4096;
-};
-
-struct DevicePolicy {
-    ParameterPolicy parameters{};
-    TransformerPolicy transformer{};
-    AudioPolicy audio{};
-    ReplayPolicy replay{};
-    DispatchPolicy dispatch{};
-};
-
-struct DeviceProfile {
-    DeviceCapabilities capabilities{};
-    DevicePolicy policy{};
-};
-
-template <typename Key, typename Value, std::size_t Size>
-class EnumMap {
-public:
-    consteval explicit EnumMap(std::array<std::pair<Key, Value>, Size> entries) : entries_(std::move(entries)) {
-        std::array<bool, Size> seen{};
-        for (const auto& [key, value] : entries_) {
-            const auto index = static_cast<std::size_t>(key);
-            if (index >= Size || seen[index]) throw "invalid enum map";
-            seen[index] = true;
-        }
+    constexpr auto supports(TransformerSupport required) const noexcept -> bool { return transformer >= required; }
+    constexpr auto supports(TokenSelection selection) const noexcept -> bool {
+        if (selection == TokenSelection::HOST) return true;
+        if (selection == TokenSelection::DEVICE) return token_selection != TokenSelection::HOST;
+        return token_selection == selection;
     }
-
-    constexpr auto operator[](Key key) const -> const Value& {
-        for (const auto& [candidate, value] : entries_)
-            if (candidate == key) return value;
-        throw "enum map key not found";
+    constexpr auto native_audio() const noexcept -> bool { return audio == AudioExecution::NATIVE; }
+    constexpr auto supports_native_calibrated_packed(std::int32_t bits) const noexcept -> bool {
+        return bits > 0 && bits < 16 && (native_packed_bits & (std::uint16_t{1} << bits)) != 0;
     }
-
-private:
-    std::array<std::pair<Key, Value>, Size> entries_;
+    /// Whether a floating KV cache stored as `cache` can serve `activation` keys, values, and queries.
+    constexpr auto accepts_cache(DType activation, DType cache) const noexcept -> bool {
+        return activation == cache || (activation == DType::F32 && mixed_cache_dtypes.contains(cache));
+    }
+    constexpr auto deferred_transfers() const noexcept -> bool { return host_access == HostAccess::DEFERRED_TRANSFER; }
+    constexpr auto requires_staging() const noexcept -> bool { return host_access == HostAccess::EXPLICIT_TRANSFER; }
+    constexpr auto supports_audio_transformer() const noexcept -> bool {
+        return supports(TransformerSupport::QUANTIZED) && embedding && audio != AudioExecution::NONE;
+    }
+    constexpr auto supports_diffusion_feedback() const noexcept -> bool { return embedding_sum && diffusion; }
+    constexpr auto on_host(ParameterRole role, ParameterKind kind) const noexcept -> bool {
+        auto residency = [&] {
+            switch (role) {
+                case ParameterRole::PROJECTION:
+                    return projection_residency;
+                case ParameterRole::EMBEDDING:
+                    return embedding_residency;
+                case ParameterRole::NORMALIZATION:
+                    return normalization_residency;
+                case ParameterRole::AUDIO:
+                    return audio_residency;
+            }
+            std::unreachable();
+        }();
+        if (kind == ParameterKind::PREPARED_VECTOR && vector_residency != ParameterResidency::DEVICE)
+            residency = vector_residency;
+        return residency == ParameterResidency::HOST ||
+               (residency == ParameterResidency::HOST_QUANTIZED && kind != ParameterKind::FLOAT);
+    }
 };
 
 #if defined(__EMSCRIPTEN__)
@@ -212,93 +127,109 @@ inline constexpr auto CPU_GELU_KERNEL = FeedForwardKernel::COMPOSED;
 inline constexpr auto CPU_GELU_KERNEL = FeedForwardKernel::PACKED_LARGE;
 #endif
 
-inline constexpr EnumMap<DeviceKind, DeviceProfile, static_cast<std::size_t>(DeviceKind::COUNT)> DEVICE_PROFILES{
-    std::array{
-        std::pair{
-            DeviceKind::CPU,
-            DeviceProfile{.capabilities = {.compute = {.execution = ExecutionDomain::HOST,
-                                                       .transformer = TransformerSupport::GENERAL,
-                                                       .audio = AudioExecution::LOWERED,
-                                                       .embedding = true,
-                                                       .calibrated_packed = CalibratedPackedCompute::HOST_DISPATCH},
-                                           .attention = {.int8_cache_tokens = 512},
-                                           .memory = {HostAccess::DIRECT, true}},
-                          .policy = {.transformer = {.gelu = CPU_GELU_KERNEL,
-                                                     .silu = FeedForwardKernel::PACKED_GATE,
-                                                     .prefill = PrefillStrategy::LAST_TOKEN,
-                                                     .crop_history = true},
-                                     .replay = {.eager_generator = true}}}},
-        std::pair{DeviceKind::Q_NPU, DeviceProfile{}},
-        std::pair{DeviceKind::CUDA,
-                  DeviceProfile{.capabilities = {.compute = {.transformer = TransformerSupport::QUANTIZED,
-                                                             .audio = AudioExecution::NATIVE,
-                                                             .embedding = true,
-                                                             .embedding_sum = true},
-                                                 .sampling = {TokenSelection::CHAINED_DEVICE, true},
-                                                 .attention = {.mixed_cache_dtypes = {DType::BF16}}},
-                                .policy = {.parameters = {.audio = ParameterResidency::HOST},
-                                           .transformer = {.gelu = FeedForwardKernel::PACKED_GATE,
-                                                           .silu = FeedForwardKernel::PACKED_GATE,
-                                                           .crop_history = true,
-                                                           .decode_ahead_tokens = 16}}}},
-        std::pair{DeviceKind::A_GPU,
-                  DeviceProfile{.capabilities = {.compute = {.transformer = TransformerSupport::GENERAL,
-                                                             .audio = AudioExecution::NATIVE,
-                                                             .calibrated_packed = CalibratedPackedCompute::INT8},
-                                                 .sampling = {TokenSelection::BATCHED_DEVICE},
-                                                 .attention = {.execution = AttentionExecution::FUSED},
-                                                 .memory = {.access = HostAccess::DIRECT}},
-                                .policy = {.parameters = {.projections = ParameterResidency::HOST_QUANTIZED,
-                                                          .embeddings = ParameterResidency::HOST,
-                                                          .audio = ParameterResidency::HOST},
-                                           .transformer = {.gelu = FeedForwardKernel::PACKED_INT8,
-                                                           .silu = FeedForwardKernel::PACKED_GATE,
-                                                           .prefill = PrefillStrategy::SHARED_KV_TAIL},
-                                           .audio = {.codec_tokens = CodecTokenInput::HOST_STAGED},
-                                           .dispatch = {.parameters = ParameterBinding::DYNAMIC_LINEAR,
-                                                        .projection = ProjectionDispatch::VECTOR_DECODE}}}},
-        std::pair{
-            DeviceKind::WEB_GPU,
-            DeviceProfile{.capabilities = {.compute = {.transformer = TransformerSupport::QUANTIZED,
-                                                       .audio = AudioExecution::NATIVE,
-                                                       .embedding = true,
-                                                       .embedding_sum = true,
-                                                       .calibrated_packed = CalibratedPackedCompute::LOW_BIT},
-                                           .sampling = {TokenSelection::DEVICE, true},
-                                           .attention = {.int8_cache_tokens = std::numeric_limits<std::size_t>::max()},
-                                           .memory = {HostAccess::DEFERRED_TRANSFER, true}},
-                          .policy = {.parameters = {.vectors = ParameterResidency::HOST},
-                                     .transformer = {.gelu = FeedForwardKernel::PACKED_SMALL,
-                                                     .crop_history = true,
-                                                     .attention_query_rows = std::numeric_limits<std::int64_t>::max()},
-                                     .replay = {.region_layers = 4, .cache_capacity = 4},
-                                     .dispatch = {.parameters = ParameterBinding::DYNAMIC, .cache_capacity = 2048}}}},
-        std::pair{DeviceKind::VULKAN,
-                  DeviceProfile{.capabilities = {.compute = {.transformer = TransformerSupport::QUANTIZED,
-                                                             .embedding = true,
-                                                             .calibrated_packed = CalibratedPackedCompute::LOW_BIT},
-                                                 .sampling = {TokenSelection::DEVICE},
-                                                 .attention = {.int8_cache_tokens = 512},
-                                                 .memory = {HostAccess::DIRECT, true}},
-                                .policy = {.parameters = {.projections = ParameterResidency::HOST,
-                                                          .embeddings = ParameterResidency::HOST,
-                                                          .normalization = ParameterResidency::HOST},
-                                           .transformer = {.gelu = FeedForwardKernel::PACKED_LARGE,
-                                                           .silu = FeedForwardKernel::PACKED_LARGE,
-                                                           .prefill = PrefillStrategy::LAST_TOKEN,
-                                                           .crop_history = true},
-                                           .replay = {.eager_generator = true}}}},
-    }};
+consteval auto make_default_device_profiles()
+    -> std::array<DeviceProfile, static_cast<std::size_t>(DeviceKind::COUNT)> {
+    std::array<DeviceProfile, static_cast<std::size_t>(DeviceKind::COUNT)> profiles{};
+    profiles[static_cast<std::size_t>(DeviceKind::CPU)] = {
+        .host = true,
+        .transformer = TransformerSupport::GENERAL,
+        .audio = AudioExecution::LOWERED,
+        .embedding = true,
+        .int8_cache_tokens = 512,
+        .host_access = HostAccess::DIRECT,
+        .offset_views = true,
+        .gelu_kernel = CPU_GELU_KERNEL,
+        .silu_kernel = FeedForwardKernel::PACKED_GATE,
+        .prefill = PrefillStrategy::LAST_TOKEN,
+        .crop_history = true,
+        .eager_generator = true,
+    };
+    profiles[static_cast<std::size_t>(DeviceKind::CUDA)] = {
+        .transformer = TransformerSupport::QUANTIZED,
+        .audio = AudioExecution::NATIVE,
+        .embedding = true,
+        .embedding_sum = true,
+        .token_selection = TokenSelection::CHAINED_DEVICE,
+        .diffusion = true,
+        .mixed_cache_dtypes = {DType::BF16},
+        .audio_residency = ParameterResidency::HOST,
+        .gelu_kernel = FeedForwardKernel::PACKED_GATE,
+        .silu_kernel = FeedForwardKernel::PACKED_GATE,
+        .crop_history = true,
+        .decode_ahead_tokens = 16,
+    };
+    profiles[static_cast<std::size_t>(DeviceKind::A_GPU)] = {
+        .transformer = TransformerSupport::GENERAL,
+        .audio = AudioExecution::NATIVE,
+        .native_packed_bits = PACKED_INT8,
+        .token_selection = TokenSelection::BATCHED_DEVICE,
+        .fused_attention = true,
+        .host_access = HostAccess::DIRECT,
+        .projection_residency = ParameterResidency::HOST_QUANTIZED,
+        .embedding_residency = ParameterResidency::HOST,
+        .audio_residency = ParameterResidency::HOST,
+        .gelu_kernel = FeedForwardKernel::PACKED_INT8,
+        .silu_kernel = FeedForwardKernel::PACKED_GATE,
+        .prefill = PrefillStrategy::SHARED_KV_TAIL,
+        .host_staged_codec_tokens = true,
+        .parameter_binding = ParameterBinding::DYNAMIC_LINEAR,
+        .vector_decode_projection = true,
+    };
+    profiles[static_cast<std::size_t>(DeviceKind::WEB_GPU)] = {
+        .transformer = TransformerSupport::QUANTIZED,
+        .audio = AudioExecution::NATIVE,
+        .embedding = true,
+        .embedding_sum = true,
+        .native_packed_bits = PACKED_LOW_BIT,
+        .token_selection = TokenSelection::DEVICE,
+        .diffusion = true,
+        .int8_cache_tokens = std::numeric_limits<std::size_t>::max(),
+        .host_access = HostAccess::DEFERRED_TRANSFER,
+        .offset_views = true,
+        .vector_residency = ParameterResidency::HOST,
+        .gelu_kernel = FeedForwardKernel::PACKED_SMALL,
+        .crop_history = true,
+        .attention_query_rows = std::numeric_limits<std::int64_t>::max(),
+        .region_layers = 4,
+        .replay_cache_capacity = 4,
+        .parameter_binding = ParameterBinding::DYNAMIC,
+        .operator_cache_capacity = 2048,
+    };
+    profiles[static_cast<std::size_t>(DeviceKind::VULKAN)] = {
+        .transformer = TransformerSupport::QUANTIZED,
+        .embedding = true,
+        .native_packed_bits = PACKED_LOW_BIT,
+        .token_selection = TokenSelection::DEVICE,
+        .int8_cache_tokens = 512,
+        .host_access = HostAccess::DIRECT,
+        .offset_views = true,
+        .projection_residency = ParameterResidency::HOST,
+        .embedding_residency = ParameterResidency::HOST,
+        .normalization_residency = ParameterResidency::HOST,
+        .gelu_kernel = FeedForwardKernel::PACKED_LARGE,
+        .silu_kernel = FeedForwardKernel::PACKED_LARGE,
+        .prefill = PrefillStrategy::LAST_TOKEN,
+        .crop_history = true,
+        .eager_generator = true,
+    };
+    return profiles;
+}
+
+inline constexpr auto DEFAULT_DEVICE_PROFILES = make_default_device_profiles();
+
+/// Returns the runtime-adapted profile for `kind`, configured by its registered backend once available.
+auto device_profile(DeviceKind kind) -> const DeviceProfile&;
 
 struct Device {
     DeviceKind kind = DeviceKind::CPU;
     std::int32_t index = 0;
 
-    constexpr auto capabilities() const -> const DeviceCapabilities& { return DEVICE_PROFILES[kind].capabilities; }
-    constexpr auto policy() const -> const DevicePolicy& { return DEVICE_PROFILES[kind].policy; }
-    constexpr auto parameter_device(ParameterRole role, ParameterKind parameter_kind = ParameterKind::FLOAT) const
-        -> Device {
-        return policy().parameters.on_host(role, parameter_kind) ? Device::cpu() : *this;
+    auto profile() const -> const DeviceProfile& { return device_profile(kind); }
+    constexpr auto default_profile() const noexcept -> const DeviceProfile& {
+        return DEFAULT_DEVICE_PROFILES[static_cast<std::size_t>(kind)];
+    }
+    auto parameter_device(ParameterRole role, ParameterKind parameter_kind = ParameterKind::FLOAT) const -> Device {
+        return profile().on_host(role, parameter_kind) ? Device::cpu() : *this;
     }
 
     static constexpr auto cpu(std::int32_t index = 0) noexcept -> Device { return {DeviceKind::CPU, index}; }

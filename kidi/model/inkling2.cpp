@@ -948,8 +948,8 @@ auto Inkling2Impl::trim_workspaces() -> void {
 }
 auto Inkling2Impl::accelerator() const -> std::string_view { return context_->accelerator(); }
 auto Inkling2Impl::supports_device_tokens() const -> bool {
-    return device().capabilities().compute.embedding &&
-           device().capabilities().sampling.supports(tensor::TokenSelection::CHAINED_DEVICE);
+    const auto& profile = device().profile();
+    return profile.embedding && profile.supports(tensor::TokenSelection::CHAINED_DEVICE);
 }
 
 auto Inkling2Impl::cache_capacities(std::size_t capacity) const -> std::pair<std::size_t, std::size_t> {

@@ -48,6 +48,7 @@ public:
     virtual auto is_host_accessible(Device device) const noexcept -> bool = 0;
     virtual auto supports_execution() const noexcept -> bool = 0;
     virtual auto unavailable_reason(Device device) const -> std::string = 0;
+    virtual auto configure_profile(DeviceProfile&) const -> void {}
 
     virtual auto allocate(Device device, std::size_t size_bytes, std::size_t alignment) const
         -> Result<std::shared_ptr<Storage>> = 0;

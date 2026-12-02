@@ -76,7 +76,7 @@ Translator::Translator(checkpoint::Package package, std::shared_ptr<model::Seq2S
 
 auto Translator::load(const std::filesystem::path& model_directory, tensor::Device device, InferenceStats* stats,
                       std::size_t batch_size) -> Result<Translator> {
-    if (!device.capabilities().compute.supports(tensor::TransformerSupport::GENERAL))
+    if (!device.profile().supports(tensor::TransformerSupport::GENERAL))
         return std::unexpected(
             Error{ErrorCode::UNSUPPORTED, "no translation backend for " + tensor::to_string(device)});
     if (batch_size == 0 || batch_size > 256)
