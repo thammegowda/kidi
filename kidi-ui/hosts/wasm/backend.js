@@ -110,7 +110,9 @@ class WasmBackend {
   constructor() {
     try {
       const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
-      if (typeof saved.model === 'string') this.#settings.model = saved.model;
+      if (typeof saved.model === 'string')
+        this.#settings.model = DEFAULTS.model.startsWith('@') && saved.model === DEFAULTS.model.slice(1)
+          ? DEFAULTS.model : saved.model;
       if (['cpu', 'webgpu'].includes(saved.backend)) this.#settings.backend = saved.backend;
       if (Number.isInteger(saved.threads)) this.#settings.threads = saved.threads;
       if (Number.isInteger(saved.maximumTokens)) this.#settings.maximumTokens = saved.maximumTokens;
