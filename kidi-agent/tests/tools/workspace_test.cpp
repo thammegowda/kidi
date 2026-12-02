@@ -1,16 +1,34 @@
 #include "kidi/agent/tools/workspace.h"
 
 #include <gtest/gtest.h>
+#include <liteapp/workspace/jobs.h>
 
 #include <fstream>
+#include <future>
+#include <thread>
 
 #if defined(__unix__) || defined(__APPLE__)
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 namespace kidi::agent::tools {
 namespace {
+
+TEST(AgentJobs, DefaultImplementationReportsUnsupported) {
+    liteapp::workspace::Jobs jobs;
+    const auto unsupported = [](const auto& result) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error().code, "unsupported");
+    };
+    unsupported(jobs.start({"/bin/sh"}));
+    unsupported(jobs.output(1, 0, 4096, std::chrono::milliseconds(0)));
+    unsupported(jobs.input(1, "hello"));
+    unsupported(jobs.stop(1));
+    unsupported(jobs.list());
+    jobs.close_all();
+}
 
 class AgentWorkspace : public testing::Test {
 protected:
@@ -74,6 +92,108 @@ TEST_F(AgentWorkspace, RunCommand) {
     const auto limited = Json::parse(*command.invoke({{"command", "printf 123456; sleep 5"}}, {}));
     EXPECT_EQ(limited["output"], "1234");
     EXPECT_TRUE(limited["truncated"] && limited["timed_out"]);
+    std::ifstream log(limited["log_path"].get<std::string>());
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(log), {}), "123456");
+}
+
+TEST_F(AgentWorkspace, BackgroundJobsCanBeReadAndStopped) {
+    auto started = invoke("run_command", {{"command", "printf ready; sleep 30"}, {"background", true}});
+    ASSERT_TRUE(started) << started.error().message;
+    auto job = Json::parse(*started);
+    const auto id = job["job_id"].get<int>();
+    auto output = invoke("job_output", {{"job_id", id}, {"offset", job["next_offset"]}, {"wait_ms", 1000}});
+    ASSERT_TRUE(output) << output.error().message;
+    job["output"] = job["output"].get<std::string>() + Json::parse(*output)["output"].get<std::string>();
+    EXPECT_EQ(job["output"], "ready");
+    EXPECT_TRUE(Json::parse(*output)["running"]);
+    auto listed = invoke("job_list", Json::object());
+    ASSERT_TRUE(listed);
+    EXPECT_EQ(Json::parse(*listed)[0]["job_id"], id);
+    EXPECT_EQ(Json::parse(*listed)[0]["command"], "printf ready; sleep 30");
+    EXPECT_EQ(Json::parse(*listed)[0]["total_bytes"], 5);
+    ASSERT_TRUE(invoke("job_stop", {{"job_id", id}}));
+    auto stopped = invoke("job_output", {{"job_id", id}});
+    ASSERT_TRUE(stopped);
+    EXPECT_FALSE(Json::parse(*stopped)["running"]);
+    EXPECT_FALSE(invoke("job_stop", {{"job_id", id}}));
+}
+
+TEST_F(AgentWorkspace, TimeoutYieldsAndInteractiveJobAcceptsInput) {
+    auto started =
+        invoke("run_command",
+               {{"command", "read answer; printf 'answer=%s' \"$answer\""}, {"interactive", true}, {"timeout_ms", 50}});
+    ASSERT_TRUE(started) << started.error().message;
+    auto job = Json::parse(*started);
+    ASSERT_TRUE(job["timed_out"]);
+    ASSERT_TRUE(job["running"]);
+    const auto id = job["job_id"].get<int>();
+    ASSERT_TRUE(invoke("job_input", {{"job_id", id}, {"text", "yes\n"}}));
+    auto output = invoke("job_output", {{"job_id", id}, {"wait_ms", 1000}});
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_EQ(Json::parse(*output)["output"], "answer=yes");
+}
+
+TEST_F(AgentWorkspace, ClosedStdinReportsAnErrorWithoutSigpipe) {
+    auto started = invoke(
+        "run_command", {{"command", "exec 0<&-; printf ready; sleep 30"}, {"interactive", true}, {"background", true}});
+    ASSERT_TRUE(started) << started.error().message;
+    const auto job = Json::parse(*started);
+    auto output = invoke("job_output", {{"job_id", job["job_id"]}, {"offset", job["next_offset"]}, {"wait_ms", 1000}});
+    ASSERT_TRUE(output) << output.error().message;
+    ASSERT_EQ(job["output"].get<std::string>() + Json::parse(*output)["output"].get<std::string>(), "ready");
+    EXPECT_FALSE(invoke("job_input", {{"job_id", job["job_id"]}, {"text", "hello"}}));
+    ASSERT_TRUE(invoke("job_stop", {{"job_id", job["job_id"]}}));
+}
+
+TEST_F(AgentWorkspace, ForegroundCommandCanBeBackgrounded) {
+    const auto tool = std::ranges::find(tools_, "run_command", [](const Tool& item) { return item.spec.name; });
+    ASSERT_NE(tool, tools_.end());
+    ASSERT_TRUE(tool->background);
+    std::stop_source stop;
+    auto result =
+        std::async(std::launch::async, [&] { return tool->invoke({{"command", "sleep 30"}}, stop.get_token()); });
+    bool requested = false;
+    for (int attempt = 0; attempt < 100 && !requested; ++attempt) {
+        requested = tool->background();
+        if (!requested) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!requested) stop.request_stop();
+    ASSERT_TRUE(requested);
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    auto output = result.get();
+    ASSERT_TRUE(output) << output.error().message;
+    const auto job = Json::parse(*output);
+    EXPECT_TRUE(job["backgrounded"]);
+    EXPECT_TRUE(job["running"]);
+    ASSERT_TRUE(invoke("job_stop", {{"job_id", job["job_id"]}}));
+}
+
+TEST_F(AgentWorkspace, FullOutputRemainsAvailableInLog) {
+    auto run = invoke("run_command", {{"command", "head -c 10000 /dev/zero | tr '\\0' x"}});
+    ASSERT_TRUE(run) << run.error().message;
+    const auto result = Json::parse(*run);
+    EXPECT_EQ(result["exit_code"], 0);
+    EXPECT_EQ(result["output"].get<std::string>().size(), 10000);
+    std::ifstream log(result["log_path"].get<std::string>());
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(log), {}), std::string(10000, 'x'));
+}
+
+TEST_F(AgentWorkspace, ClosingSessionStopsJobsAndRemovesLogs) {
+    auto started = invoke("run_command", {{"command", "echo $$; exec sleep 30"}, {"background", true}});
+    ASSERT_TRUE(started);
+    auto job = Json::parse(*started);
+    auto output = invoke("job_output", {{"job_id", job["job_id"]}, {"wait_ms", 1000}});
+    ASSERT_TRUE(output);
+    const auto text = job["output"].get<std::string>() + Json::parse(*output)["output"].get<std::string>();
+    ASSERT_FALSE(text.empty());
+    const auto pid = static_cast<pid_t>(std::stoi(text));
+    const auto path = job["log_path"].get<std::string>();
+    for (const auto& tool : tools_)
+        if (tool.close) tool.close();
+    EXPECT_EQ(::kill(pid, 0), -1);
+    EXPECT_EQ(errno, ESRCH);
+    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_FALSE(invoke("job_output", {{"job_id", job["job_id"]}}));
 }
 
 TEST_F(AgentWorkspace, RegistryFromYaml) {

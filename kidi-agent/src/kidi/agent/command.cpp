@@ -326,9 +326,37 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                     "/permissions reset  Revoke session approvals (keep the CLI permission mode)\n"
                     "/context            Show exact prompt and context token counts\n"
                     "/compact            Summarize older history (keep session approvals)\n"
-                    "Arrows edit and recall tasks; Alt-Enter or Ctrl-J adds a line; Tab completes commands.\n"
+                    "/jobs               List jobs\n"
+                    "/job-stop ID        Stop a job\n"
+                    "Ctrl-B backgrounds a running command; Ctrl-C cancels. Arrows edit and recall tasks;\n"
+                    "Alt-Enter or Ctrl-J adds a line; Tab completes commands.\n"
                     "Scroll, select and copy the transcript with your terminal.\n",
                     TerminalTone::DIM);
+                continue;
+            }
+            if (line == "/jobs" || line.starts_with("/job-stop ")) {
+                const bool list = line == "/jobs";
+                const auto name = list ? "job_list" : "job_stop";
+                const auto tool =
+                    std::ranges::find_if(session->tools(), [&](const Tool& item) { return item.spec.name == name; });
+                if (tool == session->tools().end()) {
+                    terminal.write("Job control is not configured.\n", TerminalTone::WARNING);
+                    continue;
+                }
+                Json arguments = Json::object();
+                if (!list) {
+                    const auto id = Json::parse(line.substr(10), nullptr, false);
+                    if (!id.is_number_unsigned() || id == 0) {
+                        terminal.write("Usage: /job-stop ID\n", TerminalTone::WARNING);
+                        continue;
+                    }
+                    arguments["job_id"] = id;
+                }
+                auto result = tool->invoke(arguments, {});
+                if (result)
+                    terminal.write(terminal_text(*result) + "\n", TerminalTone::CONTEXT);
+                else
+                    terminal.write(terminal_text(result.error().message) + "\n", TerminalTone::ERROR);
                 continue;
             }
             if (line == "/compact") {
@@ -366,7 +394,8 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
         }
         return 0;
     };
-    return terminal.run_interactive(interactive_loop, [&] { session->cancel(); });
+    return terminal.run_interactive(
+        interactive_loop, [&] { session->cancel(); }, [&] { return session->background(); });
 }
 
 } // namespace kidi::agent

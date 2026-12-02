@@ -61,6 +61,8 @@ auto test_provider(chat::ChatClientOptions options) -> Result<Provider> {
             return Message{.role = Role::ASSISTANT,
                            .tool_calls = {{"first", "run_command", {{"command", "printf first"}}},
                                           {"second", "run_command", {{"command", "printf second"}}}}};
+        if (text == "long-command")
+            return Message{.role = Role::ASSISTANT, .tool_calls = {{"long", "run_command", {{"command", "sleep 30"}}}}};
         if (text == "presentation")
             return Message{.role = Role::ASSISTANT,
                            .content = "Checking the workspace.",
@@ -284,6 +286,23 @@ protected:
     }
 };
 
+TEST_F(AgentTerminal, BackgroundsAndStopsACommand) {
+    start(true, {"--permissions", "full-access"});
+    send("long-command\r");
+    ASSERT_TRUE(wait_for("sleep 30"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    send("\x02");
+    ASSERT_TRUE(wait_task("\"backgrounded\":true"));
+    auto from = output_text_.size();
+    send("/jobs\r");
+    ASSERT_TRUE(wait_task("sleep 30", from));
+    from = output_text_.size();
+    send("/job-stop 1\r");
+    ASSERT_TRUE(wait_task("job stopped", from));
+    send("/exit\r");
+    finish();
+}
+
 // TODO: restore these timing-dependent terminal tests once they can run deterministically on macOS and Linux CI:
 // - Ctrl-C while an approved `run_command` child is blocked (needed a sleep to let the child start first).
 // - The live "Processing N prompt tokens <seconds>" timer advancing while the model is busy.
@@ -341,7 +360,7 @@ TEST_F(AgentTerminal, SessionGrants) {
     send("commands\r");
     ASSERT_TRUE(wait_approval());
     send("a");
-    ASSERT_TRUE(wait_task("result: {\"exit_code\":0,\"output\":\"second\"}"));
+    ASSERT_TRUE(wait_task("\"output\":\"second\""));
     auto from = output_text_.size();
     send("/reset\r");
     ASSERT_TRUE(wait_task("Conversation cleared", from));

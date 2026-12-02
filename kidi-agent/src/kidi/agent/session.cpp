@@ -252,7 +252,10 @@ AgentSession::AgentSession(SessionOptions options, SessionView view) : impl_(std
     state.callbacks.observe = [&state](const Event& event) { state.observe(event); };
 }
 
-AgentSession::~AgentSession() = default;
+AgentSession::~AgentSession() {
+    for (const auto& tool : impl_->options.tools)
+        if (tool.close) tool.close();
+}
 
 auto AgentSession::run(std::string task, std::vector<std::string> images) -> Result<TurnResult> {
     auto& state = *impl_;
@@ -388,6 +391,11 @@ auto AgentSession::resume(const std::filesystem::path& path) -> Result<void> {
 }
 
 auto AgentSession::cancel() -> void { impl_->request_stop(); }
+auto AgentSession::background() -> bool {
+    for (const auto& tool : impl_->options.tools)
+        if (tool.background && tool.background()) return true;
+    return false;
+}
 auto AgentSession::history() const -> const std::vector<Message>& { return impl_->history; }
 auto AgentSession::status() const -> SessionStatus { return {impl_->model, impl_->context, impl_->speed}; }
 auto AgentSession::grants() const -> const std::set<std::string>& { return impl_->session_grants; }

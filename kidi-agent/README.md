@@ -114,7 +114,8 @@ Kidi adds the conversation, approvals, images, speech and settings in [`web/`](w
 | `list_files` | List one directory; `.` is the workspace root |
 | `write_file` | Atomically replace or create a UTF-8 file |
 | `make_directory` | Create one directory |
-| `run_command` | Run `/bin/sh -c` in the workspace root (60-second timeout, 32 KiB of output) |
+| `run_command` | Run `/bin/sh -c` in the workspace root; use `background` for servers |
+| `job_output`, `job_input`, `job_stop`, `job_list` | Read output, send stdin, stop and list jobs |
 | `web_search` | Search the web; returns up to 10 results as title, URL and snippet |
 | `web_fetch` | Read a web page as compact Markdown, about 1,500 tokens per part, with an offset for the next part |
 
@@ -129,6 +130,14 @@ Kidi adds the conversation, approvals, images, speech and settings in [`web/`](w
 Approval prompts show every argument and offer **y** (once), **a** (this tool for the rest of the session) or **n**.
 One-shot tasks never read approvals from stdin, so operations that need approval are denied; use `full-access` for
 unattended commands only in a trusted, disposable environment.
+
+Commands wait up to 120 seconds by default (`timeout_ms` can be 1–600000). A command still running at the timeout
+continues as a job; `background: true` returns immediately. Use `job_output` and its `next_offset` to read output,
+and `job_stop` to stop it. Set `interactive: true` to send stdin with `job_input`; this is not a terminal.
+The first 32 KiB is returned inline and the complete output is saved in a private temporary log until the
+conversation ends. Jobs are stopped and logs removed when the conversation ends. In the terminal, `/jobs` lists jobs
+and `/job-stop ID` stops one; Ctrl-B moves a running foreground command into the background. Do not use shell `&`
+for servers: use `background: true`. Logs can grow as long as a job runs, so stop noisy jobs to avoid filling disk.
 
 **Permissions are not an OS sandbox.** File handlers reject absolute paths, `..`, `.git`, symlinks and special files,
 but `run_command` runs with your privileges. Remove it from the registry to disable it, or run the standalone client

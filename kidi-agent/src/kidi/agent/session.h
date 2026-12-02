@@ -88,6 +88,7 @@ public:
     // Continues a saved conversation of this workspace; later messages are appended to the same transcript.
     auto resume(const std::filesystem::path& transcript) -> Result<void>;
     auto cancel() -> void;
+    auto background() -> bool;
     // Replaces the system message; the next model request uses it.
     auto set_system_prompt(std::string prompt) -> void;
 

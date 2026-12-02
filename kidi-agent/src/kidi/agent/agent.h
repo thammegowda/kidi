@@ -84,6 +84,10 @@ struct Tool {
     // tool result. web_fetch uses it to open only addresses that the user or a tool result supplied.
     std::function<Result<void>(const ToolCall&, std::span<const Message>)> check;
     std::shared_ptr<const ToolSetup> setup; // optional
+    // Called when the owning conversation ends, to release session-scoped resources.
+    std::function<void()> close;
+    // Requests that a currently running tool return while its work continues, when supported.
+    std::function<bool()> background;
 };
 
 struct Permissions {
