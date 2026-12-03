@@ -16,7 +16,8 @@ auto encode_eager(CommandBatch& batch, runtime::Operation operation, float epsil
 /// Inkling-style fused operators (expert routing, residual mix, short convolution, L2 clip, relative attention and
 /// blend prologue/epilogue) over F32 operands, with the same attributes as the CUDA kernels.
 auto encode_fused(CommandBatch& batch, runtime::Operation operation, std::span<const std::int64_t> attributes,
-                  float epsilon, runtime::TensorInputs inputs, tensor::Tensor& output) -> Result<void>;
+                  float epsilon, runtime::TensorInputs inputs, tensor::Tensor& output,
+                  tensor::Tensor* scratch = nullptr) -> Result<void>;
 auto encode_audio_unfold(CommandBatch& batch, const tensor::Tensor& input, const tensor::Tensor* alpha,
                          tensor::Tensor& output, std::int32_t kernel, std::int32_t stride, std::int32_t padding,
                          std::int32_t dilation) -> Result<void>;

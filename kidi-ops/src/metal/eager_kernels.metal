@@ -1,5 +1,21 @@
 #include <metal_stdlib>
 using namespace metal;
+template <typename T>
+struct Vec4 {
+    using type = float4;
+};
+template <>
+struct Vec4<bfloat> {
+    using type = bfloat4;
+};
+template <typename T>
+inline float4 load4(device const T* p) {
+    return float4(*reinterpret_cast<const device typename Vec4<T>::type*>(p));
+}
+template <typename T>
+inline void store4(device T* p, float4 v) {
+    *reinterpret_cast<device typename Vec4<T>::type*>(p) = typename Vec4<T>::type(v);
+}
 struct Geometry { uint count, width, other, heads, mode; float epsilon, gate_cap, up_cap; };
 struct Quantization { uint count; float scale; };
 struct Candidate { float value; int token; };
@@ -62,14 +78,43 @@ kernel void quantize_int8(device const float* input [[buffer(0)]], device char* 
     if (index < geometry.count)
         output[index] = char(clamp(rint(input[index] / geometry.scale), -128.0f, 127.0f));
 }
-kernel void rms(device const float* input [[buffer(0)]], device const float* scale [[buffer(1)]],
-                device const float* residual [[buffer(2)]], device const float* output_scale [[buffer(5)]],
-                device float* output [[buffer(3)]], constant Geometry& geometry [[buffer(4)]],
-                uint row [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]]) {
+template <typename In, typename Out>
+kernel void rms_impl(device const In* input [[buffer(0)]], device const float* scale [[buffer(1)]],
+                     device const float* residual [[buffer(2)]], device const float* output_scale [[buffer(5)]],
+                     device Out* output [[buffer(3)]], constant Geometry& geometry [[buffer(4)]],
+                     uint row [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]]) {
     threadgroup float partial[8];
+    if (geometry.mode == 0u && (geometry.width & 3u) == 0u && geometry.width <= 4096u) {
+        const uint w4 = geometry.width >> 2;
+        const device In* in_row = input + ulong(row) * geometry.width;
+        const device float4* sc4 = reinterpret_cast<const device float4*>(scale);
+        device Out* out_row = output + ulong(row) * geometry.width;
+        float4 cached[4];
+        float square = 0.0f;
+        uint count = 0u;
+        for (uint i = thread_index; i < w4; i += 256u) {
+            const float4 v = load4(in_row + i * 4u);
+            cached[count++] = v;
+            square += dot(v, v);
+        }
+        square = simd_sum(square);
+        if ((thread_index & 31u) == 0u) partial[thread_index >> 5] = square;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (thread_index == 0u) {
+            float sum = 0.0f;
+            for (uint index = 0u; index < 8u; ++index) sum += partial[index];
+            const float mean = precise::divide(sum, float(geometry.width)) + geometry.epsilon;
+            partial[0] = precise::rsqrt(mean);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv = partial[0];
+        uint k = 0u;
+        for (uint i = thread_index; i < w4; i += 256u) store4(out_row + i * 4u, cached[k++] * (inv * sc4[i]));
+        return;
+    }
     float square = 0;
     for (uint channel = thread_index; channel < geometry.width; channel += 256) {
-        float value = input[row * geometry.width + channel];
+        float value = float(input[row * geometry.width + channel]);
         square += value * value;
     }
     square = simd_sum(square);
@@ -83,13 +128,13 @@ kernel void rms(device const float* input [[buffer(0)]], device const float* sca
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint channel = thread_index; channel < geometry.width; channel += 256) {
-        float value = input[row * geometry.width + channel] * partial[0] * scale[channel];
+        float value = float(input[row * geometry.width + channel]) * partial[0] * scale[channel];
         if (geometry.mode == 5 || geometry.mode == 6) value = residual[row * geometry.width + channel] + value;
         if (geometry.mode == 6) value *= output_scale[0];
         if (geometry.mode == 8) {
             uint half_width = geometry.width / 2;
             uint other_channel = channel < half_width ? channel + half_width : channel - half_width;
-            float rotated = input[row * geometry.width + other_channel] * partial[0] * scale[other_channel];
+            float rotated = float(input[row * geometry.width + other_channel]) * partial[0] * scale[other_channel];
             if (channel < half_width) rotated = -rotated;
             uint angle = ((row / geometry.heads) % geometry.other) * half_width + channel % half_width;
             value = value * residual[angle] + rotated * output_scale[angle];
@@ -101,15 +146,24 @@ kernel void rms(device const float* input [[buffer(0)]], device const float* sca
             uint axis_channel = channel % axis_width;
             uint other_channel = axis * axis_width +
                 (axis_channel < half_axis ? axis_channel + half_axis : axis_channel - half_axis);
-            float rotated = input[row * geometry.width + other_channel] * partial[0] * scale[other_channel];
+            float rotated = float(input[row * geometry.width + other_channel]) * partial[0] * scale[other_channel];
             if (axis_channel < half_axis) rotated = -rotated;
             uint position = (row / geometry.heads) % geometry.other;
             uint angle = (axis * geometry.other + position) * half_axis + axis_channel % half_axis;
             value = value * residual[angle] + rotated * output_scale[angle];
         }
-        output[row * geometry.width + channel] = value;
+        output[row * geometry.width + channel] = Out(value);
     }
 }
+template [[host_name("rms")]] kernel void rms_impl<float, float>(
+    device const float*, device const float*, device const float*, device const float*, device float*,
+    constant Geometry&, uint, uint);
+template [[host_name("rms_bf16")]] kernel void rms_impl<bfloat, bfloat>(
+    device const bfloat*, device const float*, device const float*, device const float*, device bfloat*,
+    constant Geometry&, uint, uint);
+template [[host_name("rms_f32_bf16")]] kernel void rms_impl<float, bfloat>(
+    device const float*, device const float*, device const float*, device const float*, device bfloat*,
+    constant Geometry&, uint, uint);
 kernel void pointwise(device const float* input [[buffer(0)]], device const float* other [[buffer(1)]],
                       device const float* sine [[buffer(2)]], device float* output [[buffer(3)]],
                       constant Geometry& geometry [[buffer(4)]], uint index [[thread_position_in_grid]]) {
@@ -194,18 +248,20 @@ kernel void conv_transpose_fold(device const float* projected [[buffer(0)]], dev
     output[index] = value;
 }
 
-// Inkling-style fused operators. Every operand is a contiguous F32 tensor unless noted.
+// Inkling-style fused operators. Supports F32 and BF16 activations (small parameter vectors stay F32).
 struct RouteGeometry { uint experts, top; float scale; };
 // One simdgroup per token: sigmoid scores, biased top-k (lower index wins ties), weights normalized over the
 // selected scores. Output [tokens, top, (expert, weight)]; at most 256 experts and 16 slots.
-kernel void route_experts(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]],
-                          device float* output [[buffer(2)]], constant RouteGeometry& geometry [[buffer(3)]],
-                          uint token [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+template <typename In>
+kernel void route_experts_impl(device const In* logits [[buffer(0)]], device const float* bias [[buffer(1)]],
+                               device float* output [[buffer(2)]], constant RouteGeometry& geometry [[buffer(3)]],
+                               uint token [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     float scores[8], biased[8], chosen[16];
     for (uint i = 0; i < 8; ++i) {
         uint expert = lane + 32 * i;
-        scores[i] = expert < geometry.experts ? 1.0f / (1.0f + precise::exp(-logits[token * geometry.experts + expert]))
-                                              : 0.0f;
+        scores[i] = expert < geometry.experts
+                        ? 1.0f / (1.0f + precise::exp(-float(logits[token * geometry.experts + expert])))
+                        : 0.0f;
         biased[i] = expert < geometry.experts ? scores[i] + bias[expert] : -INFINITY;
     }
     float total = 0;
@@ -227,11 +283,15 @@ kernel void route_experts(device const float* logits [[buffer(0)]], device const
         for (uint slot = 0; slot < geometry.top; ++slot)
             output[(token * geometry.top + slot) * 2 + 1] = chosen[slot] / (total + 1e-20f) * geometry.scale;
 }
+template [[host_name("route_experts")]] kernel void route_experts_impl<float>(
+    device const float*, device const float*, device float*, constant RouteGeometry&, uint, uint);
+template [[host_name("route_experts_bf16")]] kernel void route_experts_impl<bfloat>(
+    device const bfloat*, device const float*, device float*, constant RouteGeometry&, uint, uint);
 
-struct MixGeometry { uint tokens, width, sources, queries; float epsilon; };
-inline const device float* mix_source(uint index, device const float* s0, device const float* s1,
-                                      device const float* s2, device const float* s3, device const float* s4,
-                                      device const float* s5, device const float* s6) {
+struct MixGeometry { uint tokens, width, sources, queries; float epsilon; uint bf16_mask; };
+inline const device uchar* mix_source(uint index, device const uchar* s0, device const uchar* s1,
+                                      device const uchar* s2, device const uchar* s3, device const uchar* s4,
+                                      device const uchar* s5, device const uchar* s6) {
     switch (index) {
         case 0: return s0;
         case 1: return s1;
@@ -242,13 +302,20 @@ inline const device float* mix_source(uint index, device const float* s0, device
         default: return s6;
     }
 }
-// One threadgroup per token: RMS-normalize each source, softmax the scaled query logits over sources, then mix.
-// Output [queries, tokens, width]; up to 7 sources and 4 queries. Uses float4 vectorized loads and avoids
-// thread-local arrays so everything stays in registers.
-kernel void residual_mix(device const float* s0 [[buffer(0)]], device const float* s1 [[buffer(1)]],
-                         device const float* s2 [[buffer(2)]], device const float* s3 [[buffer(3)]],
-                         device const float* s4 [[buffer(4)]], device const float* s5 [[buffer(5)]],
-                         device const float* s6 [[buffer(6)]], device const float* queries [[buffer(7)]],
+inline float4 load_mix4(const device uchar* ptr, bool is_bf16, uint token, uint width, uint c4) {
+    if (is_bf16) return float4((reinterpret_cast<const device bfloat4*>(ptr + ulong(token) * width * 2ul))[c4]);
+    return (reinterpret_cast<const device float4*>(ptr + ulong(token) * width * 4ul))[c4];
+}
+inline float load_mix1(const device uchar* ptr, bool is_bf16, uint token, uint width, uint col) {
+    if (is_bf16) return float((reinterpret_cast<const device bfloat*>(ptr))[ulong(token) * width + col]);
+    return (reinterpret_cast<const device float*>(ptr))[ulong(token) * width + col];
+}
+// One threadgroup per token: RMS-normalize each source (F32 or BF16 per bf16_mask), softmax scaled query logits,
+// then accumulate in F32 into output [queries, tokens, width]. Up to 7 sources and 4 queries.
+kernel void residual_mix(device const uchar* s0 [[buffer(0)]], device const uchar* s1 [[buffer(1)]],
+                         device const uchar* s2 [[buffer(2)]], device const uchar* s3 [[buffer(3)]],
+                         device const uchar* s4 [[buffer(4)]], device const uchar* s5 [[buffer(5)]],
+                         device const uchar* s6 [[buffer(6)]], device const float* queries [[buffer(7)]],
                          device float* output [[buffer(8)]], constant MixGeometry& geometry [[buffer(9)]],
                          uint token [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]],
                          uint threads [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
@@ -261,16 +328,16 @@ kernel void residual_mix(device const float* s0 [[buffer(0)]], device const floa
     const bool vec4 = (width & 3u) == 0u;
     const uint width4 = width >> 2;
     for (uint source = 0; source < n_sources; ++source) {
-        const device float* src = mix_source(source, s0, s1, s2, s3, s4, s5, s6) + token * width;
+        const device uchar* src = mix_source(source, s0, s1, s2, s3, s4, s5, s6);
+        const bool is_bf16 = (geometry.bf16_mask & (1u << source)) != 0u;
         float sq = 0, d0 = 0, d1 = 0, d2 = 0, d3 = 0;
         if (vec4) {
-            const device float4* src4 = (const device float4*)src;
             const device float4* q0 = (const device float4*)queries;
             const device float4* q1 = (const device float4*)(queries + width);
             const device float4* q2 = (const device float4*)(queries + 2 * width);
             const device float4* q3 = (const device float4*)(queries + 3 * width);
             for (uint c = thread_index; c < width4; c += threads) {
-                const float4 v = src4[c];
+                const float4 v = load_mix4(src, is_bf16, token, width, c);
                 sq += dot(v, v);
                 d0 += dot(q0[c], v);
                 if (n_queries > 1) d1 += dot(q1[c], v);
@@ -279,7 +346,7 @@ kernel void residual_mix(device const float* s0 [[buffer(0)]], device const floa
             }
         } else {
             for (uint column = thread_index; column < width; column += threads) {
-                const float value = src[column];
+                const float value = load_mix1(src, is_bf16, token, width, column);
                 sq += value * value;
                 d0 += queries[column] * value;
                 if (n_queries > 1) d1 += queries[width + column] * value;
@@ -333,7 +400,8 @@ kernel void residual_mix(device const float* s0 [[buffer(0)]], device const floa
         for (uint c = thread_index; c < width4; c += threads) {
             float4 o0 = 0, o1 = 0, o2 = 0, o3 = 0;
             for (uint source = 0; source < n_sources; ++source) {
-                const float4 v = ((const device float4*)(mix_source(source, s0, s1, s2, s3, s4, s5, s6) + token * width))[c];
+                const float4 v = load_mix4(mix_source(source, s0, s1, s2, s3, s4, s5, s6),
+                                           (geometry.bf16_mask & (1u << source)) != 0u, token, width, c);
                 o0 += weights[0][source] * v;
                 if (n_queries > 1) o1 += weights[1][source] * v;
                 if (n_queries > 2) o2 += weights[2][source] * v;
@@ -348,7 +416,8 @@ kernel void residual_mix(device const float* s0 [[buffer(0)]], device const floa
         for (uint column = thread_index; column < width; column += threads) {
             float o0 = 0, o1 = 0, o2 = 0, o3 = 0;
             for (uint source = 0; source < n_sources; ++source) {
-                const float v = mix_source(source, s0, s1, s2, s3, s4, s5, s6)[token * width + column];
+                const float v = load_mix1(mix_source(source, s0, s1, s2, s3, s4, s5, s6),
+                                          (geometry.bf16_mask & (1u << source)) != 0u, token, width, column);
                 o0 += weights[0][source] * v;
                 if (n_queries > 1) o1 += weights[1][source] * v;
                 if (n_queries > 2) o2 += weights[2][source] * v;
@@ -365,56 +434,92 @@ kernel void residual_mix(device const float* s0 [[buffer(0)]], device const floa
 struct ConvolutionGeometry { uint count, channels, width, ring, groups, flags; float scale; };
 // Causal depthwise convolution with lag-0-first taps. Ring form reads earlier rows from `state [ring, channels]`
 // at slot-relative positions; the padded form (flag 8) reads the previous width - 1 rows from `input` itself.
-// Flags: 1 dynamic taps, 2 residual, 4 write the current input into the ring slot (one token only).
-kernel void short_convolution(device const float* input [[buffer(0)]], device float* state [[buffer(1)]],
-                              device const float* weight [[buffer(2)]], device const int* slot [[buffer(3)]],
-                              device const float* taps [[buffer(4)]], device const float* residual [[buffer(5)]],
-                              device float* output [[buffer(6)]], constant ConvolutionGeometry& geometry [[buffer(7)]],
-                              uint index [[thread_position_in_grid]]) {
+// Flags: 1 dynamic taps, 2 residual, 4 write the current input into the ring slot (one token only), 16 residual is BF16.
+template <typename In, typename Out>
+kernel void short_convolution_impl(device const In* input [[buffer(0)]], device In* state [[buffer(1)]],
+                                   device const float* weight [[buffer(2)]], device const int* slot [[buffer(3)]],
+                                   device const In* taps [[buffer(4)]], device const uchar* residual [[buffer(5)]],
+                                   device Out* output [[buffer(6)]], constant ConvolutionGeometry& geometry [[buffer(7)]],
+                                   uint index [[thread_position_in_grid]]) {
     if (index >= geometry.count) return;
     const uint channels = geometry.channels, width = geometry.width;
     const uint token = index / channels, channel = index % channels;
     const uint group = channel / (channels / geometry.groups);
-    const bool padded = geometry.flags & 8;
+    const bool padded = geometry.flags & 8u;
     const int ring = int(geometry.ring), base = padded ? 0 : slot[0];
-    const float current = input[(padded ? token + width - 1 : token) * channels + channel];
+    const In raw_current = input[(padded ? token + width - 1 : token) * channels + channel];
+    const float current = float(raw_current);
     float sum = current;
     for (uint lag = 0; lag < width; ++lag) {
         float tap = weight[lag * channels + channel];
-        if (geometry.flags & 1) tap += taps[(token * geometry.groups + group) * width + lag];
+        if (geometry.flags & 1u) tap += float(taps[(token * geometry.groups + group) * width + lag]);
         float value;
-        if (padded) value = input[(token + width - 1 - lag) * channels + channel];
-        else if (int(token) - int(lag) >= 0) value = input[(token - lag) * channels + channel];
-        else value = state[uint(((base + int(token) - int(lag)) % ring + ring) % ring) * channels + channel];
+        if (padded)
+            value = float(input[(token + width - 1 - lag) * channels + channel]);
+        else if (int(token) - int(lag) >= 0)
+            value = float(input[(token - lag) * channels + channel]);
+        else
+            value = float(state[uint(((base + int(token) - int(lag)) % ring + ring) % ring) * channels + channel]);
         sum += tap * value;
     }
     float result = sum * geometry.scale;
-    if (geometry.flags & 2) result += residual[index];
-    if (geometry.flags & 4) state[uint((base % ring + ring) % ring) * channels + channel] = current;
-    output[index] = result;
+    if (geometry.flags & 2u)
+        result += (geometry.flags & 16u) ? float(reinterpret_cast<const device bfloat*>(residual)[index])
+                                         : reinterpret_cast<const device float*>(residual)[index];
+    if (geometry.flags & 4u) state[uint((base % ring + ring) % ring) * channels + channel] = raw_current;
+    output[index] = Out(result);
 }
+template [[host_name("short_convolution")]] kernel void short_convolution_impl<float, float>(
+    device const float*, device float*, device const float*, device const int*, device const float*,
+    device const uchar*, device float*, constant ConvolutionGeometry&, uint);
+template [[host_name("short_convolution_bf16")]] kernel void short_convolution_impl<bfloat, bfloat>(
+    device const bfloat*, device bfloat*, device const float*, device const int*, device const bfloat*,
+    device const uchar*, device bfloat*, constant ConvolutionGeometry&, uint);
+template [[host_name("short_convolution_bf16_f32")]] kernel void short_convolution_impl<bfloat, float>(
+    device const bfloat*, device bfloat*, device const float*, device const int*, device const bfloat*,
+    device const uchar*, device float*, constant ConvolutionGeometry&, uint);
 
 struct ClipGeometry { uint rows, width, scales; float threshold; };
 // One simdgroup per row: optionally scale by `scale [S, width]` (row % S), then shrink rows whose L2 norm exceeds
 // the threshold.
-kernel void l2_clip(device const float* input [[buffer(0)]], device const float* scale [[buffer(1)]],
-                    device float* output [[buffer(2)]], constant ClipGeometry& geometry [[buffer(3)]],
-                    uint2 group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
-                    uint lane [[thread_index_in_simdgroup]]) {
+template <typename T>
+kernel void l2_clip_impl(device const T* input [[buffer(0)]], device const float* scale [[buffer(1)]],
+                         device T* output [[buffer(2)]], constant ClipGeometry& geometry [[buffer(3)]],
+                         uint2 group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
     const uint row = group.x * 4 + simd;
     if (row >= geometry.rows) return;
     const uint width = geometry.width;
     const uint offset = geometry.scales ? (row * width) % geometry.scales : 0;
+    if (width == 128u) {
+        const ulong base = ulong(row) * 128ul + lane * 4u;
+        float4 v = load4(input + base);
+        if (geometry.scales) v *= *reinterpret_cast<const device float4*>(scale + offset + lane * 4u);
+        const float factor = min(1.0f, geometry.threshold / (precise::sqrt(simd_sum(dot(v, v))) + 1e-6f));
+        store4(output + base, v * factor);
+        return;
+    }
+    if (width <= 32u) {
+        const ulong base = ulong(row) * width + lane;
+        const float v = lane < width ? (float(input[base]) * (geometry.scales ? scale[offset + lane] : 1.0f)) : 0.0f;
+        const float factor = min(1.0f, geometry.threshold / (precise::sqrt(simd_sum(v * v)) + 1e-6f));
+        if (lane < width) output[base] = T(v * factor);
+        return;
+    }
     float squares = 0;
     for (uint column = lane; column < width; column += 32) {
-        float value = input[row * width + column] * (geometry.scales ? scale[offset + column] : 1.0f);
+        float value = float(input[row * width + column]) * (geometry.scales ? scale[offset + column] : 1.0f);
         squares += value * value;
     }
     const float factor = min(1.0f, geometry.threshold / (precise::sqrt(simd_sum(squares)) + 1e-6f));
     for (uint column = lane; column < width; column += 32)
         output[row * width + column] =
-            input[row * width + column] * (geometry.scales ? scale[offset + column] : 1.0f) * factor;
+            T(float(input[row * width + column]) * (geometry.scales ? scale[offset + column] : 1.0f) * factor);
 }
+template [[host_name("l2_clip")]] kernel void l2_clip_impl<float>(
+    device const float*, device const float*, device float*, constant ClipGeometry&, uint2, uint, uint);
+template [[host_name("l2_clip_bf16")]] kernel void l2_clip_impl<bfloat>(
+    device const bfloat*, device const float*, device bfloat*, constant ClipGeometry&, uint2, uint, uint);
 
 struct RelativeAttentionGeometry {
     uint heads, key_heads, start, window, extent, width, key_stride, capacity, has_positions;
@@ -432,17 +537,19 @@ inline float read_kv_val(device const uchar* buf, device const float* scales, ui
 
 // One threadgroup per (token, head), one simdgroup per key stride, online softmax. Supports BF16 (kv_dtype=0)
 // and group-scaled INT8 (kv_dtype=1) caches, plus SWA ring modulo indexing (ring_mode=1).
-kernel void relative_attention(device const float* query [[buffer(0)]], device const uchar* key [[buffer(1)]],
-                               device const uchar* value [[buffer(2)]], device const float* relative [[buffer(3)]],
-                               device const float* sink [[buffer(4)]], device const float* gate [[buffer(5)]],
-                               device const int* positions [[buffer(6)]], device float* output [[buffer(7)]],
-                               constant RelativeAttentionGeometry& geometry [[buffer(8)]],
-                               device const float* key_scales [[buffer(9)]],
-                               device const float* value_scales [[buffer(10)]],
-                               uint2 group [[threadgroup_position_in_grid]],
-                               uint thread_index [[thread_index_in_threadgroup]],
-                               uint2 group_size [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                               uint simd [[simdgroup_index_in_threadgroup]]) {
+template <typename T>
+kernel void relative_attention_impl(device const T* query [[buffer(0)]], device const uchar* key [[buffer(1)]],
+                                    device const uchar* value [[buffer(2)]], device const T* relative [[buffer(3)]],
+                                    device const T* sink [[buffer(4)]], device const T* gate [[buffer(5)]],
+                                    device const int* positions [[buffer(6)]], device T* output [[buffer(7)]],
+                                    constant RelativeAttentionGeometry& geometry [[buffer(8)]],
+                                    device const float* key_scales [[buffer(9)]],
+                                    device const float* value_scales [[buffer(10)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint thread_index [[thread_index_in_threadgroup]],
+                                    uint2 group_size [[threads_per_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint simd [[simdgroup_index_in_threadgroup]]) {
     constexpr uint GROUPS = 8, VALUES = 8;
     const uint threads = group_size.x;
     threadgroup float peaks[GROUPS], totals[GROUPS], partial[GROUPS][VALUES * 32];
@@ -460,8 +567,8 @@ kernel void relative_attention(device const float* query [[buffer(0)]], device c
     float peak = -1e30f, total = 0;
     if (width == 128) {
         const uint qbase = row * 128 + lane;
-        const float q0 = query[qbase + 0] * scale, q1 = query[qbase + 32] * scale;
-        const float q2 = query[qbase + 64] * scale, q3 = query[qbase + 96] * scale;
+        const float q0 = float(query[qbase + 0]) * scale, q1 = float(query[qbase + 32]) * scale;
+        const float q2 = float(query[qbase + 64]) * scale, q3 = float(query[qbase + 96]) * scale;
         float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
         const uint key_col = key_head * 128 + lane;
         if (geometry.kv_dtype == 1u && geometry.scale_group == 32u) {
@@ -476,7 +583,7 @@ kernel void relative_attention(device const float* query [[buffer(0)]], device c
                                   q2 * (float(k_i8[k_base + 64]) * ks.z) + q3 * (float(k_i8[k_base + 96]) * ks.w);
                 float logit = simd_sum(dot);
                 const uint distance = uint(position - k);
-                if (distance < geometry.extent) logit += relative[row * geometry.extent + distance];
+                if (distance < geometry.extent) logit += float(relative[row * geometry.extent + distance]);
                 logit *= tau;
                 const float next = max(peak, logit), decay = precise::exp(peak - next),
                             weight = precise::exp(logit - next);
@@ -502,7 +609,7 @@ kernel void relative_attention(device const float* query [[buffer(0)]], device c
                 const float dot = q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3;
                 float logit = simd_sum(dot);
                 const uint distance = uint(position - k);
-                if (distance < geometry.extent) logit += relative[row * geometry.extent + distance];
+                if (distance < geometry.extent) logit += float(relative[row * geometry.extent + distance]);
                 logit *= tau;
                 const float next = max(peak, logit), decay = precise::exp(peak - next),
                             weight = precise::exp(logit - next);
@@ -530,7 +637,7 @@ kernel void relative_attention(device const float* query [[buffer(0)]], device c
     } else {
         float q[VALUES], accumulator[VALUES];
         for (uint i = 0; i < values; ++i) {
-            q[i] = query[row * width + i * 32 + lane] * scale;
+            q[i] = float(query[row * width + i * 32 + lane]) * scale;
             accumulator[i] = 0;
         }
         for (int k = first + int(simd); k <= position; k += int(groups)) {
@@ -543,7 +650,7 @@ kernel void relative_attention(device const float* query [[buffer(0)]], device c
             }
             float logit = simd_sum(dot);
             const uint distance = uint(position - k);
-            if (distance < geometry.extent) logit += relative[row * geometry.extent + distance];
+            if (distance < geometry.extent) logit += float(relative[row * geometry.extent + distance]);
             logit *= tau;
             const float next = max(peak, logit), decay = precise::exp(peak - next), weight = precise::exp(logit - next);
             total = total * decay + weight;
@@ -559,7 +666,7 @@ kernel void relative_attention(device const float* query [[buffer(0)]], device c
         for (uint i = 0; i < values; ++i) partial[simd][i * 32 + lane] = accumulator[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float sink_logit = sink[row];
+    const float sink_logit = float(sink[row]);
     float combined = sink_logit;
     for (uint i = 0; i < groups; ++i) combined = max(combined, peaks[i]);
     float denominator = precise::exp(sink_logit - combined);
@@ -569,36 +676,223 @@ kernel void relative_attention(device const float* query [[buffer(0)]], device c
         float sum = 0;
         for (uint i = 0; i < groups; ++i) sum += partial[i][column] * precise::exp(peaks[i] - combined);
         const uint index = row * width + column;
-        output[index] = sum * inv_denom / (1.0f + precise::exp(-gate[index]));
+        output[index] = T(sum * inv_denom / (1.0f + precise::exp(-float(gate[index]))));
     }
 }
+template [[host_name("relative_attention")]] kernel void relative_attention_impl<float>(
+    device const float*, device const uchar*, device const uchar*, device const float*, device const float*,
+    device const float*, device const int*, device float*, constant RelativeAttentionGeometry&, device const float*,
+    device const float*, uint2, uint, uint2, uint, uint);
+template [[host_name("relative_attention_bf16")]] kernel void relative_attention_impl<bfloat>(
+    device const bfloat*, device const uchar*, device const uchar*, device const bfloat*, device const bfloat*,
+    device const bfloat*, device const int*, device bfloat*, constant RelativeAttentionGeometry&, device const float*,
+    device const float*, uint2, uint, uint2, uint, uint);
+
+constexpr constant uint REL_SPLIT_PARTS = 16u;
+constexpr constant uint REL_SPLIT_STRIDE = 130u; // 128 output accumulators + peak + total
+
+// GQA-fused split-KV decode attention for width == 128: each threadgroup owns one (partition, key_head)
+// and shares each loaded K/V cache row across all GQA query heads (up to 4) using vectorized loads.
+template <typename Q>
+kernel void relative_attention_d128_split_impl(device const Q* query [[buffer(0)]], device const uchar* key [[buffer(1)]],
+                                               device const uchar* value [[buffer(2)]],
+                                               device const Q* relative [[buffer(3)]],
+                                               device const int* positions [[buffer(4)]],
+                                               device float* partials [[buffer(5)]],
+                                               constant RelativeAttentionGeometry& geometry [[buffer(6)]],
+                                               device const float* key_scales [[buffer(7)]],
+                                               device const float* value_scales [[buffer(8)]],
+                                               uint3 group [[threadgroup_position_in_grid]],
+                                               uint tid [[thread_index_in_threadgroup]],
+                                               uint lane [[thread_index_in_simdgroup]],
+                                               uint simd [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint WARPS = 4u;
+    const uint part = group.x, key_head = group.y, token = group.z;
+    const uint gqa = geometry.heads / geometry.key_heads;
+    const uint head_base = key_head * gqa;
+    const int raw_pos = geometry.has_positions ? positions[token] : int(geometry.start + token);
+    const int position = geometry.ring_mode ? raw_pos : min(raw_pos, int(geometry.capacity) - 1);
+    const int first = geometry.window ? max(0, position - int(geometry.window) + 1) : 0;
+    const int total_keys = position - first + 1;
+    const int chunk = (total_keys + int(REL_SPLIT_PARTS) - 1) / int(REL_SPLIT_PARTS);
+    const int k_begin = first + int(part) * chunk;
+    const int k_end = min(position + 1, k_begin + chunk);
+    if (k_begin >= k_end) {
+        if (tid == 0u) {
+            for (uint g = 0u; g < gqa; ++g) {
+                device float* dst = partials + ulong((head_base + g) * REL_SPLIT_PARTS + part) * REL_SPLIT_STRIDE;
+                dst[128] = -1e30f;
+                dst[129] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    const float tau = geometry.log_floor > 0.0f
+                          ? 1.0f + geometry.log_alpha *
+                                       precise::log(max(1.0f, float(position + 1) / geometry.log_floor))
+                          : 1.0f;
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr float LN2 = 0.6931471805599453f;
+    const float tau_log2e = tau * LOG2E;
+    const float scale = precise::rsqrt(128.0f) * tau_log2e;
+
+    float4 qv[4], acc[4];
+    float peak[4], total[4];
+    for (uint g = 0u; g < gqa; ++g) {
+        const uint row = token * geometry.heads + head_base + g;
+        qv[g] = load4(query + ulong(row) * 128ul + lane * 4u) * scale;
+        acc[g] = float4(0.0f);
+        peak[g] = -1e30f;
+        total[g] = 0.0f;
+    }
+
+    const uint key_col = key_head * 128u + lane * 4u;
+    const uint scale_col = key_head * 4u + (lane >> 3);
+    const device bfloat* key_bf16 = reinterpret_cast<const device bfloat*>(key);
+    const device bfloat* val_bf16 = reinterpret_cast<const device bfloat*>(value);
+    const device char* key_i8 = reinterpret_cast<const device char*>(key);
+    const device char* val_i8 = reinterpret_cast<const device char*>(value);
+
+    for (int k = k_begin + int(simd); k < k_end; k += int(WARPS)) {
+        const uint slot = geometry.ring_mode ? (uint(k) % geometry.capacity) : uint(k);
+        const ulong kv_idx = ulong(slot) * geometry.key_stride + key_col;
+        float4 kv, vv;
+        if (geometry.kv_dtype == 0u) {
+            kv = float4(*reinterpret_cast<const device bfloat4*>(key_bf16 + kv_idx));
+            vv = float4(*reinterpret_cast<const device bfloat4*>(val_bf16 + kv_idx));
+        } else {
+            const ulong s_idx = ulong(slot) * geometry.scale_stride + scale_col;
+            const char4 kb = *reinterpret_cast<const device char4*>(key_i8 + kv_idx);
+            kv = float4(kb) * key_scales[s_idx];
+            const char4 vb = *reinterpret_cast<const device char4*>(val_i8 + kv_idx);
+            vv = float4(vb) * value_scales[s_idx];
+        }
+        const uint distance = uint(position - k);
+        for (uint g = 0u; g < gqa; ++g) {
+            float logit = simd_sum(dot(qv[g], kv));
+            if (distance < geometry.extent)
+                logit += float(relative[ulong(token * geometry.heads + head_base + g) * geometry.extent + distance]) *
+                         tau_log2e;
+            const float next = max(peak[g], logit);
+            const float decay = exp2(peak[g] - next);
+            const float weight = exp2(logit - next);
+            total[g] = total[g] * decay + weight;
+            acc[g] = acc[g] * decay + weight * vv;
+            peak[g] = next;
+        }
+    }
+
+    threadgroup float peaks[WARPS], totals[WARPS];
+    threadgroup float4 partial[WARPS][32];
+    for (uint g = 0u; g < gqa; ++g) {
+        if (g > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            peaks[simd] = peak[g];
+            totals[simd] = total[g];
+        }
+        partial[simd][lane] = acc[g];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd == 0u) {
+            float combined = -1e30f;
+            for (uint w = 0u; w < WARPS; ++w)
+                if (totals[w] > 0.0f) combined = max(combined, peaks[w]);
+            float tot = 0.0f;
+            float4 sum = float4(0.0f);
+            for (uint w = 0u; w < WARPS; ++w) {
+                if (totals[w] > 0.0f) {
+                    const float scale_w = exp2(peaks[w] - combined);
+                    tot += totals[w] * scale_w;
+                    sum += partial[w][lane] * scale_w;
+                }
+            }
+            device float* dst = partials + ulong((head_base + g) * REL_SPLIT_PARTS + part) * REL_SPLIT_STRIDE;
+            *reinterpret_cast<device float4*>(dst + lane * 4u) = sum;
+            if (lane == 0u) {
+                dst[128] = tot > 0.0f ? (combined * LN2) : -1e30f;
+                dst[129] = tot;
+            }
+        }
+    }
+}
+template [[host_name("relative_attention_d128_split")]] kernel void relative_attention_d128_split_impl<float>(
+    device const float*, device const uchar*, device const uchar*, device const float*, device const int*,
+    device float*, constant RelativeAttentionGeometry&, device const float*, device const float*, uint3, uint, uint,
+    uint);
+template [[host_name("relative_attention_d128_split_bf16")]] kernel void relative_attention_d128_split_impl<bfloat>(
+    device const bfloat*, device const uchar*, device const uchar*, device const bfloat*, device const int*,
+    device float*, constant RelativeAttentionGeometry&, device const float*, device const float*, uint3, uint, uint,
+    uint);
+
+// Merges REL_SPLIT_PARTS split-KV decode partials with attention sink and sigmoid output gate.
+template <typename T>
+kernel void relative_attention_d128_merge_impl(device const float* partials [[buffer(0)]],
+                                               device const T* sink [[buffer(1)]], device const T* gate [[buffer(2)]],
+                                               device T* output [[buffer(3)]],
+                                               uint head [[threadgroup_position_in_grid]],
+                                               uint col [[thread_index_in_threadgroup]]) {
+    const device float* base = partials + ulong(head) * REL_SPLIT_PARTS * REL_SPLIT_STRIDE;
+    const float sink_logit = float(sink[head]);
+    float combined = sink_logit;
+    for (uint p = 0u; p < REL_SPLIT_PARTS; ++p) {
+        if (base[p * REL_SPLIT_STRIDE + 129u] > 0.0f) combined = max(combined, base[p * REL_SPLIT_STRIDE + 128u]);
+    }
+    float denominator = precise::exp(sink_logit - combined);
+    float sum = 0.0f;
+    for (uint p = 0u; p < REL_SPLIT_PARTS; ++p) {
+        const float tot = base[p * REL_SPLIT_STRIDE + 129u];
+        if (tot > 0.0f) {
+            const float w = precise::exp(base[p * REL_SPLIT_STRIDE + 128u] - combined);
+            denominator += tot * w;
+            sum += base[p * REL_SPLIT_STRIDE + col] * w;
+        }
+    }
+    const uint index = head * 128u + col;
+    output[index] = T((sum / denominator) / (1.0f + precise::exp(-float(gate[index]))));
+}
+template [[host_name("relative_attention_d128_merge")]] kernel void relative_attention_d128_merge_impl<float>(
+    device const float*, device const float*, device const float*, device float*, uint, uint);
+template [[host_name("relative_attention_d128_merge_bf16")]] kernel void relative_attention_d128_merge_impl<bfloat>(
+    device const float*, device const bfloat*, device const bfloat*, device bfloat*, uint, uint);
 
 struct SliceGeometry { uint count, outer, src_extent, dst_extent, start, inner; };
-kernel void slice_f32(device const float* input [[buffer(0)]], device float* output [[buffer(1)]],
-                      constant SliceGeometry& geometry [[buffer(2)]], uint index [[thread_position_in_grid]]) {
+template <typename T>
+kernel void slice_impl(device const T* input [[buffer(0)]], device T* output [[buffer(1)]],
+                       constant SliceGeometry& geometry [[buffer(2)]], uint index [[thread_position_in_grid]]) {
     if (index >= geometry.count) return;
     const uint inner = geometry.inner, dst_stride = geometry.dst_extent * inner;
     const uint outer = index / dst_stride, rem = index % dst_stride;
     const uint axis = rem / inner, col = rem % inner;
     output[index] = input[(outer * geometry.src_extent + geometry.start + axis) * inner + col];
 }
+template [[host_name("slice_f32")]] kernel void slice_impl<float>(device const float*, device float*,
+                                                                  constant SliceGeometry&, uint);
+template [[host_name("slice_u16")]] kernel void slice_impl<ushort>(device const ushort*, device ushort*,
+                                                                   constant SliceGeometry&, uint);
 
 struct ConcatGeometry { uint count, inputs, inner, out_extent; uint extents[4]; uint offsets[4]; };
-kernel void concat_f32(device const float* i0 [[buffer(0)]], device const float* i1 [[buffer(1)]],
-                       device const float* i2 [[buffer(2)]], device const float* i3 [[buffer(3)]],
-                       device float* output [[buffer(4)]], constant ConcatGeometry& geometry [[buffer(5)]],
-                       uint index [[thread_position_in_grid]]) {
+template <typename T>
+kernel void concat_impl(device const T* i0 [[buffer(0)]], device const T* i1 [[buffer(1)]],
+                        device const T* i2 [[buffer(2)]], device const T* i3 [[buffer(3)]],
+                        device T* output [[buffer(4)]], constant ConcatGeometry& geometry [[buffer(5)]],
+                        uint index [[thread_position_in_grid]]) {
     if (index >= geometry.count) return;
     const uint inner = geometry.inner, out_stride = geometry.out_extent * inner;
     const uint outer = index / out_stride, rem = index % out_stride;
     const uint axis = rem / inner, col = rem % inner;
-    const device float* srcs[4] = {i0, i1, i2, i3};
+    const device T* srcs[4] = {i0, i1, i2, i3};
     uint src = 0;
     for (uint s = 1; s < geometry.inputs; ++s)
         if (axis >= geometry.offsets[s]) src = s;
     const uint local_axis = axis - geometry.offsets[src];
     output[index] = srcs[src][(outer * geometry.extents[src] + local_axis) * inner + col];
 }
+template [[host_name("concat_f32")]] kernel void concat_impl<float>(device const float*, device const float*,
+                                                                    device const float*, device const float*,
+                                                                    device float*, constant ConcatGeometry&, uint);
+template [[host_name("concat_u16")]] kernel void concat_impl<ushort>(device const ushort*, device const ushort*,
+                                                                     device const ushort*, device const ushort*,
+                                                                     device ushort*, constant ConcatGeometry&, uint);
 
 struct CastGeometry { uint count, mode; };
 // mode 0: BF16->F32, 1: F32->BF16, 2: F16->F32, 3: F32->F16
@@ -630,13 +924,45 @@ inline float threadgroup_sum(float value, threadgroup float* shared, uint lane, 
     return total;
 }
 // Unit-RMS-normalizes `destination` and `message` rows into the concatenated [rows, 2 * width] output.
-kernel void blend_prologue(device const float* destination [[buffer(0)]], device const float* message [[buffer(1)]],
-                           device float* output [[buffer(4)]], constant BlendGeometry& geometry [[buffer(5)]],
-                           uint row [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]],
-                           uint threads [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                           uint simd [[simdgroup_index_in_threadgroup]]) {
+template <typename Out>
+kernel void blend_prologue_impl(device const float* destination [[buffer(0)]],
+                                device const float* message [[buffer(1)]], device Out* output [[buffer(4)]],
+                                constant BlendGeometry& geometry [[buffer(5)]],
+                                uint row [[threadgroup_position_in_grid]],
+                                uint thread_index [[thread_index_in_threadgroup]],
+                                uint threads [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                                uint simd [[simdgroup_index_in_threadgroup]]) {
     threadgroup float shared[32];
     const uint width = geometry.width;
+    if ((width & 3u) == 0u && width <= threads * 16u) {
+        const uint w4 = width >> 2;
+        const device float4* d4 = reinterpret_cast<const device float4*>(destination + ulong(row) * width);
+        const device float4* m4 = reinterpret_cast<const device float4*>(message + ulong(row) * width);
+        device Out* out_d = output + ulong(row) * 2u * width;
+        device Out* out_m = out_d + width;
+        float4 dc[4], mc[4];
+        float squares_d = 0.0f, squares_m = 0.0f;
+        uint count = 0u;
+        for (uint i = thread_index; i < w4; i += threads) {
+            const float4 d = d4[i], m = m4[i];
+            dc[count] = d;
+            mc[count] = m;
+            ++count;
+            squares_d += dot(d, d);
+            squares_m += dot(m, m);
+        }
+        const float inverse_d =
+            precise::rsqrt(threadgroup_sum(squares_d, shared, lane, simd, threads) / float(width) + geometry.epsilon);
+        const float inverse_m =
+            precise::rsqrt(threadgroup_sum(squares_m, shared, lane, simd, threads) / float(width) + geometry.epsilon);
+        uint k = 0u;
+        for (uint i = thread_index; i < w4; i += threads) {
+            store4(out_d + i * 4u, dc[k] * inverse_d);
+            store4(out_m + i * 4u, mc[k] * inverse_m);
+            ++k;
+        }
+        return;
+    }
     float squares_d = 0, squares_m = 0;
     for (uint column = thread_index; column < width; column += threads) {
         float d = destination[row * width + column], m = message[row * width + column];
@@ -648,32 +974,78 @@ kernel void blend_prologue(device const float* destination [[buffer(0)]], device
     const float inverse_m =
         precise::rsqrt(threadgroup_sum(squares_m, shared, lane, simd, threads) / float(width) + geometry.epsilon);
     for (uint column = thread_index; column < width; column += threads) {
-        output[row * 2 * width + column] = destination[row * width + column] * inverse_d;
-        output[row * 2 * width + width + column] = message[row * width + column] * inverse_m;
+        output[row * 2 * width + column] = Out(destination[row * width + column] * inverse_d);
+        output[row * 2 * width + width + column] = Out(message[row * width + column] * inverse_m);
     }
 }
+template [[host_name("blend_prologue")]] kernel void blend_prologue_impl<float>(
+    device const float*, device const float*, device float*, constant BlendGeometry&, uint, uint, uint, uint, uint);
+template [[host_name("blend_prologue_bf16")]] kernel void blend_prologue_impl<bfloat>(
+    device const float*, device const float*, device bfloat*, constant BlendGeometry&, uint, uint, uint, uint, uint);
+
 // mixed = destination * (1 + tanh(forget)) + message * tanh(gain), then RMS-normalized and scaled by `norm`.
-kernel void blend_epilogue(device const float* destination [[buffer(0)]], device const float* message [[buffer(1)]],
-                           device const float* gain_forget [[buffer(2)]], device const float* norm [[buffer(3)]],
-                           device float* output [[buffer(4)]], constant BlendGeometry& geometry [[buffer(5)]],
-                           uint row [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]],
-                           uint threads [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                           uint simd [[simdgroup_index_in_threadgroup]]) {
+template <typename GF, typename Out>
+kernel void blend_epilogue_impl(device const float* destination [[buffer(0)]],
+                                device const float* message [[buffer(1)]],
+                                device const GF* gain_forget [[buffer(2)]], device const float* norm [[buffer(3)]],
+                                device Out* output [[buffer(4)]], constant BlendGeometry& geometry [[buffer(5)]],
+                                uint row [[threadgroup_position_in_grid]],
+                                uint thread_index [[thread_index_in_threadgroup]],
+                                uint threads [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                                uint simd [[simdgroup_index_in_threadgroup]]) {
     threadgroup float shared[32];
     const uint width = geometry.width;
+    if ((width & 3u) == 0u && width <= threads * 16u) {
+        const uint w4 = width >> 2;
+        const device float4* d4 = reinterpret_cast<const device float4*>(destination + ulong(row) * width);
+        const device float4* m4 = reinterpret_cast<const device float4*>(message + ulong(row) * width);
+        const device GF* g_row = gain_forget + ulong(row) * 2u * width;
+        const device GF* f_row = g_row + width;
+        const device float4* n4 = reinterpret_cast<const device float4*>(norm);
+        device Out* out_row = output + ulong(row) * width;
+        float4 mixed_c[4];
+        float squares = 0.0f;
+        uint count = 0u;
+        for (uint i = thread_index; i < w4; i += threads) {
+            const float4 gv = load4(g_row + i * 4u);
+            const float4 fv = load4(f_row + i * 4u);
+            const float4 mixed = d4[i] * (float4(1.0f) + precise::tanh(fv)) + m4[i] * precise::tanh(gv);
+            mixed_c[count++] = mixed;
+            squares += dot(mixed, mixed);
+        }
+        const float inverse =
+            precise::rsqrt(threadgroup_sum(squares, shared, lane, simd, threads) / float(width) + geometry.epsilon);
+        uint k = 0u;
+        for (uint i = thread_index; i < w4; i += threads) store4(out_row + i * 4u, mixed_c[k++] * (inverse * n4[i]));
+        return;
+    }
     float squares = 0;
     for (uint column = thread_index; column < width; column += threads) {
-        const float gain = gain_forget[row * 2 * width + column], forget = gain_forget[row * 2 * width + width + column];
+        const float gain = float(gain_forget[row * 2 * width + column]),
+                    forget = float(gain_forget[row * 2 * width + width + column]);
         const float mixed = destination[row * width + column] * (1.0f + precise::tanh(forget)) +
                             message[row * width + column] * precise::tanh(gain);
-        output[row * width + column] = mixed;
         squares += mixed * mixed;
     }
     const float inverse =
         precise::rsqrt(threadgroup_sum(squares, shared, lane, simd, threads) / float(width) + geometry.epsilon);
-    for (uint column = thread_index; column < width; column += threads)
-        output[row * width + column] *= inverse * norm[column];
+    for (uint column = thread_index; column < width; column += threads) {
+        const float gain = float(gain_forget[row * 2 * width + column]),
+                    forget = float(gain_forget[row * 2 * width + width + column]);
+        const float mixed = destination[row * width + column] * (1.0f + precise::tanh(forget)) +
+                            message[row * width + column] * precise::tanh(gain);
+        output[row * width + column] = Out(mixed * inverse * norm[column]);
+    }
 }
+template [[host_name("blend_epilogue")]] kernel void blend_epilogue_impl<float, float>(
+    device const float*, device const float*, device const float*, device const float*, device float*,
+    constant BlendGeometry&, uint, uint, uint, uint, uint);
+template [[host_name("blend_epilogue_f32_bf16")]] kernel void blend_epilogue_impl<float, bfloat>(
+    device const float*, device const float*, device const float*, device const float*, device bfloat*,
+    constant BlendGeometry&, uint, uint, uint, uint, uint);
+template [[host_name("blend_epilogue_bf16")]] kernel void blend_epilogue_impl<bfloat, bfloat>(
+    device const float*, device const float*, device const bfloat*, device const float*, device bfloat*,
+    constant BlendGeometry&, uint, uint, uint, uint, uint);
 
 struct QuantizeCacheGeometry {
     uint tokens, width, groups, capacity, mode, head_width;
@@ -682,13 +1054,14 @@ struct QuantizeCacheGeometry {
 // Group dynamic symmetric INT8 KV cache writer:
 // mode 0: 1 simdgroup per (token, group), up to 32 columns/group.
 // mode 1/2: 1 threadgroup per (token, head) fusing L2_CLIP (1) or RMS_NORM (2) + group-32 INT8 quantization.
-kernel void quantize_cache_i8(device const float* input [[buffer(0)]], device const int* positions [[buffer(1)]],
-                              device char* cache [[buffer(2)]], device float* scales [[buffer(3)]],
-                              constant QuantizeCacheGeometry& geom [[buffer(4)]],
-                              uint2 group [[threadgroup_position_in_grid]],
-                              uint tid [[thread_index_in_threadgroup]],
-                              uint simd [[simdgroup_index_in_threadgroup]],
-                              uint lane [[thread_index_in_simdgroup]]) {
+template <typename In>
+kernel void quantize_cache_i8_impl(device const In* input [[buffer(0)]], device const int* positions [[buffer(1)]],
+                                   device char* cache [[buffer(2)]], device float* scales [[buffer(3)]],
+                                   constant QuantizeCacheGeometry& geom [[buffer(4)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint simd [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
     const uint t = group.y;
     if (t >= geom.tokens) return;
     const int pos = positions[t];
@@ -699,7 +1072,7 @@ kernel void quantize_cache_i8(device const float* input [[buffer(0)]], device co
         if (g >= geom.groups) return;
         const uint group_size = geom.width / geom.groups;
         const uint col = g * group_size + lane;
-        const float v = lane < group_size ? input[ulong(t) * geom.width + col] : 0.0f;
+        const float v = lane < group_size ? float(input[ulong(t) * geom.width + col]) : 0.0f;
         const float peak = simd_max(abs(v));
         const float scale = peak > 0.0f ? (peak / 127.0f) : 1.0f;
         if (lane < group_size) {
@@ -712,7 +1085,7 @@ kernel void quantize_cache_i8(device const float* input [[buffer(0)]], device co
 
     const uint head = group.x;
     const uint col = head * geom.head_width + tid;
-    float v = input[ulong(t) * geom.width + col];
+    float v = float(input[ulong(t) * geom.width + col]);
     threadgroup float s_sq[8];
     const float sq = simd_sum(v * v);
     if (lane == 0u) s_sq[simd] = sq;
@@ -740,6 +1113,12 @@ kernel void quantize_cache_i8(device const float* input [[buffer(0)]], device co
         scales[ulong(pos) * geom.groups + g] = scale;
     }
 }
+template [[host_name("quantize_cache_i8")]] kernel void quantize_cache_i8_impl<float>(
+    device const float*, device const int*, device char*, device float*, constant QuantizeCacheGeometry&, uint2, uint,
+    uint, uint);
+template [[host_name("quantize_cache_i8_bf16")]] kernel void quantize_cache_i8_impl<bfloat>(
+    device const bfloat*, device const int*, device char*, device float*, constant QuantizeCacheGeometry&, uint2, uint,
+    uint, uint);
 
 struct CausalConvolutionGeometry { uint count, channels, kernel_size; };
 // Depthwise causal convolution with SiLU over input [tokens, channels] and weight [channels, kernel]; rows before

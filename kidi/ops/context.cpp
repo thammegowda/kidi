@@ -341,7 +341,8 @@ struct Context::Impl {
         const auto& input = inputs.front();
         const auto floating = [&](tensor::DType dtype) {
             return dtype == tensor::DType::F32 ||
-                   (activation_dtype == tensor::DType::BF16 && dtype == tensor::DType::BF16);
+                   ((activation_dtype == tensor::DType::BF16 || device.kind == tensor::DeviceKind::A_GPU) &&
+                    dtype == tensor::DType::BF16);
         };
         if (spec.operation == Operation::GREEDY_TOKEN)
             invalid(!floating(input.dtype()) || input.dimensions() == 0 || !input.numel() ||
@@ -1168,12 +1169,12 @@ auto Context::packed_linear(const Tensor& input, const Tensor& weight, const Ten
         throw Failure({ErrorCode::UNSUPPORTED, std::string(core::to_string(impl_->precision)) +
                                                    " is not implemented for packed projections on this device"});
     const std::array<std::int64_t, 3> attributes{bits, group_size, std::bit_cast<std::int32_t>(output_scale)};
-    const auto output_dtype = device().kind == tensor::DeviceKind::CUDA && bits == 8 &&
-                                      impl_->activation_dtype == tensor::DType::BF16 &&
-                                      input.dtype() == tensor::DType::BF16 && input_scale == 0.F &&
-                                      output_scale == 0.F && (!bound_zero || !bound_zero->defined())
-                                  ? tensor::DType::BF16
-                                  : tensor::DType::F32;
+    const auto output_dtype =
+        (device().kind == tensor::DeviceKind::CUDA || device().kind == tensor::DeviceKind::A_GPU) && bits == 8 &&
+                input.dtype() == tensor::DType::BF16 && input_scale == 0.F && output_scale == 0.F &&
+                (!bound_zero || !bound_zero->defined())
+            ? input.dtype()
+            : tensor::DType::F32;
     if (bound_zero && bound_zero->defined())
         return impl_->run({Operation::PACKED_LINEAR, attributes, output_dtype, input_scale},
                           {&input, &weight, &scales, bound_zero});
@@ -1826,10 +1827,12 @@ auto Context::grouped_query_attention_causal(const Tensor& query, const Tensor& 
                           {value_quantization.scales, value_quantization.zero_points, value_quantization.block_size}}};
     return impl_->run(spec, {&query, &key, &value, &query_positions});
 }
-auto Context::blend_prologue(const Tensor& destination, const Tensor& message, float epsilon) -> Tensor {
+auto Context::blend_prologue(const Tensor& destination, const Tensor& message, float epsilon,
+                             std::optional<tensor::DType> output_dtype) -> Tensor {
     if (destination.dimensions() != 2 || !destination.size(0) || !destination.size(1) ||
         !std::ranges::equal(destination.shape(), message.shape()) || !std::isfinite(epsilon) || epsilon <= 0)
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid blend prologue operands"});
+    const auto dtype = output_dtype.value_or(tensor::DType::BF16);
     const auto rows = static_cast<std::int64_t>(destination.size(0));
     const auto width = static_cast<std::int64_t>(destination.size(1));
     if (device().kind == tensor::DeviceKind::CPU) {
@@ -1854,21 +1857,21 @@ auto Context::blend_prologue(const Tensor& destination, const Tensor& message, f
                 }
             }
         }));
-        return cpu_tensor(*this, {rows, 2 * width}, out, tensor::DType::BF16);
+        return cpu_tensor(*this, {rows, 2 * width}, out, dtype);
     }
     if (device().kind != tensor::DeviceKind::CUDA && device().kind != tensor::DeviceKind::A_GPU)
         throw Failure({ErrorCode::UNSUPPORTED, "blend prologue requires CPU, CUDA or Metal"});
-    const auto dtype = device().kind == tensor::DeviceKind::A_GPU ? tensor::DType::F32 : tensor::DType::BF16;
     return impl_->run({Operation::BLEND_PROLOGUE, {}, dtype, epsilon}, {&destination, &message});
 }
 auto Context::blend_epilogue(const Tensor& destination, const Tensor& message, const Tensor& gain_forget,
-                             const Tensor& norm, float epsilon) -> Tensor {
+                             const Tensor& norm, float epsilon, std::optional<tensor::DType> output_dtype) -> Tensor {
     if (destination.dimensions() != 2 || !destination.size(0) || !destination.size(1) ||
         !std::ranges::equal(destination.shape(), message.shape()) || gain_forget.dimensions() != 2 ||
         gain_forget.size(0) != destination.size(0) || gain_forget.size(1) != 2 * destination.size(1) ||
         norm.dimensions() != 1 || norm.size(0) != destination.size(1) || norm.dtype() != tensor::DType::F32 ||
         !std::isfinite(epsilon) || epsilon <= 0)
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid blend epilogue operands"});
+    const auto dtype = output_dtype.value_or(tensor::DType::BF16);
     const auto rows = static_cast<std::int64_t>(destination.size(0));
     const auto width = static_cast<std::int64_t>(destination.size(1));
     if (device().kind == tensor::DeviceKind::CPU) {
@@ -1876,13 +1879,12 @@ auto Context::blend_epilogue(const Tensor& destination, const Tensor& message, c
         const auto m = cpu_floats(*this, message);
         const auto gf = cpu_floats(*this, gain_forget);
         const auto n = cpu_floats(*this, norm);
-        return cpu_output(*this, {rows, width}, tensor::DType::BF16, [&](float* output) {
+        return cpu_output(*this, {rows, width}, dtype, [&](float* output) {
             return cpu::blend_epilogue(d.data(), m.data(), gf.data(), n.data(), rows, width, epsilon, output);
         });
     }
     if (device().kind != tensor::DeviceKind::CUDA && device().kind != tensor::DeviceKind::A_GPU)
         throw Failure({ErrorCode::UNSUPPORTED, "blend epilogue requires CPU, CUDA or Metal"});
-    const auto dtype = device().kind == tensor::DeviceKind::A_GPU ? tensor::DType::F32 : tensor::DType::BF16;
     return impl_->run({Operation::BLEND_EPILOGUE, {}, dtype, epsilon}, {&destination, &message, &gain_forget, &norm});
 }
 auto Context::rms_norm(const Tensor& input, const Tensor& scale, float epsilon,

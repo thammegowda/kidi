@@ -314,13 +314,14 @@ public:
                              const Tensor& value_updates, const Tensor& indices, std::int64_t capacity) -> void;
     /// Returns the raw device address of a contiguous device tensor (CUDA), or 0 when unsupported.
     auto device_address(const Tensor& tensor) const noexcept -> std::uint64_t;
-    /// Unit-RMS-normalizes `destination` and `message` [tokens, width] and writes concatenated BF16 [tokens, 2 *
-    /// width].
-    auto blend_prologue(const Tensor& destination, const Tensor& message, float epsilon) -> Tensor;
+    /// Unit-RMS-normalizes `destination` and `message` [tokens, width] and writes concatenated [tokens, 2 * width]
+    /// (defaults to BF16).
+    auto blend_prologue(const Tensor& destination, const Tensor& message, float epsilon,
+                        std::optional<tensor::DType> output_dtype = std::nullopt) -> Tensor;
     /// Computes mixed = destination * (1 + tanh(forget)) + message * tanh(gain) from [tokens, 2 * width]
-    /// `gain_forget`, RMS-normalizes by `norm` [width], and writes BF16 [tokens, width].
+    /// `gain_forget`, RMS-normalizes by `norm` [width], and writes [tokens, width] (defaults to BF16).
     auto blend_epilogue(const Tensor& destination, const Tensor& message, const Tensor& gain_forget, const Tensor& norm,
-                        float epsilon) -> Tensor;
+                        float epsilon, std::optional<tensor::DType> output_dtype = std::nullopt) -> Tensor;
     auto rms_norm(const Tensor& input, const Tensor& scale, float epsilon,
                   std::optional<tensor::DType> output_dtype = std::nullopt) -> Tensor;
     auto rms_rotary(const Tensor& input, const Tensor& scale, const Tensor& cosine, const Tensor& sine, float epsilon)

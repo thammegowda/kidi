@@ -2872,40 +2872,78 @@ private:
         auto out_raw = require(output.host_bytes());
         auto* out_f32 = out_dtype_ == DType::F32 ? reinterpret_cast<float*>(out_raw.data()) : output_f32_.data();
 
-        const auto in_rows = gated_ ? tokens : (tokens * top);
-        std::vector<float> x_rot(in_rows * k_pad, 0.0F);
-        for (std::size_t r = 0; r < in_rows; ++r) {
-            if (inputs[0].dtype() == DType::F32)
-                std::memcpy(x_rot.data() + r * k_pad, in_raw.data() + r * cols * sizeof(float), cols * sizeof(float));
-            else
-                ::ynn::convert_bf16_to_f32_rows(1, cols,
-                                                reinterpret_cast<const std::uint16_t*>(in_raw.data()) + r * cols, cols,
-                                                x_rot.data() + r * k_pad, k_pad, 0, 1);
-            if (had_col) ::ynn::hadamard_transform_rows_f32(x_rot.data() + r * k_pad, 1, cols, had_col);
+        // Group the (token, slot) pairs by expert so each expert's rows are decoded once for all of its tokens.
+        const auto experts = static_cast<std::size_t>(inputs[1].size(0));
+        const auto pairs = tokens * top;
+        const auto expert_of = [&](std::size_t pair) {
+            const float expert = route_vals[pair * 2];
+            if (!(expert >= 0.0F && expert < static_cast<float>(experts)))
+                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "VQ expert index out of range"});
+            return static_cast<std::size_t>(expert);
+        };
+        // Workers reach the caller's scratch through these bindings; naming the thread_local in a lambda would not.
+        thread_local Scratch scratch;
+        auto& [offsets, order, position, active, x_sorted, y_sorted] = scratch;
+        offsets.assign(experts + 1, 0);
+        for (std::size_t p = 0; p < pairs; ++p) ++offsets[expert_of(p) + 1];
+        std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+        order.resize(pairs);
+        position.resize(pairs);
+        {
+            auto next = offsets;
+            for (std::size_t p = 0; p < pairs; ++p) {
+                position[p] = next[expert_of(p)]++;
+                order[position[p]] = p;
+            }
         }
 
-        const auto run_expert_matvec = [&](std::size_t expert, const float* xr, float* dst) {
-            const auto* v = values.data() + expert * rows * row_codes;
-            const auto* s = scales.data() + expert * rows * row_groups;
-            const auto* g = global.data() + expert * rows;
-            ::ynn::vq_linear_rotated_f32(dim_, 1, rows, cols, xr, v, s, g, dst, 0, rows);
-        };
+        // Rotated, zero-padded inputs in expert order: gated projections read token p / top, down projections pair p.
+        x_sorted.resize(pairs * k_pad);
+        y_sorted.resize(pairs * rows);
+        require(ynn::parallel_ranges(pairs, 16, [&](std::size_t j0, std::size_t j1) {
+            for (std::size_t j = j0; j < j1; ++j) {
+                const auto source = gated_ ? order[j] / top : order[j];
+                auto* row = x_sorted.data() + j * k_pad;
+                if (inputs[0].dtype() == DType::F32)
+                    std::memcpy(row, in_raw.data() + source * cols * sizeof(float), cols * sizeof(float));
+                else
+                    ::ynn::convert_bf16_to_f32_rows(
+                        1, cols, reinterpret_cast<const std::uint16_t*>(in_raw.data()) + source * cols, cols, row,
+                        k_pad, 0, 1);
+                std::fill(row + cols, row + k_pad, 0.0F);
+                if (had_col) ::ynn::hadamard_transform_rows_f32(row, 1, cols, had_col);
+            }
+        }));
+
+        // One work item per (routed expert, 64-row tile); 64 rows also align with the row Hadamard blocks.
+        constexpr std::size_t TILE_ROWS = 64;
+        const auto tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
+        active.clear();
+        for (std::size_t e = 0; e < experts; ++e)
+            if (offsets[e + 1] > offsets[e]) active.push_back(e);
+        require(ynn::parallel_ranges(active.size() * tiles, 1, [&](std::size_t i0, std::size_t i1) {
+            for (std::size_t item = i0; item < i1; ++item) {
+                const auto expert = active[item / tiles];
+                const auto first = offsets[expert], count = offsets[expert + 1] - first;
+                const auto r0 = item % tiles * TILE_ROWS;
+                ::ynn::vq_linear_rotated_f32(dim_, count, rows, cols, x_sorted.data() + first * k_pad,
+                                             values.data() + expert * rows * row_codes,
+                                             scales.data() + expert * rows * row_groups, global.data() + expert * rows,
+                                             y_sorted.data() + first * rows, r0, std::min(rows, r0 + TILE_ROWS));
+            }
+        }));
 
         if (gated_) {
             const auto hidden = rows / 2;
-            const auto pairs = tokens * top;
             require(ynn::parallel_ranges(pairs, 1, [&](std::size_t p0, std::size_t p1) {
-                std::vector<float> y_tmp(rows);
                 for (std::size_t p = p0; p < p1; ++p) {
-                    const auto t = p / top;
-                    const auto expert = static_cast<std::size_t>(route_vals[p * 2]);
+                    float* y = y_sorted.data() + position[p] * rows;
+                    if (had_row) ::ynn::hadamard_transform_rows_f32(y, 1, rows, had_row);
                     const float weight = route_vals[p * 2 + 1];
-                    run_expert_matvec(expert, x_rot.data() + t * k_pad, y_tmp.data());
-                    if (had_row) ::ynn::hadamard_transform_rows_f32(y_tmp.data(), 1, rows, had_row);
                     float* dst = out_f32 + p * hidden;
                     for (std::size_t i = 0; i < hidden; ++i) {
-                        const float g = y_tmp[i];
-                        const float u = y_tmp[hidden + i];
+                        const float g = y[i];
+                        const float u = y[hidden + i];
                         const float gc = std::tanh(g / gate_cap_) * gate_cap_;
                         const float uc = std::tanh(u / up_cap_) * up_cap_;
                         dst[i] = (gc / (1.0F + std::exp(-g))) * uc * weight;
@@ -2914,16 +2952,13 @@ private:
             }));
         } else {
             require(ynn::parallel_ranges(tokens, 1, [&](std::size_t t0, std::size_t t1) {
-                std::vector<float> y_tmp(rows);
                 for (std::size_t t = t0; t < t1; ++t) {
                     float* acc = out_f32 + t * rows;
                     std::fill(acc, acc + rows, 0.0F);
+                    // Sum in rotated space (linear!) then un-rotate once after the top-k loop.
                     for (std::size_t slot = 0; slot < top; ++slot) {
-                        const auto p = t * top + slot;
-                        const auto expert = static_cast<std::size_t>(route_vals[p * 2]);
-                        run_expert_matvec(expert, x_rot.data() + p * k_pad, y_tmp.data());
-                        // Sum in rotated space (linear!) then un-rotate once after the top-k loop.
-                        for (std::size_t r = 0; r < rows; ++r) acc[r] += y_tmp[r];
+                        const float* y = y_sorted.data() + position[t * top + slot] * rows;
+                        for (std::size_t r = 0; r < rows; ++r) acc[r] += y[r];
                     }
                     if (had_row) ::ynn::hadamard_transform_rows_f32(acc, 1, rows, had_row);
                 }
@@ -2933,6 +2968,11 @@ private:
             ::ynn::convert_f32_to_bf16_rows(1, output.numel(), out_f32, output.numel(),
                                             reinterpret_cast<std::uint16_t*>(out_raw.data()), output.numel(), 0, 1);
     }
+
+    struct Scratch {
+        std::vector<std::size_t> offsets, order, position, active;
+        std::vector<float> x_sorted, y_sorted;
+    };
 
     bool gated_;
     float gate_cap_, up_cap_;

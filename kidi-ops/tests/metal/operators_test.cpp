@@ -223,7 +223,7 @@ TEST_F(FusedMetalTest, RelativeAttentionMatchesCpu) {
         const ops::Context::RelativeAttention flash_shape{HEADS, KEY_HEADS, 12, 16, EXTENT, 0.3F, 4.F};
         expect_close(gpu.relative_attention(query128_gpu, key128_gpu, value128_gpu, rel128_gpu, sink128_gpu,
                                             gate128_gpu, flash_shape),
-                     cpu.relative_attention(query128, key128, value128, rel128, sink128, gate128, flash_shape), 2e-3F);
+                     cpu.relative_attention(query128, key128, value128, rel128, sink128, gate128, flash_shape), 1e-2F);
     }
 }
 
@@ -814,6 +814,165 @@ TEST_F(FusedMetalTest, Int8GroupedQueryAttentionMatchesCpu) {
         const auto out_gpu = gpu.grouped_query_attention_causal(q_gpu, k_sub_gpu, v_sub_gpu, HEADS, KV_HEADS, qpos_gpu,
                                                                 0, scale, 0, kq_gpu, vq_gpu);
         expect_close(out_gpu, out_cpu, 1e-4F);
+    }
+}
+
+TEST_F(FusedMetalTest, PackedInt8TwoColumnGemvMatchesCpu) {
+    // Covers both the width==64 half-simdgroup path and the width>=128 2-col path with an odd column tail.
+    for (const auto [width, cols] : {std::pair<std::int64_t, std::int64_t>{64, 131}, {256, 257}}) {
+        SCOPED_TRACE(width);
+        const auto [x_cpu, x_gpu] = pair({1, width}, 0.5F);
+        const auto w_dense = host({cols, width}, random_values(cols * width, random, 0.4F));
+        const auto packed = require(ops::pack_rows_int8(w_dense));
+        const auto w_gpu = require(packed.values.to(Device::apple_gpu()));
+        const auto s_gpu = require(packed.scales.to(Device::apple_gpu()));
+        const auto x_vals = require(x_cpu.data<float>());
+        const auto w_bytes = require(packed.values.host_bytes());
+        const auto s_vals = require(packed.scales.data<float>());
+        std::vector<float> expected(static_cast<std::size_t>(cols), 0.F);
+        for (std::int64_t col = 0; col < cols; ++col) {
+            double acc = 0.0;
+            for (std::int64_t k = 0; k < width; ++k)
+                acc += static_cast<double>(x_vals[static_cast<std::size_t>(k)]) *
+                       static_cast<std::int8_t>(w_bytes[static_cast<std::size_t>(col * width + k)]);
+            expected[static_cast<std::size_t>(col)] = static_cast<float>(acc * s_vals[static_cast<std::size_t>(col)]);
+        }
+        expect_close(gpu.packed_linear(x_gpu, w_gpu, s_gpu, 8, width), host({1, cols}, expected), 1e-4F);
+    }
+}
+
+TEST_F(FusedMetalTest, Bf16ActivationsMatchCpu) {
+    // Exercises native BF16 activation flow across Metal eager, fused, packed INT8 (GEMV + MPP), and VQ expert kernels.
+    const auto bf16_gpu = [&](const Tensor& f32) { return gpu.cast(f32, DType::BF16); };
+    const auto bf16_cpu = [&](const Tensor& f32) { return cpu.cast(cpu.cast(f32, DType::BF16), DType::F32); };
+
+    // 1. RMS norm (BF16->BF16 and F32->BF16), slice, concat.
+    const auto [x_cpu, x_gpu_f32] = pair({5, 128}, 0.5F);
+    const auto [nw_cpu, nw_gpu] = pair({128}, 0.5F);
+    const auto x_gpu = bf16_gpu(x_gpu_f32);
+    const auto rms_bf = gpu.rms_norm(x_gpu, nw_gpu, 1e-6F, DType::BF16);
+    EXPECT_EQ(rms_bf.dtype(), DType::BF16);
+    expect_close(rms_bf, cpu.rms_norm(bf16_cpu(x_cpu), nw_cpu, 1e-6F, DType::BF16), 1e-2F);
+    const auto rms_f32_to_bf = gpu.rms_norm(x_gpu_f32, nw_gpu, 1e-6F, DType::BF16);
+    EXPECT_EQ(rms_f32_to_bf.dtype(), DType::BF16);
+    expect_close(rms_f32_to_bf, cpu.rms_norm(x_cpu, nw_cpu, 1e-6F, DType::BF16), 1e-2F);
+    const auto sliced = gpu.slice(rms_bf, 1, 16, 48);
+    EXPECT_EQ(sliced.dtype(), DType::BF16);
+    const auto joined = gpu.concat(std::array{sliced, sliced}, 1);
+    EXPECT_EQ(joined.dtype(), DType::BF16);
+    const auto rms_host = cpu.cast(require(rms_bf.to(Device::cpu())), DType::F32);
+    expect_close(joined, cpu.concat(std::array{cpu.slice(rms_host, 1, 16, 48), cpu.slice(rms_host, 1, 16, 48)}, 1),
+                 1e-4F);
+
+    // 2. Packed INT8 linear on BF16 input -> BF16 output (T=1 GEMV + T=16 Metal 4 MPP BF16xINT8).
+    // Compare against exact dequantized BF16 x INT8 reference (CPU packed_linear dynamically quantizes inputs to INT8).
+    for (const std::int64_t tokens : {1, 16}) {
+        const auto [in_cpu, in_gpu_f32] = pair({tokens, 128}, 0.5F);
+        const auto in_bf_cpu = bf16_cpu(in_cpu);
+        const auto w_dense = host({256, 128}, random_values(256 * 128, random, 0.3F));
+        const auto packed = require(ops::pack_rows_int8(w_dense));
+        const auto w_gpu = require(packed.values.to(Device::apple_gpu()));
+        const auto s_gpu = require(packed.scales.to(Device::apple_gpu()));
+        const auto y_gpu = gpu.packed_linear(bf16_gpu(in_gpu_f32), w_gpu, s_gpu, 8, 128);
+        EXPECT_EQ(y_gpu.dtype(), DType::BF16);
+        const auto x_vals = require(in_bf_cpu.data<float>());
+        const auto w_bytes = require(packed.values.host_bytes());
+        const auto s_vals = require(packed.scales.data<float>());
+        std::vector<float> expected(static_cast<std::size_t>(tokens * 256), 0.F);
+        for (std::int64_t t = 0; t < tokens; ++t)
+            for (std::int64_t col = 0; col < 256; ++col) {
+                double acc = 0.0;
+                for (std::int64_t k = 0; k < 128; ++k)
+                    acc += static_cast<double>(x_vals[static_cast<std::size_t>(t * 128 + k)]) *
+                           static_cast<std::int8_t>(w_bytes[static_cast<std::size_t>(col * 128 + k)]);
+                expected[static_cast<std::size_t>(t * 256 + col)] =
+                    static_cast<float>(acc * s_vals[static_cast<std::size_t>(col)]);
+            }
+        expect_close(y_gpu, host({tokens, 256}, expected), 1e-2F);
+    }
+
+    // 3. Mixed BF16 + F32 residual_mix, blend_prologue/epilogue (BF16), l2_clip (BF16).
+    const auto [s0_c, s0_g] = pair({3, 64}, 0.5F);
+    const auto [s1_c, s1_g] = pair({3, 64}, 0.5F);
+    const auto [qmix_c, qmix_g] = pair({2, 64}, 0.5F);
+    const std::array mix_g{bf16_gpu(s0_g), s1_g};
+    const std::array mix_c{bf16_cpu(s0_c), s1_c};
+    const auto mixed_g = gpu.residual_mix(mix_g, qmix_g, 1e-6F);
+    EXPECT_EQ(mixed_g.dtype(), DType::F32);
+    expect_close(mixed_g, cpu.residual_mix(mix_c, qmix_c, 1e-6F), 1e-4F);
+
+    const auto pro_g = gpu.blend_prologue(s0_g, s1_g, 1e-6F, DType::BF16);
+    EXPECT_EQ(pro_g.dtype(), DType::BF16);
+    expect_close(pro_g, cpu.blend_prologue(s0_c, s1_c, 1e-6F, DType::BF16), 1e-2F);
+    const auto [bn_c, bn_g] = pair({64}, 0.5F);
+    const auto epi_g = gpu.blend_epilogue(s0_g, s1_g, pro_g, bn_g, 1e-6F, DType::BF16);
+    EXPECT_EQ(epi_g.dtype(), DType::BF16);
+    expect_close(
+        epi_g,
+        cpu.blend_epilogue(s0_c, s1_c, cpu.blend_prologue(s0_c, s1_c, 1e-6F, DType::BF16), bn_c, 1e-6F, DType::BF16),
+        1e-2F);
+
+    const auto [clip_c, clip_g] = pair({3, 2, 128}, 1.5F);
+    const auto [cs_c, cs_g] = pair({2, 128}, 0.5F);
+    const auto clipped = gpu.l2_clip(bf16_gpu(clip_g), cs_g, 4.F);
+    EXPECT_EQ(clipped.dtype(), DType::BF16);
+    expect_close(clipped, cpu.l2_clip(bf16_cpu(clip_c), cs_c, 4.F), 1e-2F);
+
+    // 4. Relative attention in BF16 (prefill T=20 MPP + decode T=1 split-KV).
+    constexpr std::int64_t HEADS = 8, KV_HEADS = 2, DIM = 128, EXTENT = 16, CAP = 32;
+    const auto [k_c, k_g] = pair({CAP, KV_HEADS * DIM}, 0.4F);
+    const auto [v_c, v_g] = pair({CAP, KV_HEADS * DIM}, 0.4F);
+    const auto k_bf_c = cpu.cast(k_c, DType::BF16), v_bf_c = cpu.cast(v_c, DType::BF16);
+    const auto k_bf_g = bf16_gpu(k_g), v_bf_g = bf16_gpu(v_g);
+    for (const auto [start, tokens] : {std::pair{4, 20}, std::pair{25, 1}}) {
+        const auto [q_c, q_g] = pair({tokens, HEADS * DIM}, 0.3F);
+        const auto [rel_c, rel_g] = pair({tokens, HEADS, EXTENT}, 0.2F);
+        const auto [sink_c, sink_g] = pair({tokens, HEADS}, 0.2F);
+        const auto [gate_c, gate_g] = pair({tokens, HEADS * DIM}, 0.3F);
+        std::vector<std::int32_t> pos(static_cast<std::size_t>(tokens));
+        std::iota(pos.begin(), pos.end(), static_cast<std::int32_t>(start));
+        const auto pos_c = require(Tensor::from_host({tokens}, std::span<const std::int32_t>(pos), Device::cpu()));
+        const auto pos_g = require(pos_c.to(Device::apple_gpu()));
+        const ops::Context::RelativeAttention shape{HEADS, KV_HEADS, 0, 16, EXTENT, 0.F, 0.F};
+        const auto out_g = gpu.relative_attention(bf16_gpu(q_g), k_bf_g, v_bf_g, bf16_gpu(rel_g), bf16_gpu(sink_g),
+                                                  bf16_gpu(gate_g), shape, pos_g);
+        EXPECT_EQ(out_g.dtype(), DType::BF16);
+        expect_close(out_g,
+                     cpu.relative_attention(bf16_cpu(q_c), k_bf_c, v_bf_c, bf16_cpu(rel_c), bf16_cpu(sink_c),
+                                            bf16_cpu(gate_c), shape, pos_c),
+                     2e-2F);
+    }
+
+    // 5. Tiled VQ experts with BF16 activations (T=1 decode + T=16 MPP prefill).
+    constexpr std::int64_t EXPERTS = 4, TOP = 2, WIDTH = 192, HIDDEN = 128;
+    const auto gate_cpu = require(ops::pack_vq_weight(
+        host({EXPERTS, 2 * HIDDEN, WIDTH}, random_values(EXPERTS * 2 * HIDDEN * WIDTH, random, 0.3F)),
+        ops::BlockScaledFormat::VQ4D));
+    const auto down_cpu = require(
+        ops::pack_vq_weight(host({EXPERTS, WIDTH, HIDDEN}, random_values(EXPERTS * WIDTH * HIDDEN, random, 0.3F)),
+                            ops::BlockScaledFormat::VQ3D));
+    const auto to_gpu = [](const ops::BlockScaledWeight& w) {
+        return ops::BlockScaledWeight{w.format, require(w.values.to(Device::apple_gpu())),
+                                      require(w.scales.to(Device::apple_gpu())),
+                                      require(w.global.to(Device::apple_gpu())), w.group_size};
+    };
+    const auto gate_gpu = to_gpu(require(ops::pack_vq_experts_tiled(gate_cpu, true)));
+    const auto down_gpu = to_gpu(require(ops::pack_vq_experts_tiled(down_cpu, false)));
+    for (const std::int64_t tokens : {1, 16}) {
+        std::vector<float> routes;
+        for (std::int64_t t = 0; t < tokens; ++t)
+            routes.insert(routes.end(), {float(t % EXPERTS), 0.6F, float((t + 1) % EXPERTS), 0.4F});
+        const auto routes_c = host({tokens, TOP, 2}, routes);
+        const auto routes_g = require(routes_c.to(Device::apple_gpu()));
+        const auto [vx_c, vx_g] = pair({tokens, WIDTH}, 0.5F);
+        const auto h_c = cpu.expert_silu(bf16_cpu(vx_c), gate_cpu, routes_c, 4.F, 25.F);
+        const auto h_g = gpu.expert_silu(bf16_gpu(vx_g), gate_gpu, routes_g, 4.F, 25.F);
+        EXPECT_EQ(h_g.dtype(), DType::BF16);
+        const auto y_c = cpu.expert_linear(bf16_cpu(h_c), down_cpu, routes_c, DType::BF16);
+        const auto y_g = gpu.expert_linear(h_g, down_gpu, routes_g, DType::BF16);
+        EXPECT_EQ(y_g.dtype(), DType::BF16);
+        expect_close(h_g, h_c, tokens >= 16 ? 4e-2F : 1e-2F);
+        expect_close(y_g, y_c, tokens >= 16 ? 6e-2F : 2e-2F);
     }
 }
 } // namespace

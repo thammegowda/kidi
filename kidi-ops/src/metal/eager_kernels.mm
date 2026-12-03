@@ -15,12 +15,19 @@ using runtime::Operation;
 using runtime::TensorInputs;
 namespace {
 struct Pipelines {
-    id<MTLComputePipelineState> rms, pointwise, round_to_half, greedy_token, quantize_int8;
+    id<MTLComputePipelineState> rms, rms_bf16, rms_f32_bf16, pointwise, round_to_half, greedy_token, quantize_int8;
     id<MTLComputePipelineState> audio_unfold, snake_audio, conv_transpose_fold;
-    id<MTLComputePipelineState> route_experts, residual_mix, short_convolution, l2_clip, relative_attention;
-    id<MTLComputePipelineState> blend_prologue, blend_epilogue, slice_f32, concat_f32, cast_values;
-    id<MTLComputePipelineState> quantize_cache_i8, causal_convolution, causal_convolution_state, gated_delta_rule;
-    id<MTLComputePipelineState> attention_i8;
+    id<MTLComputePipelineState> route_experts, route_experts_bf16, residual_mix;
+    id<MTLComputePipelineState> short_convolution, short_convolution_bf16, short_convolution_bf16_f32;
+    id<MTLComputePipelineState> l2_clip, l2_clip_bf16;
+    id<MTLComputePipelineState> relative_attention, relative_attention_bf16;
+    id<MTLComputePipelineState> relative_attention_d128_split, relative_attention_d128_split_bf16;
+    id<MTLComputePipelineState> relative_attention_d128_merge, relative_attention_d128_merge_bf16;
+    id<MTLComputePipelineState> blend_prologue, blend_prologue_bf16;
+    id<MTLComputePipelineState> blend_epilogue, blend_epilogue_f32_bf16, blend_epilogue_bf16;
+    id<MTLComputePipelineState> slice_f32, slice_u16, concat_f32, concat_u16, cast_values;
+    id<MTLComputePipelineState> quantize_cache_i8, quantize_cache_i8_bf16;
+    id<MTLComputePipelineState> causal_convolution, causal_convolution_state, gated_delta_rule, attention_i8;
 };
 auto pipelines() -> Result<std::shared_ptr<Pipelines>> {
     static std::mutex mutex;
@@ -59,26 +66,50 @@ auto pipelines() -> Result<std::shared_ptr<Pipelines>> {
         const auto create = [&](NSString* name) {
             return [device newComputePipelineStateWithFunction:[library newFunctionWithName:name] error:&error];
         };
+        result->rms_bf16 = create(@"rms_bf16");
+        result->rms_f32_bf16 = create(@"rms_f32_bf16");
         result->route_experts = create(@"route_experts");
+        result->route_experts_bf16 = create(@"route_experts_bf16");
         result->residual_mix = create(@"residual_mix");
         result->short_convolution = create(@"short_convolution");
+        result->short_convolution_bf16 = create(@"short_convolution_bf16");
+        result->short_convolution_bf16_f32 = create(@"short_convolution_bf16_f32");
         result->l2_clip = create(@"l2_clip");
+        result->l2_clip_bf16 = create(@"l2_clip_bf16");
         result->relative_attention = create(@"relative_attention");
+        result->relative_attention_bf16 = create(@"relative_attention_bf16");
+        result->relative_attention_d128_split = create(@"relative_attention_d128_split");
+        result->relative_attention_d128_split_bf16 = create(@"relative_attention_d128_split_bf16");
+        result->relative_attention_d128_merge = create(@"relative_attention_d128_merge");
+        result->relative_attention_d128_merge_bf16 = create(@"relative_attention_d128_merge_bf16");
         result->blend_prologue = create(@"blend_prologue");
+        result->blend_prologue_bf16 = create(@"blend_prologue_bf16");
         result->blend_epilogue = create(@"blend_epilogue");
+        result->blend_epilogue_f32_bf16 = create(@"blend_epilogue_f32_bf16");
+        result->blend_epilogue_bf16 = create(@"blend_epilogue_bf16");
         result->slice_f32 = create(@"slice_f32");
+        result->slice_u16 = create(@"slice_u16");
         result->concat_f32 = create(@"concat_f32");
+        result->concat_u16 = create(@"concat_u16");
         result->cast_values = create(@"cast_values");
         result->quantize_cache_i8 = create(@"quantize_cache_i8");
+        result->quantize_cache_i8_bf16 = create(@"quantize_cache_i8_bf16");
         result->causal_convolution = create(@"causal_convolution");
         result->causal_convolution_state = create(@"causal_convolution_state");
         result->gated_delta_rule = create(@"gated_delta_rule");
         result->attention_i8 = create(@"attention_i8");
-        if (!result->rms || !result->pointwise || !result->round_to_half || !result->greedy_token ||
-            !result->quantize_int8 || !result->audio_unfold || !result->snake_audio || !result->conv_transpose_fold ||
-            !result->route_experts || !result->residual_mix || !result->short_convolution || !result->l2_clip ||
-            !result->relative_attention || !result->blend_prologue || !result->blend_epilogue || !result->slice_f32 ||
-            !result->concat_f32 || !result->cast_values || !result->quantize_cache_i8 || !result->causal_convolution ||
+        if (!result->rms || !result->rms_bf16 || !result->rms_f32_bf16 || !result->pointwise ||
+            !result->round_to_half || !result->greedy_token || !result->quantize_int8 || !result->audio_unfold ||
+            !result->snake_audio || !result->conv_transpose_fold || !result->route_experts ||
+            !result->route_experts_bf16 || !result->residual_mix || !result->short_convolution ||
+            !result->short_convolution_bf16 || !result->short_convolution_bf16_f32 || !result->l2_clip ||
+            !result->l2_clip_bf16 || !result->relative_attention || !result->relative_attention_bf16 ||
+            !result->relative_attention_d128_split || !result->relative_attention_d128_split_bf16 ||
+            !result->relative_attention_d128_merge || !result->relative_attention_d128_merge_bf16 ||
+            !result->blend_prologue || !result->blend_prologue_bf16 || !result->blend_epilogue ||
+            !result->blend_epilogue_f32_bf16 || !result->blend_epilogue_bf16 || !result->slice_f32 ||
+            !result->slice_u16 || !result->concat_f32 || !result->concat_u16 || !result->cast_values ||
+            !result->quantize_cache_i8 || !result->quantize_cache_i8_bf16 || !result->causal_convolution ||
             !result->causal_convolution_state || !result->gated_delta_rule || !result->attention_i8)
             return std::unexpected(Error{ErrorCode::RUNTIME, "create eager Metal pipelines"});
         cached = result;
@@ -196,7 +227,8 @@ auto encode_eager(CommandBatch& batch, Operation operation, float epsilon, Tenso
                    length,
                    start,
                    inner};
-        [encoder setComputePipelineState:(*shared)->slice_f32];
+        const bool is_u16 = tensor::element_size(inputs[0].dtype()) == 2;
+        [encoder setComputePipelineState:is_u16 ? (*shared)->slice_u16 : (*shared)->slice_f32];
         auto status = bind_to(encoder, inputs[0], 0);
         if (status) status = bind_to(encoder, output, 1);
         [encoder setBytes:&geometry length:sizeof(geometry) atIndex:2];
@@ -226,7 +258,8 @@ auto encode_eager(CommandBatch& batch, Operation operation, float epsilon, Tenso
             geometry.offsets[i] = offset;
             offset += geometry.extents[i];
         }
-        [encoder setComputePipelineState:(*shared)->concat_f32];
+        const bool is_u16 = tensor::element_size(inputs[0].dtype()) == 2;
+        [encoder setComputePipelineState:is_u16 ? (*shared)->concat_u16 : (*shared)->concat_f32];
         Result<void> status;
         for (std::size_t i = 0; i < 4 && status; ++i) status = bind_to(encoder, inputs[i < inputs.size() ? i : 0], i);
         if (status) status = bind_to(encoder, output, 4);
@@ -294,7 +327,12 @@ auto encode_eager(CommandBatch& batch, Operation operation, float epsilon, Tenso
         [encoder setBuffer:(__bridge id<MTLBuffer>)view->handle offset:view->offset_bytes atIndex:index];
         return {};
     };
-    [encoder setComputePipelineState:rms                                    ? (*shared)->rms
+    id<MTLComputePipelineState> rms_pipe = (*shared)->rms;
+    if (rms && inputs[0].dtype() == tensor::DType::BF16 && output.dtype() == tensor::DType::BF16)
+        rms_pipe = (*shared)->rms_bf16;
+    else if (rms && inputs[0].dtype() == tensor::DType::F32 && output.dtype() == tensor::DType::BF16)
+        rms_pipe = (*shared)->rms_f32_bf16;
+    [encoder setComputePipelineState:rms                                    ? rms_pipe
                                      : output.dtype() == tensor::DType::F16 ? (*shared)->round_to_half
                                                                             : (*shared)->pointwise];
     Result<void> status;
@@ -314,7 +352,7 @@ auto encode_eager(CommandBatch& batch, Operation operation, float epsilon, Tenso
 }
 
 auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std::int64_t> attributes, float epsilon,
-                  TensorInputs inputs, tensor::Tensor& output) -> Result<void> {
+                  TensorInputs inputs, tensor::Tensor& output, tensor::Tensor* scratch) -> Result<void> {
     using tensor::DType;
     const auto invalid = [](const char* message) {
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, message});
@@ -323,10 +361,12 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
         const bool kv_cache = (operation == Operation::RELATIVE_ATTENTION || operation == Operation::ATTENTION) &&
                               (index == 1 || index == 2);
         const auto dt = inputs[index].dtype();
-        const bool ok = kv_cache ? (dt == DType::BF16 || dt == DType::I8) : (dt == DType::F32 || dt == DType::I32);
-        if (!ok) return invalid("fused Metal operands must be F32 (or BF16/I8 for KV caches)");
+        const bool ok = kv_cache ? (dt == DType::BF16 || dt == DType::I8)
+                                 : (dt == DType::F32 || dt == DType::BF16 || dt == DType::I32);
+        if (!ok) return invalid("fused Metal operands must be F32/BF16 (or I8 for KV caches)");
     }
-    if (output.dtype() != DType::F32 || output.numel() > UINT32_MAX) return invalid("fused Metal output is F32");
+    if ((output.dtype() != DType::F32 && output.dtype() != DType::BF16) || output.numel() > UINT32_MAX)
+        return invalid("fused Metal output must be F32 or BF16");
     auto shared = pipelines();
     if (!shared) return std::unexpected(std::move(shared.error()));
     const auto as_float = [&](std::size_t index) {
@@ -359,7 +399,8 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
                 std::uint32_t experts, top;
                 float scale;
             } geometry{u32(experts), u32(top), as_float(1)};
-            [encoder setComputePipelineState:(*shared)->route_experts];
+            [encoder setComputePipelineState:inputs[0].dtype() == DType::BF16 ? (*shared)->route_experts_bf16
+                                                                              : (*shared)->route_experts];
             bind(inputs[0], 0);
             bind(inputs[1], 1);
             bind(output, 2);
@@ -372,10 +413,15 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
             const auto& queries = inputs[sources];
             if (sources > 7 || queries.size(0) > 4)
                 return invalid("Metal residual mix supports up to 7 sources and 4 queries");
+            std::uint32_t bf16_mask = 0u;
+            for (std::size_t index = 0; index < sources; ++index)
+                if (inputs[index].dtype() == DType::BF16) bf16_mask |= (1u << index);
             const struct {
                 std::uint32_t tokens, width, sources, queries;
                 float epsilon;
-            } geometry{u32(inputs[0].size(0)), u32(queries.size(1)), u32(sources), u32(queries.size(0)), epsilon};
+                std::uint32_t bf16_mask;
+            } geometry{
+                u32(inputs[0].size(0)), u32(queries.size(1)), u32(sources), u32(queries.size(0)), epsilon, bf16_mask};
             [encoder setComputePipelineState:(*shared)->residual_mix];
             for (std::size_t index = 0; index < 7; ++index) bind(inputs[index < sources ? index : 0], index);
             bind(queries, 7);
@@ -403,6 +449,7 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
                 taps = &inputs[4];
             }
             if (taps) flags |= 1U;
+            if (residual && residual->dtype() == DType::BF16) flags |= 16U;
             const struct {
                 std::uint32_t count, channels, width, ring, groups, flags;
                 float scale;
@@ -413,7 +460,13 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
                        u32(taps ? taps->size(1) / width : 1),
                        flags,
                        epsilon};
-            [encoder setComputePipelineState:(*shared)->short_convolution];
+            const bool in_bf16 = inputs[0].dtype() == DType::BF16;
+            const bool out_bf16 = output.dtype() == DType::BF16;
+            if (!in_bf16 && out_bf16)
+                return invalid("Metal short convolution requires matching F32 output for F32 input");
+            [encoder setComputePipelineState:in_bf16 ? (out_bf16 ? (*shared)->short_convolution_bf16
+                                                                 : (*shared)->short_convolution_bf16_f32)
+                                                     : (*shared)->short_convolution];
             bind(inputs[0], 0);
             bind(padded ? inputs[0] : inputs[1], 1);
             bind(padded ? inputs[1] : inputs[2], 2);
@@ -434,7 +487,8 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
                 float threshold;
             } geometry{u32(inputs[0].numel() / width), u32(width), u32(inputs.size() > 1 ? inputs[1].numel() : 0),
                        epsilon};
-            [encoder setComputePipelineState:(*shared)->l2_clip];
+            [encoder setComputePipelineState:inputs[0].dtype() == DType::BF16 ? (*shared)->l2_clip_bf16
+                                                                              : (*shared)->l2_clip];
             bind(inputs[0], 0);
             bind(inputs[inputs.size() > 1 ? 1 : 0], 1);
             bind(output, 2);
@@ -450,6 +504,7 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
             auto accelerated = encode_relative_attention_mpp(batch, attributes, inputs, output);
             if (!accelerated) return std::unexpected(std::move(accelerated.error()));
             if (*accelerated) return {};
+            const bool bf16 = inputs[0].dtype() == DType::BF16;
             const bool has_positions = inputs.size() == 7 || inputs.size() == 9;
             const bool has_scales = inputs.size() == 9;
             const std::uint32_t kv_dtype = inputs[1].dtype() == tensor::DType::BF16 ? 0u : 1u;
@@ -475,7 +530,36 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
                        scale_stride,
                        scale_group,
                        ring_mode};
-            [encoder setComputePipelineState:(*shared)->relative_attention];
+            const bool split_decode = scratch && scratch->defined() && inputs[0].size(0) == 1 && width == 128 &&
+                                      attributes[1] > 0 && heads % attributes[1] == 0 && heads / attributes[1] <= 4 &&
+                                      (!has_scales || scale_group == 32u) && inputs[1].storage_offset() % 8 == 0 &&
+                                      inputs[2].storage_offset() % 8 == 0;
+            if (split_decode) {
+                [encoder setComputePipelineState:bf16 ? (*shared)->relative_attention_d128_split_bf16
+                                                      : (*shared)->relative_attention_d128_split];
+                bind(inputs[0], 0);
+                bind(inputs[1], 1);
+                bind(inputs[2], 2);
+                bind(inputs[3], 3);
+                bind(inputs[has_positions ? 6 : 0], 4);
+                bind(*scratch, 5);
+                [encoder setBytes:&geometry length:sizeof(geometry) atIndex:6];
+                bind(inputs[has_scales ? 7 : 0], 7);
+                bind(inputs[has_scales ? 8 : 0], 8);
+                [encoder dispatchThreadgroups:MTLSizeMake(16, u32(attributes[1]), 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [encoder setComputePipelineState:bf16 ? (*shared)->relative_attention_d128_merge_bf16
+                                                      : (*shared)->relative_attention_d128_merge];
+                bind(*scratch, 0);
+                bind(inputs[4], 1);
+                bind(inputs[5], 2);
+                bind(output, 3);
+                [encoder dispatchThreadgroups:MTLSizeMake(u32(heads), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                break;
+            }
+            [encoder setComputePipelineState:bf16 ? (*shared)->relative_attention_bf16 : (*shared)->relative_attention];
             for (std::size_t index = 0; index < 6; ++index) bind(inputs[index], index);
             bind(inputs[has_positions ? 6 : 0], 6);
             bind(output, 7);
@@ -488,11 +572,20 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
         case Operation::BLEND_PROLOGUE:
         case Operation::BLEND_EPILOGUE: {
             const bool prologue = operation == Operation::BLEND_PROLOGUE;
+            const bool out_bf16 = output.dtype() == DType::BF16;
             const struct {
                 std::uint32_t width;
                 float epsilon;
             } geometry{u32(inputs[0].size(1)), epsilon};
-            [encoder setComputePipelineState:prologue ? (*shared)->blend_prologue : (*shared)->blend_epilogue];
+            id<MTLComputePipelineState> pipe = nil;
+            if (prologue)
+                pipe = out_bf16 ? (*shared)->blend_prologue_bf16 : (*shared)->blend_prologue;
+            else if (out_bf16)
+                pipe = inputs[2].dtype() == DType::BF16 ? (*shared)->blend_epilogue_bf16
+                                                        : (*shared)->blend_epilogue_f32_bf16;
+            else
+                pipe = (*shared)->blend_epilogue;
+            [encoder setComputePipelineState:pipe];
             for (std::size_t index = 0; index < inputs.size(); ++index) bind(inputs[index], index);
             bind(output, 4);
             [encoder setBytes:&geometry length:sizeof(geometry) atIndex:5];
@@ -640,9 +733,10 @@ auto encode_conv_transpose_fold(CommandBatch& batch, const tensor::Tensor& proje
 auto encode_quantize_cache_i8(CommandBatch& batch, const tensor::Tensor& input, const tensor::Tensor& positions,
                               tensor::Tensor& cache, tensor::Tensor& scales, std::span<const std::int64_t> attributes)
     -> Result<void> {
-    if (input.dtype() != tensor::DType::F32 || positions.dtype() != tensor::DType::I32 ||
-        cache.dtype() != tensor::DType::I8 || scales.dtype() != tensor::DType::F32 || cache.dimensions() != 3 ||
-        cache.size(0) != 1 || scales.dimensions() != 2 || scales.size(0) != cache.size(1) || !scales.size(1) ||
+    if ((input.dtype() != tensor::DType::F32 && input.dtype() != tensor::DType::BF16) ||
+        positions.dtype() != tensor::DType::I32 || cache.dtype() != tensor::DType::I8 ||
+        scales.dtype() != tensor::DType::F32 || cache.dimensions() != 3 || cache.size(0) != 1 ||
+        scales.dimensions() != 2 || scales.size(0) != cache.size(1) || !scales.size(1) ||
         cache.size(2) % scales.size(1) || cache.size(2) / scales.size(1) > 32)
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Metal INT8 KV cache update"});
     const std::uint32_t mode = attributes.size() == 3 ? static_cast<std::uint32_t>(attributes[0]) : 0u;
@@ -667,7 +761,8 @@ auto encode_quantize_cache_i8(CommandBatch& batch, const tensor::Tensor& input, 
            mode,
            head_width,
            param};
-    [encoder setComputePipelineState:(*shared)->quantize_cache_i8];
+    [encoder setComputePipelineState:input.dtype() == tensor::DType::BF16 ? (*shared)->quantize_cache_i8_bf16
+                                                                          : (*shared)->quantize_cache_i8];
     auto status = bind_audio(encoder, input, 0);
     if (status) status = bind_audio(encoder, positions, 1);
     if (status) status = bind_audio(encoder, cache, 2);

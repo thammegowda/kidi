@@ -156,7 +156,7 @@ Inkling2Impl::Inkling2Impl(const YAML::Node& config)
     if (device().kind != tensor::DeviceKind::CUDA && device().kind != tensor::DeviceKind::CPU &&
         device().kind != tensor::DeviceKind::A_GPU)
         throw ops::Failure({ErrorCode::UNSUPPORTED, "Inkling-2 requires a CPU, CUDA, or Metal backend"});
-    activation_ = device().kind == tensor::DeviceKind::A_GPU ? DType::F32 : DType::BF16;
+    activation_ = DType::BF16;
     context_ = make_context();
 }
 
@@ -223,8 +223,8 @@ auto Inkling2Impl::project_bf16(const Tensor& input, const LinearBinding& bindin
                                           reinterpret_cast<std::uint16_t*>(require(output.host_bytes()).data())));
             return output;
         }
-        if (device().kind == tensor::DeviceKind::CUDA && activation_ == DType::BF16) {
-            const auto x = input.dtype() == DType::BF16 ? input : context_->cast(input, DType::BF16);
+        if (!device().profile().host && activation_ == DType::BF16) {
+            const auto x = input.dtype() == activation_ ? input : context_->cast(input, activation_);
             return context_->packed_linear(x, packed.values, packed.scales, 8, packed.group_size);
         }
         const auto x = input.dtype() == DType::F32 ? input : context_->cast(input, DType::F32);
@@ -497,7 +497,7 @@ auto Inkling2Impl::load_prepared_vq_checkpoint(const checkpoint::Weights& weight
                                                                         load_expert(prefix + ".scales"),
                                                                         load_expert(prefix + ".global"), fmt, group};
             }
-        activation_ = metal ? DType::F32 : DType::BF16;
+        activation_ = DType::BF16;
         auto context = make_context();
         context_->synchronize();
         context_ = std::move(context);
@@ -898,7 +898,7 @@ auto Inkling2Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQua
             }
         }
         if (!native) loading.synchronize();
-        activation_ = metal ? DType::F32 : DType::BF16;
+        activation_ = DType::BF16;
         auto context = make_context();
         context_->synchronize();
         context_ = std::move(context);
@@ -1334,8 +1334,12 @@ auto Inkling2Impl::attention(std::int32_t layer, const std::array<Tensor, 3>& in
     } else {
         auto k_store = require(k.reshape({1, T, kv}));
         auto v_store = require(v.reshape({1, T, kv}));
-        if (k_store.dtype() != cache.key.dtype()) k_store = context.cast(k_store, cache.key.dtype());
-        if (v_store.dtype() != cache.value.dtype()) v_store = context.cast(v_store, cache.value.dtype());
+        const bool direct_bf16 =
+            cache.key.dtype() == DType::BF16 && k_store.dtype() == DType::F32 &&
+            (device().kind == tensor::DeviceKind::CPU || device().kind == tensor::DeviceKind::A_GPU);
+        if (!direct_bf16 && k_store.dtype() != cache.key.dtype()) k_store = context.cast(k_store, cache.key.dtype());
+        if (!direct_bf16 && v_store.dtype() != cache.value.dtype())
+            v_store = context.cast(v_store, cache.value.dtype());
         context.scatter_unique_(cache.key, k_store, write_pos);
         context.scatter_unique_(cache.value, v_store, write_pos);
     }
@@ -1360,10 +1364,10 @@ auto Inkling2Impl::blend(std::int32_t layer, std::size_t stream_index, const Ten
                          const Tensor& norm) -> Tensor {
     auto& context = *context_;
     const auto& ctrl = layer_weights_[static_cast<std::size_t>(layer)].controllers[stream_index];
-    const auto pair = context.blend_prologue(destination, message, EPSILON);
+    const auto pair = context.blend_prologue(destination, message, EPSILON, activation_);
     const auto hidden = project_bf16(pair, ctrl.down);
     const auto gain_forget = project_bf16(hidden, ctrl.gain_forget);
-    return context.blend_epilogue(destination, message, gain_forget, norm, EPSILON);
+    return context.blend_epilogue(destination, message, gain_forget, norm, EPSILON, activation_);
 }
 
 auto Inkling2Impl::moe(std::int32_t layer, const Tensor& input) -> Tensor {
@@ -1626,9 +1630,10 @@ auto Inkling2Impl::run_forward(const Tensor& ids, const Tensor& positions, const
     const bool replay_prefill = device().kind == tensor::DeviceKind::CUDA && !need_logits && T >= 128 &&
                                 std::has_single_bit(static_cast<std::size_t>(T)) && !all_logits && !hidden;
     // Native decode (T == 1) and power-of-two CUDA prefill chunks run inside captured CUDA graphs across positions.
-    // Image slices depend on the request and position, so they cannot use a cached text-only CUDA graph.
-    if ((T == 1 || replay_prefill) && !stacked_experts_.empty() && context.replay_enabled() &&
-        !needs_image_step(state, static_cast<std::size_t>(T), hidden_, device())) {
+    // Image slices depend on the request and position, so they cannot use a cached text-only CUDA graph. CPU steps
+    // stay eager: short convolution, relative attention and cache updates run on the host outside captured operators.
+    if ((T == 1 || replay_prefill) && device().kind != tensor::DeviceKind::CPU && !stacked_experts_.empty() &&
+        context.replay_enabled() && !needs_image_step(state, static_cast<std::size_t>(T), hidden_, device())) {
         // Ring caches add the local write slot as a step input, after ids, positions, conv_slot (and tail_slots for
         // T > 1). Each visit passes its caches, plus their scales when INT8, so every request binds to the graph.
         const bool ring = local_positions.defined();
@@ -1703,6 +1708,11 @@ auto Inkling2Impl::run_forward(const Tensor& ids, const Tensor& positions, const
     }
     return execute_step(ids, positions, local_positions, conv_slot, tail_slots, state.visits, state.images,
                         state.position, T, all_logits, select, hidden, need_logits);
+}
+
+// Routed experts decode each weight tile once per step, so short steps leave most tokens per expert tile unused.
+auto Inkling2Impl::prefill_chunk_size(std::size_t requested) const -> std::size_t {
+    return std::max(requested, MAX_STEP_TOKENS);
 }
 
 auto Inkling2Impl::prefill(std::span<const std::int32_t> tokens, LanguageModelState& state) -> Result<void> {

@@ -91,6 +91,7 @@ public:
     auto accelerator() const -> std::string_view override;
     auto supports_state_recycling() const noexcept -> bool override { return true; }
     auto supports_prompt_lookup() const noexcept -> bool override { return true; }
+    auto prefill_chunk_size(std::size_t requested) const -> std::size_t override;
     auto supports_device_tokens() const -> bool override;
     auto create_state(std::size_t capacity) -> Result<std::unique_ptr<LanguageModelState>> override;
     auto grow_state(LanguageModelState& state, std::size_t capacity) -> Result<void> override;

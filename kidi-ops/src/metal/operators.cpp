@@ -254,7 +254,14 @@ public:
                 require(
                     metal::encode_quantize_cache_i8(stream.commands(), inputs[0], inputs[1], cache, scales, attributes));
             } else {
-                require(metal::encode_fused(stream.commands(), operation, attributes, epsilon, inputs, output));
+                Tensor scratch;
+                if (operation == Operation::RELATIVE_ATTENTION && inputs[0].size(0) == 1 &&
+                    inputs[0].size(1) == attributes[0] * 128) {
+                    const std::array scratch_shape{attributes[0] * 16 * 130};
+                    scratch = stream.acquire(scratch_shape, DType::F32);
+                }
+                require(metal::encode_fused(stream.commands(), operation, attributes, epsilon, inputs, output,
+                                            scratch.defined() ? &scratch : nullptr));
             }
         } else if (vq != VqMode::NONE) {
             const bool gated = vq == VqMode::EXPERT_GATE;
@@ -267,21 +274,31 @@ public:
             const auto k_pad = ((cols + group - 1) / group) * group;
             const auto in_rows = gated ? tokens : (tokens * top);
             const std::array x_shape{static_cast<std::int64_t>(in_rows), static_cast<std::int64_t>(k_pad)};
-            auto x_rot = stream.acquire(x_shape, DType::F32);
             Tensor route_scratch, pair_scratch, interleaved;
             const auto rows = tiled ? inputs[1].size(1) * 64 : inputs[1].size(1);
+            bool use_mpp = false;
             if (tiled) {
-                constexpr std::size_t MAX_PREFILL_FLOATS = (64 << 20) / sizeof(float);
+                constexpr std::size_t MAX_PREFILL_HALVES = (64 << 20) / sizeof(std::uint16_t);
                 if (tokens >= 16 && metal::supports_mpp() && inputs[1].storage_offset() % 16 == 0 &&
-                    (gated || tokens * top <= MAX_PREFILL_FLOATS / rows)) {
-                    const auto route_words = metal::vq_expert_route_words(tokens, top, inputs[1].size(0));
+                    (gated || tokens * top <= MAX_PREFILL_HALVES / rows)) {
+                    const auto pairs = tokens * top;
+                    const auto experts = static_cast<std::size_t>(inputs[1].size(0));
+                    const auto route_words =
+                        (tokens <= 2048 && top <= 16 && experts && experts <= 256)
+                            ? static_cast<std::int64_t>(pairs + 1 + 3 * ((pairs + 31) / 32 + experts))
+                            : std::int64_t{0};
                     if (route_words) {
                         route_scratch = stream.acquire(std::array{route_words}, DType::I32);
-                        if (!gated) {
-                            const std::array projection_shape{static_cast<std::int64_t>(tokens * top),
+                        if (gated) {
+                            const std::array sorted_shape{static_cast<std::int64_t>(pairs),
+                                                          static_cast<std::int64_t>(k_pad)};
+                            interleaved = stream.acquire(sorted_shape, DType::F16);
+                        } else {
+                            const std::array projection_shape{static_cast<std::int64_t>(pairs),
                                                               static_cast<std::int64_t>(rows)};
-                            pair_scratch = stream.acquire(projection_shape, DType::F32);
+                            pair_scratch = stream.acquire(projection_shape, DType::F16);
                         }
+                        use_mpp = true;
                     }
                 }
             } else {
@@ -303,6 +320,7 @@ public:
                     pair_scratch = stream.acquire(projection_shape, DType::F32);
                 }
             }
+            auto x_rot = stream.acquire(x_shape, use_mpp ? DType::F16 : DType::F32);
             require(metal::encode_vq_experts(stream.commands(), inputs[0], inputs[1], inputs[2], inputs[3], routes, x_rot,
                                            interleaved, pair_scratch, route_scratch, output, vq_dim, gated, gate_cap,
                                            up_cap));
@@ -444,10 +462,22 @@ public:
             invalid(inputs[index].device() != tensor::Device::apple_gpu() || !inputs[index].is_contiguous() ||
                         !inputs[index].numel(),
                     "Metal fused operands must be nonempty contiguous Apple GPU tensors");
-        if (spec.dtype != DType::F32 || inputs[0].dtype() != DType::F32)
+        const auto float_activation = [](DType dt) { return dt == DType::F32 || dt == DType::BF16; };
+        const bool bf16_capable = vq || operation == Operation::ROUTE_EXPERTS || operation == Operation::RESIDUAL_MIX ||
+                                  operation == Operation::SHORT_CONVOLUTION || operation == Operation::L2_CLIP ||
+                                  operation == Operation::RELATIVE_ATTENTION ||
+                                  operation == Operation::QUANTIZE_CACHE || operation == Operation::BLEND_PROLOGUE ||
+                                  operation == Operation::BLEND_EPILOGUE;
+        if (bf16_capable) {
+            if (!float_activation(spec.dtype) || !float_activation(inputs[0].dtype()))
+                throw ops::Failure({ErrorCode::UNSUPPORTED, std::string("Metal ") +
+                                                                std::string(runtime::operation_name(operation)) +
+                                                                " requires F32 or BF16 activations"});
+        } else if (spec.dtype != DType::F32 || inputs[0].dtype() != DType::F32) {
             throw ops::Failure({ErrorCode::UNSUPPORTED, std::string("Metal ") +
                                                             std::string(runtime::operation_name(operation)) +
                                                             " requires F32 activations"});
+        }
         if (fused)
             for (std::size_t index = 0; index < inputs.size(); ++index) {
                 const bool integer =
@@ -457,18 +487,32 @@ public:
                 const bool kv_cache =
                     (operation == Operation::RELATIVE_ATTENTION || dynamic_i8_attention) && (index == 1 || index == 2);
                 const bool qcache_dst = operation == Operation::QUANTIZE_CACHE && index == 2;
+                const bool act_operand =
+                    bf16_capable &&
+                    ((operation == Operation::RESIDUAL_MIX && index + 1 < inputs.size()) ||
+                     (operation == Operation::SHORT_CONVOLUTION &&
+                      (index == 0 || (spec.attributes.size() > 1 && index == 1) ||
+                       (spec.attributes.size() == 1 && index == 2) || (spec.attributes.size() > 1 && index >= 4))) ||
+                     (operation == Operation::RELATIVE_ATTENTION &&
+                      (index == 0 || index == 3 || index == 4 || index == 5)) ||
+                     (operation == Operation::BLEND_EPILOGUE && index == 2) ||
+                     ((operation == Operation::ROUTE_EXPERTS || operation == Operation::L2_CLIP ||
+                       operation == Operation::QUANTIZE_CACHE) &&
+                      index == 0));
                 if (kv_cache) {
                     invalid(inputs[index].dtype() != DType::BF16 && inputs[index].dtype() != DType::I8,
                             "invalid Metal attention KV cache dtype (BF16 or I8 required)");
                 } else if (qcache_dst) {
                     invalid(inputs[index].dtype() != DType::I8, "Metal INT8 cache quantization expects I8 cache");
+                } else if (act_operand) {
+                    invalid(!float_activation(inputs[index].dtype()), "invalid Metal fused activation dtype");
                 } else {
                     invalid(inputs[index].dtype() != (integer ? DType::I32 : DType::F32),
                             "invalid Metal fused operand dtype");
                 }
             }
         auto result = std::make_unique<MetalOperator>(stream_);
-        result->dtype = DType::F32;
+        result->dtype = spec.dtype;
         result->operation = operation;
         result->epsilon = spec.epsilon;
         result->attributes.assign(spec.attributes.begin(), spec.attributes.end());
@@ -541,7 +585,7 @@ public:
                             input.dimensions() != 2 || queries.size(1) != input.size(1),
                         "invalid Metal residual mix geometry");
                 for (std::size_t index = 0; index + 1 < inputs.size(); ++index)
-                    invalid(inputs[index].dtype() != DType::F32 ||
+                    invalid(!float_activation(inputs[index].dtype()) ||
                                 !std::ranges::equal(inputs[index].shape(), input.shape()),
                             "Metal residual mix source shapes and dtypes must match");
                 shape = {static_cast<std::int64_t>(queries.size(0)), static_cast<std::int64_t>(input.size(0)),
@@ -602,10 +646,16 @@ public:
         }
         if (auto fused = prepare_inkling(spec, inputs)) return fused;
         bool device_fp32 = true;
-        for (std::size_t index = 0; index < inputs.size(); ++index)
+        bool device_same_float = inputs.size() > 0 &&
+                                 (inputs[0].dtype() == DType::F32 || inputs[0].dtype() == DType::BF16) &&
+                                 spec.dtype == inputs[0].dtype();
+        for (std::size_t index = 0; index < inputs.size(); ++index) {
             device_fp32 &= inputs[index].dtype() == DType::F32 && inputs[index].device() == tensor::Device::apple_gpu();
-        if (device_fp32 && spec.operation == Operation::SLICE && inputs.size() == 1 && inputs[0].is_contiguous() &&
-            spec.attributes.size() == 3 && spec.attributes[0] >= 0 &&
+            device_same_float &=
+                inputs[index].dtype() == inputs[0].dtype() && inputs[index].device() == tensor::Device::apple_gpu();
+        }
+        if (device_same_float && spec.operation == Operation::SLICE && inputs.size() == 1 &&
+            inputs[0].is_contiguous() && spec.attributes.size() == 3 && spec.attributes[0] >= 0 &&
             static_cast<std::size_t>(spec.attributes[0]) < inputs[0].dimensions() && spec.attributes[1] >= 0 &&
             spec.attributes[2] > 0 &&
             static_cast<std::uint64_t>(spec.attributes[1]) + static_cast<std::uint64_t>(spec.attributes[2]) <=
@@ -618,7 +668,7 @@ public:
             result->shape[static_cast<std::size_t>(spec.attributes[0])] = spec.attributes[2];
             return result;
         }
-        if (device_fp32 && spec.operation == Operation::CONCAT && inputs.size() >= 1 && inputs.size() <= 4 &&
+        if (device_same_float && spec.operation == Operation::CONCAT && inputs.size() >= 1 && inputs.size() <= 4 &&
             spec.attributes.size() == 1 && spec.attributes[0] >= 0 &&
             static_cast<std::size_t>(spec.attributes[0]) < inputs[0].dimensions()) {
             const auto axis = static_cast<std::size_t>(spec.attributes[0]);
@@ -640,17 +690,24 @@ public:
                 return result;
             }
         }
+        const bool eager_rms_bf16 = spec.operation == Operation::RMS_NORM && inputs.size() == 2 &&
+                                    inputs[0].device() == tensor::Device::apple_gpu() &&
+                                    inputs[1].device() == tensor::Device::apple_gpu() &&
+                                    inputs[1].dtype() == DType::F32 &&
+                                    ((inputs[0].dtype() == DType::BF16 && spec.dtype == DType::BF16) ||
+                                     (inputs[0].dtype() == DType::F32 && spec.dtype == DType::BF16));
         const bool simple_binary =
             (spec.operation == Operation::ADD || spec.operation == Operation::MULTIPLY) &&
             (std::ranges::equal(inputs[0].shape(), inputs[1].shape()) || inputs[1].numel() == 1 ||
              (inputs[0].dimensions() > 0 && inputs[1].dimensions() == 1 && inputs[1].size(0) == inputs[0].size(-1)));
-        if (device_fp32 &&
-            (spec.operation == Operation::RMS_NORM || spec.operation == Operation::RMS_NORM_RESIDUAL ||
-             spec.operation == Operation::RMS_ROTARY || spec.operation == Operation::ROTARY ||
-             spec.operation == Operation::GELU_MULTIPLY || spec.operation == Operation::SILU_MULTIPLY ||
-             spec.operation == Operation::SILU_GATE || spec.operation == Operation::TANH ||
-             spec.operation == Operation::SIGMOID_MULTIPLY || spec.operation == Operation::STATIC_ROUND ||
-             (spec.operation == Operation::GELU && spec.attributes[0]) || simple_binary)) {
+        if (eager_rms_bf16 ||
+            (device_fp32 &&
+             (spec.operation == Operation::RMS_NORM || spec.operation == Operation::RMS_NORM_RESIDUAL ||
+              spec.operation == Operation::RMS_ROTARY || spec.operation == Operation::ROTARY ||
+              spec.operation == Operation::GELU_MULTIPLY || spec.operation == Operation::SILU_MULTIPLY ||
+              spec.operation == Operation::SILU_GATE || spec.operation == Operation::TANH ||
+              spec.operation == Operation::SIGMOID_MULTIPLY || spec.operation == Operation::STATIC_ROUND ||
+              (spec.operation == Operation::GELU && spec.attributes[0]) || simple_binary))) {
             result->eager = true;
             result->operation = spec.operation;
             result->epsilon = spec.epsilon;

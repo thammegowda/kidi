@@ -11,31 +11,32 @@ struct HadamardGeometry {
 };
 
 // Fast normalized Walsh-Hadamard transform along rows (supports block=64, block=32, or block=0 copy/pad).
-// Can run in-place (src == dst when src_cols == dst_cols) or out-of-place with zero padding (dst_cols > src_cols).
-kernel void hadamard_rows_f32(device const float* src [[buffer(0)]], device float* dst [[buffer(1)]],
-                              constant HadamardGeometry& geom [[buffer(2)]],
-                              uint2 group [[threadgroup_position_in_grid]],
-                              uint tid [[thread_index_in_threadgroup]],
-                              uint simd [[simdgroup_index_in_threadgroup]],
-                              uint lane [[thread_index_in_simdgroup]]) {
+// Supports F32/BF16 inputs and F32/BF16 outputs.
+template <typename In, typename Out>
+kernel void hadamard_rows_impl(device const In* src [[buffer(0)]], device Out* dst [[buffer(1)]],
+                               constant HadamardGeometry& geom [[buffer(2)]],
+                               uint2 group [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint simd [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
     const uint row = group.y;
     if (row >= geom.rows) return;
     if (geom.block == 0) {
         const uint col = group.x * 64 + tid;
         if (col < geom.dst_cols)
             dst[ulong(row) * geom.dst_cols + col] =
-                col < geom.src_cols ? src[ulong(row) * geom.src_cols + col] : 0.0f;
+                col < geom.src_cols ? Out(float(src[ulong(row) * geom.src_cols + col])) : Out(0.0f);
         return;
     }
     const uint b = geom.block; // 64 or 32
     const uint c0 = group.x * b;
     if (c0 >= geom.src_cols) {
         const uint col = c0 + tid;
-        if (tid < b && col < geom.dst_cols) dst[ulong(row) * geom.dst_cols + col] = 0.0f;
+        if (tid < b && col < geom.dst_cols) dst[ulong(row) * geom.dst_cols + col] = Out(0.0f);
         return;
     }
     threadgroup float buf[64];
-    float v = tid < b ? src[ulong(row) * geom.src_cols + c0 + tid] : 0.0f;
+    float v = tid < b ? float(src[ulong(row) * geom.src_cols + c0 + tid]) : 0.0f;
 
     // 5 warp-level butterfly stages (distances 1, 2, 4, 8, 16) via simd_shuffle_xor — zero shared memory!
     for (uint dist = 1; dist < 32; dist <<= 1) {
@@ -48,16 +49,95 @@ kernel void hadamard_rows_f32(device const float* src [[buffer(0)]], device floa
         const float other = buf[tid ^ 32];
         v = (simd == 0) ? (v + other) : (other - v);
         v *= 0.125f; // 1 / sqrt(64)
-        dst[ulong(row) * geom.dst_cols + c0 + tid] = v;
+        dst[ulong(row) * geom.dst_cols + c0 + tid] = Out(v);
     } else if (tid < 32) {
         v *= 0.176776695f; // 1 / sqrt(32)
-        dst[ulong(row) * geom.dst_cols + c0 + tid] = v;
+        dst[ulong(row) * geom.dst_cols + c0 + tid] = Out(v);
     }
-    // Zero-pad any trailing columns when dst_cols > src_cols (last block only)
     if (c0 + b >= geom.src_cols && geom.dst_cols > geom.src_cols) {
         const uint pad_col = geom.src_cols + tid;
-        if (pad_col < geom.dst_cols) dst[ulong(row) * geom.dst_cols + pad_col] = 0.0f;
+        if (pad_col < geom.dst_cols) dst[ulong(row) * geom.dst_cols + pad_col] = Out(0.0f);
     }
+}
+template [[host_name("hadamard_rows_f32")]] kernel void hadamard_rows_impl<float, float>(
+    device const float*, device float*, constant HadamardGeometry&, uint2, uint, uint, uint);
+template [[host_name("hadamard_rows_bf16_f32")]] kernel void hadamard_rows_impl<bfloat, float>(
+    device const bfloat*, device float*, constant HadamardGeometry&, uint2, uint, uint, uint);
+template [[host_name("hadamard_rows_f32_f16")]] kernel void hadamard_rows_impl<float, half>(
+    device const float*, device half*, constant HadamardGeometry&, uint2, uint, uint, uint);
+template [[host_name("hadamard_rows_bf16_f16")]] kernel void hadamard_rows_impl<bfloat, half>(
+    device const bfloat*, device half*, constant HadamardGeometry&, uint2, uint, uint, uint);
+
+// Same row Walsh-Hadamard transform, reading src row `sorted_pairs[group.y]` so output FP16 rows are contiguous per expert.
+template <typename In>
+kernel void hadamard_rows_f16_sorted_impl(device const In* src [[buffer(0)]],
+                                          device const uint* sorted_pairs [[buffer(1)]],
+                                          device half* dst [[buffer(2)]],
+                                          constant HadamardGeometry& geom [[buffer(3)]],
+                                          uint2 group [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]],
+                                          uint simd [[simdgroup_index_in_threadgroup]],
+                                          uint lane [[thread_index_in_simdgroup]]) {
+    const uint out_row = group.y;
+    if (out_row >= geom.rows) return;
+    const uint in_row = sorted_pairs[out_row];
+    if (geom.block == 0) {
+        const uint col = group.x * 64 + tid;
+        if (col < geom.dst_cols)
+            dst[ulong(out_row) * geom.dst_cols + col] =
+                col < geom.src_cols ? half(float(src[ulong(in_row) * geom.src_cols + col])) : half(0.0h);
+        return;
+    }
+    const uint b = geom.block;
+    const uint c0 = group.x * b;
+    if (c0 >= geom.src_cols) {
+        const uint col = c0 + tid;
+        if (tid < b && col < geom.dst_cols) dst[ulong(out_row) * geom.dst_cols + col] = half(0.0h);
+        return;
+    }
+    threadgroup float buf[64];
+    float v = tid < b ? float(src[ulong(in_row) * geom.src_cols + c0 + tid]) : 0.0f;
+    for (uint dist = 1; dist < 32; dist <<= 1) {
+        const float partner = simd_shuffle_xor(v, dist);
+        v = (lane & dist) ? (partner - v) : (v + partner);
+    }
+    if (b == 64) {
+        buf[tid] = v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float other = buf[tid ^ 32];
+        v = (simd == 0) ? (v + other) : (other - v);
+        v *= 0.125f;
+        dst[ulong(out_row) * geom.dst_cols + c0 + tid] = half(v);
+    } else if (tid < 32) {
+        v *= 0.176776695f;
+        dst[ulong(out_row) * geom.dst_cols + c0 + tid] = half(v);
+    }
+    if (c0 + b >= geom.src_cols && geom.dst_cols > geom.src_cols) {
+        const uint pad_col = geom.src_cols + tid;
+        if (pad_col < geom.dst_cols) dst[ulong(out_row) * geom.dst_cols + pad_col] = half(0.0h);
+    }
+}
+template [[host_name("hadamard_rows_f32_f16_sorted")]] kernel void hadamard_rows_f16_sorted_impl<float>(
+    device const float*, device const uint*, device half*, constant HadamardGeometry&, uint2, uint, uint, uint);
+template [[host_name("hadamard_rows_bf16_f16_sorted")]] kernel void hadamard_rows_f16_sorted_impl<bfloat>(
+    device const bfloat*, device const uint*, device half*, constant HadamardGeometry&, uint2, uint, uint, uint);
+
+struct GatherRowsGeometry {
+    uint pairs, k_pad, top;
+};
+
+// Gathers pre-rotated 16-bit rows `src[sorted_pairs[j] / top]` into contiguous expert-sorted `dst[j]` using 16B vectors.
+kernel void gather_rows_u16(device const ushort* src [[buffer(0)]], device const uint* sorted_pairs [[buffer(1)]],
+                            device ushort* dst [[buffer(2)]], constant GatherRowsGeometry& geom [[buffer(3)]],
+                            uint2 pos [[thread_position_in_grid]]) {
+    const uint row = pos.y;
+    const uint vec = pos.x;
+    const uint vecs = geom.k_pad >> 3; // 8 x 16-bit elements = 16 bytes
+    if (row >= geom.pairs || vec >= vecs) return;
+    const uint in_row = sorted_pairs[row] / geom.top;
+    const device uint4* s4 = reinterpret_cast<const device uint4*>(src + ulong(in_row) * geom.k_pad);
+    device uint4* d4 = reinterpret_cast<device uint4*>(dst + ulong(row) * geom.k_pad);
+    d4[vec] = s4[vec];
 }
 
 struct VqGeometry {
@@ -104,6 +184,51 @@ kernel void bucket_expert_routes(device const float* routes [[buffer(0)]], devic
             }
         }
         tiles[0] = n;
+    }
+}
+
+// Compact expert bucketing: writes sorted_pairs[0..pairs-1], then tiles[0] = n and (expert, begin, end) triples.
+kernel void bucket_expert_routes_compact(device const float* routes [[buffer(0)]], device uint* work [[buffer(1)]],
+                                         constant ExpertBucketGeometry& geom [[buffer(2)]],
+                                         device atomic_int* error [[buffer(3)]],
+                                         uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint counts[256];
+    threadgroup atomic_uint cursors[256];
+    for (uint e = tid; e < geom.experts; e += 128)
+        atomic_store_explicit(counts + e, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint pair = tid; pair < geom.pairs; pair += 128) {
+        const float id = routes[pair * 2];
+        if (!valid_expert_id(id, geom.experts)) {
+            atomic_store_explicit(error, 2, memory_order_relaxed);
+            continue;
+        }
+        atomic_fetch_add_explicit(counts + uint(id), 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        device uint* tiles = work + geom.pairs;
+        uint offset = 0, n = 0;
+        for (uint e = 0; e < geom.experts; ++e) {
+            const uint cnt = atomic_load_explicit(counts + e, memory_order_relaxed);
+            atomic_store_explicit(cursors + e, offset, memory_order_relaxed);
+            const uint end = offset + cnt;
+            for (uint i = offset; i < end; i += geom.tile_size) {
+                tiles[1u + 3u * n + 0u] = e;
+                tiles[1u + 3u * n + 1u] = i;
+                tiles[1u + 3u * n + 2u] = min(end, i + geom.tile_size);
+                ++n;
+            }
+            offset = end;
+        }
+        tiles[0] = n;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint pair = tid; pair < geom.pairs; pair += 128) {
+        const float id = routes[pair * 2];
+        if (!valid_expert_id(id, geom.experts)) continue;
+        const uint slot = atomic_fetch_add_explicit(cursors + uint(id), 1u, memory_order_relaxed);
+        work[slot] = pair;
     }
 }
 
@@ -439,27 +564,93 @@ kernel void vq_reduce_expert_rows_had64(device const float* partial [[buffer(0)]
     output[ulong(t) * geom.rows + row] = ((simd == 0) ? (out_sum + other) : (other - out_sum)) * 0.125f;
 }
 
+// Fused FP16-partial reduction (already multiplied by global_scale) + 64-point Walsh-Hadamard output transform.
+template <typename Out>
+kernel void vq_reduce_expert_rows_had64_f16_impl(device const half* partial [[buffer(0)]],
+                                                 device Out* output [[buffer(1)]],
+                                                 constant VqGeometry& geom [[buffer(2)]],
+                                                 uint2 group [[threadgroup_position_in_grid]],
+                                                 uint tid [[thread_index_in_threadgroup]],
+                                                 uint simd [[simdgroup_index_in_threadgroup]],
+                                                 uint lane [[thread_index_in_simdgroup]]) {
+    const uint t = group.y;
+    const uint row = group.x * 64 + tid;
+    if (t >= geom.tokens || row >= geom.rows) return;
+    float out_sum = 0.0f;
+    const ulong base_pair = ulong(t) * geom.top;
+    for (uint slot = 0; slot < geom.top; ++slot) out_sum += float(partial[(base_pair + slot) * geom.rows + row]);
+    threadgroup float buf[64];
+    for (uint dist = 1; dist < 32; dist <<= 1) {
+        const float partner = simd_shuffle_xor(out_sum, dist);
+        out_sum = (lane & dist) ? (partner - out_sum) : (out_sum + partner);
+    }
+    buf[tid] = out_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float other = buf[tid ^ 32];
+    output[ulong(t) * geom.rows + row] = Out(((simd == 0) ? (out_sum + other) : (other - out_sum)) * 0.125f);
+}
+template [[host_name("vq_reduce_expert_rows_had64_f16")]] kernel void vq_reduce_expert_rows_had64_f16_impl<float>(
+    device const half*, device float*, constant VqGeometry&, uint2, uint, uint, uint);
+template [[host_name("vq_reduce_expert_rows_had64_f16_bf16")]] kernel void vq_reduce_expert_rows_had64_f16_impl<bfloat>(
+    device const half*, device bfloat*, constant VqGeometry&, uint2, uint, uint, uint);
+
+// Branchless FP32 dot product of one 16-byte scale group (48 weights for VQ3D, 64 for VQ4D) using
+// the pre-signed 256-entry constant codebook and 128-bit vectorized loads for both codes and x_rot.
+inline float vq_group_dot_const(const device uchar* gc, const device float* xb, constant float4* lut) {
+    const uint4 w4 = *reinterpret_cast<const device uint4*>(gc);
+    const device packed_float4* x4 = reinterpret_cast<const device packed_float4*>(xb);
+    float acc = 0.0f;
+    if (VQ_DIM == 3) {
+#pragma unroll
+        for (uint p = 0u; p < 4u; ++p) {
+            const uint word = w4[p];
+            const float4 a0 = float4(x4[3u * p + 0u]);
+            const float4 a1 = float4(x4[3u * p + 1u]);
+            const float4 a2 = float4(x4[3u * p + 2u]);
+            const float4 c0 = lut[word & 255u];
+            const float4 c1 = lut[(word >> 8) & 255u];
+            const float4 c2 = lut[(word >> 16) & 255u];
+            const float4 c3 = lut[word >> 24];
+            acc += fma(a0.x, c0.x, fma(a0.y, c0.y, a0.z * c0.z));
+            acc += fma(a0.w, c1.x, fma(a1.x, c1.y, a1.y * c1.z));
+            acc += fma(a1.z, c2.x, fma(a1.w, c2.y, a2.x * c2.z));
+            acc += fma(a2.y, c3.x, fma(a2.z, c3.y, a2.w * c3.z));
+        }
+    } else {
+#pragma unroll
+        for (uint p = 0u; p < 4u; ++p) {
+            const uint word = w4[p];
+            acc += dot(float4(x4[4u * p + 0u]), lut[word & 255u]);
+            acc += dot(float4(x4[4u * p + 1u]), lut[(word >> 8) & 255u]);
+            acc += dot(float4(x4[4u * p + 2u]), lut[(word >> 16) & 255u]);
+            acc += dot(float4(x4[4u * p + 3u]), lut[word >> 24]);
+        }
+    }
+    return acc;
+}
+
 // Coalesced 4D tile-packed VQ MoE decode/small-batch gated projection:
 // 512 threads = 4 k-slices x (Gate_64 + Up_64), fusing global_scale + H_64 + softcapped SiLU * up * route_weight.
-kernel void vq_tiled_decode_gated(device const float* x_rot [[buffer(0)]], device const uchar* values [[buffer(1)]],
-                                  device const uchar* scales [[buffer(2)]],
-                                  device const float* global_scale [[buffer(3)]],
-                                  device const float* routes [[buffer(4)]], device float* output [[buffer(5)]],
-                                  constant VqGeometry& geom [[buffer(6)]], device atomic_int* error [[buffer(7)]],
-                                  uint2 group [[threadgroup_position_in_grid]],
-                                  uint tid [[thread_index_in_threadgroup]],
-                                  uint lane [[thread_index_in_simdgroup]]) {
+// Uses pre-signed constant float4 LUT and vectorized float4 x_rot loads (zero inner-loop barriers).
+template <typename Out>
+kernel void vq_tiled_decode_gated_impl(device const float* x_rot [[buffer(0)]], device const uchar* values [[buffer(1)]],
+                                       device const uchar* scales [[buffer(2)]],
+                                       device const float* global_scale [[buffer(3)]],
+                                       device const float* routes [[buffer(4)]], device Out* output [[buffer(5)]],
+                                       constant VqGeometry& geom [[buffer(6)]], device atomic_int* error [[buffer(7)]],
+                                       uint2 group [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]]) {
     const uint half_blocks = geom.rows / 128u;
     const uint pair = group.y;
     if (group.x >= half_blocks || pair >= geom.tokens * geom.top) return;
 
-    threadgroup float4 lut[128];
     threadgroup float red[3][128];
     threadgroup float had_buf[128];
+    threadgroup float had_out[128];
     threadgroup uint expert_shared;
     threadgroup uint valid_flag;
 
-    if (tid < 128u) lut[tid] = (VQ_DIM == 3) ? vq3d_lut[tid] : vq4d_lut[tid];
     if (tid == 0u) {
         const float raw_id = routes[ulong(pair) * 2ul];
         const bool ok = valid_expert_id(raw_id, geom.experts);
@@ -484,10 +675,11 @@ kernel void vq_tiled_decode_gated(device const float* x_rot [[buffer(0)]], devic
     const device uchar* blk_scales = scales + blk_idx * ulong(geom.n_groups) * 64ul + r;
     const device float* xr = x_rot + ulong(t) * geom.k_pad;
     const uint g_elems = (VQ_DIM == 3) ? 48u : 64u;
+    constant float4* lut = (VQ_DIM == 3) ? vq3d_lut_s : vq4d_lut_s;
 
     float acc = 0.0f;
     for (uint g = k_id; g < geom.n_groups; g += 4u) {
-        const float d = vq_group_dot(blk_vals + ulong(g) * 1024ul, xr + ulong(g) * g_elems, lut);
+        const float d = vq_group_dot_const(blk_vals + ulong(g) * 1024ul, xr + ulong(g) * g_elems, lut);
         acc = fma(d, float(blk_scales[ulong(g) * 64ul]), acc);
     }
     if (k_id > 0u) red[k_id - 1u][sub_tid] = acc;
@@ -495,7 +687,6 @@ kernel void vq_tiled_decode_gated(device const float* x_rot [[buffer(0)]], devic
 
     if (k_id == 0u) {
         acc += red[0][sub_tid] + red[1][sub_tid] + red[2][sub_tid];
-
         float v = acc * global_scale[ulong(expert) * geom.rows + blk * 64u + r];
         for (uint dist = 1; dist < 32; dist <<= 1) {
             const float partner = simd_shuffle_xor(v, dist);
@@ -504,54 +695,58 @@ kernel void vq_tiled_decode_gated(device const float* x_rot [[buffer(0)]], devic
         had_buf[sub_tid] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float h_out = 0.0f;
     if (k_id == 0u) {
         const float v = had_buf[sub_tid];
         const float other = had_buf[sub_tid ^ 32u];
-        h_out = ((sub_tid & 32u) == 0u ? (v + other) : (other - v)) * 0.125f;
+        had_out[sub_tid] = ((sub_tid & 32u) == 0u ? (v + other) : (other - v)) * 0.125f;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (k_id == 0u) had_buf[sub_tid] = h_out;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (k_id == 0u && sub_tid < 64u) {
         const float route_w = routes[ulong(pair) * 2ul + 1ul];
-        const float g = had_buf[sub_tid];
-        const float u = had_buf[sub_tid + 64u];
+        const float g = had_out[sub_tid];
+        const float u = had_out[sub_tid + 64u];
         const float gc = precise::tanh(g / geom.gate_cap) * geom.gate_cap;
         const float uc = precise::tanh(u / geom.up_cap) * geom.up_cap;
         const uint h = geom.rows / 2u;
-        output[ulong(pair) * h + group.x * 64u + sub_tid] = (gc / (1.0f + precise::exp(-g))) * uc * route_w;
+        output[ulong(pair) * h + group.x * 64u + sub_tid] = Out((gc / (1.0f + precise::exp(-g))) * uc * route_w);
     }
 }
+template [[host_name("vq_tiled_decode_gated")]] kernel void vq_tiled_decode_gated_impl<float>(
+    device const float*, device const uchar*, device const uchar*, device const float*, device const float*,
+    device float*, constant VqGeometry&, device atomic_int*, uint2, uint, uint);
+template [[host_name("vq_tiled_decode_gated_bf16")]] kernel void vq_tiled_decode_gated_impl<bfloat>(
+    device const float*, device const uchar*, device const uchar*, device const float*, device const float*,
+    device bfloat*, constant VqGeometry&, device atomic_int*, uint2, uint, uint);
 
 // Coalesced 4D tile-packed VQ MoE decode/small-batch down projection:
 // 512 threads = 8 slot workers x 64 rows, computing all routed experts in parallel + H_64 output Hadamard.
-kernel void vq_tiled_decode_down(device const float* x_rot [[buffer(0)]], device const uchar* values [[buffer(1)]],
-                                 device const uchar* scales [[buffer(2)]],
-                                 device const float* global_scale [[buffer(3)]],
-                                 device const float* routes [[buffer(4)]], device float* output [[buffer(5)]],
-                                 constant VqGeometry& geom [[buffer(6)]], device atomic_int* error [[buffer(7)]],
-                                 uint2 group [[threadgroup_position_in_grid]],
-                                 uint tid [[thread_index_in_threadgroup]],
-                                 uint simd [[simdgroup_index_in_threadgroup]],
-                                 uint lane [[thread_index_in_simdgroup]]) {
+// Uses pre-signed constant float4 LUT and vectorized float4 x_rot loads (zero inner-loop barriers).
+template <typename Out>
+kernel void vq_tiled_decode_down_impl(device const float* x_rot [[buffer(0)]], device const uchar* values [[buffer(1)]],
+                                      device const uchar* scales [[buffer(2)]],
+                                      device const float* global_scale [[buffer(3)]],
+                                      device const float* routes [[buffer(4)]], device Out* output [[buffer(5)]],
+                                      constant VqGeometry& geom [[buffer(6)]], device atomic_int* error [[buffer(7)]],
+                                      uint2 group [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint simd [[simdgroup_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
     const uint blocks = geom.rows / 64u;
     const uint blk = group.x, t = group.y;
     if (blk >= blocks || t >= geom.tokens) return;
 
-    threadgroup float4 lut[128];
     threadgroup float slot_sums[8][64];
     threadgroup float had_buf[64];
     threadgroup uint bad_flag;
 
-    if (tid < 128u) lut[tid] = (VQ_DIM == 3) ? vq3d_lut[tid] : vq4d_lut[tid];
     if (tid == 0u) bad_flag = 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint slot_worker = tid >> 6;
     const uint r = tid & 63u;
     const uint g_elems = (VQ_DIM == 3) ? 48u : 64u;
+    constant float4* lut = (VQ_DIM == 3) ? vq3d_lut_s : vq4d_lut_s;
     float out_sum = 0.0f;
     for (uint slot = slot_worker; slot < geom.top; slot += 8u) {
         const uint pair = t * geom.top + slot;
@@ -569,8 +764,8 @@ kernel void vq_tiled_decode_down(device const float* x_rot [[buffer(0)]], device
         const device uchar* blk_scales = scales + blk_idx * ulong(geom.n_groups) * 64ul + r;
         const device float* xr = x_rot + ulong(pair) * geom.k_pad;
         float acc = 0.0f;
-        for (uint g = 0; g < geom.n_groups; ++g) {
-            const float d = vq_group_dot(blk_vals + ulong(g) * 1024ul, xr + ulong(g) * g_elems, lut);
+        for (uint g = 0u; g < geom.n_groups; ++g) {
+            const float d = vq_group_dot_const(blk_vals + ulong(g) * 1024ul, xr + ulong(g) * g_elems, lut);
             acc = fma(d, float(blk_scales[ulong(g) * 64ul]), acc);
         }
         out_sum += acc * global_scale[ulong(expert) * geom.rows + blk * 64u + r];
@@ -592,6 +787,12 @@ kernel void vq_tiled_decode_down(device const float* x_rot [[buffer(0)]], device
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (slot_worker == 0u) {
         const float other = had_buf[r ^ 32u];
-        output[ulong(t) * geom.rows + blk * 64u + r] = ((simd == 0u) ? (total + other) : (other - total)) * 0.125f;
+        output[ulong(t) * geom.rows + blk * 64u + r] = Out(((simd == 0u) ? (total + other) : (other - total)) * 0.125f);
     }
 }
+template [[host_name("vq_tiled_decode_down")]] kernel void vq_tiled_decode_down_impl<float>(
+    device const float*, device const uchar*, device const uchar*, device const float*, device const float*,
+    device float*, constant VqGeometry&, device atomic_int*, uint2, uint, uint, uint);
+template [[host_name("vq_tiled_decode_down_bf16")]] kernel void vq_tiled_decode_down_impl<bfloat>(
+    device const float*, device const uchar*, device const uchar*, device const float*, device const float*,
+    device bfloat*, constant VqGeometry&, device atomic_int*, uint2, uint, uint, uint);

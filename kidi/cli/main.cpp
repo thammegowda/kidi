@@ -267,6 +267,11 @@ auto load_session(const kidi::cli::Namespace& arguments, const std::filesystem::
                                            "--draft-tokens requires --assistant-model or --prompt-lookup"});
     const auto draft_tokens =
         arguments.contains("draft_tokens") ? arguments.get<std::size_t>("draft_tokens") : std::size_t{3};
+    if (arguments.contains("profile_ops")) {
+        const auto mode = kidi::ops::parse_profile_mode(arguments.get<std::string>("profile_ops"));
+        if (!mode) return std::unexpected(kidi::Error{kidi::ErrorCode::INVALID_ARGUMENT, "invalid --profile-ops mode"});
+        kidi::ops::set_profile_options({.mode = *mode});
+    }
     if (arguments.contains("metal_prefill_cache_mib"))
         kidi::ops::set_metal_prefill_cache_bytes(std::min(arguments.get<std::size_t>("metal_prefill_cache_mib"),
                                                           std::numeric_limits<std::size_t>::max() >> 20)
@@ -981,6 +986,10 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
         .metavar("JSON")
         .help("optional generated audio-token dump");
     for (auto* command_parser : {&generate_parser, &serve_parser}) {
+        command_parser->add_argument("--profile-ops")
+            .dest("profile_ops")
+            .metavar("MODE")
+            .help("print per-operator times on exit: host (dispatch only) or sync (waits for each operator)");
         command_parser->add_argument("--metal-prefill-cache-mib")
             .dest("metal_prefill_cache_mib")
             .type<std::size_t>()
