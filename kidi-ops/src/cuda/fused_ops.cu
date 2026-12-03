@@ -1536,6 +1536,205 @@ __host__ __device__ inline std::int64_t cache_rows(const Launch& plan) {
     return plan.inputs[1].type == static_cast<int>(Type::U64) ? plan.attributes[8] : plan.inputs[1].shape[0];
 }
 
+/// Orthonormal 128-point Walsh-Hadamard transform across one warp (32 lanes × 4 floats/lane). Self-inverse.
+__device__ inline void hadamard128(float (&v)[4]) {
+    constexpr float INV_SQRT_128 = 0.08838834764831844F;
+    {
+        const float a = v[0], b = v[1], c = v[2], d = v[3];
+        v[0] = a + b;
+        v[1] = a - b;
+        v[2] = c + d;
+        v[3] = c - d;
+    }
+    {
+        const float a = v[0], b = v[2], c = v[1], d = v[3];
+        v[0] = a + b;
+        v[2] = a - b;
+        v[1] = c + d;
+        v[3] = c - d;
+    }
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int delta = 1; delta <= 16; delta <<= 1) {
+        const float sign = (lane & delta) ? -1.F : 1.F;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float other = __shfl_xor_sync(0xffffffff, v[i], delta);
+            v[i] = other + sign * v[i];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= INV_SQRT_128;
+}
+
+__device__ inline float read_kv_scale(const void* scales, bool f16, std::int64_t index) {
+    return f16 ? __half2float(static_cast<const __half*>(scales)[index])
+               : static_cast<const float*>(scales)[index];
+}
+
+__device__ inline void write_kv_scale(const View& view, std::int64_t index, float value) {
+    if (view.type == static_cast<int>(Type::F16))
+        static_cast<__half*>(address(view))[index] = __float2half_rn(value);
+    else
+        static_cast<float*>(address(view))[index] = value;
+}
+
+/// Quantizes rows [tokens, width] (128-dim heads) to Hadamard-rotated VQ3D U8 codes [capacity, key_heads * 44]
+/// with 2 F16/F32 variance-preserving group scales per head (22 codes = 66 dims per group, last 4 dims padded zero).
+__global__ void __launch_bounds__(128)
+    quantize_cache_vq3d(Launch plan, const float4* __restrict__ vq3d_codebook) {
+    __shared__ float4 lut[128];
+    __shared__ float half_norm2[128];
+    __shared__ float rot[4][136];
+    __shared__ float grp_ww[4][2];
+    const float4 c_init = vq3d_codebook[threadIdx.x];
+    lut[threadIdx.x] = c_init;
+    half_norm2[threadIdx.x] = 0.5F * (c_init.x * c_init.x + c_init.y * c_init.y + c_init.z * c_init.z);
+    __syncthreads();
+
+    const auto width = plan.inputs[0].shape[1];
+    const auto key_heads = width / 128;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const auto head = static_cast<std::int64_t>(blockIdx.x) * 4 + warp;
+    if (head >= key_heads) return;
+    const auto token = static_cast<std::int64_t>(blockIdx.y);
+    const auto row = static_cast<std::int64_t>(static_cast<const int*>(address(plan.inputs[1]))[token]);
+
+    float v[4];
+    const auto base = token * width + head * 128 + lane * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = read(plan.inputs[0], base + i);
+    hadamard128(v);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) rot[warp][lane * 4 + i] = v[i];
+    if (lane < 4) rot[warp][128 + lane] = 0.F;
+    __syncwarp();
+
+    // Compute group 0 (0..65) and group 1 (66..131) squared norms across the warp.
+    float ww0 = 0.F, ww1 = 0.F;
+    for (int idx = lane; idx < 66; idx += 32) {
+        const float a = rot[warp][idx];
+        const float b = rot[warp][66 + idx];
+        ww0 += a * a;
+        ww1 += b * b;
+    }
+    ww0 = warp_sum(ww0);
+    ww1 = warp_sum(ww1);
+    if (lane == 0) {
+        grp_ww[warp][0] = ww0;
+        grp_ww[warp][1] = ww1;
+    }
+    __syncwarp();
+    const float inv_rms0 = rsqrtf(fmaxf(grp_ww[warp][0] / 66.F, 1e-12F));
+    const float inv_rms1 = rsqrtf(fmaxf(grp_ww[warp][1] / 66.F, 1e-12F));
+    auto* dst_codes = static_cast<std::uint8_t*>(address(plan.inputs[2])) + row * (key_heads * 44) + head * 44;
+
+    float qq0 = 0.F, qq1 = 0.F;
+    const auto quantize_one = [&](int c_idx) {
+        const int g = c_idx < 22 ? 0 : 1;
+        const float inv_rms = g == 0 ? inv_rms0 : inv_rms1;
+        const float x0 = rot[warp][c_idx * 3] * inv_rms;
+        const float x1 = rot[warp][c_idx * 3 + 1] * inv_rms;
+        const float x2 = rot[warp][c_idx * 3 + 2] * inv_rms;
+        float best_score = 1e30F, best_dot = 0.F;
+        int best_idx = 0;
+        for (int j = 0; j < 128; ++j) {
+            const float4 c = lut[j];
+            const float dot = x0 * c.x + x1 * c.y + x2 * c.z;
+            const float score = half_norm2[j] - fabsf(dot);
+            if (score < best_score) {
+                best_score = score;
+                best_idx = j;
+                best_dot = dot;
+            }
+        }
+        dst_codes[c_idx] = static_cast<std::uint8_t>(best_idx | (best_dot < 0.F ? 0x80 : 0x00));
+        const float4 chosen = lut[best_idx];
+        const float q2 = chosen.x * chosen.x + chosen.y * chosen.y + chosen.z * chosen.z;
+        if (g == 0)
+            qq0 += q2;
+        else
+            qq1 += q2;
+    };
+    quantize_one(lane);
+    if (lane < 12) quantize_one(32 + lane);
+    qq0 = warp_sum(qq0);
+    qq1 = warp_sum(qq1);
+    if (lane == 0) {
+        const auto scale_cols = plan.inputs[3].shape[1];
+        const auto base_idx = row * scale_cols + head * 2;
+        write_kv_scale(plan.inputs[3], base_idx,
+                       (grp_ww[warp][0] > 1e-24F && qq0 > 1e-12F) ? sqrtf(grp_ww[warp][0] / qq0) : 0.F);
+        write_kv_scale(plan.inputs[3], base_idx + 1,
+                       (grp_ww[warp][1] > 1e-24F && qq1 > 1e-12F) ? sqrtf(grp_ww[warp][1] / qq1) : 0.F);
+    }
+}
+
+/// Quantizes rows [tokens, width] (128-dim heads) to Hadamard-rotated VQ4D U8 codes [capacity, width / 4]
+/// with F16/F32 variance-preserving group scales [capacity, key_heads * 2]. 4 warps (128 threads) per block.
+__global__ void __launch_bounds__(128)
+    quantize_cache_vq4d(Launch plan, const float4* __restrict__ vq4d_codebook) {
+    __shared__ float4 lut[128];
+    __shared__ float half_norm2[128];
+    const float4 c_init = vq4d_codebook[threadIdx.x];
+    lut[threadIdx.x] = c_init;
+    half_norm2[threadIdx.x] = 0.5F * (c_init.x * c_init.x + c_init.y * c_init.y + c_init.z * c_init.z +
+                                      c_init.w * c_init.w);
+    __syncthreads();
+
+    const auto width = plan.inputs[0].shape[1];
+    const auto key_heads = width / 128;
+    const auto head = static_cast<std::int64_t>(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (head >= key_heads) return;
+    const int lane = threadIdx.x & 31;
+    const auto token = static_cast<std::int64_t>(blockIdx.y);
+    const auto row = static_cast<std::int64_t>(static_cast<const int*>(address(plan.inputs[1]))[token]);
+
+    float v[4];
+    const auto base = token * width + head * 128 + lane * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = read(plan.inputs[0], base + i);
+    hadamard128(v);
+
+    const auto scale_cols = plan.inputs[3].shape[1];
+    const int groups_per_head = static_cast<int>(scale_cols / key_heads); // 2 (group=64) or 4 (group=32)
+    const int lanes_per_group = 32 / groups_per_head;                      // 16 or 8
+    const float group_size = static_cast<float>(lanes_per_group * 4);
+
+    float ww = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+    for (int offset = lanes_per_group >> 1; offset > 0; offset >>= 1)
+        ww += __shfl_xor_sync(0xffffffff, ww, offset);
+    const float inv_rms = rsqrtf(fmaxf(ww / group_size, 1e-12F));
+    const float x0 = v[0] * inv_rms, x1 = v[1] * inv_rms, x2 = v[2] * inv_rms, x3 = v[3] * inv_rms;
+
+    float best_score = 1e30F, best_dot = 0.F;
+    int best_idx = 0;
+    for (int j = 0; j < 128; ++j) {
+        const float4 c = lut[j];
+        const float dot = x0 * c.x + x1 * c.y + x2 * c.z + x3 * c.w;
+        const float score = half_norm2[j] - fabsf(dot);
+        if (score < best_score) {
+            best_score = score;
+            best_idx = j;
+            best_dot = dot;
+        }
+    }
+    const std::uint8_t code = static_cast<std::uint8_t>(best_idx | (best_dot < 0.F ? 0x80 : 0x00));
+    const float4 chosen = lut[best_idx];
+    float qq = chosen.x * chosen.x + chosen.y * chosen.y + chosen.z * chosen.z + chosen.w * chosen.w;
+    for (int offset = lanes_per_group >> 1; offset > 0; offset >>= 1)
+        qq += __shfl_xor_sync(0xffffffff, qq, offset);
+    const float scale = (ww > 1e-24F && qq > 1e-12F) ? sqrtf(ww / qq) : 0.F;
+
+    auto* dst_codes = static_cast<std::uint8_t*>(address(plan.inputs[2]));
+    dst_codes[row * (key_heads * 32) + head * 32 + lane] = code;
+    if ((lane & (lanes_per_group - 1)) == 0) {
+        const int g = lane / lanes_per_group;
+        write_kv_scale(plan.inputs[3], row * scale_cols + head * groups_per_head + g, scale);
+    }
+}
+
 /// Quantizes rows [tokens, width] to INT8 with one F32 scale per 32 columns (max |x| / 127, rounded to nearest even)
 /// and writes them to cache row `positions[token]`. One warp per 32-column group.
 __global__ void quantize_cache(Launch plan) {
@@ -1637,11 +1836,19 @@ constexpr int REL_SPLIT_STRIDE = 130; // peak, total, 128 output accumulators
 
 /// GQA-fused split-KV decode attention for width == 128 (single-token or batched U64 pointer-table caches): each
 /// block covers one (partition, key_head, token) and shares each loaded K/V cache row across all `GQA` query heads.
-template <int GQA, bool INT8>
+/// KV_MODE: 0 = BF16, 1 = INT8, 2 = VQ4D, 3 = VQ3D.
+template <int GQA, int KV_MODE>
 __global__ void __launch_bounds__(256)
-    relative_attention_d128_split(Launch plan, float* __restrict__ partials) {
+    relative_attention_d128_split(Launch plan, float* __restrict__ partials,
+                                  const float4* __restrict__ vq_codebook) {
     constexpr int WARPS = 8, WIDTH = 128;
     __shared__ float peaks[WARPS], totals[WARPS], warp_scales[WARPS], partial[WARPS][WIDTH];
+    __shared__ float4 lut[KV_MODE >= 2 ? 128 : 1];
+    __shared__ float vq3_buf[KV_MODE == 3 ? WARPS : 1][KV_MODE == 3 ? 136 : 1];
+    if constexpr (KV_MODE >= 2) {
+        if (threadIdx.x < 128) lut[threadIdx.x] = vq_codebook[threadIdx.x];
+        __syncthreads();
+    }
     const auto heads = plan.attributes[0], key_heads = plan.attributes[1], window = plan.attributes[3],
                extent = plan.attributes[4];
     const float log_alpha = attribute_float(plan, 5), log_floor = attribute_float(plan, 6);
@@ -1674,18 +1881,60 @@ __global__ void __launch_bounds__(256)
     const auto* q_base = static_cast<const __nv_bfloat16*>(address(plan.inputs[0])) + token * heads * WIDTH;
     const void* k_cache = request_base<const void>(plan.inputs[1], token);
     const void* v_cache = request_base<const void>(plan.inputs[2], token);
-    const float* key_scales = INT8 ? request_base<const float>(plan.inputs[7], token) : nullptr;
-    const float* value_scales = INT8 ? request_base<const float>(plan.inputs[8], token) : nullptr;
+    const void* key_scales = KV_MODE != 0 ? request_base<const void>(plan.inputs[7], token) : nullptr;
+    const void* value_scales = KV_MODE != 0 ? request_base<const void>(plan.inputs[8], token) : nullptr;
+    const bool f16_scales = KV_MODE >= 2 && plan.inputs[7].type == static_cast<int>(Type::F16);
     const auto column = key_head * WIDTH + lane * 4, groups = key_stride / 32;
-    const auto load = [&](const void* cache, const float* scales, std::int64_t row, float (&values)[4]) {
-        if constexpr (INT8) {
+    const auto vq_scale_cols = KV_MODE >= 2 ? plan.inputs[7].shape[1] : 0;
+    const int vq_groups_per_head = KV_MODE >= 2 ? static_cast<int>(vq_scale_cols / key_heads) : 2;
+    const int vq_group_idx = (lane * vq_groups_per_head) >> 5;
+    const auto load = [&](const void* cache, const void* scales, std::int64_t row, float (&values)[4]) {
+        if constexpr (KV_MODE == 1) {
             const auto codes = *reinterpret_cast<const char4*>(static_cast<const signed char*>(cache) +
                                                                row * key_stride + column);
-            const float factor = scales[row * groups + column / 32];
+            const float factor = static_cast<const float*>(scales)[row * groups + column / 32];
             values[0] = codes.x * factor;
             values[1] = codes.y * factor;
             values[2] = codes.z * factor;
             values[3] = codes.w * factor;
+        } else if constexpr (KV_MODE == 2) {
+            const std::uint8_t code =
+                static_cast<const std::uint8_t*>(cache)[row * (key_heads * 32) + key_head * 32 + lane];
+            const float4 c = lut[code & 0x7F];
+            float factor =
+                read_kv_scale(scales, f16_scales, row * vq_scale_cols + key_head * vq_groups_per_head + vq_group_idx);
+            if (code & 0x80) factor = -factor;
+            values[0] = c.x * factor;
+            values[1] = c.y * factor;
+            values[2] = c.z * factor;
+            values[3] = c.w * factor;
+        } else if constexpr (KV_MODE == 3) {
+            const auto* row_codes = static_cast<const std::uint8_t*>(cache) + row * (key_heads * 44) + key_head * 44;
+            const auto sc_base = row * vq_scale_cols + key_head * 2;
+            const float s0 = read_kv_scale(scales, f16_scales, sc_base);
+            const float s1 = read_kv_scale(scales, f16_scales, sc_base + 1);
+            {
+                const std::uint8_t code = row_codes[lane];
+                const float4 c = lut[code & 0x7F];
+                float factor = lane < 22 ? s0 : s1;
+                if (code & 0x80) factor = -factor;
+                vq3_buf[warp][lane * 3] = c.x * factor;
+                vq3_buf[warp][lane * 3 + 1] = c.y * factor;
+                vq3_buf[warp][lane * 3 + 2] = c.z * factor;
+            }
+            if (lane < 12) {
+                const int c_idx = 32 + lane;
+                const std::uint8_t code = row_codes[c_idx];
+                const float4 c = lut[code & 0x7F];
+                float factor = s1;
+                if (code & 0x80) factor = -factor;
+                vq3_buf[warp][c_idx * 3] = c.x * factor;
+                vq3_buf[warp][c_idx * 3 + 1] = c.y * factor;
+                vq3_buf[warp][c_idx * 3 + 2] = c.z * factor;
+            }
+            __syncwarp();
+#pragma unroll
+            for (int i = 0; i < 4; ++i) values[i] = vq3_buf[warp][lane * 4 + i];
         } else {
             load_bf16x4(static_cast<const __nv_bfloat16*>(cache) + row * key_stride + column, values);
         }
@@ -1698,6 +1947,7 @@ __global__ void __launch_bounds__(256)
         load_bf16x4(q_base + (head_base + g) * WIDTH + lane * 4, q[g]);
 #pragma unroll
         for (int i = 0; i < 4; ++i) q[g][i] *= scale;
+        if constexpr (KV_MODE >= 2) hadamard128(q[g]);
         peak[g] = -1e30F;
         total[g] = 0.F;
     }
@@ -1770,7 +2020,8 @@ __global__ void __launch_bounds__(256)
     }
 }
 
-__global__ void __launch_bounds__(128)
+template <bool VQ>
+__global__ void __launch_bounds__(VQ ? 32 : 128)
     relative_attention_d128_reduce(Launch plan, const float* __restrict__ partials) {
     __shared__ float peaks[REL_SPLIT_PARTS], totals[REL_SPLIT_PARTS], p_scales[REL_SPLIT_PARTS];
     const auto heads = plan.attributes[0];
@@ -1801,22 +2052,48 @@ __global__ void __launch_bounds__(128)
         for (int p = 0; p < REL_SPLIT_PARTS; ++p) p_scales[p] *= inv_denom;
     }
     __syncthreads();
-    const int col = threadIdx.x;
-    float sum = 0.F;
-#pragma unroll
-    for (int p = 0; p < REL_SPLIT_PARTS; ++p)
-        if (p_scales[p] > 0.F) sum += head_partials[p * REL_SPLIT_STRIDE + 2 + col] * p_scales[p];
     const auto* gate_ptr = static_cast<const __nv_bfloat16*>(address(plan.inputs[5])) + th * 128;
-    const float gate = __bfloat162float(__ldg(gate_ptr + col));
-    static_cast<__nv_bfloat16*>(address(plan.output))[th * 128 + col] =
-        __float2bfloat16(sum / (1.F + expf(-gate)));
+    auto* out_ptr = static_cast<__nv_bfloat16*>(address(plan.output)) + th * 128;
+    if constexpr (VQ) {
+        const int lane = threadIdx.x;
+        float sum[4]{};
+#pragma unroll
+        for (int p = 0; p < REL_SPLIT_PARTS; ++p) {
+            if (p_scales[p] > 0.F) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) sum[i] += head_partials[p * REL_SPLIT_STRIDE + 2 + lane * 4 + i] * p_scales[p];
+            }
+        }
+        hadamard128(sum);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int col = lane * 4 + i;
+            const float gate = __bfloat162float(__ldg(gate_ptr + col));
+            out_ptr[col] = __float2bfloat16(sum[i] / (1.F + expf(-gate)));
+        }
+    } else {
+        const int col = threadIdx.x;
+        float sum = 0.F;
+#pragma unroll
+        for (int p = 0; p < REL_SPLIT_PARTS; ++p)
+            if (p_scales[p] > 0.F) sum += head_partials[p * REL_SPLIT_STRIDE + 2 + col] * p_scales[p];
+        const float gate = __bfloat162float(__ldg(gate_ptr + col));
+        out_ptr[col] = __float2bfloat16(sum / (1.F + expf(-gate)));
+    }
 }
 
-/// Vectorized decode attention for width == 128 BF16 queries with configurable warps per head. Caches are BF16, or
-/// INT8 with one F32 scale per 32 columns (nine operands), and may be per-token U64 device pointers when batched.
-template <int WARPS, bool INT8>
-__global__ void __launch_bounds__(WARPS * 32) relative_attention_d128(Launch plan) {
+/// Vectorized decode attention for width == 128 BF16 queries with configurable warps per head. Caches are BF16 (0),
+/// INT8 (1), Hadamard-rotated VQ4D (2), or VQ3D (3), and may be per-token U64 device pointers when batched.
+template <int WARPS, int KV_MODE>
+__global__ void __launch_bounds__(WARPS * 32)
+    relative_attention_d128(Launch plan, const float4* __restrict__ vq_codebook) {
     __shared__ float peaks[WARPS], totals[WARPS], warp_scales[WARPS], partial[WARPS][128];
+    __shared__ float4 lut[KV_MODE >= 2 ? 128 : 1];
+    __shared__ float vq3_buf[KV_MODE == 3 ? WARPS : 1][KV_MODE == 3 ? 136 : 1];
+    if constexpr (KV_MODE >= 2) {
+        if (threadIdx.x < 128) lut[threadIdx.x] = vq_codebook[threadIdx.x];
+        __syncthreads();
+    }
     const auto heads = plan.attributes[0], key_heads = plan.attributes[1], window = plan.attributes[3],
                extent = plan.attributes[4];
     const float log_alpha = attribute_float(plan, 5), log_floor = attribute_float(plan, 6);
@@ -1835,19 +2112,61 @@ __global__ void __launch_bounds__(WARPS * 32) relative_attention_d128(Launch pla
         static_cast<const __nv_bfloat16*>(address(plan.inputs[0])) + (token * heads + head) * WIDTH + lane * 4;
     const void* k_cache = request_base<const void>(plan.inputs[1], token);
     const void* v_cache = request_base<const void>(plan.inputs[2], token);
-    const float* key_scales = INT8 ? request_base<const float>(plan.inputs[7], token) : nullptr;
-    const float* value_scales = INT8 ? request_base<const float>(plan.inputs[8], token) : nullptr;
-    // Each lane loads four columns of one 32-column scale group.
+    const void* key_scales = KV_MODE != 0 ? request_base<const void>(plan.inputs[7], token) : nullptr;
+    const void* value_scales = KV_MODE != 0 ? request_base<const void>(plan.inputs[8], token) : nullptr;
+    const bool f16_scales = KV_MODE >= 2 && plan.inputs[7].type == static_cast<int>(Type::F16);
+    // Each lane loads four columns of one 32-column scale group (or one VQ4D code, or VQ3D via shared buffer).
     const auto column = key_head * WIDTH + lane * 4, groups = key_stride / 32;
-    const auto load = [&](const void* cache, const float* scales, std::int64_t row, float (&values)[4]) {
-        if constexpr (INT8) {
+    const auto vq_scale_cols = KV_MODE >= 2 ? plan.inputs[7].shape[1] : 0;
+    const int vq_groups_per_head = KV_MODE >= 2 ? static_cast<int>(vq_scale_cols / key_heads) : 2;
+    const int vq_group_idx = (lane * vq_groups_per_head) >> 5;
+    const auto load = [&](const void* cache, const void* scales, std::int64_t row, float (&values)[4]) {
+        if constexpr (KV_MODE == 1) {
             const auto codes = *reinterpret_cast<const char4*>(static_cast<const signed char*>(cache) +
                                                                row * key_stride + column);
-            const float factor = scales[row * groups + column / 32];
+            const float factor = static_cast<const float*>(scales)[row * groups + column / 32];
             values[0] = codes.x * factor;
             values[1] = codes.y * factor;
             values[2] = codes.z * factor;
             values[3] = codes.w * factor;
+        } else if constexpr (KV_MODE == 2) {
+            const std::uint8_t code =
+                static_cast<const std::uint8_t*>(cache)[row * (key_heads * 32) + key_head * 32 + lane];
+            const float4 c = lut[code & 0x7F];
+            float factor =
+                read_kv_scale(scales, f16_scales, row * vq_scale_cols + key_head * vq_groups_per_head + vq_group_idx);
+            if (code & 0x80) factor = -factor;
+            values[0] = c.x * factor;
+            values[1] = c.y * factor;
+            values[2] = c.z * factor;
+            values[3] = c.w * factor;
+        } else if constexpr (KV_MODE == 3) {
+            const auto* row_codes = static_cast<const std::uint8_t*>(cache) + row * (key_heads * 44) + key_head * 44;
+            const auto sc_base = row * vq_scale_cols + key_head * 2;
+            const float s0 = read_kv_scale(scales, f16_scales, sc_base);
+            const float s1 = read_kv_scale(scales, f16_scales, sc_base + 1);
+            {
+                const std::uint8_t code = row_codes[lane];
+                const float4 c = lut[code & 0x7F];
+                float factor = lane < 22 ? s0 : s1;
+                if (code & 0x80) factor = -factor;
+                vq3_buf[warp][lane * 3] = c.x * factor;
+                vq3_buf[warp][lane * 3 + 1] = c.y * factor;
+                vq3_buf[warp][lane * 3 + 2] = c.z * factor;
+            }
+            if (lane < 12) {
+                const int c_idx = 32 + lane;
+                const std::uint8_t code = row_codes[c_idx];
+                const float4 c = lut[code & 0x7F];
+                float factor = s1;
+                if (code & 0x80) factor = -factor;
+                vq3_buf[warp][c_idx * 3] = c.x * factor;
+                vq3_buf[warp][c_idx * 3 + 1] = c.y * factor;
+                vq3_buf[warp][c_idx * 3 + 2] = c.z * factor;
+            }
+            __syncwarp();
+#pragma unroll
+            for (int i = 0; i < 4; ++i) values[i] = vq3_buf[warp][lane * 4 + i];
         } else {
             load_bf16x4(static_cast<const __nv_bfloat16*>(cache) + row * key_stride + column, values);
         }
@@ -1856,6 +2175,7 @@ __global__ void __launch_bounds__(WARPS * 32) relative_attention_d128(Launch pla
     load_bf16x4(q_ptr, q);
 #pragma unroll
     for (int i = 0; i < 4; ++i) q[i] *= scale;
+    if constexpr (KV_MODE >= 2) hadamard128(q);
     const auto* rel_ptr = static_cast<const __nv_bfloat16*>(address(plan.inputs[3])) + (token * heads + head) * extent;
     const bool rel_bf16 = plan.inputs[3].type == static_cast<int>(Type::BF16);
     float peak = -1e30F, total = 0;
@@ -1902,7 +2222,23 @@ __global__ void __launch_bounds__(WARPS * 32) relative_attention_d128(Launch pla
     __syncthreads();
     const auto* gate_ptr = static_cast<const __nv_bfloat16*>(address(plan.inputs[5])) + (token * heads + head) * WIDTH;
     auto* out_ptr = static_cast<__nv_bfloat16*>(address(plan.output)) + (token * heads + head) * WIDTH;
-    if (threadIdx.x < WIDTH) {
+    if constexpr (KV_MODE >= 2) {
+        if (warp == 0) {
+            float sum[4]{};
+#pragma unroll
+            for (int w = 0; w < WARPS; ++w) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) sum[i] = fmaf(partial[w][lane * 4 + i], warp_scales[w], sum[i]);
+            }
+            hadamard128(sum);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int col = lane * 4 + i;
+                const float gate = __bfloat162float(__ldg(gate_ptr + col));
+                out_ptr[col] = __float2bfloat16(sum[i] / (1.F + expf(-gate)));
+            }
+        }
+    } else if (threadIdx.x < WIDTH) {
         const int col = threadIdx.x;
         float sum = 0;
 #pragma unroll
@@ -2389,7 +2725,8 @@ auto relative_attention_workspace_bytes(const Descriptor& descriptor) -> std::si
            sizeof(float);
 }
 
-auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void* workspace) -> void {
+auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void* workspace,
+                     const float* vq_codebook) -> void {
     switch (operation) {
         case Op::BLOCK_SCALED_LINEAR: {
             const auto tokens = plan.elements / plan.output.shape[plan.output.rank - 1];
@@ -2485,7 +2822,10 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
             const bool bf16_kv = batched ? plan.count != 9
                                          : (plan.inputs[1].type == static_cast<int>(Type::BF16) &&
                                             plan.inputs[2].type == static_cast<int>(Type::BF16));
-            const bool int8_kv = plan.count == 9;
+            const bool vq_kv = plan.count == 9 && !batched && plan.inputs[1].type == static_cast<int>(Type::U8);
+            const bool vq3d_kv = vq_kv && plan.inputs[1].shape[1] == key_heads * 44;
+            const bool vq4d_kv = vq_kv && !vq3d_kv;
+            const bool int8_kv = plan.count == 9 && !vq_kv;
             const bool q_bf16_or_f32 =
                 plan.inputs[0].type == static_cast<int>(Type::BF16) || plan.inputs[0].type == static_cast<int>(Type::F32);
             const bool flash_aligned = aligned(plan.inputs[0]) && aligned(plan.inputs[1]) && aligned(plan.inputs[2]) &&
@@ -2546,8 +2886,10 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
                 }
                 if (flash_attention_bf16(args, stream)) break;
             }
+            const auto* vq_lut =
+                vq_codebook ? (reinterpret_cast<const float4*>(vq_codebook) + (vq3d_kv ? 0 : 128)) : nullptr;
             const bool d128 = width == 128 && plan.inputs[0].type == static_cast<int>(Type::BF16) &&
-                              (bf16_kv || int8_kv) && plan.inputs[5].type == static_cast<int>(Type::BF16) &&
+                              (bf16_kv || int8_kv || vq_kv) && plan.inputs[5].type == static_cast<int>(Type::BF16) &&
                               plan.output.type == static_cast<int>(Type::BF16);
             const auto max_keys = window > 0 ? window : kernel::cache_rows(plan);
             if (workspace && split_attention(batched, tokens, heads, key_heads, d128, max_keys)) {
@@ -2557,10 +2899,18 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
                                       static_cast<unsigned>(tokens));
                 const auto launch_split = [&](auto gqa_tag) {
                     constexpr int G = decltype(gqa_tag)::value;
-                    if (int8_kv)
-                        kernel::relative_attention_d128_split<G, true><<<split_grid, 256, 0, stream>>>(plan, partials);
+                    if (vq3d_kv)
+                        kernel::relative_attention_d128_split<G, 3><<<split_grid, 256, 0, stream>>>(plan, partials,
+                                                                                                    vq_lut);
+                    else if (vq4d_kv)
+                        kernel::relative_attention_d128_split<G, 2><<<split_grid, 256, 0, stream>>>(plan, partials,
+                                                                                                    vq_lut);
+                    else if (int8_kv)
+                        kernel::relative_attention_d128_split<G, 1><<<split_grid, 256, 0, stream>>>(plan, partials,
+                                                                                                    nullptr);
                     else
-                        kernel::relative_attention_d128_split<G, false><<<split_grid, 256, 0, stream>>>(plan, partials);
+                        kernel::relative_attention_d128_split<G, 0><<<split_grid, 256, 0, stream>>>(plan, partials,
+                                                                                                    nullptr);
                 };
                 if (gqa == 1)
                     launch_split(std::integral_constant<int, 1>{});
@@ -2570,20 +2920,33 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
                     launch_split(std::integral_constant<int, 3>{});
                 else
                     launch_split(std::integral_constant<int, 4>{});
-                kernel::relative_attention_d128_reduce<<<
-                    dim3(static_cast<unsigned>(tokens), static_cast<unsigned>(heads)), 128, 0, stream>>>(plan,
-                                                                                                         partials);
+                if (vq_kv)
+                    kernel::relative_attention_d128_reduce<true><<<
+                        dim3(static_cast<unsigned>(tokens), static_cast<unsigned>(heads)), 32, 0, stream>>>(plan,
+                                                                                                            partials);
+                else
+                    kernel::relative_attention_d128_reduce<false><<<
+                        dim3(static_cast<unsigned>(tokens), static_cast<unsigned>(heads)), 128, 0, stream>>>(plan,
+                                                                                                             partials);
             } else if (d128) {
                 const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(heads));
                 const bool few_keys = max_keys <= 256;
-                if (int8_kv && few_keys)
-                    kernel::relative_attention_d128<8, true><<<grid, 8 * 32, 0, stream>>>(plan);
+                if (vq3d_kv && few_keys)
+                    kernel::relative_attention_d128<8, 3><<<grid, 8 * 32, 0, stream>>>(plan, vq_lut);
+                else if (vq3d_kv)
+                    kernel::relative_attention_d128<32, 3><<<grid, 32 * 32, 0, stream>>>(plan, vq_lut);
+                else if (vq4d_kv && few_keys)
+                    kernel::relative_attention_d128<8, 2><<<grid, 8 * 32, 0, stream>>>(plan, vq_lut);
+                else if (vq4d_kv)
+                    kernel::relative_attention_d128<32, 2><<<grid, 32 * 32, 0, stream>>>(plan, vq_lut);
+                else if (int8_kv && few_keys)
+                    kernel::relative_attention_d128<8, 1><<<grid, 8 * 32, 0, stream>>>(plan, nullptr);
                 else if (int8_kv)
-                    kernel::relative_attention_d128<32, true><<<grid, 32 * 32, 0, stream>>>(plan);
+                    kernel::relative_attention_d128<32, 1><<<grid, 32 * 32, 0, stream>>>(plan, nullptr);
                 else if (few_keys)
-                    kernel::relative_attention_d128<8, false><<<grid, 8 * 32, 0, stream>>>(plan);
+                    kernel::relative_attention_d128<8, 0><<<grid, 8 * 32, 0, stream>>>(plan, nullptr);
                 else
-                    kernel::relative_attention_d128<32, false><<<grid, 32 * 32, 0, stream>>>(plan);
+                    kernel::relative_attention_d128<32, 0><<<grid, 32 * 32, 0, stream>>>(plan, nullptr);
             } else {
                 const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(heads));
                 kernel::relative_attention<<<grid, kernel::ATTENTION_WARPS * 32, 0, stream>>>(plan);
@@ -2591,6 +2954,20 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
             break;
         }
         case Op::QUANTIZE_CACHE: {
+            if (plan.inputs[2].type == static_cast<int>(Type::U8)) {
+                const auto key_heads = plan.inputs[0].shape[1] / 128;
+                const dim3 grid(static_cast<unsigned>((key_heads + 3) / 4),
+                                static_cast<unsigned>(plan.inputs[0].shape[0]));
+                const auto code_cols = plan.inputs[2].shape[plan.inputs[2].rank - 1];
+                if (code_cols == key_heads * 44) {
+                    const auto* vq3d_lut = reinterpret_cast<const float4*>(vq_codebook);
+                    kernel::quantize_cache_vq3d<<<grid, 128, 0, stream>>>(plan, vq3d_lut);
+                } else {
+                    const auto* vq4d_lut = reinterpret_cast<const float4*>(vq_codebook) + 128;
+                    kernel::quantize_cache_vq4d<<<grid, 128, 0, stream>>>(plan, vq4d_lut);
+                }
+                break;
+            }
             const auto groups = plan.inputs[0].shape[1] / 32;
             const dim3 grid(static_cast<unsigned>((groups + 7) / 8), static_cast<unsigned>(plan.inputs[0].shape[0]));
             kernel::quantize_cache<<<grid, 256, 0, stream>>>(plan);

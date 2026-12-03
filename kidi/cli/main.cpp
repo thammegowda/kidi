@@ -17,6 +17,7 @@
 
 #include "kidi/cli/argparse.h"
 #include "kidi/cli/main.h"
+#include "kidi/cli/options.h"
 #include "kidi/log/log.h"
 #include "kidi/audio/wav.h"
 #include "kidi/cli/index.h"
@@ -875,10 +876,10 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
     kidi::cli::ArgumentParser parser("kidi", "Run translation, transcription, text generation and TTS models.");
     parser.version("kidi " + std::string(kidi::version()));
     parser.epilog(format_model_examples());
-    parser.add_argument("--log-level")
+    parser.add_argument("-l", "--log-level")
         .dest("log_level")
-        .default_value(std::string("info"))
-        .choices({"trace", "debug", "info", "warning", "error", "off"})
+        .default_value(std::string(kidi::log::to_string(kidi::log::Level::INFO)))
+        .choices(kidi::core::enum_names<kidi::log::Level>())
         .help("stderr log verbosity; give it before the command");
     auto& commands = parser.add_subparsers().required();
 #ifdef KIDI_HAS_AGENT
@@ -899,26 +900,28 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
     auto& serve_parser = commands.add_parser("serve", "serve an OpenAI-compatible chat completions API");
     serve_parser.description("Serve /v1/chat/completions with streaming, reasoning, and tool calls over HTTP.");
     serve_parser.epilog(format_model_examples("chat"));
-    serve_parser.add_argument("--host").default_value(std::string("127.0.0.1"));
-    serve_parser.add_argument("--port").default_value<std::int32_t>(8000);
-    serve_parser.add_argument("--served-model-name")
-        .dest("served_model_name")
-        .default_value(std::string{})
-        .help("model id reported to clients (default: --model)");
-    serve_parser.add_argument("--max-active").dest("max_active").default_value<std::size_t>(1);
-    serve_parser.add_argument("--queue-size").dest("queue_size").default_value<std::size_t>(64);
-    serve_parser.add_argument("--prefix-cache-mib")
-        .dest("prefix_cache_mib")
-        .default_value<std::size_t>(0)
-        .help("keep the last request's KV state (up to this size) to reuse shared prompt prefixes");
+    {
+        auto& server = serve_parser.add_argument_group("server options");
+        server.add_argument("-H", "--host").default_value(std::string("127.0.0.1"));
+        server.add_argument("-P", "--port").default_value<std::int32_t>(8000);
+        server.add_argument("--served-model-name")
+            .dest("served_model_name")
+            .default_value(std::string{})
+            .help("model id reported to clients (default: --model)");
+        server.add_argument("--max-active").dest("max_active").default_value<std::size_t>(1);
+        server.add_argument("--queue-size").dest("queue_size").default_value<std::size_t>(64);
+        server.add_argument("--prefix-cache-mib")
+            .dest("prefix_cache_mib")
+            .default_value<std::size_t>(0)
+            .help("keep the last request's KV state (up to this size) to reuse shared prompt prefixes");
+    }
 #ifdef KIDI_HAS_AGENT
     kidi::cli::configure_managed_serve_parser(serve_parser);
 #endif
     auto& transcribe_parser = commands.add_parser("transcribe", "transcribe a 16 kHz WAV file with Whisper");
     transcribe_parser.description(
         "Transcribe or translate speech with Whisper Tiny, Base, Small, Large-v3, or Large-v3-Turbo. Long WAV files "
-        "are processed "
-        "in bounded windows with one loaded model.");
+        "are processed in bounded windows with one loaded model.");
     transcribe_parser.epilog(format_model_examples("asr"));
     auto& synthesize_parser = commands.add_parser("synthesize", "synthesize speech from text");
     synthesize_parser.description("Synthesize a mono WAV file with a TTS model.");
@@ -929,23 +932,18 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
         .metavar("N")
         .help("active concurrent requests (default: 1 with --assistant-model, else 4)");
     generate_parser.add_argument("--queue-size").dest("queue_size").default_value<std::size_t>(64);
+
     for (auto* command_parser :
          {&translate_parser, &generate_parser, &serve_parser, &transcribe_parser, &synthesize_parser}) {
-        command_parser->add_argument("-m", "--model")
-            .type<std::filesystem::path>()
-            .required()
-            .metavar("MODEL")
-            .help("local directory or @owner/model");
-        command_parser->add_argument("-c", "--cache")
-            .type<std::filesystem::path>()
-            .default_value(kidi::checkpoint::Hub::default_cache())
-            .help("Hugging Face model cache directory");
-        command_parser->add_argument("--backend")
-            .default_value(std::string("auto"))
-            .help("auto (CUDA, Metal, then CPU), ynnpack, mps, vulkan, npu, or cuda[:INDEX]");
-        command_parser->add_argument("-j", "--threads").default_value<std::int32_t>(4);
-        command_parser->add_argument("--profile").action(kidi::cli::Action::STORE_TRUE);
+        kidi::cli::add_model_options(*command_parser);
+        kidi::cli::add_runtime_options(*command_parser);
     }
+    for (auto* command_parser : {&generate_parser, &serve_parser}) {
+        kidi::cli::add_quantization_options(*command_parser);
+        kidi::cli::add_chat_options(*command_parser);
+        kidi::cli::add_speculative_options(*command_parser);
+    }
+
     transcribe_parser.add_argument("-i", "--in")
         .dest("input")
         .type<std::filesystem::path>()
@@ -957,23 +955,24 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
         .default_value(std::string("-"))
         .metavar("FILE")
         .help("transcript file, or '-' for stdout");
-    transcribe_parser.add_argument("--language").default_value(std::string("auto")).metavar("CODE");
+    transcribe_parser.add_argument("-L", "--language").default_value(std::string("auto")).metavar("CODE");
     transcribe_parser.add_argument("--task")
         .default_value(std::string("transcribe"))
         .choices({"transcribe", "translate"});
-    transcribe_parser.add_argument("--max-new-tokens").dest("max_new_tokens").default_value<std::size_t>(128);
+    transcribe_parser.add_argument("-n", "--max-new-tokens").dest("max_new_tokens").default_value<std::size_t>(128);
     transcribe_parser.add_argument("--chunk-seconds")
         .dest("chunk_seconds")
         .default_value<std::size_t>(30)
         .help("audio seconds per window (1 to 30); output is flushed after each window");
-    synthesize_parser.add_argument("--text").required().help("text to synthesize");
+
+    synthesize_parser.add_argument("-t", "--text").required().help("text to synthesize");
     synthesize_parser.add_argument("-o", "--out")
         .dest("output")
         .type<std::filesystem::path>()
         .required()
         .metavar("WAV")
         .help("24 kHz mono WAV output");
-    synthesize_parser.add_argument("--language").default_value(std::string{}).metavar("NAME");
+    synthesize_parser.add_argument("-L", "--language").default_value(std::string{}).metavar("NAME");
     synthesize_parser.add_argument("--duration")
         .default_value(std::string("auto"))
         .metavar("auto|SECONDS")
@@ -993,79 +992,11 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
         .type<std::filesystem::path>()
         .metavar("JSON")
         .help("optional generated audio-token dump");
-    for (auto* command_parser : {&generate_parser, &serve_parser}) {
-        command_parser->add_argument("--profile-ops")
-            .dest("profile_ops")
-            .metavar("MODE")
-            .help("print per-operator times on exit: host (dispatch only) or sync (waits for each operator)");
-        command_parser->add_argument("--metal-prefill-cache-mib")
-            .dest("metal_prefill_cache_mib")
-            .type<std::size_t>()
-            .metavar("MIB")
-            .help("limit expanded FP16 weights Metal keeps for faster prefill (default: unlimited; 0 saves memory)");
-        command_parser->add_argument("--cache-tokens")
-            .dest("cache_tokens")
-            .default_value<std::size_t>(16384)
-            .help("budget for reserved dense context tokens");
-        command_parser->add_argument("--max-new-tokens").dest("max_new_tokens").default_value<std::size_t>(0);
-        command_parser->add_argument("--context-size").dest("context_size").default_value<std::size_t>(0);
-        command_parser->add_argument("--prefill-chunk-size").dest("prefill_chunk_size").default_value<std::size_t>(128);
-        command_parser->add_argument("--ignore-eos").dest("ignore_eos").action(kidi::cli::Action::STORE_TRUE);
-        command_parser->add_argument("--full-attention-cache")
-            .dest("full_attention_cache")
-            .action(kidi::cli::Action::STORE_TRUE)
-            .help("disable CPU local-history cropping for the previous numerical path");
-        command_parser->add_argument("--precision")
-            .default_value(std::string("checkpoint"))
-            .choices({"checkpoint", "bf16", "q8", "q4", "vq3d-hybrid"})
-            .help(
-                "weight and compute policy: checkpoint (stored format), bf16 (reference), q8 (INT8 per channel, "
-                "packed at load), q4 (INT4 in groups of 128, packed at load), vq3d-hybrid (Inkling-2 VQ experts)");
-        command_parser->add_argument("--kv-cache-precision")
-            .dest("kv_cache_precision")
-            .default_value(std::string("auto"))
-            .choices({"auto", "fp32", "bf16", "int8"})
-            .help("KV-cache storage policy; auto picks the model and device default");
-        command_parser->add_argument("--packed-prefill")
-            .dest("packed_prefill")
-            .action(kidi::cli::Action::STORE_TRUE)
-            .help("use packed GEMM for prefill; default may cache FP16 matrices for native QAT");
-        command_parser->add_argument("--dense-lm-head")
-            .dest("dense_lm_head")
-            .action(kidi::cli::Action::STORE_TRUE)
-            .help("disable checkpoint lm_head.hnsw discovery and use the exact dense head");
-        command_parser->add_argument("--assistant-model")
-            .dest("assistant_model")
-            .default_value(std::filesystem::path{})
-            .metavar("MODEL")
-            .help("local directory or @owner/model assistant for speculative decoding");
-        command_parser->add_argument("--draft-tokens")
-            .dest("draft_tokens")
-            .type<std::size_t>()
-            .metavar("N")
-            .help("adaptive draft cap, 1 to 16 (default: 7 for --mtp, 3 for assistant/prompt lookup)");
-        command_parser->add_argument("--mtp")
-            .dest("mtp")
-            .action(kidi::cli::Action::STORE_TRUE)
-            .help("enable built-in MTP speculative decoding (e.g. Inkling-2 on Metal); greedy decoding only");
-        command_parser->add_argument("--prompt-lookup")
-            .dest("prompt_lookup")
-            .action(kidi::cli::Action::STORE_TRUE)
-            .help("draft repeated prompt/history tokens for CPU Inkling-2; greedy decoding only");
-    }
 
     auto& inspect_parser = commands.add_parser("inspect", "inspect a model package");
     inspect_parser.description("Inspect an RTG, Gemma 4, OmniVoice, Kokoro, or direct Whisper model package.");
     inspect_parser.epilog(format_model_examples());
-    inspect_parser.add_argument("-m", "--model")
-        .type<std::filesystem::path>()
-        .required()
-        .metavar("MODEL")
-        .help("local directory or @owner/model");
-    inspect_parser.add_argument("-c", "--cache")
-        .type<std::filesystem::path>()
-        .default_value(kidi::checkpoint::Hub::default_cache())
-        .help("Hugging Face model cache directory");
+    kidi::cli::add_model_options(inspect_parser);
 
     translate_parser.add_argument("-b", "--beam-size").type<std::int32_t>().metavar("N").help("RTG beam size");
     translate_parser.add_argument("-x", "--max-extra-tokens")
@@ -1090,18 +1021,7 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
         .type<std::int32_t>()
         .metavar("N")
         .help("bounded input window for length grouping (default: batch-size; maximum 4096)");
-    for (auto* command_parser : {&translate_parser, &generate_parser}) {
-        command_parser->add_argument("-i", "--in")
-            .dest("input")
-            .default_value(std::string("-"))
-            .metavar("FILE")
-            .help("input file, or '-' for stdin");
-        command_parser->add_argument("-o", "--out")
-            .dest("output")
-            .default_value(std::string("-"))
-            .metavar("FILE")
-            .help("output file, or '-' for stdout");
-    }
+    for (auto* command_parser : {&translate_parser, &generate_parser}) kidi::cli::add_io_options(*command_parser);
 
     try {
         const auto arguments = parser.parse_args(argc, argv);

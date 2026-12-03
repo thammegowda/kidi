@@ -138,6 +138,7 @@ public:
     auto required(bool value = true) noexcept -> Argument&;
     auto action(Action value) -> Argument&;
     auto choices(std::initializer_list<std::string_view> values) -> Argument&;
+    auto choices(std::span<const std::string_view> values) -> Argument&;
 
     template <typename T>
     auto type() -> Argument& {
@@ -155,6 +156,7 @@ public:
     }
 
 private:
+    friend class ArgumentGroup;
     friend class ArgumentParser;
 
     explicit Argument(std::vector<std::string> names);
@@ -171,6 +173,7 @@ private:
     std::vector<std::string> choices_;
     bool optional_;
     bool required_;
+    bool grouped_ = false;
     Action action_ = Action::STORE;
     std::function<std::any(std::string_view)> converter_ = [](std::string_view value) {
         return std::any(std::string(value));
@@ -180,6 +183,32 @@ private:
 };
 
 class ArgumentParser;
+
+class ArgumentGroup {
+public:
+    ArgumentGroup(const ArgumentGroup&) = delete;
+    auto operator=(const ArgumentGroup&) -> ArgumentGroup& = delete;
+
+    template <typename... Names>
+    auto add_argument(std::string name, Names&&... aliases) -> Argument& {
+        std::vector<std::string> names;
+        names.reserve(1 + sizeof...(Names));
+        names.push_back(std::move(name));
+        (names.emplace_back(std::forward<Names>(aliases)), ...);
+        return add_argument(std::move(names));
+    }
+
+private:
+    friend class ArgumentParser;
+
+    ArgumentGroup(ArgumentParser& owner, std::string title, std::string description);
+    auto add_argument(std::vector<std::string> names) -> Argument&;
+
+    ArgumentParser& owner_;
+    std::string title_;
+    std::string description_;
+    std::vector<const Argument*> arguments_;
+};
 
 class Subparsers {
 public:
@@ -234,6 +263,7 @@ public:
         return add_argument(std::move(names));
     }
 
+    auto add_argument_group(std::string title, std::string description = {}) -> ArgumentGroup&;
     auto add_subparsers(std::string destination = "command") -> Subparsers&;
 
     auto parse_args(int argc, const char* const argv[]) const -> Namespace;
@@ -242,6 +272,7 @@ public:
     auto format_help() const -> std::string;
 
 private:
+    friend class ArgumentGroup;
     friend class Subparsers;
 
     auto add_argument(std::vector<std::string> names) -> Argument&;
@@ -249,15 +280,18 @@ private:
     auto validate_arguments(const std::unordered_set<const Argument*>& seen) const -> void;
     [[noreturn]] auto fail(std::string message) const -> void;
 
+    static auto argument_label(const Argument& argument) -> std::string;
     static auto argument_help(const Argument& argument) -> std::string;
     static auto append_rows(std::string& output, std::string_view heading,
-                            const std::vector<std::pair<std::string, std::string>>& rows) -> void;
+                            const std::vector<std::pair<std::string, std::string>>& rows,
+                            std::string_view description = {}) -> void;
 
     std::string program_;
     std::string description_;
     std::string epilog_;
     std::optional<std::string> version_;
     std::vector<std::unique_ptr<Argument>> arguments_;
+    std::vector<std::unique_ptr<ArgumentGroup>> groups_;
     std::unordered_map<std::string, Argument*> options_;
     std::vector<Argument*> positionals_;
     std::unique_ptr<Subparsers> subparsers_;

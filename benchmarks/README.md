@@ -96,7 +96,7 @@ perplexity:
 ```bash
 build-release/kidi_eval_kl -m MODEL --backend mps --precision checkpoint \
   -i prompts.jsonl --save-ref .cache/benchmarks/ref.bin
-build-release/kidi_eval_kl -m MODEL --backend mps --precision vq3d-hybrid \
+build-release/kidi_eval_kl -m MODEL --backend mps --precision vq3d-compact \
   -i prompts.jsonl --ref .cache/benchmarks/ref.bin
 ```
 

@@ -140,4 +140,28 @@ TEST_F(ArgparseTest, AppendsEpilogToHelp) {
     EXPECT_TRUE(help.output().ends_with("\nexample --model IDs:\n  demo  @org/model\n"));
 }
 
+TEST(ArgparseGroupTest, GroupsRenderSeparatelyAndParseShortFlags) {
+    kidi::cli::ArgumentParser parser("demo", "grouped options demo");
+    constexpr std::array<std::string_view, 3> PRECISIONS{"checkpoint", "bf16", "vq3d-compact"};
+    auto& runtime = parser.add_argument_group("runtime options", "Device and thread settings.");
+    runtime.add_argument("-d", "--backend").default_value(std::string("auto")).help("execution backend");
+    auto& quant = parser.add_argument_group("quantization & context");
+    quant.add_argument("-q", "--precision").choices(PRECISIONS).default_value(std::string("checkpoint"));
+
+    constexpr std::array<std::string_view, 1> HELP{"--help"};
+    const auto help = parser.parse_args(HELP);
+    EXPECT_EQ(help.status(), kidi::cli::ParseStatus::HELP);
+    EXPECT_TRUE(contains(help.output(), "\nruntime options:\n  Device and thread settings.\n"));
+    EXPECT_TRUE(contains(help.output(), "-d, --backend BACKEND"));
+    EXPECT_TRUE(contains(help.output(), "\nquantization & context:\n"));
+    EXPECT_TRUE(contains(help.output(), "-q, --precision {checkpoint,bf16,vq3d-compact}"));
+
+    constexpr std::array<std::string_view, 4> ARGS{"-d", "cuda:0", "-q", "vq3d-compact"};
+    const auto parsed = parser.parse_args(ARGS);
+    EXPECT_EQ(parsed.get<std::string>("backend"), "cuda:0");
+    EXPECT_EQ(parsed.get<std::string>("precision"), "vq3d-compact");
+
+    EXPECT_THROW(quant.add_argument("-d", "--dup"), std::logic_error);
+}
+
 } // namespace

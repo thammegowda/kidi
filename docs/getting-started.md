@@ -174,7 +174,7 @@ conversation keeps activation memory bounded, and varied prompt lengths reuse th
 ./build-release/kidi agent -m @thinkingmachines/Inkling-2-Mini --backend mps
 ```
 
-The managed server defaults to `vq3d-hybrid` weights and BF16 KV storage for Inkling-2 on Metal.
+The managed server defaults to `vq3d-compact` weights and BF16 KV storage for Inkling-2 on Metal.
 With prepared VQ checkpoints, the input embedding table stays file-backed; only the requested rows are staged
 on the GPU. Aligned packed dense projections bind directly to read-only file mappings on Metal. The packed
 expert banks are still copied at startup to avoid slowing down decode. Use `--kv-cache-precision int8` to
@@ -245,10 +245,10 @@ Metal Inkling2 also supports **MTP speculative decoding** (`--mtp`) using the bu
 
 ```bash
 ./build-release/kidi agent -m @thinkingmachines/Inkling-2-Mini \
-  --backend mps --precision vq3d-hybrid --mtp --restart
+  --backend mps --precision vq3d-compact --mtp --restart
 # Or one-shot generate:
 ./build-release/kidi generate -m @thinkingmachines/Inkling-2-Mini \
-  --backend mps --precision vq3d-hybrid --mtp --draft-tokens 7 --in prompts.jsonl
+  --backend mps --precision vq3d-compact --mtp --draft-tokens 7 --in prompts.jsonl
 ```
 
 `--mtp` defaults `--draft-tokens` to `7` (up to the draft block size of 8), runs greedy single-request verification

@@ -32,6 +32,12 @@ struct AttentionI8Geometry {
 };
 /// Metal 4 Flash-style tiled relative attention (head width 128, tokens >= 16); returns false when Metal 4 is
 /// unavailable so callers fall back to the Metal 3 kernel.
+/// Quantizes 128-dim KV heads into Hadamard-rotated VQ3D/VQ4D U8 codes and F16/F32 scales.
+auto encode_quantize_cache_vq(CommandBatch& batch, const tensor::Tensor& input, const tensor::Tensor& positions,
+                              tensor::Tensor& cache, tensor::Tensor& scales) -> Result<void>;
+/// Relative attention over Hadamard-rotated VQ3D/VQ4D U8 KV caches (width == 128), with 16-way split-KV decode.
+auto encode_relative_attention_vq(CommandBatch& batch, std::span<const std::int64_t> attributes, TensorInputs inputs,
+                                  tensor::Tensor& output, tensor::Tensor* scratch) -> Result<void>;
 auto encode_relative_attention_mpp(CommandBatch& batch, std::span<const std::int64_t> attributes,
                                    runtime::TensorInputs inputs, tensor::Tensor& output) -> Result<bool>;
 auto encode_attention_i8_mpp(CommandBatch& batch, const AttentionI8Geometry& geometry, runtime::TensorInputs inputs,

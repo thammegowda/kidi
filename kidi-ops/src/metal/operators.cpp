@@ -259,8 +259,11 @@ public:
             if (operation == Operation::QUANTIZE_CACHE) {
                 auto cache = inputs[2];
                 auto scales = inputs[3];
-                require(metal::encode_quantize_cache_i8(stream.commands(), inputs[0], inputs[1], cache, scales,
-                                                        attributes));
+                if (cache.dtype() == DType::U8)
+                    require(metal::encode_quantize_cache_vq(stream.commands(), inputs[0], inputs[1], cache, scales));
+                else
+                    require(metal::encode_quantize_cache_i8(stream.commands(), inputs[0], inputs[1], cache, scales,
+                                                            attributes));
             } else {
                 Tensor scratch;
                 if (operation == Operation::RELATIVE_ATTENTION && inputs[0].size(0) >= 1 && inputs[0].size(0) <= 15 &&
@@ -509,6 +512,8 @@ public:
                 const bool kv_cache =
                     (operation == Operation::RELATIVE_ATTENTION || dynamic_i8_attention) && (index == 1 || index == 2);
                 const bool qcache_dst = operation == Operation::QUANTIZE_CACHE && index == 2;
+                const bool kv_scale = (operation == Operation::RELATIVE_ATTENTION && (index == 7 || index == 8)) ||
+                                      (operation == Operation::QUANTIZE_CACHE && index == 3);
                 const bool act_operand =
                     bf16_capable &&
                     ((operation == Operation::RESIDUAL_MIX && index + 1 < inputs.size()) ||
@@ -522,10 +527,15 @@ public:
                        operation == Operation::QUANTIZE_CACHE) &&
                       index == 0));
                 if (kv_cache) {
-                    invalid(inputs[index].dtype() != DType::BF16 && inputs[index].dtype() != DType::I8,
-                            "invalid Metal attention KV cache dtype (BF16 or I8 required)");
+                    invalid(inputs[index].dtype() != DType::BF16 && inputs[index].dtype() != DType::I8 &&
+                                inputs[index].dtype() != DType::U8,
+                            "invalid Metal attention KV cache dtype (BF16, I8, or U8 required)");
                 } else if (qcache_dst) {
-                    invalid(inputs[index].dtype() != DType::I8, "Metal INT8 cache quantization expects I8 cache");
+                    invalid(inputs[index].dtype() != DType::I8 && inputs[index].dtype() != DType::U8,
+                            "Metal cache quantization expects I8 or U8 cache");
+                } else if (kv_scale) {
+                    invalid(inputs[index].dtype() != DType::F32 && inputs[index].dtype() != DType::F16,
+                            "Metal KV cache scales must be F32 or F16");
                 } else if (act_operand) {
                     invalid(!float_activation(inputs[index].dtype()), "invalid Metal fused activation dtype");
                 } else {

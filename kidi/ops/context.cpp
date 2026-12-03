@@ -1721,17 +1721,26 @@ auto Context::quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input
     if (device().kind == tensor::DeviceKind::A_GPU || device().kind == tensor::DeviceKind::CUDA) {
         // U64 cache/scales are per-request pointer tables (batched CUDA decode), validated by the CUDA runtime.
         const bool batched = device().kind == tensor::DeviceKind::CUDA && cache.dtype() == tensor::DType::U64;
-        if (!input.dimensions() || input.size(0) == 0 ||
-            (!batched &&
-             (input.dimensions() != 3 || cache.dimensions() != 3 || cache.size(0) != 1 || input.size(1) == 0 ||
-              input.size(2) == 0 || cache.size(2) != input.size(1) * input.size(2) ||
-              cache.dtype() != tensor::DType::I8 || scales.dimensions() != 2 || scales.size(0) != cache.size(1) ||
-              scales.size(1) == 0 || scales.size(1) % input.size(1) || cache.size(2) % scales.size(1) ||
-              (device().kind == tensor::DeviceKind::A_GPU ? cache.size(2) / scales.size(1) > 32
-                                                          : cache.size(2) / scales.size(1) != 32) ||
-              scales.dtype() != tensor::DType::F32 || positions.dtype() != tensor::DType::I32 ||
-              positions.dimensions() != 1 || positions.size(0) != input.size(0))))
-            throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid GPU INT8 cache update"});
+        const bool vq = cache.dtype() == tensor::DType::U8;
+        const bool valid_dense_shape =
+            !batched && input.dimensions() == 3 && cache.dimensions() == 3 && cache.size(0) == 1 &&
+            input.size(1) > 0 && input.size(2) > 0 && (cache.dtype() == tensor::DType::I8 || vq) &&
+            scales.dimensions() == 2 && scales.size(0) == cache.size(1) && positions.dtype() == tensor::DType::I32 &&
+            positions.dimensions() == 1 && positions.size(0) == input.size(0);
+        const bool valid_cols =
+            valid_dense_shape &&
+            (vq ? (input.size(2) == 128 && (cache.size(2) == input.size(1) * 32 || cache.size(2) == input.size(1) * 44))
+                : (cache.size(2) == input.size(1) * input.size(2)));
+        const bool valid_scales =
+            valid_dense_shape &&
+            (vq ? (input.size(2) == 128 && scales.size(1) == input.size(1) * 2 &&
+                   (scales.dtype() == tensor::DType::F16 || scales.dtype() == tensor::DType::F32))
+                : (scales.dtype() == tensor::DType::F32 && scales.size(1) != 0 && scales.size(1) % input.size(1) == 0 &&
+                   cache.size(2) % scales.size(1) == 0 &&
+                   (device().kind == tensor::DeviceKind::A_GPU ? cache.size(2) / scales.size(1) <= 32
+                                                               : cache.size(2) / scales.size(1) == 32)));
+        if (!input.dimensions() || input.size(0) == 0 || (!batched && (!valid_cols || !valid_scales)))
+            throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid GPU quantized cache update"});
         if (device().kind == tensor::DeviceKind::A_GPU && norm != CacheNorm::NONE) {
             auto flat = require(input.reshape(
                 {static_cast<std::int64_t>(input.size(0)), static_cast<std::int64_t>(input.numel() / input.size(0))}));

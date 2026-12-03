@@ -45,41 +45,19 @@ auto parse_level_token(std::string_view raw) -> std::optional<Level> {
     std::string lower;
     lower.reserve(raw.size());
     for (unsigned char ch : raw) lower.push_back(static_cast<char>(std::tolower(ch)));
-    if (lower == "trace") return Level::TRACE;
-    if (lower == "debug") return Level::DEBUG;
-    if (lower == "info") return Level::INFO;
-    if (lower == "warn" || lower == "warning") return Level::WARN;
-    if (lower == "err" || lower == "error") return Level::ERROR;
-    if (lower == "critical") return Level::CRITICAL;
-    if (lower == "off") return Level::OFF;
+    if (const auto parsed = core::parse_enum<Level>(lower)) return parsed;
+    if (lower == "warn") return Level::WARNING;
+    if (lower == "err") return Level::ERROR;
     return std::nullopt;
 }
 
-auto level_label(Level level) -> std::string_view {
-    switch (level) {
-        case Level::TRACE:
-            return "trace";
-        case Level::DEBUG:
-            return "debug";
-        case Level::INFO:
-            return "info";
-        case Level::WARN:
-            return "warning";
-        case Level::ERROR:
-            return "error";
-        case Level::CRITICAL:
-            return "critical";
-        case Level::OFF:
-            return "off";
-    }
-    return "info";
-}
+auto level_label(Level level) -> std::string_view { return to_string(level); }
 
 auto level_ansi(Level level) -> std::string_view {
     switch (level) {
         case Level::INFO:
             return "\033[32m";
-        case Level::WARN:
+        case Level::WARNING:
             return "\033[33m\033[1m";
         case Level::ERROR:
         case Level::CRITICAL:

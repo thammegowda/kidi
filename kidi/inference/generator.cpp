@@ -396,7 +396,7 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
             }
         }
         const auto checkpoint_bf16 = !qat && options.precision == core::InferencePrecision::BF16;
-        const auto vq_mode = options.precision == core::InferencePrecision::VQ3D_HYBRID;
+        const auto vq_mode = options.precision == core::InferencePrecision::VQ3D_COMPACT;
         const auto model_type = config["model"]["type"].as<std::string>();
         const auto cuda_w8a16 =
             options.device.kind == tensor::DeviceKind::CUDA && options.precision == core::InferencePrecision::Q8;

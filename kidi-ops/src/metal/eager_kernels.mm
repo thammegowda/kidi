@@ -368,10 +368,12 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
     for (std::size_t index = 0; index < inputs.size(); ++index) {
         const bool kv_cache = (operation == Operation::RELATIVE_ATTENTION || operation == Operation::ATTENTION) &&
                               (index == 1 || index == 2);
+        const bool kv_scale = operation == Operation::RELATIVE_ATTENTION && (index == 7 || index == 8);
         const auto dt = inputs[index].dtype();
-        const bool ok = kv_cache ? (dt == DType::BF16 || dt == DType::I8)
-                                 : (dt == DType::F32 || dt == DType::BF16 || dt == DType::I32);
-        if (!ok) return invalid("fused Metal operands must be F32/BF16 (or I8 for KV caches)");
+        const bool ok = kv_cache ? (dt == DType::BF16 || dt == DType::I8 || dt == DType::U8)
+                        : kv_scale ? (dt == DType::F32 || dt == DType::F16)
+                                   : (dt == DType::F32 || dt == DType::BF16 || dt == DType::I32);
+        if (!ok) return invalid("fused Metal operands must be F32/BF16 (or I8/U8 for KV caches)");
     }
     if ((output.dtype() != DType::F32 && output.dtype() != DType::BF16) || output.numel() > UINT32_MAX)
         return invalid("fused Metal output must be F32 or BF16");
@@ -509,6 +511,8 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
             const auto width = inputs[0].size(1) / heads;
             if (width % 32 || width > 256)
                 return invalid("Metal relative attention head width must be a multiple of 32 up to 256");
+            if (inputs[1].dtype() == DType::U8)
+                return encode_relative_attention_vq(batch, attributes, inputs, output, scratch);
             auto accelerated = encode_relative_attention_mpp(batch, attributes, inputs, output);
             if (!accelerated) return std::unexpected(std::move(accelerated.error()));
             if (*accelerated) return {};

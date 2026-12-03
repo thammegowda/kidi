@@ -114,6 +114,10 @@ auto Argument::action(Action value) -> Argument& {
 }
 
 auto Argument::choices(std::initializer_list<std::string_view> values) -> Argument& {
+    return choices(std::span<const std::string_view>(values.begin(), values.size()));
+}
+
+auto Argument::choices(std::span<const std::string_view> values) -> Argument& {
     choices_.clear();
     choices_.reserve(values.size());
     for (const auto value : values) choices_.emplace_back(value);
@@ -138,6 +142,18 @@ auto Argument::parse(std::string_view value) const -> std::any {
                                     ")");
     }
     return converter_(value);
+}
+
+ArgumentGroup::ArgumentGroup(ArgumentParser& owner, std::string title, std::string description)
+    : owner_(owner), title_(std::move(title)), description_(std::move(description)) {
+    if (title_.empty()) throw std::logic_error("argument group title cannot be empty");
+}
+
+auto ArgumentGroup::add_argument(std::vector<std::string> names) -> Argument& {
+    auto& argument = owner_.add_argument(std::move(names));
+    argument.grouped_ = true;
+    arguments_.push_back(&argument);
+    return argument;
 }
 
 Subparsers::Subparsers(ArgumentParser& owner, std::string destination)
@@ -190,6 +206,13 @@ auto ArgumentParser::epilog(std::string value) -> ArgumentParser& {
 auto ArgumentParser::version(std::string value) -> ArgumentParser& {
     version_ = std::move(value);
     return *this;
+}
+
+auto ArgumentParser::add_argument_group(std::string title, std::string description) -> ArgumentGroup& {
+    auto group = std::unique_ptr<ArgumentGroup>(new ArgumentGroup(*this, std::move(title), std::move(description)));
+    auto& result = *group;
+    groups_.push_back(std::move(group));
+    return result;
 }
 
 auto ArgumentParser::add_subparsers(std::string destination) -> Subparsers& {
@@ -314,6 +337,7 @@ auto ArgumentParser::format_help() const -> std::string {
 
     std::vector<std::pair<std::string, std::string>> positional_rows;
     for (const auto* argument : positionals_) {
+        if (argument->grouped_) continue;
         positional_rows.emplace_back(argument->value_name(), argument_help(*argument));
     }
     append_rows(result, "positional arguments", positional_rows);
@@ -323,12 +347,18 @@ auto ArgumentParser::format_help() const -> std::string {
     };
     if (version_) option_rows.emplace_back("--version", "show program version and exit");
     for (const auto& argument : arguments_) {
-        if (!argument->optional_) continue;
-        auto label = join(argument->names_, ", ");
-        if (!argument->is_flag()) label += " " + argument->value_name();
-        option_rows.emplace_back(std::move(label), argument_help(*argument));
+        if (!argument->optional_ || argument->grouped_) continue;
+        option_rows.emplace_back(argument_label(*argument), argument_help(*argument));
     }
     append_rows(result, "options", option_rows);
+
+    for (const auto& group : groups_) {
+        std::vector<std::pair<std::string, std::string>> group_rows;
+        group_rows.reserve(group->arguments_.size());
+        for (const auto* argument : group->arguments_)
+            group_rows.emplace_back(argument_label(*argument), argument_help(*argument));
+        append_rows(result, group->title_, group_rows, group->description_);
+    }
 
     if (subparsers_ != nullptr) {
         std::vector<std::pair<std::string, std::string>> command_rows;
@@ -400,6 +430,13 @@ auto ArgumentParser::validate_arguments(const std::unordered_set<const Argument*
 
 auto ArgumentParser::fail(std::string message) const -> void { throw ParseError(std::move(message), format_usage()); }
 
+auto ArgumentParser::argument_label(const Argument& argument) -> std::string {
+    if (!argument.optional_) return argument.value_name();
+    auto label = join(argument.names_, ", ");
+    if (!argument.is_flag()) label += " " + argument.value_name();
+    return label;
+}
+
 auto ArgumentParser::argument_help(const Argument& argument) -> std::string {
     auto result = argument.help_;
     if (argument.default_value_ && argument.action_ == Action::STORE && !argument.default_display_.empty()) {
@@ -410,10 +447,12 @@ auto ArgumentParser::argument_help(const Argument& argument) -> std::string {
 }
 
 auto ArgumentParser::append_rows(std::string& output, std::string_view heading,
-                                 const std::vector<std::pair<std::string, std::string>>& rows) -> void {
+                                 const std::vector<std::pair<std::string, std::string>>& rows,
+                                 std::string_view description) -> void {
     if (rows.empty()) return;
     constexpr std::size_t LABEL_WIDTH = 26;
     output += "\n" + std::string(heading) + ":\n";
+    if (!description.empty()) output += "  " + std::string(description) + "\n";
     for (const auto& [label, help] : rows) {
         output += "  " + label;
         if (label.size() + 2 >= LABEL_WIDTH) {

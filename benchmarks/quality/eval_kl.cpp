@@ -2,6 +2,7 @@
 // --save-ref, then score another precision against them with --ref (KL@10, EAR@10, top-1 agreement, perplexity).
 #include "kidi/checkpoint/hub.h"
 #include "kidi/cli/argparse.h"
+#include "kidi/cli/options.h"
 #include "kidi/core/precision.h"
 #include "kidi/inference/generator.h"
 #include "kidi/ops/context.h"
@@ -208,19 +209,10 @@ auto main(int argc, char** argv) -> int {
         .default_value(std::filesystem::path{})
         .metavar("FILE")
         .help("score against top-10 reference logits from FILE");
-    parser.add_argument("--backend").default_value(std::string("ynnpack")).help("ynnpack, mps, or cuda[:INDEX]");
-    parser.add_argument("--precision")
-        .default_value(std::string("checkpoint"))
-        .help("checkpoint, bf16, q8, q4, vq3d-hybrid, or the QAT oracle qat-fp32");
-    parser.add_argument("--kv-cache-precision")
-        .dest("kv_cache_precision")
-        .default_value(std::string("auto"))
-        .help("KV-cache storage policy");
-    parser.add_argument("--context-size")
-        .dest("context_size")
-        .default_value<std::size_t>(0)
-        .help("truncate prompts to this many tokens (0 keeps them whole)");
-    parser.add_argument("-j", "--threads").default_value<std::int32_t>(4).help("CPU worker threads");
+    kidi::cli::add_runtime_options(parser, {.backend = "ynnpack", .threads = 4, .include_profile = false});
+    kidi::cli::add_quantization_options(
+        parser,
+        {.allow_qat_oracle = true, .context_help = "truncate prompts to this many tokens (0 keeps them whole)"});
     try {
         const auto arguments = parser.parse_args(argc, argv);
         if (arguments.should_exit()) {

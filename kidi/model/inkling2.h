@@ -83,10 +83,18 @@ public:
         kv_cache_precision_ = precision;
     }
     auto kv_cache_dtype(std::size_t) const -> Result<tensor::DType> override {
+        if (kv_cache_precision_ == core::KVCachePrecision::VQ3D || kv_cache_precision_ == core::KVCachePrecision::VQ4D) {
+            if ((device().kind != tensor::DeviceKind::CUDA && device().kind != tensor::DeviceKind::A_GPU) ||
+                head_width_ != 128)
+                return std::unexpected(
+                    Error{ErrorCode::UNSUPPORTED, "Inkling-2 VQ KV caches require CUDA or Metal and head_dim=128"});
+            return tensor::DType::U8;
+        }
         if (device().kind == tensor::DeviceKind::CPU) return tensor::DType::I8;
         if (kv_cache_precision_ == core::KVCachePrecision::INT8) return tensor::DType::I8;
         if (kv_cache_precision_ == core::KVCachePrecision::FP32)
-            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "Inkling-2 GPU KV caches support BF16 or INT8"});
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "Inkling-2 GPU KV caches support BF16, INT8, VQ3D, or VQ4D"});
         return tensor::DType::BF16;
     }
     auto preparation_ns() const noexcept -> std::uint64_t override;
@@ -237,7 +245,8 @@ private:
     float route_scale_, gate_cap_, up_cap_, logit_cap_, qk_clip_, relative_clip_, log_alpha_, log_floor_;
     std::vector<std::int32_t> local_layers_;
     std::map<std::string, tensor::Tensor, std::less<>> weights_;
-    std::map<std::string, ops::PackedWeight, std::less<>> packed_; // CPU INT8 dense projections
+    std::map<std::string, ops::PackedWeight, std::less<>> packed_; // CPU/GPU INT8 or Q4 dense projections
+    ops::PackedWeight embed_q4_{}; // Optional resident Q4 embedding table
     struct ExpertWeight {
         tensor::Tensor values, scales, global;
         ops::BlockScaledFormat format = ops::BlockScaledFormat::NVFP4;

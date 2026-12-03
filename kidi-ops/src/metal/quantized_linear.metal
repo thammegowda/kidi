@@ -159,16 +159,21 @@ inline float gelu_approx(float value) {
 }
 constant uint WEIGHT_BITS [[function_constant(0)]];
 constant uint WEIGHT_GROUP [[function_constant(1)]];
-inline float unpack_weight(device const uchar* weights, device const float* scales,
+constant bool SCALE_F16 [[function_constant(3)]];
+inline float load_packed_scale(device const uchar* scales, ulong index) {
+    return SCALE_F16 ? float(reinterpret_cast<device const half*>(scales)[index])
+                     : reinterpret_cast<device const float*>(scales)[index];
+}
+inline float unpack_weight(device const uchar* weights, device const uchar* scales,
                            uint column, uint channel, constant PackedGeometry& geometry) {
     uint per_byte = 8 / WEIGHT_BITS;
     uint raw = (weights[column * (geometry.width / per_byte) + channel / per_byte] >>
                 ((channel % per_byte) * WEIGHT_BITS)) & ((1u << WEIGHT_BITS) - 1);
     uint sign = 1u << (WEIGHT_BITS - 1);
     int value = int(raw ^ sign) - int(sign);
-    return float(value) * scales[column * (geometry.width / WEIGHT_GROUP) + channel / WEIGHT_GROUP];
+    return float(value) * load_packed_scale(scales, ulong(column) * (geometry.width / WEIGHT_GROUP) + channel / WEIGHT_GROUP);
 }
-kernel void expand_packed_weight(device const uchar* weights [[buffer(0)]], device const float* scales [[buffer(1)]],
+kernel void expand_packed_weight(device const uchar* weights [[buffer(0)]], device const uchar* scales [[buffer(1)]],
                                   device half* output [[buffer(2)]], constant PackedGeometry& geometry [[buffer(3)]],
                                   uint index [[thread_position_in_grid]]) {
     if (index < geometry.width * geometry.columns)
@@ -185,7 +190,7 @@ inline float4 load_act4<bfloat>(device const bfloat* p) {
 template <typename In, typename Out>
 kernel void packed_gemv_impl(device const In* input [[buffer(0)]],
                              device const uchar* weights [[buffer(1)]],
-                             device const float* scales [[buffer(2)]],
+                             device const uchar* scales [[buffer(2)]],
                              device Out* output [[buffer(3)]],
                              constant PackedGeometry& geometry [[buffer(4)]],
                              uint2 group [[threadgroup_position_in_grid]],
@@ -204,17 +209,17 @@ kernel void packed_gemv_impl(device const In* input [[buffer(0)]],
                     float4 activation = load_act4(act_row + channel + part * 4);
                     partial += dot(activation, float4(weight));
                 }
-                sum += partial * scales[column * (geometry.width / WEIGHT_GROUP) + channel / WEIGHT_GROUP];
+                sum += partial * load_packed_scale(scales, ulong(column) * (geometry.width / WEIGHT_GROUP) + channel / WEIGHT_GROUP);
             }
         } else if (WEIGHT_BITS == 4 && WEIGHT_GROUP % 8 == 0) {
-            device const uint* packed = (device const uint*)(weights + column * (geometry.width / 2));
+            device const uint* packed = (device const uint*)(weights + ulong(column) * (geometry.width / 2));
             for (uint channel = lane.x * 8; channel < geometry.width; channel += 256) {
                 uint word = packed[channel / 8];
                 int4 lower = int4(((uint4(word) >> uint4(0, 4, 8, 12)) & 15u) ^ 8u) - 8;
                 int4 upper = int4(((uint4(word) >> uint4(16, 20, 24, 28)) & 15u) ^ 8u) - 8;
                 float4 first = load_act4(act_row + channel);
                 float4 second = load_act4(act_row + channel + 4);
-                float scale = scales[column * (geometry.width / WEIGHT_GROUP) + channel / WEIGHT_GROUP];
+                float scale = load_packed_scale(scales, ulong(column) * (geometry.width / WEIGHT_GROUP) + channel / WEIGHT_GROUP);
                 sum += (dot(first, float4(lower)) + dot(second, float4(upper))) * scale;
             }
         } else if (WEIGHT_BITS == 8 && WEIGHT_GROUP % 4 == 0) {
@@ -227,10 +232,10 @@ kernel void packed_gemv_impl(device const In* input [[buffer(0)]],
                     partial += dot(load_act4(act_row + (c4 + 2u) * 4u), float4(packed[c4 + 2]));
                     partial += dot(load_act4(act_row + (c4 + 3u) * 4u), float4(packed[c4 + 3]));
                 }
-                sum = partial * scales[column];
+                sum = partial * load_packed_scale(scales, ulong(column));
             } else {
                 for (uint channel = lane.x * 4; channel < geometry.width; channel += 128) {
-                    float scale = scales[ulong(column) * (geometry.width / WEIGHT_GROUP) + channel / WEIGHT_GROUP];
+                    float scale = load_packed_scale(scales, ulong(column) * (geometry.width / WEIGHT_GROUP) + channel / WEIGHT_GROUP);
                     sum += dot(load_act4(act_row + channel), float4(packed[channel / 4])) * scale;
                 }
             }
@@ -247,13 +252,13 @@ kernel void packed_gemv_impl(device const In* input [[buffer(0)]],
             Out(CALIBRATE_OUTPUT ? calibrate(sum, geometry.output_scale) : sum);
 }
 template [[host_name("packed_gemv")]] kernel void packed_gemv_impl<float, float>(
-    device const float*, device const uchar*, device const float*, device float*, constant PackedGeometry&, uint2,
+    device const float*, device const uchar*, device const uchar*, device float*, constant PackedGeometry&, uint2,
     uint2);
 template [[host_name("packed_gemv_bf16")]] kernel void packed_gemv_impl<bfloat, bfloat>(
-    device const bfloat*, device const uchar*, device const float*, device bfloat*, constant PackedGeometry&, uint2,
+    device const bfloat*, device const uchar*, device const uchar*, device bfloat*, constant PackedGeometry&, uint2,
     uint2);
 template [[host_name("packed_gemv_bf16_f32")]] kernel void packed_gemv_impl<bfloat, float>(
-    device const bfloat*, device const uchar*, device const float*, device float*, constant PackedGeometry&, uint2,
+    device const bfloat*, device const uchar*, device const uchar*, device float*, constant PackedGeometry&, uint2,
     uint2);
 
 // 2-column-per-simdgroup INT8 full-row GEMV (8 columns/TG): reuses float4/bfloat4 activations across 2 columns,
@@ -339,7 +344,7 @@ template [[host_name("packed_gemv_i8_2col_bf16_f32")]] kernel void packed_gemv_i
 template <typename In, typename Out>
 kernel void packed_gemm_impl(device const In* input [[buffer(0)]],
                              device const uchar* weights [[buffer(1)]],
-                             device const float* scales [[buffer(2)]],
+                             device const uchar* scales [[buffer(2)]],
                              device Out* output [[buffer(3)]],
                              constant PackedGeometry& geometry [[buffer(4)]],
                              uint2 group [[threadgroup_position_in_grid]],
@@ -392,13 +397,13 @@ kernel void packed_gemm_impl(device const In* input [[buffer(0)]],
     }
 }
 template [[host_name("packed_gemm")]] kernel void packed_gemm_impl<float, float>(
-    device const float*, device const uchar*, device const float*, device float*, constant PackedGeometry&, uint2, uint,
+    device const float*, device const uchar*, device const uchar*, device float*, constant PackedGeometry&, uint2, uint,
     uint);
 template [[host_name("packed_gemm_bf16")]] kernel void packed_gemm_impl<bfloat, bfloat>(
-    device const bfloat*, device const uchar*, device const float*, device bfloat*, constant PackedGeometry&, uint2,
+    device const bfloat*, device const uchar*, device const uchar*, device bfloat*, constant PackedGeometry&, uint2,
     uint, uint);
 template [[host_name("packed_gemm_bf16_f32")]] kernel void packed_gemm_impl<bfloat, float>(
-    device const bfloat*, device const uchar*, device const float*, device float*, constant PackedGeometry&, uint2,
+    device const bfloat*, device const uchar*, device const uchar*, device float*, constant PackedGeometry&, uint2,
     uint, uint);
 kernel void packed_gemm_i8w8(device const char* input [[buffer(0)]], device const char* weights [[buffer(1)]],
                              device const float* scales [[buffer(2)]], device float* output [[buffer(3)]],

@@ -1,5 +1,6 @@
 #include "kidi/cli/managed_serve.h"
 #include "kidi/cli/agent_speech.h"
+#include "kidi/cli/options.h"
 
 #include "kidi/checkpoint/hub.h"
 #include "kidi/core/files.h"
@@ -143,7 +144,7 @@ auto effective_precision(const Namespace& arguments, const std::string& model) -
 #if defined(__APPLE__)
     const auto& backend = arguments.get<std::string>("backend");
     const bool metal = backend == "auto" || backend == "mps";
-    if (metal && model.find("Inkling-2") != std::string::npos) return "vq3d-hybrid";
+    if (metal && model.find("Inkling-2") != std::string::npos) return "vq3d-compact";
 #endif
     return "checkpoint";
 }
@@ -446,43 +447,21 @@ auto fitted_context_size(inference::Generator& generator, tensor::Device device)
 
 auto configure_managed_agent_parser(ArgumentParser& parser) -> void {
     agent::configure_parser(parser, true);
-    parser.add_argument("--backend")
-        .default_value(std::string("auto"))
-        .help("inference backend; auto prefers CUDA, then Metal, then CPU");
-    parser.add_argument("--precision")
-        .default_value(std::string("auto"))
-        .choices({"auto", "checkpoint", "bf16", "q8", "q4", "vq3d-hybrid"})
-        .help("weight quantization policy (auto selects vq3d-hybrid for Inkling-2 on Metal)");
-    parser.add_argument("--kv-cache-precision")
-        .dest("kv_cache_precision")
-        .default_value(std::string("auto"))
-        .choices({"auto", "bf16", "fp32", "int8"})
-        .help("KV-cache dtype; auto picks the model and device default");
-    parser.add_argument("--context-size")
-        .dest("context_size")
-        .default_value<std::size_t>(0)
-        .help("background server context tokens (default: model configuration); larger contexts use more memory");
     // CPU decode scales to roughly 16 threads; beyond that the per-token dispatch overhead dominates.
     constexpr std::int32_t DEFAULT_THREADS = 16;
-    parser.add_argument("-j", "--threads")
-        .default_value(std::clamp(static_cast<std::int32_t>(std::thread::hardware_concurrency()), 1, DEFAULT_THREADS))
-        .help("CPU inference threads for the background server");
-    parser.add_argument("--restart")
+    auto& runtime = add_runtime_options(
+        parser,
+        {.threads = std::clamp(static_cast<std::int32_t>(std::thread::hardware_concurrency()), 1, DEFAULT_THREADS),
+         .include_profile = false});
+    runtime.add_argument("-r", "--restart")
         .action(Action::STORE_TRUE)
         .help("stop the background server for this model/backend/context and start a fresh one");
-    parser.add_argument("--mtp")
-        .dest("mtp")
-        .action(Action::STORE_TRUE)
-        .help("enable built-in MTP speculative decoding (e.g. Inkling-2 on Metal); uses greedy decoding");
-    parser.add_argument("--prompt-lookup")
-        .dest("prompt_lookup")
-        .action(Action::STORE_TRUE)
-        .help("enable CPU Inkling-2 prompt-lookup speculation; uses greedy decoding");
-    parser.add_argument("--draft-tokens")
-        .dest("draft_tokens")
-        .type<std::size_t>()
-        .metavar("N")
-        .help("adaptive speculative draft cap, 1 to 16 (default: 7 for --mtp, 3 for --prompt-lookup)");
+    add_quantization_options(
+        parser,
+        {.allow_auto_precision = true,
+         .context_help =
+             "background server context tokens (default: fitted to device memory); larger contexts use more memory"});
+    add_speculative_options(parser, false);
 }
 
 auto configure_managed_serve_parser(ArgumentParser& parser) -> void {

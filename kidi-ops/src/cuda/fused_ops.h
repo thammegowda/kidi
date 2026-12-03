@@ -7,7 +7,8 @@
 namespace kidi::cuda {
 
 /// Launches specialized fused operations. Shapes are validated by `infer`.
-auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void* workspace = nullptr) -> void;
+auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void* workspace = nullptr,
+                     const float* vq_codebook = nullptr) -> void;
 
 /// Workspace bytes for split-KV decode relative attention, or 0 when the single-block kernel runs.
 auto relative_attention_workspace_bytes(const Descriptor& descriptor) -> std::size_t;

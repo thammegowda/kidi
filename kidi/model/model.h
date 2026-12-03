@@ -109,7 +109,7 @@ public:
     }
     virtual auto set_precision(core::InferencePrecision) noexcept -> void {}
     virtual auto validate_precision(core::InferencePrecision precision) const -> Result<void> {
-        if (precision == core::InferencePrecision::VQ3D_HYBRID)
+        if (precision == core::InferencePrecision::VQ3D_COMPACT)
             return std::unexpected(
                 Error{ErrorCode::UNSUPPORTED, "selected precision is not implemented for this model"});
         return {};

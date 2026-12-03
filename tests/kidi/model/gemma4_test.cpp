@@ -1385,7 +1385,7 @@ TEST(Gemma4Test, QatRejectsOtherWeightFormats) {
     ASSERT_TRUE(inference::Generator::load(directory, inference::ModelLoadOptions{}))
         << "QAT fixture package must load at checkpoint precision";
     for (const auto precision :
-         {core::InferencePrecision::Q8, core::InferencePrecision::Q4, core::InferencePrecision::VQ3D_HYBRID}) {
+         {core::InferencePrecision::Q8, core::InferencePrecision::Q4, core::InferencePrecision::VQ3D_COMPACT}) {
         SCOPED_TRACE(core::to_string(precision));
         const auto loaded = inference::Generator::load(directory, {.precision = precision});
         ASSERT_FALSE(loaded);

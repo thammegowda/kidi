@@ -623,7 +623,7 @@ invocation. It never uses the Release binary. The pinned public model downloads
 on the first CPU regression run; no Hub login is required. It also runs the CPU INT8
 Inkling-2 regression; test setup caches `@thinkingmachines/Inkling-2-Mini`, and that check builds a
 ~26 GB INT8 cache and skips on hosts with less than 64 GiB of RAM.
-Inkling-2 `vq3d-hybrid` also executes on CPU using packed VQ experts and CPU routing.
+Inkling-2 `vq3d-compact` also executes on CPU using packed VQ experts and CPU routing.
 CUDA does not support this VQ format; use CPU for numerical screening and Metal
 on the target Mac for speed and peak-memory measurements.
 Browser and extension suites remain separate. Individual targets are
