@@ -248,6 +248,11 @@ public:
     auto tanh(const Tensor& input) -> Tensor;
     auto static_round(const Tensor& input, float scale) -> Tensor;
     auto greedy_token(const Tensor& logits, TokenOutput output = TokenOutput::HOST) -> Tensor;
+    /// Runs `count` recurrent DSpark Markov drafting steps on device (RNN update + folded INT8 logit correction +
+    /// argmax), returning `I32 [count]` drafted tokens without intermediate host synchronization.
+    auto markov_draft(const Tensor& context_rows, const Tensor& base_logits, const Tensor& fold_bias,
+                      const Tensor& fold_values, const Tensor& fold_scales, const Tensor& recurrent,
+                      const Tensor& markov_table, const Tensor& anchor, std::int64_t vocabulary) -> Tensor;
     auto embedding(const Tensor& indices, const Tensor& weight, const Tensor& scales, std::int32_t width,
                    std::int32_t bits, float multiplier, bool unsigned_packed = false) -> Tensor;
     auto embedding_sum(const Tensor& tokens, const Tensor& weight, const Tensor& scales, std::int32_t width,

@@ -101,6 +101,9 @@ auto Inkling2State::cache_bytes() const noexcept -> std::size_t {
     for (const auto& point : rewind_points)
         for (const auto& tensor : point.convs) total += tensor.nbytes();
     for (const auto& tensor : verify_convs) total += tensor.nbytes();
+    for (const auto& tensor : draft_keys) total += tensor.nbytes();
+    for (const auto& tensor : draft_values) total += tensor.nbytes();
+    if (draft_markov.defined()) total += draft_markov.nbytes();
     return total;
 }
 
@@ -988,6 +991,7 @@ auto Inkling2Impl::create_state(std::size_t capacity) -> Result<std::unique_ptr<
                                      zeros({1, CONV_WIDTH, hidden_}), zeros({1, CONV_WIDTH, hidden_}), scales(cap),
                                      scales(cap)});
         }
+        if (draft_head_) allocate_draft_caches(*state, global_cap);
         return state;
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
@@ -1036,6 +1040,15 @@ auto Inkling2Impl::grow_state(LanguageModelState& base, std::size_t capacity) ->
             visit.key_scales = std::move(key_scales);
             visit.value_scales = std::move(value_scales);
         }
+        for (std::size_t index = 0; index < state->draft_keys.size(); ++index) {
+            const auto draft_cap = global_cap + DRAFT_BLOCK;
+            if (state->draft_keys[index].size(1) >= draft_cap) continue;
+            auto key = enlarge(state->draft_keys[index], 1, draft_cap);
+            auto value = enlarge(state->draft_values[index], 1, draft_cap);
+            context_->synchronize();
+            state->draft_keys[index] = std::move(key);
+            state->draft_values[index] = std::move(value);
+        }
         state->local_capacity = local_cap;
         state->capacity = capacity;
         return {};
@@ -1073,7 +1086,7 @@ auto Inkling2Impl::rewind(LanguageModelState& base, std::size_t position) -> Res
                                      "inside the last CPU verification block"});
     try {
         // Required KV rows are still resident; only the short-convolution rings need restoring.
-        if (position == 0) context_->synchronize();
+        if (position == 0 || (!has_marked && device().kind == tensor::DeviceKind::A_GPU)) context_->synchronize();
         std::size_t index = 0;
         for (auto& visit : state->visits) {
             std::size_t slot = 0;
@@ -1103,6 +1116,7 @@ auto Inkling2Impl::rewind(LanguageModelState& base, std::size_t position) -> Res
         std::erase_if(state->rewind_points, [&](const auto& point) { return point.position > position; });
         // Later steps overwrite rows after `position`; only the accepted part of the block stays valid.
         if (position < state->verify_position) state->verify_convs.clear();
+        if (position == 0 || position - 1 < state->draft_markov_start) state->draft_markov = {};
         state->verify_end = std::min(state->verify_end, position);
         state->position = position;
         std::erase_if(state->images, [&](const EmbeddingSpan& span) { return span.position >= position; });
@@ -1173,6 +1187,7 @@ auto Inkling2Impl::rewind_floor(const LanguageModelState& base, std::size_t posi
 }
 
 auto Inkling2Impl::snapshot_verification(Inkling2State& state) -> void {
+    if (device().kind == tensor::DeviceKind::A_GPU) context_->synchronize();
     const bool allocate = state.verify_convs.empty();
     std::size_t index = 0;
     for (auto& visit : state.visits)
@@ -1544,42 +1559,58 @@ auto Inkling2Impl::visit(std::int32_t layer, Stream stream, Inkling2Visit& cache
     return stream;
 }
 
+auto Inkling2Impl::embed(const Tensor& ids) -> Tensor {
+    auto& context = *context_;
+    const auto& embedding = runtime_.embed;
+    if (embedding.device() == device()) return context.gather(embedding, ids, 0);
+    const auto T = static_cast<std::int64_t>(ids.size(0));
+    if (!embed_staging_.defined() || embed_staging_.dtype() != embedding.dtype() ||
+        embed_staging_.device() != device() || static_cast<std::int64_t>(embed_staging_.size(0)) < T) {
+        const auto alloc_rows = std::max<std::int64_t>(T, static_cast<std::int64_t>(MAX_STEP_TOKENS));
+        embed_staging_ = require(Tensor::empty({alloc_rows, hidden_}, embedding.dtype(), device()));
+    }
+    auto rows = static_cast<std::int64_t>(embed_staging_.size(0)) == T ? embed_staging_
+                                                                       : require(embed_staging_.narrow(0, 0, T));
+    const auto source = require(embedding.host_bytes());
+    const auto target = require(rows.host_bytes());
+    const auto stride = embedding.nbytes() / embedding.size(0);
+    const auto indices = require(ids.data<std::int32_t>());
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        const auto id = indices[i];
+        if (id < 0 || static_cast<std::size_t>(id) >= embedding.size(0))
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Inkling-2 embedding index outside the vocabulary"});
+        std::memcpy(target.data() + i * stride, source.data() + id * stride, stride);
+    }
+    return rows;
+}
+
 auto Inkling2Impl::execute_step(const Tensor& ids, const Tensor& positions, const Tensor& local_positions,
                                 const Tensor& conv_slot, const Tensor& tail_slots, std::span<Inkling2Visit> visits,
                                 std::span<const EmbeddingSpan> images, std::size_t position, std::int64_t T,
                                 bool all_logits, std::optional<ops::TokenOutput> select, Tensor* hidden,
-                                bool need_logits) -> Tensor {
+                                bool need_logits, Inkling2State* draft_state) -> Tensor {
     auto& context = *context_;
-    const auto& embedding = runtime_.embed;
-    auto embedded = [&] {
-        if (embedding.device() == device()) return context.gather(embedding, ids, 0);
-        if (!embed_staging_.defined() || embed_staging_.dtype() != embedding.dtype() ||
-            embed_staging_.device() != device() || static_cast<std::int64_t>(embed_staging_.size(0)) < T) {
-            const auto alloc_rows = std::max<std::int64_t>(T, static_cast<std::int64_t>(MAX_STEP_TOKENS));
-            embed_staging_ = require(Tensor::empty({alloc_rows, hidden_}, embedding.dtype(), device()));
-        }
-        auto rows = static_cast<std::int64_t>(embed_staging_.size(0)) == T ? embed_staging_
-                                                                           : require(embed_staging_.narrow(0, 0, T));
-        const auto source = require(embedding.host_bytes());
-        const auto target = require(rows.host_bytes());
-        const auto stride = embedding.nbytes() / embedding.size(0);
-        const auto indices = require(ids.data<std::int32_t>());
-        for (std::size_t i = 0; i < indices.size(); ++i) {
-            const auto id = indices[i];
-            if (id < 0 || static_cast<std::size_t>(id) >= embedding.size(0))
-                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Inkling-2 embedding index outside the vocabulary"});
-            std::memcpy(target.data() + i * stride, source.data() + id * stride, stride);
-        }
-        return rows;
-    }();
+    auto embedded = embed(ids);
     if (embedded.dtype() != activation_) embedded = context.cast(embedded, activation_);
     auto normed = context.rms_norm(embedded, runtime_.embed_norm, EPSILON);
     apply_embedding_spans(context, normed, images, position, hidden_, 0);
     Stream stream{{}, std::move(normed)};
+    const bool collect_taps = draft_head_ && draft_state && !draft_state->draft_keys.empty();
+    std::vector<Tensor> taps;
+    std::size_t next_tap = 0;
+    const auto record_tap = [&](std::size_t completed_visit) {
+        if (collect_taps && next_tap < draft_taps_.size() &&
+            completed_visit == static_cast<std::size_t>(draft_taps_[next_tap])) {
+            taps.push_back(stream.partial);
+            ++next_tap;
+        }
+    };
     std::size_t visit_index = 0;
-    for (std::int32_t layer = 0; layer < core_start_; ++layer)
+    for (std::int32_t layer = 0; layer < core_start_; ++layer) {
+        record_tap(visit_index);
         stream = visit(layer, std::move(stream), visits[visit_index++], positions, local_positions, conv_slot,
                        tail_slots, {});
+    }
     const auto prelude = stream;
     for (std::int32_t pass = 0; pass < passes_; ++pass) {
         BlockList bank;
@@ -1589,24 +1620,36 @@ auto Inkling2Impl::execute_step(const Tensor& ids, const Tensor& positions, cons
             bank.push_back(stream.partial);
             stream = prelude;
         }
-        for (auto layer = core_start_; layer < core_end_; ++layer)
+        for (auto layer = core_start_; layer < core_end_; ++layer) {
+            record_tap(visit_index);
             stream = visit(layer, std::move(stream), visits[visit_index++], positions, local_positions, conv_slot,
                            tail_slots, pass ? bank.span() : std::span<const Tensor>{});
+        }
     }
-    for (auto layer = core_end_; layer < layers_; ++layer)
+    for (auto layer = core_end_; layer < layers_; ++layer) {
+        record_tap(visit_index);
         stream = visit(layer, std::move(stream), visits[visit_index++], positions, local_positions, conv_slot,
                        tail_slots, {});
+    }
 
-    if (!need_logits && !hidden) return {};
+    if (!need_logits && !hidden && !collect_taps) return {};
 
     BlockList sources = stream.blocks;
     sources.push_back(stream.partial);
-    const auto rows = all_logits ? T : 1;
-    if (!all_logits && T > 1)
+    const bool keep_all_rows = all_logits || collect_taps;
+    const auto mix_rows = keep_all_rows ? T : 1;
+    if (!keep_all_rows && T > 1)
         for (auto& source : sources.span()) source = context.slice(source, 0, T - 1, 1);
     const auto mixed =
-        context.reshape(context.residual_mix(sources.span(), runtime_.output_query, EPSILON), {rows, hidden_});
-    const auto normalized = context.rms_norm(mixed, runtime_.final_norm, EPSILON, activation_);
+        context.reshape(context.residual_mix(sources.span(), runtime_.output_query, EPSILON), {mix_rows, hidden_});
+    auto normalized = context.rms_norm(mixed, runtime_.final_norm, EPSILON, activation_);
+    if (collect_taps) {
+        taps.push_back(normalized);
+        store_draft_context(taps, positions, *draft_state);
+        if (!need_logits && !hidden) return {};
+        if (!all_logits && T > 1) normalized = context.slice(normalized, 0, T - 1, 1);
+    }
+    const auto rows = all_logits ? T : 1;
     if (hidden) *hidden = normalized;
     auto logits = project_bf16(normalized, runtime_.unembed);
     if (logits.dtype() != DType::F32) logits = context.cast(logits, DType::F32);
@@ -1632,8 +1675,9 @@ auto Inkling2Impl::run_forward(const Tensor& ids, const Tensor& positions, const
     // Native decode (T == 1) and power-of-two CUDA prefill chunks run inside captured CUDA graphs across positions.
     // Image slices depend on the request and position, so they cannot use a cached text-only CUDA graph. CPU steps
     // stay eager: short convolution, relative attention and cache updates run on the host outside captured operators.
-    if ((T == 1 || replay_prefill) && device().kind != tensor::DeviceKind::CPU && !stacked_experts_.empty() &&
-        context.replay_enabled() && !needs_image_step(state, static_cast<std::size_t>(T), hidden_, device())) {
+    if ((T == 1 || replay_prefill) && !draft_head_ && device().kind != tensor::DeviceKind::CPU &&
+        !stacked_experts_.empty() && context.replay_enabled() &&
+        !needs_image_step(state, static_cast<std::size_t>(T), hidden_, device())) {
         // Ring caches add the local write slot as a step input, after ids, positions, conv_slot (and tail_slots for
         // T > 1). Each visit passes its caches, plus their scales when INT8, so every request binds to the graph.
         const bool ring = local_positions.defined();
@@ -1707,7 +1751,7 @@ auto Inkling2Impl::run_forward(const Tensor& ids, const Tensor& positions, const
         return outputs[0];
     }
     return execute_step(ids, positions, local_positions, conv_slot, tail_slots, state.visits, state.images,
-                        state.position, T, all_logits, select, hidden, need_logits);
+                        state.position, T, all_logits, select, hidden, need_logits, draft_head_ ? &state : nullptr);
 }
 
 // Routed experts decode each weight tile once per step, so short steps leave most tokens per expert tile unused.
@@ -1772,9 +1816,11 @@ auto Inkling2Impl::stage_host_step(std::span<const std::int32_t> tokens, Inkling
         auto& context = *context_;
         const auto T = static_cast<std::int64_t>(tokens.size());
         const auto start = state.position;
-        // Multi-token all-logits steps are speculative verification blocks: keep enough CPU state to roll back
+        // Multi-token all-logits steps are speculative verification blocks: keep enough state to roll back
         // to any accepted prefix without disturbing the prompt rewind point.
-        const bool record_rewind = device().kind == tensor::DeviceKind::CPU && all_logits && T > 1;
+        const bool record_rewind =
+            (device().kind == tensor::DeviceKind::CPU || device().kind == tensor::DeviceKind::A_GPU) && all_logits &&
+            T > 1;
         for (auto& visit : state.visits) visit.record_rewind = record_rewind;
         if (record_rewind)
             snapshot_verification(state);

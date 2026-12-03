@@ -134,6 +134,7 @@ add_library(kidi
     kidi/model/kokoro.cpp
     kidi/model/model.cpp
     kidi/model/omnivoice.cpp
+    kidi/model/inkling2_mtp.cpp
     kidi/model/qwen3.cpp
     kidi/model/qwen3_5.cpp
     kidi/model/inkling2_vision.cpp

@@ -28,6 +28,8 @@ struct Pipelines {
     id<MTLComputePipelineState> slice_f32, slice_u16, concat_f32, concat_u16, cast_values;
     id<MTLComputePipelineState> quantize_cache_i8, quantize_cache_i8_bf16;
     id<MTLComputePipelineState> causal_convolution, causal_convolution_state, gated_delta_rule, attention_i8;
+    id<MTLComputePipelineState> markov_rnn_step, markov_fold_argmax_part_bf16, markov_fold_argmax_part_f32,
+        markov_fold_argmax_final;
 };
 auto pipelines() -> Result<std::shared_ptr<Pipelines>> {
     static std::mutex mutex;
@@ -98,6 +100,10 @@ auto pipelines() -> Result<std::shared_ptr<Pipelines>> {
         result->causal_convolution_state = create(@"causal_convolution_state");
         result->gated_delta_rule = create(@"gated_delta_rule");
         result->attention_i8 = create(@"attention_i8");
+        result->markov_rnn_step = create(@"markov_rnn_step");
+        result->markov_fold_argmax_part_bf16 = create(@"markov_fold_argmax_part_bf16");
+        result->markov_fold_argmax_part_f32 = create(@"markov_fold_argmax_part_f32");
+        result->markov_fold_argmax_final = create(@"markov_fold_argmax_final");
         if (!result->rms || !result->rms_bf16 || !result->rms_f32_bf16 || !result->pointwise ||
             !result->round_to_half || !result->greedy_token || !result->quantize_int8 || !result->audio_unfold ||
             !result->snake_audio || !result->conv_transpose_fold || !result->route_experts ||
@@ -110,7 +116,9 @@ auto pipelines() -> Result<std::shared_ptr<Pipelines>> {
             !result->blend_epilogue_f32_bf16 || !result->blend_epilogue_bf16 || !result->slice_f32 ||
             !result->slice_u16 || !result->concat_f32 || !result->concat_u16 || !result->cast_values ||
             !result->quantize_cache_i8 || !result->quantize_cache_i8_bf16 || !result->causal_convolution ||
-            !result->causal_convolution_state || !result->gated_delta_rule || !result->attention_i8)
+            !result->causal_convolution_state || !result->gated_delta_rule || !result->attention_i8 ||
+            !result->markov_rnn_step || !result->markov_fold_argmax_part_bf16 || !result->markov_fold_argmax_part_f32 ||
+            !result->markov_fold_argmax_final)
             return std::unexpected(Error{ErrorCode::RUNTIME, "create eager Metal pipelines"});
         cached = result;
         return result;
@@ -530,7 +538,8 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
                        scale_stride,
                        scale_group,
                        ring_mode};
-            const bool split_decode = scratch && scratch->defined() && inputs[0].size(0) == 1 && width == 128 &&
+            const auto tokens = inputs[0].size(0);
+            const bool split_decode = scratch && scratch->defined() && tokens >= 1 && tokens <= 15 && width == 128 &&
                                       attributes[1] > 0 && heads % attributes[1] == 0 && heads / attributes[1] <= 4 &&
                                       (!has_scales || scale_group == 32u) && inputs[1].storage_offset() % 8 == 0 &&
                                       inputs[2].storage_offset() % 8 == 0;
@@ -546,7 +555,7 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
                 [encoder setBytes:&geometry length:sizeof(geometry) atIndex:6];
                 bind(inputs[has_scales ? 7 : 0], 7);
                 bind(inputs[has_scales ? 8 : 0], 8);
-                [encoder dispatchThreadgroups:MTLSizeMake(16, u32(attributes[1]), 1)
+                [encoder dispatchThreadgroups:MTLSizeMake(16, u32(attributes[1]), u32(tokens))
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 [encoder setComputePipelineState:bf16 ? (*shared)->relative_attention_d128_merge_bf16
@@ -555,7 +564,7 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
                 bind(inputs[4], 1);
                 bind(inputs[5], 2);
                 bind(output, 3);
-                [encoder dispatchThreadgroups:MTLSizeMake(u32(heads), 1, 1)
+                [encoder dispatchThreadgroups:MTLSizeMake(u32(tokens * heads), 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 break;
             }
@@ -777,5 +786,86 @@ auto encode_quantize_cache_i8(CommandBatch& batch, const tensor::Tensor& input, 
                     threadsPerThreadgroup:MTLSizeMake(head_width, 1, 1)];
     }
     return status;
+}
+
+auto encode_markov_draft(CommandBatch& batch, TensorInputs inputs, tensor::Tensor& state_latent,
+                         tensor::Tensor& partials, tensor::Tensor& output, std::int64_t vocabulary) -> Result<void> {
+    using tensor::DType;
+    if (inputs.size() != 8)
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "Metal Markov draft expects 8 inputs"});
+    const auto& ctx = inputs[0];
+    const auto& base = inputs[1];
+    const auto& bias = inputs[2];
+    const auto& fold_vals = inputs[3];
+    const auto& fold_scales = inputs[4];
+    const auto& recurrent = inputs[5];
+    const auto& table = inputs[6];
+    const auto& anchor = inputs[7];
+    const auto count = static_cast<std::uint32_t>(ctx.size(0));
+    const auto rank = static_cast<std::uint32_t>(fold_vals.size(1));
+    const auto padded_vocab = static_cast<std::uint32_t>(base.size(1));
+    const auto vocab = static_cast<std::uint32_t>(vocabulary);
+    const auto table_rows = static_cast<std::uint32_t>(table.size(0));
+    if (ctx.dtype() != DType::F32 || (base.dtype() != DType::BF16 && base.dtype() != DType::F32) ||
+        bias.dtype() != DType::F32 || fold_vals.dtype() != DType::U8 || fold_scales.dtype() != DType::F32 ||
+        recurrent.dtype() != DType::F32 || table.dtype() != DType::BF16 || anchor.dtype() != DType::I32 ||
+        output.dtype() != DType::I32 || !count || !rank || rank > 512u || (rank & 3u) != 0u ||
+        ctx.size(1) != 3 * rank || base.size(0) != count || vocab == 0u || vocab > padded_vocab ||
+        bias.numel() != padded_vocab || fold_vals.size(0) != padded_vocab || fold_scales.size(0) != padded_vocab ||
+        fold_scales.size(1) != 1 || recurrent.size(0) != 3 * rank || recurrent.size(1) != 2 * rank ||
+        table.size(1) != rank || output.numel() != count)
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Metal Markov draft geometry"});
+    auto shared = pipelines();
+    if (!shared) return std::unexpected(std::move(shared.error()));
+    auto handle = batch.compute_encoder();
+    if (!handle) return std::unexpected(std::move(handle.error()));
+    id<MTLComputeCommandEncoder> encoder = (__bridge id<MTLComputeCommandEncoder>)*handle;
+
+    const std::uint32_t parts = (vocab + 127u) / 128u;
+    auto bind_buf = [&](const tensor::Tensor& tensor, NSUInteger index) -> Result<void> {
+        auto view = metal::buffer_view(tensor);
+        if (!view) return std::unexpected(std::move(view.error()));
+        [encoder setBuffer:(__bridge id<MTLBuffer>)view->handle offset:view->offset_bytes atIndex:index];
+        return {};
+    };
+    id<MTLComputePipelineState> part_pipe =
+        base.dtype() == DType::BF16 ? (*shared)->markov_fold_argmax_part_bf16 : (*shared)->markov_fold_argmax_part_f32;
+    for (std::uint32_t step = 0u; step < count; ++step) {
+        const struct {
+            std::uint32_t step, rank, vocab, padded_vocab, table_rows, parts;
+        } geom{step, rank, vocab, padded_vocab, table_rows, parts};
+        if (step > 0u) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [encoder setComputePipelineState:(*shared)->markov_rnn_step];
+        Result<void> status = bind_buf(ctx, 0);
+        if (status) status = bind_buf(recurrent, 1);
+        if (status) status = bind_buf(table, 2);
+        if (status) status = bind_buf(anchor, 3);
+        if (status) status = bind_buf(state_latent, 4);
+        if (status) status = bind_buf(output, 5);
+        if (!status) return status;
+        [encoder setBytes:&geom length:sizeof(geom) atIndex:6];
+        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(rank, 1, 1)];
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        [encoder setComputePipelineState:part_pipe];
+        status = bind_buf(state_latent, 0);
+        if (status) status = bind_buf(fold_vals, 1);
+        if (status) status = bind_buf(fold_scales, 2);
+        if (status) status = bind_buf(base, 3);
+        if (status) status = bind_buf(bias, 4);
+        if (status) status = bind_buf(partials, 5);
+        if (!status) return status;
+        [encoder setBytes:&geom length:sizeof(geom) atIndex:6];
+        [encoder dispatchThreadgroups:MTLSizeMake(parts, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        [encoder setComputePipelineState:(*shared)->markov_fold_argmax_final];
+        status = bind_buf(partials, 0);
+        if (status) status = bind_buf(output, 1);
+        if (!status) return status;
+        [encoder setBytes:&geom length:sizeof(geom) atIndex:2];
+        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    return {};
 }
 } // namespace kidi::metal

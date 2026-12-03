@@ -720,7 +720,8 @@ kernel void relative_attention_d128_split_impl(device const Q* query [[buffer(0)
     if (k_begin >= k_end) {
         if (tid == 0u) {
             for (uint g = 0u; g < gqa; ++g) {
-                device float* dst = partials + ulong((head_base + g) * REL_SPLIT_PARTS + part) * REL_SPLIT_STRIDE;
+                const uint row = token * geometry.heads + head_base + g;
+                device float* dst = partials + ulong(row * REL_SPLIT_PARTS + part) * REL_SPLIT_STRIDE;
                 dst[128] = -1e30f;
                 dst[129] = 0.0f;
             }
@@ -806,7 +807,8 @@ kernel void relative_attention_d128_split_impl(device const Q* query [[buffer(0)
                     sum += partial[w][lane] * scale_w;
                 }
             }
-            device float* dst = partials + ulong((head_base + g) * REL_SPLIT_PARTS + part) * REL_SPLIT_STRIDE;
+            const uint row = token * geometry.heads + head_base + g;
+            device float* dst = partials + ulong(row * REL_SPLIT_PARTS + part) * REL_SPLIT_STRIDE;
             *reinterpret_cast<device float4*>(dst + lane * 4u) = sum;
             if (lane == 0u) {
                 dst[128] = tot > 0.0f ? (combined * LN2) : -1e30f;
@@ -1346,5 +1348,168 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
         float sum = 0.0f;
         for (uint i = 0; i < GROUPS; ++i) sum += partial[i][col] * precise::exp(peaks[i] - combined);
         output[ulong(row) * width + col] = sum * inv_denom;
+    }
+}
+
+struct MarkovDraftGeometry {
+    uint step, rank, vocab, padded_vocab, table_rows, parts;
+};
+
+// Recurrent DSpark Markov state/latent step: 1 threadgroup x rank threads (rank <= 512, multiple of 4).
+kernel void markov_rnn_step(device const float* context_rows [[buffer(0)]], device const float* recurrent [[buffer(1)]],
+                            device const bfloat* markov_table [[buffer(2)]], device const int* anchor [[buffer(3)]],
+                            device float* state_latent [[buffer(4)]], device const int* tokens [[buffer(5)]],
+                            constant MarkovDraftGeometry& geom [[buffer(6)]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float inp[1024];
+    const uint rank = geom.rank;
+    if (tid >= rank) return;
+    const int prev = geom.step == 0u ? anchor[0] : tokens[geom.step - 1u];
+    const bool valid = prev >= 0 && uint(prev) < geom.table_rows;
+    const float st = geom.step == 0u ? 0.0f : state_latent[tid];
+    inp[tid] = st;
+    inp[rank + tid] = valid ? float(markov_table[ulong(prev) * rank + tid]) : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint in_dim = 2u * rank;
+    const uint in4 = in_dim >> 2;
+    const threadgroup float4* inp4 = reinterpret_cast<const threadgroup float4*>(inp);
+    const device float4* r0 = reinterpret_cast<const device float4*>(recurrent + ulong(tid) * in_dim);
+    const device float4* r1 = reinterpret_cast<const device float4*>(recurrent + ulong(rank + tid) * in_dim);
+    const device float4* r2 = reinterpret_cast<const device float4*>(recurrent + ulong(2u * rank + tid) * in_dim);
+    const device float* ctx = context_rows + ulong(geom.step) * 3u * rank;
+    float s0 = ctx[tid], s1 = ctx[rank + tid], s2 = ctx[2u * rank + tid];
+    for (uint i = 0u; i < in4; ++i) {
+        const float4 x = inp4[i];
+        s0 += dot(x, r0[i]);
+        s1 += dot(x, r1[i]);
+        s2 += dot(x, r2[i]);
+    }
+    const float gate = 1.0f / (1.0f + precise::exp(-s0));
+    state_latent[tid] = gate * st + (1.0f - gate) * precise::tanh(s1);
+    state_latent[rank + tid] = precise::tanh(s2);
+}
+
+// Fused INT8 fold GEMV + base_logits + fold_bias + block argmax (128 vocab rows / TG, 8 lanes / vocab row).
+template <typename Base>
+kernel void markov_fold_argmax_part_impl(device const float* state_latent [[buffer(0)]],
+                                         device const uchar* fold_values [[buffer(1)]],
+                                         device const float* fold_scales [[buffer(2)]],
+                                         device const Base* base_logits [[buffer(3)]],
+                                         device const float* fold_bias [[buffer(4)]],
+                                         device Candidate* partials [[buffer(5)]],
+                                         constant MarkovDraftGeometry& geom [[buffer(6)]],
+                                         uint tg_id [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint simd [[simdgroup_index_in_threadgroup]],
+                                         uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float4 lat4[128];
+    const uint r4 = geom.rank >> 2;
+    if (tid < r4) lat4[tid] = reinterpret_cast<const device float4*>(state_latent + geom.rank)[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint sub = lane >> 3;
+    const uint sl = lane & 7u;
+    const device Base* base_row = base_logits + ulong(geom.step) * geom.padded_vocab;
+    float best = -INFINITY;
+    int token = INT_MAX;
+    bool invalid = false;
+    const bool aligned32 = (geom.rank & 31u) == 0u;
+
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        const uint v = tg_id * 128u + pass * 32u + simd * 4u + sub;
+        if (v < geom.vocab) {
+            const device char4* w4 = reinterpret_cast<const device char4*>(fold_values + ulong(v) * geom.rank);
+            float acc = 0.0f;
+            if (aligned32) {
+                for (uint base = 0u; base < r4; base += 32u) {
+                    const uint c4 = base + sl * 4u;
+                    const uint4 raw = *reinterpret_cast<const device uint4*>(w4 + c4);
+                    acc += dot(lat4[c4 + 0u], float4(as_type<char4>(raw.x))) +
+                           dot(lat4[c4 + 1u], float4(as_type<char4>(raw.y))) +
+                           dot(lat4[c4 + 2u], float4(as_type<char4>(raw.z))) +
+                           dot(lat4[c4 + 3u], float4(as_type<char4>(raw.w)));
+                }
+            } else {
+                for (uint c4 = sl; c4 < r4; c4 += 8u) acc += dot(lat4[c4], float4(w4[c4]));
+            }
+            acc += simd_shuffle_xor(acc, 1u);
+            acc += simd_shuffle_xor(acc, 2u);
+            acc += simd_shuffle_xor(acc, 4u);
+            if (sl == 0u) {
+                const float score = acc * fold_scales[v] + float(base_row[v]) + fold_bias[v];
+                if (!isfinite(score))
+                    invalid = true;
+                else if (score > best || (score == best && int(v) < token)) {
+                    best = score;
+                    token = int(v);
+                }
+            }
+        }
+    }
+
+    threadgroup float values[8];
+    threadgroup int tokens[8];
+    threadgroup int invalids[8];
+    float maximum = simd_max(best);
+    int winner = simd_min(best == maximum ? token : INT_MAX);
+    bool any_bad = simd_any(invalid);
+    if (lane == 0u) {
+        values[simd] = maximum;
+        tokens[simd] = winner;
+        invalids[simd] = any_bad ? 1 : 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u) {
+        const float v = lane < 8u ? values[lane] : -INFINITY;
+        const float m = simd_max(v);
+        const int t = simd_min(lane < 8u && v == m ? tokens[lane] : INT_MAX);
+        const bool bad = simd_any(lane < 8u && invalids[lane] != 0);
+        if (lane == 0u) partials[tg_id] = Candidate{m, bad ? -1 : t};
+    }
+}
+template [[host_name("markov_fold_argmax_part_bf16")]] kernel void markov_fold_argmax_part_impl<bfloat>(
+    device const float*, device const uchar*, device const float*, device const bfloat*, device const float*,
+    device Candidate*, constant MarkovDraftGeometry&, uint, uint, uint, uint);
+template [[host_name("markov_fold_argmax_part_f32")]] kernel void markov_fold_argmax_part_impl<float>(
+    device const float*, device const uchar*, device const float*, device const float*, device const float*,
+    device Candidate*, constant MarkovDraftGeometry&, uint, uint, uint, uint);
+
+// Final argmax reduction across threadgroup candidates, writing output[step].
+kernel void markov_fold_argmax_final(device const Candidate* partials [[buffer(0)]], device int* tokens [[buffer(1)]],
+                                     constant MarkovDraftGeometry& geom [[buffer(2)]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint simd [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    float best = -INFINITY;
+    int token = INT_MAX;
+    bool invalid = false;
+    for (uint i = tid; i < geom.parts; i += 256u) {
+        const Candidate c = partials[i];
+        if (c.token < 0 || !isfinite(c.value))
+            invalid = true;
+        else if (c.value > best || (c.value == best && c.token < token)) {
+            best = c.value;
+            token = c.token;
+        }
+    }
+    threadgroup float values[8];
+    threadgroup int out_tokens[8];
+    threadgroup int invalids[8];
+    const float maximum = simd_max(best);
+    const int winner = simd_min(best == maximum ? token : INT_MAX);
+    const bool any_bad = simd_any(invalid);
+    if (lane == 0u) {
+        values[simd] = maximum;
+        out_tokens[simd] = winner;
+        invalids[simd] = any_bad ? 1 : 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u) {
+        const float v = lane < 8u ? values[lane] : -INFINITY;
+        const float m = simd_max(v);
+        const int t = simd_min(lane < 8u && v == m ? out_tokens[lane] : INT_MAX);
+        const bool bad = simd_any(lane < 8u && invalids[lane] != 0);
+        if (lane == 0u) tokens[geom.step] = (bad || !isfinite(m)) ? -1 : t;
     }
 }

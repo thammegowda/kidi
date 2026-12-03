@@ -71,3 +71,36 @@ kernel void scatter_bytes(device uchar* destination [[buffer(0)]],
         for (ulong i = tid; i < geometry.row_bytes; i += 256) dst0[i] = src0[i];
     }
 }
+
+struct CopySliceGeometry {
+    ulong outer, source_bytes, destination_bytes, offset_bytes, count;
+    uint copy_mode; // 0 = bytes, 1 = uint (4B), 2 = uint4 (16B)
+};
+kernel void copy_slice_bytes(device const uchar* source [[buffer(0)]],
+                             device uchar* destination [[buffer(1)]],
+                             constant CopySliceGeometry& geometry [[buffer(2)]],
+                             uint index [[thread_position_in_grid]]) {
+    if (ulong(index) >= geometry.count) return;
+    if (geometry.copy_mode == 2u) {
+        const ulong row_units = geometry.source_bytes >> 4;
+        const ulong block = ulong(index) / row_units;
+        const ulong unit = ulong(index) % row_units;
+        const ulong src_off = block * geometry.source_bytes;
+        const ulong dst_off = block * geometry.destination_bytes + geometry.offset_bytes;
+        reinterpret_cast<device uint4*>(destination + dst_off)[unit] =
+            reinterpret_cast<const device uint4*>(source + src_off)[unit];
+    } else if (geometry.copy_mode == 1u) {
+        const ulong row_units = geometry.source_bytes >> 2;
+        const ulong block = ulong(index) / row_units;
+        const ulong unit = ulong(index) % row_units;
+        const ulong src_off = block * geometry.source_bytes;
+        const ulong dst_off = block * geometry.destination_bytes + geometry.offset_bytes;
+        reinterpret_cast<device uint*>(destination + dst_off)[unit] =
+            reinterpret_cast<const device uint*>(source + src_off)[unit];
+    } else {
+        const ulong block = ulong(index) / geometry.source_bytes;
+        const ulong unit = ulong(index) % geometry.source_bytes;
+        destination[block * geometry.destination_bytes + geometry.offset_bytes + unit] =
+            source[block * geometry.source_bytes + unit];
+    }
+}

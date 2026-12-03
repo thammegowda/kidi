@@ -72,7 +72,8 @@ auto operation_name(Operation operation) -> std::string_view {
                                "blend_epilogue",
                                "sigmoid_multiply",
                                "causal_convolution",
-                               "gated_delta_rule"};
+                               "gated_delta_rule",
+                               "markov_draft"};
     return names.at(static_cast<std::size_t>(operation));
 }
 

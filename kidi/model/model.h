@@ -128,6 +128,14 @@ public:
     virtual auto supports_state_recycling() const noexcept -> bool { return false; }
     virtual auto supports_prompt_lookup() const noexcept -> bool { return false; }
     virtual auto supports_assistant_model() const noexcept -> bool { return false; }
+    virtual auto supports_self_draft() const noexcept -> bool { return false; }
+    virtual auto load_draft_head(const std::filesystem::path&) -> Result<void> {
+        return std::unexpected(Error{ErrorCode::UNSUPPORTED, "model does not support built-in MTP drafting"});
+    }
+    virtual auto self_draft(LanguageModelState&, std::int32_t /*last_token*/, std::size_t /*limit*/,
+                            std::vector<std::int32_t>& /*drafts*/) -> Result<void> {
+        return std::unexpected(Error{ErrorCode::UNSUPPORTED, "model does not support built-in MTP drafting"});
+    }
 
     virtual auto rewind(LanguageModelState& state, std::size_t position) -> Result<void>;
     /// Records the state's current position as a rewind target (for models whose rewind is otherwise limited).

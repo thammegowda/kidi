@@ -513,6 +513,56 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
     }
 
     if (tiled) {
+        if (tokens >= 2u && route_scratch.defined() && (gated || pair_scratch.defined())) {
+            auto status = encode_expert_buckets(batch, encoder, routes, route_scratch, experts, 4u, true);
+            if (!status) return status;
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            const auto m_tiles = static_cast<NSUInteger>(tokens) * top;
+            if (gated) {
+                const char* kname = out_bf16 ? "vq_tiled_verify_gated_bf16" : "vq_tiled_verify_gated";
+                auto pipe = vq_pipeline(kname, static_cast<std::uint32_t>(dim));
+                if (!pipe) return std::unexpected(std::move(pipe.error()));
+                [encoder setComputePipelineState:*pipe];
+                status = bind(encoder, *x_buf, 0);
+                if (status) status = bind(encoder, values, 1);
+                if (status) status = bind(encoder, scales, 2);
+                if (status) status = bind(encoder, global, 3);
+                if (status) status = bind(encoder, route_scratch, 4);
+                if (status) status = bind(encoder, routes, 5);
+                if (status) status = bind(encoder, output, 6);
+                if (!status) return status;
+                [encoder setBytes:&geom length:sizeof(geom) atIndex:7];
+                [encoder dispatchThreadgroups:MTLSizeMake((rows / 2) / 64, m_tiles, 1)
+                        threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                return {};
+            }
+            auto pipe = vq_pipeline("vq_tiled_verify_down", static_cast<std::uint32_t>(dim));
+            if (!pipe) return std::unexpected(std::move(pipe.error()));
+            [encoder setComputePipelineState:*pipe];
+            status = bind(encoder, *x_buf, 0);
+            if (status) status = bind(encoder, values, 1);
+            if (status) status = bind(encoder, scales, 2);
+            if (status) status = bind(encoder, global, 3);
+            if (status) status = bind(encoder, route_scratch, 4);
+            if (status) status = bind(encoder, pair_scratch, 5);
+            if (!status) return status;
+            [encoder setBytes:&geom length:sizeof(geom) atIndex:6];
+            [encoder dispatchThreadgroups:MTLSizeMake(rows / 64, m_tiles, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            auto reduce =
+                vq_pipeline(out_bf16 ? "vq_reduce_expert_rows_had64_f32_bf16" : "vq_reduce_expert_rows_had64_f32",
+                            static_cast<std::uint32_t>(dim));
+            if (!reduce) return std::unexpected(std::move(reduce.error()));
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [encoder setComputePipelineState:*reduce];
+            status = bind(encoder, pair_scratch, 0);
+            if (status) status = bind(encoder, output, 1);
+            if (!status) return status;
+            [encoder setBytes:&geom length:sizeof(geom) atIndex:2];
+            [encoder dispatchThreadgroups:MTLSizeMake(rows / 64, tokens, 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            return {};
+        }
         auto error = batch.index_error_buffer();
         if (!error) return std::unexpected(std::move(error.error()));
         const char* kname = gated ? (out_bf16 ? "vq_tiled_decode_gated_bf16" : "vq_tiled_decode_gated")
@@ -817,7 +867,7 @@ auto encode_packed_linear(CommandBatch& batch, const Tensor& input, const Tensor
         float input_scale, output_scale;
     } geometry{static_cast<std::uint32_t>(input.numel() / input.size(-1)), static_cast<std::uint32_t>(input.size(-1)),
                static_cast<std::uint32_t>(weight.size(0)), input_scale, output_scale};
-    const bool tiled = geometry.rows >= 4 && !vector_projection;
+    const bool tiled = (geometry.rows >= 4 || (geometry.rows >= 2 && geometry.columns >= 32768u)) && !vector_projection;
     const bool wide_tiled = tiled && quantized_input;
     const bool direct_i8 = tiled && !quantized_input && bits == 8 && group_size == geometry.width;
     const bool use_i8_2col = !tiled && gemv_i8_2col && group_size == static_cast<std::int32_t>(geometry.width) &&

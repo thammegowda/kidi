@@ -975,4 +975,154 @@ TEST_F(FusedMetalTest, Bf16ActivationsMatchCpu) {
         expect_close(y_g, y_c, tokens >= 16 ? 6e-2F : 2e-2F);
     }
 }
+
+TEST_F(FusedMetalTest, MarkovDraftMatchesCpuReference) {
+    // Exercises fused Metal GPU Markov drafting (RNN update + INT8 fold GEMV + base logits + bias + argmax)
+    // across both BF16 and F32 base_logits and multiple ranks (general and 32-aligned coalesced path).
+    for (const auto rank : {std::int64_t{64}, std::int64_t{256}}) {
+        for (const auto base_dtype : {DType::BF16, DType::F32}) {
+            SCOPED_TRACE(std::string("rank=") + std::to_string(rank) + (base_dtype == DType::BF16 ? " BF16" : " F32"));
+            constexpr std::int64_t COUNT = 5, VOCAB = 300, PADDED_VOCAB = 320;
+            const auto ctx_host = host({COUNT, 3 * rank}, random_values(COUNT * 3 * rank, random, 0.25F));
+            const auto base_f32 = host({COUNT, PADDED_VOCAB}, random_values(COUNT * PADDED_VOCAB, random, 1.5F));
+            const auto bias_host = host({PADDED_VOCAB}, random_values(PADDED_VOCAB, random, 0.2F));
+            const auto fold_dense = host({PADDED_VOCAB, rank}, random_values(PADDED_VOCAB * rank, random, 0.3F));
+            const auto fold_packed = require(ops::pack_rows_int8(fold_dense));
+            const auto rec_host = host({3 * rank, 2 * rank}, random_values(3 * rank * 2 * rank, random, 0.1F));
+            const auto table_f32 = host({VOCAB, rank}, random_values(VOCAB * rank, random, 0.25F));
+            const auto table_bf16 = cpu.cast(table_f32, DType::BF16);
+            const auto table_round = cpu.cast(table_bf16, DType::F32);
+            const std::array<std::int32_t, 1> anchor_vals{17};
+            const auto anchor_host = require(Tensor::from_host({1}, std::span<const std::int32_t>(anchor_vals)));
+
+            const auto base_round =
+                base_dtype == DType::BF16 ? cpu.cast(cpu.cast(base_f32, DType::BF16), DType::F32) : base_f32;
+            const auto ctx_d = require(ctx_host.data<float>());
+            const auto base_d = require(base_round.data<float>());
+            const auto bias_d = require(bias_host.data<float>());
+            const auto fold_v = require(fold_packed.values.host_bytes());
+            const auto fold_s = require(fold_packed.scales.data<float>());
+            const auto rec_d = require(rec_host.data<float>());
+            const auto tbl_d = require(table_round.data<float>());
+
+            std::vector<float> state(static_cast<std::size_t>(rank), 0.F);
+            std::vector<float> inp(static_cast<std::size_t>(2 * rank));
+            std::vector<float> latent(static_cast<std::size_t>(rank));
+            std::vector<std::int32_t> expected;
+            std::int32_t prev = anchor_vals[0];
+            for (std::int64_t step = 0; step < COUNT; ++step) {
+                std::ranges::copy(state, inp.begin());
+                std::copy_n(tbl_d.begin() + prev * rank, rank, inp.begin() + rank);
+                for (std::int64_t r = 0; r < rank; ++r) {
+                    const auto dot_row = [&](std::int64_t row) {
+                        double acc = ctx_d[static_cast<std::size_t>(step * 3 * rank + row)];
+                        for (std::int64_t k = 0; k < 2 * rank; ++k)
+                            acc += static_cast<double>(inp[static_cast<std::size_t>(k)]) *
+                                   static_cast<double>(rec_d[static_cast<std::size_t>(row * 2 * rank + k)]);
+                        return static_cast<float>(acc);
+                    };
+                    const float g = 1.F / (1.F + std::exp(-dot_row(r)));
+                    state[static_cast<std::size_t>(r)] =
+                        g * state[static_cast<std::size_t>(r)] + (1.F - g) * std::tanh(dot_row(rank + r));
+                    latent[static_cast<std::size_t>(r)] = std::tanh(dot_row(2 * rank + r));
+                }
+                float best = -std::numeric_limits<float>::infinity();
+                std::int32_t winner = -1;
+                for (std::int64_t v = 0; v < VOCAB; ++v) {
+                    double acc = 0.0;
+                    for (std::int64_t r = 0; r < rank; ++r)
+                        acc += static_cast<double>(latent[static_cast<std::size_t>(r)]) *
+                               static_cast<std::int8_t>(fold_v[static_cast<std::size_t>(v * rank + r)]);
+                    const float score = static_cast<float>(acc * fold_s[static_cast<std::size_t>(v)]) +
+                                        base_d[static_cast<std::size_t>(step * PADDED_VOCAB + v)] +
+                                        bias_d[static_cast<std::size_t>(v)];
+                    if (score > best) {
+                        best = score;
+                        winner = static_cast<std::int32_t>(v);
+                    }
+                }
+                expected.push_back(winner);
+                prev = winner;
+            }
+
+            const auto base_gpu_f32 = require(base_f32.to(Device::apple_gpu()));
+            const auto base_gpu = base_dtype == DType::BF16 ? gpu.cast(base_gpu_f32, DType::BF16) : base_gpu_f32;
+            const auto out_gpu = gpu.markov_draft(
+                require(ctx_host.to(Device::apple_gpu())), base_gpu, require(bias_host.to(Device::apple_gpu())),
+                require(fold_packed.values.to(Device::apple_gpu())),
+                require(fold_packed.scales.to(Device::apple_gpu())), require(rec_host.to(Device::apple_gpu())),
+                require(table_bf16.to(Device::apple_gpu())), require(anchor_host.to(Device::apple_gpu())), VOCAB);
+            gpu.synchronize();
+            const auto out_host = require(out_gpu.to(Device::cpu()));
+            const auto actual = require(out_host.data<std::int32_t>());
+            ASSERT_EQ(actual.size(), expected.size());
+            for (std::size_t i = 0; i < expected.size(); ++i) EXPECT_EQ(actual[i], expected[i]) << "step " << i;
+        }
+    }
+}
+
+TEST_F(FusedMetalTest, SpeculativeVerifyKernelsMatchCpu) {
+    // 1. GQA-fused split-KV relative attention for multi-token verify/draft blocks (T = 5 and T = 8).
+    constexpr std::int64_t HEADS = 8, KV_HEADS = 2, DIM = 128, EXTENT = 16, CAP = 64;
+    const auto [k_c, k_g] = pair({CAP, KV_HEADS * DIM}, 0.4F);
+    const auto [v_c, v_g] = pair({CAP, KV_HEADS * DIM}, 0.4F);
+    const auto k_bf_c = cpu.cast(k_c, DType::BF16), v_bf_c = cpu.cast(v_c, DType::BF16);
+    const auto k_bf_g = gpu.cast(k_g, DType::BF16), v_bf_g = gpu.cast(v_g, DType::BF16);
+    for (const std::int64_t tokens : {5, 8}) {
+        const auto [q_c, q_g] = pair({tokens, HEADS * DIM}, 0.3F);
+        const auto [rel_c, rel_g] = pair({tokens, HEADS, EXTENT}, 0.2F);
+        const auto [sink_c, sink_g] = pair({tokens, HEADS}, 0.2F);
+        const auto [gate_c, gate_g] = pair({tokens, HEADS * DIM}, 0.3F);
+        std::vector<std::int32_t> pos(static_cast<std::size_t>(tokens));
+        std::iota(pos.begin(), pos.end(), 40);
+        const auto pos_c = require(Tensor::from_host({tokens}, std::span<const std::int32_t>(pos), Device::cpu()));
+        const auto pos_g = require(pos_c.to(Device::apple_gpu()));
+        const ops::Context::RelativeAttention shape{HEADS, KV_HEADS, 0, 32, EXTENT, 0.F, 0.F};
+        expect_close(gpu.relative_attention(q_g, k_bf_g, v_bf_g, rel_g, sink_g, gate_g, shape, pos_g),
+                     cpu.relative_attention(q_c, k_bf_c, v_bf_c, rel_c, sink_c, gate_c, shape, pos_c), 2e-3F);
+        expect_close(gpu.relative_attention(gpu.cast(q_g, DType::BF16), k_bf_g, v_bf_g, gpu.cast(rel_g, DType::BF16),
+                                            gpu.cast(sink_g, DType::BF16), gpu.cast(gate_g, DType::BF16), shape, pos_g),
+                     cpu.relative_attention(cpu.cast(cpu.cast(q_c, DType::BF16), DType::F32), k_bf_c, v_bf_c,
+                                            cpu.cast(cpu.cast(rel_c, DType::BF16), DType::F32),
+                                            cpu.cast(cpu.cast(sink_c, DType::BF16), DType::F32),
+                                            cpu.cast(cpu.cast(gate_c, DType::BF16), DType::F32), shape, pos_c),
+                     2e-2F);
+    }
+
+    // 2. Expert-grouped tiled VQ verify (T = 6 with heavy expert collisions across all 1..4 tile counts).
+    constexpr std::int64_t EXPERTS = 4, TOP = 2, WIDTH = 192, HIDDEN = 128, VERIFY_T = 6;
+    const auto gate_cpu = require(ops::pack_vq_weight(
+        host({EXPERTS, 2 * HIDDEN, WIDTH}, random_values(EXPERTS * 2 * HIDDEN * WIDTH, random, 0.3F)),
+        ops::BlockScaledFormat::VQ3D));
+    const auto down_cpu = require(
+        ops::pack_vq_weight(host({EXPERTS, WIDTH, HIDDEN}, random_values(EXPERTS * WIDTH * HIDDEN, random, 0.3F)),
+                            ops::BlockScaledFormat::VQ3D));
+    const auto to_gpu = [](const ops::BlockScaledWeight& w) {
+        return ops::BlockScaledWeight{w.format, require(w.values.to(Device::apple_gpu())),
+                                      require(w.scales.to(Device::apple_gpu())),
+                                      require(w.global.to(Device::apple_gpu())), w.group_size};
+    };
+    const auto gate_gpu = to_gpu(require(ops::pack_vq_experts_tiled(gate_cpu, true)));
+    const auto down_gpu = to_gpu(require(ops::pack_vq_experts_tiled(down_cpu, false)));
+    // Expert 0 hits 5 times (splits into tile of 4 + tile of 1), expert 1 hits 3 times, expert 2 hits 2 times, 3
+    // hits 2.
+    const std::vector<float> routes_data{0.F, 0.6F, 1.F, 0.4F, 0.F, 0.7F, 1.F, 0.3F, 0.F, 0.5F, 2.F, 0.5F,
+                                         0.F, 0.8F, 2.F, 0.2F, 0.F, 0.4F, 3.F, 0.6F, 1.F, 0.5F, 3.F, 0.5F};
+    const auto routes_c = host({VERIFY_T, TOP, 2}, routes_data);
+    const auto routes_g = require(routes_c.to(Device::apple_gpu()));
+    const auto [vx_c, vx_g] = pair({VERIFY_T, WIDTH}, 0.5F);
+    const auto h_c = cpu.expert_silu(vx_c, gate_cpu, routes_c, 4.F, 25.F);
+    const auto h_g = gpu.expert_silu(vx_g, gate_gpu, routes_g, 4.F, 25.F);
+    expect_close(h_g, h_c, 1e-2F);
+    expect_close(gpu.expert_linear(h_g, down_gpu, routes_g), cpu.expert_linear(h_c, down_cpu, routes_c), 3e-2F);
+
+    // 3. In-encoder compute copy_slice_ (triggered when compute encoder is active).
+    const auto [src_c, src_g] = pair({3, 18}, 0.5F);
+    const auto active = gpu.add(src_g, src_g); // opens compute encoder
+    auto dst_g = require(Tensor::zeros({3, 30}, DType::F32, Device::apple_gpu()));
+    gpu.copy_slice_(dst_g, active, 1, 6);
+    auto dst_c = require(Tensor::zeros({3, 30}, DType::F32, Device::cpu()));
+    cpu.copy_slice_(dst_c, cpu.add(src_c, src_c), 1, 6);
+    expect_close(dst_g, dst_c, 1e-5F);
+}
 } // namespace

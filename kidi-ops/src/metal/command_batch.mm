@@ -22,15 +22,35 @@ auto command_queue() -> id<MTLCommandQueue> {
     static id<MTLCommandQueue> queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
     return queue;
 }
-auto scatter_pipeline() -> id<MTLComputePipelineState> {
-    static id<MTLComputePipelineState> pipeline = [] {
+auto command_batch_library() -> id<MTLLibrary> {
+    static id<MTLLibrary> library = [] {
         auto device = command_queue().device;
         NSError* error = nil;
-        auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:KIDI_COMMAND_BATCH_METAL_SOURCE]
-                                            options:nil
-                                              error:&error];
+        return [device newLibraryWithSource:[NSString stringWithUTF8String:KIDI_COMMAND_BATCH_METAL_SOURCE]
+                                    options:nil
+                                      error:&error];
+    }();
+    return library;
+}
+auto scatter_pipeline() -> id<MTLComputePipelineState> {
+    static id<MTLComputePipelineState> pipeline = [] {
+        auto library = command_batch_library();
         if (!library) return (id<MTLComputePipelineState>)nil;
-        return [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"scatter_bytes"] error:&error];
+        NSError* error = nil;
+        return
+            [command_queue().device newComputePipelineStateWithFunction:[library newFunctionWithName:@"scatter_bytes"]
+                                                                  error:&error];
+    }();
+    return pipeline;
+}
+auto copy_slice_pipeline() -> id<MTLComputePipelineState> {
+    static id<MTLComputePipelineState> pipeline = [] {
+        auto library = command_batch_library();
+        if (!library) return (id<MTLComputePipelineState>)nil;
+        NSError* error = nil;
+        return [command_queue().device
+            newComputePipelineStateWithFunction:[library newFunctionWithName:@"copy_slice_bytes"]
+                                          error:&error];
     }();
     return pipeline;
 }
@@ -158,6 +178,34 @@ auto CommandBatch::copy_slice_(const tensor::Tensor& source, tensor::Tensor& des
         if (!status) return status;
         from = metal::buffer_view(snapshot);
         if (!from) return std::unexpected(std::move(from.error()));
+    }
+    if (impl_->compute != nil) {
+        if (auto pipeline = copy_slice_pipeline()) {
+            const bool aligned16 = (source_bytes & 15) == 0 && (destination_bytes & 15) == 0 &&
+                                   (offset_bytes & 15) == 0 && (from->offset_bytes & 15) == 0 &&
+                                   (to->offset_bytes & 15) == 0;
+            const bool aligned4 = !aligned16 && (source_bytes & 3) == 0 && (destination_bytes & 3) == 0 &&
+                                  (offset_bytes & 3) == 0 && (from->offset_bytes & 3) == 0 &&
+                                  (to->offset_bytes & 3) == 0;
+            const std::uint32_t mode = aligned16 ? 2u : aligned4 ? 1u : 0u;
+            const std::uint64_t units = outer * (aligned16  ? (source_bytes >> 4)
+                                                 : aligned4 ? (source_bytes >> 2)
+                                                            : source_bytes);
+            if (units > 0 && units <= std::numeric_limits<std::uint32_t>::max()) {
+                const struct {
+                    std::uint64_t outer, source_bytes, destination_bytes, offset_bytes, count;
+                    std::uint32_t copy_mode;
+                } geometry{outer, source_bytes, destination_bytes, offset_bytes, units, mode};
+                [impl_->compute setComputePipelineState:pipeline];
+                [impl_->compute setBuffer:(__bridge id<MTLBuffer>)from->handle offset:from->offset_bytes atIndex:0];
+                [impl_->compute setBuffer:(__bridge id<MTLBuffer>)to->handle offset:to->offset_bytes atIndex:1];
+                [impl_->compute setBytes:&geometry length:sizeof(geometry) atIndex:2];
+                [impl_->compute
+                          dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(units), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(static_cast<NSUInteger>(units), 256), 1, 1)];
+                return {};
+            }
+        }
     }
     impl_->end_compute();
     auto encoder = [impl_->buffer blitCommandEncoder];

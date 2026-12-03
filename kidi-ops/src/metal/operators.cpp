@@ -205,6 +205,7 @@ public:
     std::size_t dynamic_count;
     bool scatter = false;
     bool greedy = false;
+    bool markov_draft = false;
     bool vector_projection = false;
     bool eager = false;
     bool quantize_int8 = false;
@@ -227,13 +228,20 @@ public:
                                              std::int64_t{2}};
             auto scratch = stream.acquire(temporary_shape, DType::F32);
             require(metal::encode_greedy_token(stream.commands(), inputs[0], scratch, output));
+        } else if (markov_draft) {
+            const auto vocab = attributes[0];
+            const auto rank = static_cast<std::int64_t>(inputs[3].size(1));
+            const auto parts = (vocab + 127) / 128;
+            auto state_latent = stream.acquire(std::array{2 * rank}, DType::F32);
+            auto partials = stream.acquire(std::array{parts, std::int64_t{2}}, DType::F32);
+            require(metal::encode_markov_draft(stream.commands(), inputs, state_latent, partials, output, vocab));
         } else if (quantize_int8) {
             require(metal::encode_quantize_int8(stream.commands(), epsilon, inputs[0], output));
         } else if (audio_mode == AudioMode::CONV1D || audio_mode == AudioMode::SNAKE_CONV1D) {
             auto columns = stream.acquire(audio_intermediate_shape, DType::F32);
             const auto* alpha = audio_mode == AudioMode::SNAKE_CONV1D ? &audio_constant : nullptr;
             require(metal::encode_audio_unfold(stream.commands(), inputs[0], alpha, columns, audio_attributes[0],
-                                             audio_attributes[1], audio_attributes[2], audio_attributes[3]));
+                                               audio_attributes[1], audio_attributes[2], audio_attributes[3]));
             require(quantized->encode(stream.commands(), columns, output));
         } else if (audio_mode == AudioMode::SNAKE_LINEAR) {
             auto activated = stream.acquire(inputs[0].shape(), DType::F32);
@@ -241,8 +249,8 @@ public:
             require(quantized->encode(stream.commands(), activated, output));
         } else if (audio_mode == AudioMode::CONV_TRANSPOSE_FOLD) {
             require(metal::encode_conv_transpose_fold(stream.commands(), inputs[0], audio_constant, output,
-                                                    audio_attributes[0], audio_attributes[1], audio_attributes[2],
-                                                    audio_attributes[3]));
+                                                      audio_attributes[0], audio_attributes[1], audio_attributes[2],
+                                                      audio_attributes[3]));
         } else if (audio_mode == AudioMode::SNAKE) {
             require(metal::encode_snake(stream.commands(), inputs[0], audio_constant, output));
         } else if (eager)
@@ -251,13 +259,14 @@ public:
             if (operation == Operation::QUANTIZE_CACHE) {
                 auto cache = inputs[2];
                 auto scales = inputs[3];
-                require(
-                    metal::encode_quantize_cache_i8(stream.commands(), inputs[0], inputs[1], cache, scales, attributes));
+                require(metal::encode_quantize_cache_i8(stream.commands(), inputs[0], inputs[1], cache, scales,
+                                                        attributes));
             } else {
                 Tensor scratch;
-                if (operation == Operation::RELATIVE_ATTENTION && inputs[0].size(0) == 1 &&
+                if (operation == Operation::RELATIVE_ATTENTION && inputs[0].size(0) >= 1 && inputs[0].size(0) <= 15 &&
                     inputs[0].size(1) == attributes[0] * 128) {
-                    const std::array scratch_shape{attributes[0] * 16 * 130};
+                    const std::array scratch_shape{static_cast<std::int64_t>(inputs[0].size(0)) * attributes[0] * 16 *
+                                                   130};
                     scratch = stream.acquire(scratch_shape, DType::F32);
                 }
                 require(metal::encode_fused(stream.commands(), operation, attributes, epsilon, inputs, output,
@@ -300,6 +309,18 @@ public:
                         }
                         use_mpp = true;
                     }
+                } else if (tokens >= 2 && tokens < 16 && inputs[1].storage_offset() % 16 == 0) {
+                    const auto pairs = tokens * top;
+                    const auto experts = static_cast<std::size_t>(inputs[1].size(0));
+                    if (top <= 16 && experts && experts <= 256) {
+                        const auto route_words = static_cast<std::int64_t>(pairs + 1 + 3 * ((pairs + 3) / 4 + experts));
+                        route_scratch = stream.acquire(std::array{route_words}, DType::I32);
+                        if (!gated) {
+                            const std::array projection_shape{static_cast<std::int64_t>(pairs),
+                                                              static_cast<std::int64_t>(rows)};
+                            pair_scratch = stream.acquire(projection_shape, DType::F32);
+                        }
+                    }
                 }
             } else {
                 if (k_pad >= 1024 && inputs[1].storage_offset() % 16 == 0) {
@@ -321,23 +342,24 @@ public:
                 }
             }
             auto x_rot = stream.acquire(x_shape, use_mpp ? DType::F16 : DType::F32);
-            require(metal::encode_vq_experts(stream.commands(), inputs[0], inputs[1], inputs[2], inputs[3], routes, x_rot,
-                                           interleaved, pair_scratch, route_scratch, output, vq_dim, gated, gate_cap,
-                                           up_cap));
+            require(metal::encode_vq_experts(stream.commands(), inputs[0], inputs[1], inputs[2], inputs[3], routes,
+                                             x_rot, interleaved, pair_scratch, route_scratch, output, vq_dim, gated,
+                                             gate_cap, up_cap));
         } else if (quantized)
             require(quantized->encode(stream.commands(), inputs[0], output));
         else if (gated_feed_forward) {
             auto [packed, reusable] = stream.packed_input(inputs[0], packed_input_scale);
-            if (!reusable) require(metal::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0], packed));
+            if (!reusable)
+                require(metal::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0], packed));
             auto hidden_shape = std::vector<std::int64_t>(inputs[0].shape().begin(), inputs[0].shape().end());
             hidden_shape.back() = ffn_gate_up_weight.size(0) / 2;
             auto hidden = stream.packed_intermediate(hidden_shape);
             require(metal::encode_packed_gate_up(stream.commands(), packed, ffn_gate_up_weight, ffn_gate_up_scales,
-                                               hidden, packed_input_scale, ffn_gate_up_output_scale,
-                                               ffn_down_input_scale));
+                                                 hidden, packed_input_scale, ffn_gate_up_output_scale,
+                                                 ffn_down_input_scale));
             require(metal::encode_packed_linear(stream.commands(), hidden, ffn_down_weight, ffn_down_scales, output,
-                                              packed_bits, static_cast<std::int32_t>(hidden.size(-1)),
-                                              ffn_down_input_scale, ffn_down_output_scale, false));
+                                                packed_bits, static_cast<std::int32_t>(hidden.size(-1)),
+                                                ffn_down_input_scale, ffn_down_output_scale, false));
         } else if (packed_bits) {
             const auto rows = inputs[0].numel() / inputs[0].size(-1);
             const bool integer_w8 = !prefill_executable && !vector_projection && rows >= 4 && packed_bits == 8 &&
@@ -350,18 +372,18 @@ public:
                 auto [packed, reusable] = stream.packed_input(inputs[0], packed_input_scale);
                 calibrated_input = std::move(packed);
                 if (!reusable)
-                    require(
-                        metal::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0], calibrated_input));
+                    require(metal::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0],
+                                                        calibrated_input));
             } else if (mpp_f16_i8) {
                 auto [half, reusable] = stream.half_input(inputs[0]);
                 calibrated_input = std::move(half);
                 if (!reusable)
-                    require(
-                        metal::encode_eager(stream.commands(), Operation::CAST, 0.F, inputs.first(1), calibrated_input));
+                    require(metal::encode_eager(stream.commands(), Operation::CAST, 0.F, inputs.first(1),
+                                                calibrated_input));
             } else if (packed_input_scale > 0) {
                 calibrated_input = stream.acquire(inputs[0].shape(), prefill_executable ? DType::F16 : DType::F32);
                 require(metal::encode_eager(stream.commands(), Operation::STATIC_ROUND, packed_input_scale,
-                                          inputs.first(1), calibrated_input));
+                                            inputs.first(1), calibrated_input));
             }
             if (prefill_executable) {
                 auto weight = prefill_weight;
@@ -370,7 +392,7 @@ public:
                                                                    static_cast<std::int64_t>(inputs[0].size(-1))};
                     weight = stream.acquire(matrix_shape, DType::F16);
                     require(metal::encode_expand_packed_weight(stream.commands(), packed_weight, packed_scales, weight,
-                                                             packed_bits, packed_group));
+                                                               packed_bits, packed_group));
                 }
                 const std::array feeds{calibrated_input.defined() ? calibrated_input : inputs[0], weight};
                 auto projected = packed_output_scale > 0 ? stream.acquire(shape, DType::F32) : output;
@@ -378,7 +400,7 @@ public:
                 require(prefill_executable->encode(stream.commands(), feeds, outputs));
                 if (packed_output_scale > 0)
                     require(metal::encode_eager(stream.commands(), Operation::STATIC_ROUND, packed_output_scale,
-                                              {&projected}, output));
+                                                {&projected}, output));
             } else {
                 require(metal::encode_packed_linear(
                     stream.commands(), calibrated_input.defined() ? calibrated_input : inputs[0], packed_weight,
@@ -625,6 +647,13 @@ public:
             result->shape = {static_cast<std::int64_t>(inputs[0].numel() / inputs[0].size(-1))};
             return result;
         }
+        if (spec.operation == Operation::MARKOV_DRAFT) {
+            result->markov_draft = true;
+            result->dynamic_count = inputs.size();
+            result->attributes.assign(spec.attributes.begin(), spec.attributes.end());
+            result->shape = {static_cast<std::int64_t>(inputs[0].size(0))};
+            return result;
+        }
         if (spec.operation == Operation::CAST && spec.dtype == DType::I8 && spec.epsilon > 0) {
             result->quantize_int8 = true;
             result->epsilon = spec.epsilon;
@@ -829,8 +858,8 @@ public:
                     stream_.retain(device_weight);
                     stream_.retain(device_scales);
                     stream_.retain(expanded);
-                    require(metal::encode_expand_packed_weight(stream_.commands(), device_weight, device_scales, expanded,
-                                                             8, result->packed_group));
+                    require(metal::encode_expand_packed_weight(stream_.commands(), device_weight, device_scales,
+                                                               expanded, 8, result->packed_group));
                     found =
                         prefill_weights_.emplace(key, PrefillWeight{inputs[1], inputs[2], std::move(expanded)}).first;
                     stream_.expanded_bytes += found->second.value.nbytes();
@@ -909,8 +938,8 @@ public:
                         stream_.retain(result->packed_scales);
                         stream_.retain(expanded);
                         require(metal::encode_expand_packed_weight(stream_.commands(), result->packed_weight,
-                                                                 result->packed_scales, expanded, result->packed_bits,
-                                                                 result->packed_group));
+                                                                   result->packed_scales, expanded, result->packed_bits,
+                                                                   result->packed_group));
                         found = prefill_weights_.emplace(key, PrefillWeight{inputs[1], inputs[2], std::move(expanded)})
                                     .first;
                         stream_.expanded_bytes += found->second.value.nbytes();

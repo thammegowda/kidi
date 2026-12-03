@@ -155,6 +155,10 @@ auto start_server(const std::vector<std::string>& launch, const fs::path& dir, c
     const auto requested_ctx = arguments.get<std::size_t>("context_size");
     const auto cache_tokens = requested_ctx ? requested_ctx : std::size_t{16384};
     const auto precision = effective_precision(arguments, model);
+    const bool speculative = arguments.get<bool>("prompt_lookup") || arguments.get<bool>("mtp");
+    const auto drafts = arguments.contains("draft_tokens")
+                            ? arguments.get<std::size_t>("draft_tokens")
+                            : (arguments.get<bool>("mtp") ? std::size_t{7} : std::size_t{3});
     std::vector<std::string> flags{
         "--log-level=" + arguments.get<std::string>("log_level"),
         "serve",
@@ -166,14 +170,17 @@ auto start_server(const std::vector<std::string>& launch, const fs::path& dir, c
         "--threads=" + std::to_string(arguments.get<std::int32_t>("threads")),
         "--context-size=" + std::to_string(requested_ctx),
         "--cache-tokens=" + std::to_string(cache_tokens),
-        arguments.get<bool>("prompt_lookup") ? "--max-active=1" : "--max-active=2",
+        speculative ? "--max-active=1" : "--max-active=2",
         "--managed-dir=" + dir.string(),
         "--managed-lock-fd=" + std::to_string(startup.native_handle()),
     };
     flags.insert(flags.begin(), launch.begin(), launch.end());
     if (arguments.get<bool>("prompt_lookup")) {
         flags.push_back("--prompt-lookup");
-        flags.push_back("--draft-tokens=" + std::to_string(arguments.get<std::size_t>("draft_tokens")));
+        flags.push_back("--draft-tokens=" + std::to_string(drafts));
+    } else if (arguments.get<bool>("mtp")) {
+        flags.push_back("--mtp");
+        flags.push_back("--draft-tokens=" + std::to_string(drafts));
     }
     std::vector<char*> argv;
     for (auto& flag : flags) argv.push_back(flag.data());
@@ -316,10 +323,26 @@ auto ensure_server(const std::vector<std::string>& launch, const fs::path& dir, 
 auto managed_provider(agent::chat::ChatClientOptions options, const Namespace& arguments, const Launcher& launcher)
     -> Result<agent::Provider> {
     const auto lookup = arguments.get<bool>("prompt_lookup");
-    const auto drafts = arguments.get<std::size_t>("draft_tokens");
-    if ((!lookup && drafts != 3) || !drafts || drafts > inference::MAX_DRAFT_TOKENS)
+    const auto mtp = arguments.get<bool>("mtp");
+    if (lookup && mtp)
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "--mtp and --prompt-lookup are mutually exclusive"});
+    const auto has_drafts = arguments.contains("draft_tokens");
+    const auto drafts =
+        has_drafts ? arguments.get<std::size_t>("draft_tokens") : (mtp ? std::size_t{7} : std::size_t{3});
+    if ((has_drafts && !lookup && !mtp) || !drafts || drafts > inference::MAX_DRAFT_TOKENS)
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT,
-                                     "--draft-tokens requires --prompt-lookup and a cap from 1 to 16"});
+                                     "--draft-tokens requires --mtp or --prompt-lookup and a cap from 1 to 16"});
+    if (lookup || mtp) {
+        const auto cli_temp = arguments.get<double>("temperature");
+        if (cli_temp > 0)
+            return std::unexpected(
+                Error{ErrorCode::INVALID_ARGUMENT,
+                      std::string(mtp ? "--mtp" : "--prompt-lookup") + " requires greedy decoding (--temperature 0)"});
+        if (options.temperature > 0) {
+            log::info("using greedy decoding (temperature 0) for {}", mtp ? "--mtp" : "--prompt-lookup");
+            options.temperature = 0.F;
+        }
+    }
     options.model = choose_model(std::move(options.model));
     const auto launch = launcher.command.empty() ? std::vector<std::string>{executable().string()} : launcher.command;
     struct stat binary{};
@@ -334,8 +357,8 @@ auto managed_provider(agent::chat::ChatClientOptions options, const Namespace& a
             {binary.st_dev, binary.st_ino, binary.st_mtime, binary.st_size, options.model, cache.string(), backend,
              visible_devices ? agent::Json(visible_devices) : agent::Json(nullptr),
              effective_precision(arguments, options.model), arguments.get<std::string>("kv_cache_precision"),
-             arguments.get<std::size_t>("context_size"), arguments.get<std::int32_t>("threads"),
-             arguments.get<bool>("prompt_lookup"), arguments.get<std::size_t>("draft_tokens")})
+             arguments.get<std::size_t>("context_size"), arguments.get<std::int32_t>("threads"), lookup, mtp,
+             (lookup || mtp) ? drafts : std::size_t{0}})
             .dump();
     const auto dir = runtime_directory() / std::to_string(std::hash<std::string>{}(identity));
     if (!private_directory(dir, true)) throw std::runtime_error("not a private directory: " + dir.string());
@@ -405,14 +428,19 @@ auto configure_managed_agent_parser(ArgumentParser& parser) -> void {
     parser.add_argument("--restart")
         .action(Action::STORE_TRUE)
         .help("stop the background server for this model/backend/context and start a fresh one");
+    parser.add_argument("--mtp")
+        .dest("mtp")
+        .action(Action::STORE_TRUE)
+        .help("enable built-in MTP speculative decoding (e.g. Inkling-2 on Metal); uses greedy decoding");
     parser.add_argument("--prompt-lookup")
         .dest("prompt_lookup")
         .action(Action::STORE_TRUE)
-        .help("enable CPU Inkling-2 prompt-lookup speculation; requires --temperature 0");
+        .help("enable CPU Inkling-2 prompt-lookup speculation; uses greedy decoding");
     parser.add_argument("--draft-tokens")
         .dest("draft_tokens")
-        .default_value<std::size_t>(3)
-        .help("adaptive prompt-lookup draft cap, 1 to 16 (starts at 1)");
+        .type<std::size_t>()
+        .metavar("N")
+        .help("adaptive speculative draft cap, 1 to 16 (default: 7 for --mtp, 3 for --prompt-lookup)");
 }
 
 auto configure_managed_serve_parser(ArgumentParser& parser) -> void {
@@ -487,8 +515,7 @@ auto serve_managed(inference::Generator& generator, tensor::Device device, Serve
         log::error("cannot start managed server: {}", running.error().message);
         return 1;
     }
-    if (auto written = core::write_atomic(state, agent::Json{{"port", *port}, {"pid", pid}}.dump() + '\n');
-        !written)
+    if (auto written = core::write_atomic(state, agent::Json{{"port", *port}, {"pid", pid}}.dump() + '\n'); !written)
         throw std::runtime_error("cannot write managed server state: " + written.error().message);
     unlock(startup);
     log::info("serving {} on http://127.0.0.1:{}/v1 (PID {}); state: {}", options.model_name, *port, pid,

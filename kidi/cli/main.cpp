@@ -262,11 +262,12 @@ auto load_session(const kidi::cli::Namespace& arguments, const std::filesystem::
     if (!kv_cache_precision)
         return std::unexpected(kidi::Error{kidi::ErrorCode::INVALID_ARGUMENT, "invalid KV-cache precision"});
     const auto prompt_lookup = arguments.get<bool>("prompt_lookup");
-    if (arguments.contains("draft_tokens") && assistant_directory.empty() && !prompt_lookup)
+    const auto mtp = arguments.get<bool>("mtp");
+    if (arguments.contains("draft_tokens") && assistant_directory.empty() && !prompt_lookup && !mtp)
         return std::unexpected(kidi::Error{kidi::ErrorCode::INVALID_ARGUMENT,
-                                           "--draft-tokens requires --assistant-model or --prompt-lookup"});
-    const auto draft_tokens =
-        arguments.contains("draft_tokens") ? arguments.get<std::size_t>("draft_tokens") : std::size_t{3};
+                                           "--draft-tokens requires --mtp, --assistant-model, or --prompt-lookup"});
+    const auto draft_tokens = arguments.contains("draft_tokens") ? arguments.get<std::size_t>("draft_tokens")
+                                                                 : (mtp ? std::size_t{7} : std::size_t{3});
     if (arguments.contains("profile_ops")) {
         const auto mode = kidi::ops::parse_profile_mode(arguments.get<std::string>("profile_ops"));
         if (!mode) return std::unexpected(kidi::Error{kidi::ErrorCode::INVALID_ARGUMENT, "invalid --profile-ops mode"});
@@ -284,6 +285,7 @@ auto load_session(const kidi::cli::Namespace& arguments, const std::filesystem::
                                                                .dense_lm_head = arguments.get<bool>("dense_lm_head"),
                                                                .assistant_model = assistant_directory,
                                                                .prompt_lookup = prompt_lookup,
+                                                               .mtp = mtp,
                                                                .draft_tokens = draft_tokens});
     if (!loaded) return std::unexpected(std::move(loaded.error()));
     const auto load_ns =
@@ -1035,7 +1037,11 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
             .dest("draft_tokens")
             .type<std::size_t>()
             .metavar("N")
-            .help("adaptive draft cap, 1 to 16; starts at 1 (default: 3; requires assistant or prompt lookup)");
+            .help("adaptive draft cap, 1 to 16 (default: 7 for --mtp, 3 for assistant/prompt lookup)");
+        command_parser->add_argument("--mtp")
+            .dest("mtp")
+            .action(kidi::cli::Action::STORE_TRUE)
+            .help("enable built-in MTP speculative decoding (e.g. Inkling-2 on Metal); greedy decoding only");
         command_parser->add_argument("--prompt-lookup")
             .dest("prompt_lookup")
             .action(kidi::cli::Action::STORE_TRUE)

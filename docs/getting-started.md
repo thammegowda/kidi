@@ -239,6 +239,21 @@ Profile output includes `draft_tokens`, `accepted_draft_tokens`, `verification_s
 Compare decode time as well as acceptance: lookup misses and verification overhead can make this slower.
 This mode is opt-in, CPU/text/greedy-only and limited to one active request. It cannot be combined with
 `--assistant-model`, which still denotes the existing Gemma-specific hidden-state assistant.
+
+Metal Inkling2 also supports **MTP speculative decoding** (`--mtp`) using the bundled 3-layer DSpark draft head
+(`mtp.safetensors` alongside the checkpoint):
+
+```bash
+./build-release/kidi agent -m @thinkingmachines/Inkling-2-Mini \
+  --backend mps --precision vq3d-hybrid --mtp --restart
+# Or one-shot generate:
+./build-release/kidi generate -m @thinkingmachines/Inkling-2-Mini \
+  --backend mps --precision vq3d-hybrid --mtp --draft-tokens 7 --in prompts.jsonl
+```
+
+`--mtp` defaults `--draft-tokens` to `7` (up to the draft block size of 8), runs greedy single-request verification
+on Metal (`kidi agent --mtp` overrides `agent.yaml`'s default temperature to `0`), and cannot be combined with
+`--prompt-lookup` or `--assistant-model`.
 That assistant now also uses the adaptive budget.
 
 ## Scripted Generation and the Server API
