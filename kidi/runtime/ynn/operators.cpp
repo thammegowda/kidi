@@ -779,6 +779,8 @@ public:
           head_dim_(inputs[0].size(2) / heads_),
           key_batch_stride_(inputs[1].size(0) == 1 ? 0 : inputs[1].size(1) * inputs[1].size(2)),
           decode_rows_(spec.vector_projection),
+          causal_(spec.attributes.size() >= 7 && spec.attributes[5] == 1),
+          causal_window_(causal_ ? static_cast<std::size_t>(spec.attributes[6]) : 0),
           pool_(&arena) {
         const auto& mask = inputs[3];
         std::array<std::size_t, 4> strides{};
@@ -819,11 +821,13 @@ public:
 private:
     auto attend(TensorInputs inputs, Tensor& output) -> void {
         const auto& query = inputs[0];
-        const auto params = parameters();
+        auto params = parameters();
         const auto query_data = require(query.data<float>());
         const auto key_data = require(inputs[1].data<std::int8_t>());
         const auto value_data = require(inputs[2].data<std::int8_t>());
-        const auto mask_data = require(inputs[3].data<float>());
+        // Causal attention passes I32 query positions where a mask would be.
+        const float* mask_data = causal_ ? nullptr : require(inputs[3].data<float>()).data();
+        if (causal_) params.query_positions = require(inputs[3].data<std::int32_t>()).data();
         auto output_data = require(output.data<float>());
         const auto active_threads =
             (work_items_ <= 1 || work_items_ * key_length_ * head_dim_ <= 16384) ? std::size_t{1} : tasks_;
@@ -836,8 +840,8 @@ private:
         const auto query_stride = heads_ * head_dim_;
         const auto run_range = [&](void* scratch, std::size_t begin, std::size_t end) {
             if (!decode_rows_ || query_length_ == 1) {
-                ::ynn::quantized_attention_f32(params, query_data.data(), key_data.data(), value_data.data(),
-                                               mask_data.data(), output_data.data(), begin, end, scratch);
+                ::ynn::quantized_attention_f32(params, query_data.data(), key_data.data(), value_data.data(), mask_data,
+                                               output_data.data(), begin, end, scratch);
                 return;
             }
             for (auto work = begin; work < end; ++work) {
@@ -847,9 +851,11 @@ private:
                 const auto query_index = query_row % query_length_;
                 const auto key_offset = key_batch_stride_ ? batch * key_batch_stride_ : 0;
                 const auto mask_offset = batch * mask_batch_stride_ + query_index * mask_query_stride_;
+                auto row = decode;
+                if (causal_) row.query_positions = params.query_positions + query_index;
                 ::ynn::quantized_attention_f32(
-                    decode, query_data.data() + query_row * query_stride, key_data.data() + key_offset,
-                    value_data.data() + key_offset, mask_data.data() + mask_offset,
+                    row, query_data.data() + query_row * query_stride, key_data.data() + key_offset,
+                    value_data.data() + key_offset, mask_data ? mask_data + mask_offset : nullptr,
                     output_data.data() + query_row * query_stride, query_head, query_head + 1, scratch);
             }
         };
@@ -880,6 +886,8 @@ private:
             .key_quantization = {key_scales_.data(), key_zero_points_.data(), key_block_size_, key_scales_.size()},
             .value_quantization = {value_scales_.data(), value_zero_points_.data(), value_block_size_,
                                    value_scales_.size()},
+            .causal = causal_,
+            .causal_window = causal_window_,
         };
     }
 
@@ -888,6 +896,8 @@ private:
     std::size_t batch_size_, query_length_, head_dim_, key_batch_stride_;
     float scale_;
     bool decode_rows_;
+    bool causal_;
+    std::size_t causal_window_;
     std::vector<float> key_scales_, value_scales_;
     std::vector<std::int32_t> key_zero_points_, value_zero_points_;
     std::size_t key_block_size_, value_block_size_;
@@ -896,21 +906,38 @@ private:
     OutputPool pool_;
 };
 /// Direct FP32/BF16 attention over `[batch, queries, heads * head_dim]` and `[batch_or_1, total_keys, kv_heads *
-/// head_dim]`, supporting MHA and GQA with optional slice `[key_start, key_length)` and broadcast mask.
+/// head_dim]`, supporting MHA and GQA with optional slice `[key_start, key_length)` and broadcast mask. A single INT8
+/// cache with F32 key/value scales `[rows, groups]` (operands 4 and 5) is read directly.
 class DirectAttentionOp final : public Operator {
 public:
     static auto supports(const OperatorSpec& spec, TensorInputs inputs) -> bool {
-        if (spec.operation != Operation::ATTENTION || (inputs.size() != 3 && inputs.size() != 4)) return false;
+        if (spec.operation != Operation::ATTENTION || (inputs.size() != 3 && inputs.size() != 4 && inputs.size() != 6))
+            return false;
         if (spec.attributes.size() != 1 && spec.attributes.size() < 2) return false;
         if (!spec.quantization[0].scales.empty() || !spec.quantization[1].scales.empty()) return false;
         const auto heads = static_cast<std::size_t>(spec.attributes[0]);
         const auto key_heads = spec.attributes.size() >= 2 ? static_cast<std::size_t>(spec.attributes[1]) : heads;
         if (!heads || !key_heads || heads % key_heads != 0) return false;
+        const bool causal = spec.attributes.size() >= 7 && spec.attributes[5] == 1;
+        const bool int8 = inputs.size() == 6;
         for (std::size_t index = 0; index < inputs.size(); ++index) {
             const auto dt = inputs[index].dtype();
-            if ((dt != DType::F32 && dt != DType::BF16) || !inputs[index].is_contiguous()) return false;
+            const bool positions = causal && index == 3 && dt == DType::I32;
+            const bool codes = int8 && (index == 1 || index == 2) && dt == DType::I8;
+            const bool scales = index >= 4 && dt == DType::F32;
+            if ((!positions && !codes && !scales && dt != DType::F32 && dt != DType::BF16) ||
+                !inputs[index].is_contiguous())
+                return false;
         }
-        return true;
+        if (int8) {
+            const auto& scales = inputs[4];
+            if (inputs[1].dtype() != DType::I8 || inputs[2].dtype() != DType::I8 || inputs[1].size(0) != 1 ||
+                scales.dimensions() != 2 || !std::ranges::equal(scales.shape(), inputs[5].shape()) || !scales.size(1) ||
+                inputs[1].size(2) % scales.size(1) || scales.size(0) < inputs[1].size(1))
+                return false;
+            if (inputs[0].size(2) / heads % (inputs[1].size(2) / scales.size(1))) return false;
+        }
+        return !causal || inputs.size() >= 4;
     }
     DirectAttentionOp(const OperatorSpec& spec, tensor::Arena& arena)
         : heads_(static_cast<std::size_t>(spec.attributes[0])),
@@ -918,6 +945,8 @@ public:
           key_start_(spec.attributes.size() >= 4 ? static_cast<std::size_t>(spec.attributes[2]) : 0),
           key_length_(spec.attributes.size() >= 4 ? static_cast<std::size_t>(spec.attributes[3]) : 0),
           explicit_scale_(spec.attributes.size() >= 2),
+          causal_(spec.attributes.size() >= 7 && spec.attributes[5] == 1),
+          causal_window_(causal_ ? static_cast<std::size_t>(spec.attributes[6]) : 0),
           scale_(spec.epsilon),
           out_dtype_(spec.dtype == DType::BF16 ? DType::BF16 : DType::F32),
           pool_(&arena) {}
@@ -952,7 +981,10 @@ private:
         const auto keys = key_length_ ? key_length_ : total_keys;
         std::array<std::size_t, 4> mask_strides{};
         const float* mask = nullptr;
-        if (inputs.size() == 4) {
+        const std::int32_t* query_positions = nullptr;
+        if (causal_) {
+            query_positions = require(inputs[3].data<std::int32_t>()).data();
+        } else if (inputs.size() >= 4) {
             mask = ensure_f32(inputs[3], mask_f32_);
             std::size_t stride = 1;
             for (std::size_t axis = inputs[3].dimensions(); axis-- > 0;) {
@@ -960,6 +992,7 @@ private:
                 stride *= inputs[3].size(axis);
             }
         }
+        const bool int8 = inputs.size() == 6;
         const ::ynn::attention_f32_params params{
             batch,
             rows,
@@ -975,12 +1008,22 @@ private:
             mask_strides[2],
             mask_strides[3],
             explicit_scale_ ? scale_ : static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_width))),
+            causal_,
+            causal_window_,
+            query_positions,
+            int8 ? require(inputs[4].data<float>()).data() : nullptr,
+            int8 ? require(inputs[5].data<float>()).data() : nullptr,
+            int8 ? kv_width / inputs[4].size(1) : 0,
         };
         const auto items = ::ynn::attention_f32_work_items(params);
         if (!items) return;
+        const auto cache = [&](std::size_t index, std::vector<float>& scratch) -> const void* {
+            if (int8) return require(inputs[index].data<std::int8_t>()).data();
+            return ensure_f32(inputs[index], scratch);
+        };
         const auto* query_data = ensure_f32(query, q_f32_);
-        const auto* key_data = ensure_f32(inputs[1], k_f32_);
-        const auto* value_data = ensure_f32(inputs[2], v_f32_);
+        const void* key_data = cache(1, k_f32_);
+        const void* value_data = cache(2, v_f32_);
         float* output_data = nullptr;
         if (out_dtype_ == DType::F32) {
             output_data = require(output.data<float>()).data();
@@ -1015,6 +1058,8 @@ private:
 
     std::size_t heads_, key_heads_, key_start_, key_length_;
     bool explicit_scale_;
+    bool causal_;
+    std::size_t causal_window_;
     float scale_;
     DType out_dtype_;
     std::vector<float> q_f32_, k_f32_, v_f32_, mask_f32_, out_f32_, fallback_scratch_;

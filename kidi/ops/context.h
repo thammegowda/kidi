@@ -174,7 +174,10 @@ public:
                                  std::int32_t key_value_heads, const Tensor& mask, float scale = 1.F,
                                  std::int64_t key_start = 0, const BlockwiseQuantization& key_quantization = {},
                                  const BlockwiseQuantization& value_quantization = {}) -> Tensor;
-    /// CUDA causal attention uses I32 query positions shaped [1, 1, queries, 1]; window 0 means unbounded history.
+    /// Whether grouped_query_attention_causal runs on this context. It needs no mask buffer, so models prefer it.
+    auto supports_causal_positions() const noexcept -> bool;
+    /// Causal attention: query i attends to absolute key positions <= query_positions[i] (I32 [1, 1, queries, 1]),
+    /// limited to the last `window` positions when window > 0. Costs 4 bytes per query, not a queries x keys mask.
     auto grouped_query_attention_causal(const Tensor& query, const Tensor& key, const Tensor& value, std::int32_t heads,
                                         std::int32_t key_value_heads, const Tensor& query_positions,
                                         std::int64_t window, float scale = 1.F, std::int64_t key_start = 0,

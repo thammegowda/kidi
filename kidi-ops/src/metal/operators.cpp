@@ -452,7 +452,8 @@ public:
                 const bool integer =
                     (operation == Operation::SHORT_CONVOLUTION && spec.attributes.size() > 1 && index == 3) ||
                     (operation == Operation::RELATIVE_ATTENTION && index == 6) ||
-                    (operation == Operation::QUANTIZE_CACHE && index == 1);
+                    (operation == Operation::QUANTIZE_CACHE && index == 1) ||
+                    (dynamic_i8_attention && index == 3 && spec.attributes.size() > 5 && spec.attributes[5] == 1);
                 const bool kv_cache =
                     (operation == Operation::RELATIVE_ATTENTION || dynamic_i8_attention) && (index == 1 || index == 2);
                 const bool qcache_dst = operation == Operation::QUANTIZE_CACHE && index == 2;
@@ -923,56 +924,55 @@ public:
                 const auto head_width = static_cast<std::int64_t>(inputs[0].size(2)) / heads;
                 if (spec.attributes.size() >= 2) {
                     const auto key_heads = spec.attributes[1];
-                    if (heads == key_heads && spec.attributes.size() == 4 && spec.epsilon == 1.F &&
-                        inputs[0].size(1) >= 128 && inputs[3].dimensions() <= 4) {
+                    const auto queries = static_cast<std::int64_t>(inputs[0].size(1));
+                    const bool sliced = spec.attributes.size() >= 4;
+                    const auto key_start = sliced ? spec.attributes[2] : 0;
+                    const auto key_length = sliced ? spec.attributes[3] : static_cast<std::int64_t>(inputs[1].size(1));
+                    // Keys or values restricted to cache slots [key_start, key_start + key_length).
+                    const auto keys = [&](std::size_t index) {
+                        return key_start || key_length != static_cast<std::int64_t>(inputs[index].size(1))
+                                   ? graph.slice(operands[index], 1, key_start, key_length)
+                                   : operands[index];
+                    };
+                    // Additive mask padded to `rank`. Causal attention (attributes[5]) builds it on the device from
+                    // the I32 query positions in operand 3.
+                    const auto mask = [&](std::size_t rank) {
+                        const bool causal = spec.attributes.size() >= 7 && spec.attributes[5] == 1;
+                        std::vector<std::int64_t> shape{1, 1, queries, key_length};
+                        if (!causal) shape.assign(inputs[3].shape().begin(), inputs[3].shape().end());
+                        const auto given = shape.size();
+                        shape.insert(shape.begin(), rank - given, 1);
+                        if (rank == 5 && given == 4) shape[0] = std::exchange(shape[1], 1);
+                        return graph.reshape(causal ? graph.causal_mask(operands[3], key_length, key_start,
+                                                                        spec.attributes[6], inputs[0].dtype())
+                                                    : operands[3],
+                                             shape);
+                    };
+                    if (heads == key_heads && sliced && spec.epsilon == 1.F && queries >= 128 &&
+                        inputs[3].dimensions() <= 4) {
                         const std::array<std::int64_t, 4> axes{0, 2, 1, 3};
-                        const auto split = [&](std::size_t index) {
-                            auto operand = operands[index];
-                            auto length = static_cast<std::int64_t>(inputs[index].size(1));
-                            if (index != 0 && spec.attributes.size() == 4) {
-                                length = spec.attributes[3];
-                                if (spec.attributes[2] || length != static_cast<std::int64_t>(inputs[index].size(1)))
-                                    operand = graph.slice(operand, 1, spec.attributes[2], length);
-                            }
-                            return graph.transpose(
-                                graph.reshape(operand, {static_cast<std::int64_t>(inputs[index].size(0)), length, heads,
-                                                        head_width}),
-                                axes);
+                        const auto split = [&](std::size_t index, metal::Value operand, std::int64_t length) {
+                            const auto batch = static_cast<std::int64_t>(inputs[index].size(0));
+                            return graph.transpose(graph.reshape(operand, {batch, length, heads, head_width}), axes);
                         };
-                        std::vector<std::int64_t> mask_shape(4 - inputs[3].dimensions(), 1);
-                        mask_shape.insert(mask_shape.end(), inputs[3].shape().begin(), inputs[3].shape().end());
-                        const auto mask = graph.reshape(operands[3], mask_shape);
-                        auto hidden =
-                            graph.scaled_dot_product_attention(split(0), split(1), split(2), mask, spec.epsilon);
+                        auto hidden = graph.scaled_dot_product_attention(
+                            split(0, operands[0], queries), split(1, keys(1), key_length),
+                            split(2, keys(2), key_length), mask(4), spec.epsilon);
                         output = graph.reshape(graph.transpose(hidden, axes), inputs[0].shape());
                         break;
                     }
                     const std::array<std::int64_t, 5> axes{0, 2, 3, 1, 4};
-                    const auto split = [&](std::size_t index) {
-                        auto operand = operands[index];
-                        auto length = static_cast<std::int64_t>(inputs[index].size(1));
-                        if (index != 0 && spec.attributes.size() == 4) {
-                            length = spec.attributes[3];
-                            if (spec.attributes[2] || length != static_cast<std::int64_t>(inputs[index].size(1)))
-                                operand = graph.slice(operand, 1, spec.attributes[2], length);
-                        }
-                        return graph.transpose(
-                            graph.reshape(operand, {static_cast<std::int64_t>(inputs[index].size(0)), length, key_heads,
-                                                    index == 0 ? heads / key_heads : 1, head_width}),
-                            axes);
+                    const auto split = [&](std::size_t index, metal::Value operand, std::int64_t length) {
+                        const auto batch = static_cast<std::int64_t>(inputs[index].size(0));
+                        const auto group = index == 0 ? heads / key_heads : 1;
+                        return graph.transpose(graph.reshape(operand, {batch, length, key_heads, group, head_width}),
+                                               axes);
                     };
-                    const auto query = split(0), key = split(1), value = split(2);
-                    std::vector<std::int64_t> mask_shape(5 - inputs[3].dimensions(), 1);
-                    mask_shape.insert(mask_shape.end(), inputs[3].shape().begin(), inputs[3].shape().end());
-                    if (inputs[3].dimensions() == 4) {
-                        mask_shape[0] = inputs[3].size(0);
-                        mask_shape[1] = 1;
-                    }
-                    const auto mask = graph.reshape(operands[3], mask_shape);
-                    auto scores =
-                        graph.multiply(graph.matmul(query, key, false, true), graph.scalar(spec.epsilon, DType::F32));
-                    scores = graph.add(scores, mask);
-                    auto hidden = graph.matmul(graph.softmax(scores, 4), value);
+                    const auto query = split(0, operands[0], queries);
+                    auto scores = graph.multiply(graph.matmul(query, split(1, keys(1), key_length), false, true),
+                                                 graph.scalar(spec.epsilon, DType::F32));
+                    scores = graph.add(scores, mask(5));
+                    auto hidden = graph.matmul(graph.softmax(scores, 4), split(2, keys(2), key_length));
                     const std::array<std::int64_t, 5> merge{0, 3, 1, 2, 4};
                     output = graph.reshape(graph.transpose(hidden, merge), inputs[0].shape());
                     break;

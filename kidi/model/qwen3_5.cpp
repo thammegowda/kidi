@@ -437,16 +437,13 @@ auto Qwen3_5Impl::run(std::span<const std::int32_t> tokens, Qwen3_5State& state,
                             ? qwen_rotary_tables(rope_theta_, rotary_width_, state.position, count, device())
                             : qwen_mrope_tables(rope_theta_, rotary_width_, mrope_,
                                                 qwen_mrope_positions(state.images, state.position, count), device());
-    const auto masks = qwen_causal_mask(state.position, count, device());
-    const bool byte_cache = std::ranges::any_of(state.layers, [](const auto& layer) {
-        return layer.cache.key.defined() && layer.cache.key.dtype() == DType::I8;
-    });
-    Tensor positions;
-    if (byte_cache) {
-        std::vector<std::int32_t> indices(count);
-        std::iota(indices.begin(), indices.end(), static_cast<std::int32_t>(state.position));
-        positions = require(Tensor::from_host({length}, std::span<const std::int32_t>(indices), device()));
-    }
+    // Causal attention reads these positions (4 bytes per token) instead of a tokens x keys mask that grows with
+    // the context; only contexts without causal positions build the mask.
+    std::vector<std::int32_t> indices(count);
+    std::iota(indices.begin(), indices.end(), static_cast<std::int32_t>(state.position));
+    const auto positions = require(Tensor::from_host({length}, std::span<const std::int32_t>(indices), device()));
+    const auto masks =
+        context.supports_causal_positions() ? Tensor{} : qwen_causal_mask(state.position, count, device());
     const layers::Qwen3_5Step step{state.position, &masks, &rotary.cosine, &rotary.sine, &positions};
 
     auto values = tokens_->forward(context, tokens);
@@ -454,7 +451,11 @@ auto Qwen3_5Impl::run(std::span<const std::int32_t> tokens, Qwen3_5State& state,
     for (std::size_t layer = 0; layer < state.layers.size(); ++layer)
         values = blocks_->at(layer)->forward(context, std::move(values), state.layers[layer], step);
     state.position += count;
-    if (!head) return {};
+    if (!head) {
+        // Finish each prefill chunk so its temporaries are released; otherwise a long prompt queues every chunk.
+        context.synchronize();
+        return {};
+    }
     if (!all_logits) values = context.slice(values, 1, length - 1, 1);
     const auto normed = norm_->forward(context, values);
     if (hidden) *hidden = normed;

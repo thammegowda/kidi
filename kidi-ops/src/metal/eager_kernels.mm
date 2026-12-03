@@ -545,14 +545,17 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
             const auto scale_stride = u32(inputs[4].size(1));
             const auto scale_group = u32(inputs[1].size(2) / inputs[4].size(1));
             const auto& mask = inputs[3];
-            const bool mask_rows = mask.dimensions() >= 2 && mask.size(-2) == tokens;
+            // Mask mode 2: causal attention (attributes[5]) passes I32 query positions as the mask operand.
+            const std::uint32_t mask_rows = attributes.size() > 5 && attributes[5] == 1         ? 2u
+                                            : mask.dimensions() >= 2 && mask.size(-2) == tokens ? 1u
+                                                                                                : 0u;
             const struct {
                 std::uint32_t tokens, heads, key_heads, key_start, extent, width, key_stride, scale_stride, scale_group,
                     mask_rows, mask_stride;
                 float scale;
-            } geometry{u32(tokens), u32(heads),          u32(key_heads),         u32(key_start),
-                       u32(extent), u32(width),          u32(inputs[1].size(2)), scale_stride,
-                       scale_group, mask_rows ? 1u : 0u, u32(mask.size(-1)),     epsilon};
+            } geometry{u32(tokens), u32(heads), u32(key_heads),         u32(key_start),
+                       u32(extent), u32(width), u32(inputs[1].size(2)), scale_stride,
+                       scale_group, mask_rows,  u32(mask.size(-1)),     epsilon};
             [encoder setComputePipelineState:(*shared)->attention_i8];
             for (std::size_t index = 0; index < 6; ++index) bind(inputs[index], index);
             bind(output, 6);

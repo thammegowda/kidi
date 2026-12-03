@@ -475,6 +475,13 @@ struct AttentionI8Geometry {
     float scale;
 };
 
+// mask_rows: 0 broadcasts one mask row, 1 reads one row per query, 2 is causal: the operand holds I32 query
+// positions and query `token` sees cache slots key_start + key up to its position.
+inline float attention_i8_bias(constant AttentionI8Geometry& geometry, device const float* mask, uint token, uint key) {
+    if (geometry.mask_rows == 2u) return int(geometry.key_start + key) <= as_type<int>(mask[token]) ? 0.0f : -1e30f;
+    return mask[ulong(geometry.mask_rows ? token : 0u) * geometry.mask_stride + key];
+}
+
 inline void load_kv_32_i8(device const char* buf, device const float* scales, uint slot, uint col_base, uint stride,
                           uint scale_stride, uint group_idx, threadgroup half* dst) {
     const float s = scales[ulong(slot) * scale_stride + group_idx];
@@ -559,7 +566,7 @@ kernel void attention_i8_mpp(device const float* query [[buffer(0)]], device con
         for (uint idx = tid; idx < m * BK; idx += 128) {
             const uint qr = idx / BK, kl = k0 + (idx % BK);
             if (kl < geometry.extent) {
-                const float bias = mask[ulong(geometry.mask_rows ? (q0 + qr) : 0u) * geometry.mask_stride + kl];
+                const float bias = attention_i8_bias(geometry, mask, q0 + qr, kl);
                 if (bias > -1e20f) any = true;
             }
         }
@@ -596,7 +603,7 @@ kernel void attention_i8_mpp(device const float* query [[buffer(0)]], device con
             if (q < m) {
                 float bias = -1e30f;
                 if (lane < BK && kl < geometry.extent)
-                    bias = mask[ulong(geometry.mask_rows ? (q0 + q) : 0u) * geometry.mask_stride + kl];
+                    bias = attention_i8_bias(geometry, mask, q0 + q, kl);
                 const bool valid = bias > -1e20f;
                 const float logit = valid ? (Scores[q * BK + lane] + bias) : -1e30f;
                 const float bmax = simd_max(logit);

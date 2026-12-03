@@ -575,7 +575,10 @@ auto encode_attention_i8_mpp(CommandBatch& batch, std::span<const std::int64_t> 
     if (!handle) return std::unexpected(std::move(handle.error()));
     id<MTLComputeCommandEncoder> encoder = (__bridge id<MTLComputeCommandEncoder>)*handle;
     const auto& mask = inputs[3];
-    const bool mask_rows = mask.dimensions() >= 2 && mask.size(-2) == tokens;
+    // Mask mode 2: causal attention (attributes[5]) passes I32 query positions as the mask operand.
+    const std::uint32_t mask_rows = attributes.size() > 5 && attributes[5] == 1         ? 2u
+                                    : mask.dimensions() >= 2 && mask.size(-2) == tokens ? 1u
+                                                                                        : 0u;
     const struct {
         std::uint32_t tokens, heads, key_heads, key_start, extent, width, key_stride, scale_stride, scale_group,
             mask_rows, mask_stride;
@@ -589,7 +592,7 @@ auto encode_attention_i8_mpp(CommandBatch& batch, std::span<const std::int64_t> 
                static_cast<std::uint32_t>(inputs[1].size(2)),
                static_cast<std::uint32_t>(inputs[4].size(1)),
                scale_group,
-               mask_rows ? 1u : 0u,
+               mask_rows,
                static_cast<std::uint32_t>(mask.size(-1)),
                scale};
     [encoder setComputePipelineState:*pipeline];

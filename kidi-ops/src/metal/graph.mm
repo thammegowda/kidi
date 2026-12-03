@@ -314,6 +314,46 @@ auto Graph::scaled_dot_product_attention(Value query, Value key, Value value, Va
     return matmul(softmax(add(scores, mask), 3), value);
 }
 
+auto Graph::causal_mask(Value query_positions, std::int64_t keys, std::int64_t key_start, std::int64_t window,
+                        tensor::DType dtype, std::string_view name) -> Value {
+    if (impl_->error) return {};
+    auto type = mps_type(dtype);
+    if (!type) {
+        impl_->fail(type.error());
+        return {};
+    }
+    @try {
+        MPSGraphTensor* positions = impl_->get(query_positions);
+        if (impl_->error) return {};
+        MPSGraphTensor* slots = [impl_->graph coordinateAlongAxis:3 withShape:@[ @1, @1, @1, @(keys) ] name:nil];
+        if (key_start)
+            slots =
+                [impl_->graph additionWithPrimaryTensor:slots
+                                        secondaryTensor:[impl_->graph constantWithScalar:static_cast<double>(key_start)
+                                                                                dataType:MPSDataTypeInt32]
+                                                   name:nil];
+        MPSGraphTensor* visible = [impl_->graph lessThanOrEqualToWithPrimaryTensor:slots
+                                                                   secondaryTensor:positions
+                                                                              name:nil];
+        if (window > 0) {
+            MPSGraphTensor* age = [impl_->graph subtractionWithPrimaryTensor:positions secondaryTensor:slots name:nil];
+            MPSGraphTensor* recent =
+                [impl_->graph lessThanWithPrimaryTensor:age
+                                        secondaryTensor:[impl_->graph constantWithScalar:static_cast<double>(window)
+                                                                                dataType:MPSDataTypeInt32]
+                                                   name:nil];
+            visible = [impl_->graph logicalANDWithPrimaryTensor:visible secondaryTensor:recent name:nil];
+        }
+        return impl_->add([impl_->graph selectWithPredicateTensor:visible
+                                              truePredicateTensor:[impl_->graph constantWithScalar:0.0 dataType:*type]
+                                             falsePredicateTensor:[impl_->graph constantWithScalar:-1e9 dataType:*type]
+                                                             name:ns_string(name)]);
+    } @catch (NSException* exception) {
+        impl_->fail(exception_error(exception, "create MPSGraph causal mask"));
+        return {};
+    }
+}
+
 auto Graph::reshape(Value value, std::span<const std::int64_t> shape, std::string_view name) -> Value {
     if (impl_->error) return {};
     @try {

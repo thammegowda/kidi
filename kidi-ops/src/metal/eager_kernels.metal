@@ -856,6 +856,13 @@ struct AttentionI8Geometry {
         mask_stride;
     float scale;
 };
+
+// mask_rows: 0 broadcasts one mask row, 1 reads one row per query, 2 is causal: the operand holds I32 query
+// positions and query `token` sees cache slots key_start + key up to its position.
+inline float attention_i8_bias(constant AttentionI8Geometry& geometry, device const float* mask, uint token, uint key) {
+    if (geometry.mask_rows == 2u) return int(geometry.key_start + key) <= as_type<int>(mask[token]) ? 0.0f : -1e30f;
+    return mask[ulong(geometry.mask_rows ? token : 0u) * geometry.mask_stride + key];
+}
 // Masked GQA over group-scaled I8 KV caches: 1 threadgroup (8 simdgroups) per (token, head), width <= 256.
 kernel void attention_i8(device const float* query [[buffer(0)]], device const char* key [[buffer(1)]],
                          device const char* value [[buffer(2)]], device const float* mask [[buffer(3)]],
@@ -869,7 +876,6 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
     const uint values = (width + 31) / 32;
     const uint key_head = head / (geometry.heads / geometry.key_heads);
     const uint row = token * geometry.heads + head;
-    device const float* mask_row = mask + ulong(geometry.mask_rows ? token : 0u) * geometry.mask_stride;
     float peak = -1e30f, total = 0.0f;
     if (width == 256 && geometry.scale_group == 32) {
         const ulong qbase = ulong(row) * 256 + lane;
@@ -880,7 +886,7 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
         const uint key_col = key_head * 256 + lane, s_col = key_head * 8;
         for (uint k = simd; k < geometry.extent; k += GROUPS) {
-            const float bias = mask_row[k];
+            const float bias = attention_i8_bias(geometry, mask, token, k);
             if (bias <= -1e20f) continue;
             const uint slot = geometry.key_start + k;
             const ulong kbase = ulong(slot) * geometry.key_stride + key_col;
@@ -928,7 +934,7 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
             accumulator[i] = 0.0f;
         }
         for (uint k = simd; k < geometry.extent; k += GROUPS) {
-            const float bias = mask_row[k];
+            const float bias = attention_i8_bias(geometry, mask, token, k);
             if (bias <= -1e20f) continue;
             const uint slot = geometry.key_start + k;
             float dot = 0.0f;
