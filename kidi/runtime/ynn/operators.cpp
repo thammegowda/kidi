@@ -108,9 +108,20 @@ private:
             saved_indices.assign(indices.begin(), indices.end());
             indices = saved_indices;
         }
-        const auto row_bytes = update.size(2) * tensor::element_size(update.dtype());
+        std::vector<std::uint16_t> converted;
+        const void* source_data = source.data();
+        if (destination.dtype() == DType::BF16 && update.dtype() == DType::F32) {
+            const auto count = update.numel();
+            converted.resize(count);
+            ::ynn::convert_f32_to_bf16_rows(1, count, reinterpret_cast<const float*>(source_data), count,
+                                            converted.data(), count, 0, 1);
+            source_data = converted.data();
+        } else if (destination.dtype() != update.dtype()) {
+            throw ops::Failure({ErrorCode::UNSUPPORTED, "unsupported CPU cache scatter dtype conversion"});
+        }
+        const auto row_bytes = update.size(2) * tensor::element_size(destination.dtype());
         ::ynn::scatter_rows(destination.size(0), destination.size(1), indices.size(), row_bytes, indices.data(),
-                            source.data(), target.data());
+                            source_data, target.data());
     }
 
     OutputPool pool_;
@@ -994,6 +1005,7 @@ private:
             }
         }
         const bool int8 = inputs.size() == 6;
+        const bool kv_bf16 = !int8 && inputs[1].dtype() == DType::BF16;
         const ::ynn::attention_f32_params params{
             batch,
             rows,
@@ -1015,16 +1027,18 @@ private:
             int8 ? require(inputs[4].data<float>()).data() : nullptr,
             int8 ? require(inputs[5].data<float>()).data() : nullptr,
             int8 ? kv_width / inputs[4].size(1) : 0,
+            kv_bf16,
         };
         const auto items = ::ynn::attention_f32_work_items(params);
         if (!items) return;
-        const auto cache = [&](std::size_t index, std::vector<float>& scratch) -> const void* {
+        const auto cache = [&](std::size_t index) -> const void* {
             if (int8) return require(inputs[index].data<std::int8_t>()).data();
-            return ensure_f32(inputs[index], scratch);
+            if (kv_bf16) return require(inputs[index].host_bytes()).data();
+            return require(inputs[index].data<float>()).data();
         };
         const auto* query_data = ensure_f32(query, q_f32_);
-        const void* key_data = cache(1, k_f32_);
-        const void* value_data = cache(2, v_f32_);
+        const void* key_data = cache(1);
+        const void* value_data = cache(2);
         float* output_data = nullptr;
         if (out_dtype_ == DType::F32) {
             output_data = require(output.data<float>()).data();
@@ -1063,7 +1077,7 @@ private:
     std::size_t causal_window_;
     float scale_;
     DType out_dtype_;
-    std::vector<float> q_f32_, k_f32_, v_f32_, mask_f32_, out_f32_, fallback_scratch_;
+    std::vector<float> q_f32_, mask_f32_, out_f32_, fallback_scratch_;
     OutputPool pool_;
 };
 

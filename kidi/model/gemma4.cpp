@@ -549,6 +549,7 @@ auto Gemma4Impl::kv_cache_dtype(std::size_t capacity) const -> Result<DType> {
         return *requested;
     }
     if (byte_cache_supported) return DType::I8;
+    if (impl_->context.precision() == core::InferencePrecision::QAT_FP32) return DType::F32;
     // AUTO never picks a lossy FP8/FP4 cache; those stay explicit opt-ins.
     for (const auto candidate : {DType::BF16, DType::F32})
         if (profile.accepts_cache(activation, candidate)) return candidate;
@@ -718,8 +719,9 @@ auto Gemma4Impl::run_batch(std::span<const std::int32_t> tokens, std::span<Langu
             for (std::size_t producer = 0; producer < state->layers.size(); ++producer) {
                 for (const auto* tensor : {&state->layers[producer].key, &state->layers[producer].value})
                     if (!tensor->defined() || tensor->device() != device() ||
-                        (tensor->dtype() != DType::F32 && tensor->dtype() != DType::I8) || tensor->dimensions() != 3 ||
-                        tensor->size(0) != 1 || tensor->size(1) != state->capacity ||
+                        (tensor->dtype() != DType::F32 && tensor->dtype() != DType::I8 &&
+                         tensor->dtype() != DType::BF16) ||
+                        tensor->dimensions() != 3 || tensor->size(0) != 1 || tensor->size(1) != state->capacity ||
                         tensor->size(2) != impl_->key_heads * impl_->head_width[impl_->kind[producer]])
                         throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid batched cache geometry"});
                 for (std::size_t previous = 0; previous < row; ++previous) {

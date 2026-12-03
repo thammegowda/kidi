@@ -687,8 +687,10 @@ TEST_P(EagerTest, CausalPositionsMatchExplicitMask) {
         const auto expected_values = ops::require(expected.data<float>());
         const auto actual_values = ops::require(actual.data<float>());
         ASSERT_EQ(actual_values.size(), expected_values.size()) << label;
+        const float tolerance = key.dtype() == tensor::DType::BF16 && reference_key.defined() ? 2e-3F : 1e-4F;
         for (std::size_t i = 0; i < expected_values.size(); ++i)
-            ASSERT_NEAR(actual_values[i], expected_values[i], 1e-4F) << label << " tokens " << tokens << " index " << i;
+            ASSERT_NEAR(actual_values[i], expected_values[i], tolerance)
+                << label << " tokens " << tokens << " index " << i;
     };
     const auto rows = [&](std::vector<std::int64_t> shape, float step) {
         std::vector<float> values(static_cast<std::size_t>(shape[0] * shape[1] * shape[2]));
@@ -700,6 +702,12 @@ TEST_P(EagerTest, CausalPositionsMatchExplicitMask) {
         constexpr std::int64_t WIDTH = 32;
         const auto key = rows({1, KEYS, key_heads * WIDTH}, 0.07F), value = rows({1, KEYS, key_heads * WIDTH}, 0.11F);
         check(heads, key_heads, tokens, window, scale, key, value, {}, {}, "fp32");
+        if (device.profile().accepts_cache(tensor::DType::F32, tensor::DType::BF16)) {
+            const auto bf16_key = context.cast(key, tensor::DType::BF16);
+            const auto bf16_value = context.cast(value, tensor::DType::BF16);
+            check(heads, key_heads, tokens, window, scale, bf16_key, bf16_value, {}, {}, "bf16",
+                  context.cast(bf16_key, tensor::DType::F32), context.cast(bf16_value, tensor::DType::F32));
+        }
         if (device != tensor::Device::cpu()) continue;
         const ops::BlockwiseQuantization key_quantization{{0.05F}, {0}, WIDTH}, value_quantization{{0.02F}, {0}, WIDTH};
         const auto byte_key = context.cast(key, tensor::DType::I8, 0.05F);

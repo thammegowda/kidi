@@ -783,13 +783,22 @@ auto devices() -> std::vector<kidi::tensor::Device> {
     return devices;
 }
 
-// QAT checkpoints default to an INT8 KV cache unless the device cannot hold `capacity` tokens.
+// QAT checkpoints default to an INT8 KV cache unless the device cannot hold `capacity` tokens; otherwise BF16 when the
+// backend accepts mixed BF16 caches.
 auto expected_cache_dtype(bool qat, kidi::tensor::Device device, std::size_t capacity) -> kidi::tensor::DType {
     const auto& profile = device.profile();
-    return qat && profile.supports(kidi::tensor::TransformerSupport::QUANTIZED) && profile.int8_cache_tokens &&
-                   capacity <= profile.int8_cache_tokens
-               ? kidi::tensor::DType::I8
-               : kidi::tensor::DType::F32;
+    if (qat && profile.supports(kidi::tensor::TransformerSupport::QUANTIZED) && profile.int8_cache_tokens &&
+        capacity <= profile.int8_cache_tokens)
+        return kidi::tensor::DType::I8;
+    return profile.accepts_cache(kidi::tensor::DType::F32, kidi::tensor::DType::BF16) ? kidi::tensor::DType::BF16
+                                                                                      : kidi::tensor::DType::F32;
+}
+
+// Golden fixtures were captured with FP32 caches; BF16 caches use CUDA's BF16 cache tolerance (wider on QAT fixtures
+// where static_round amplifies small BF16 rounding steps).
+auto reference_tolerance(bool qat, kidi::tensor::Device device, std::size_t capacity, float value) -> float {
+    if (expected_cache_dtype(qat, device, capacity) != kidi::tensor::DType::BF16) return 2e-4F;
+    return (qat ? 0.06F : 0.03F) + 0.02F * std::abs(value);
 }
 
 class Gemma4RefTest : public ::testing::TestWithParam<const char*> {
@@ -880,11 +889,15 @@ TEST_P(Gemma4RefTest, KvCachePrecision) {
             ASSERT_EQ(cache.value.dtype(), cache_dtype);
         }
         model->set_kv_cache_precision(core::KVCachePrecision::FP32);
-        const auto fp32_cache = require(model->create_state(8));
+        auto fp32_cache = require(model->create_state(8));
         for (const auto& cache : static_cast<const model::Gemma4State&>(*fp32_cache).layers) {
             ASSERT_EQ(cache.key.dtype(), tensor::DType::F32);
             ASSERT_EQ(cache.value.dtype(), tensor::DType::F32);
         }
+        const auto fp32_logits = require(model->forward(fixture->tokens, *fp32_cache, true));
+        const auto fp32_values = require(fp32_logits.data<float>());
+        for (std::size_t index = 0; index < fixture->values.size(); ++index)
+            ASSERT_LE(std::abs(fp32_values[index] - fixture->values[index]), 2e-4F) << "FP32 cache at " << index;
         if (cache_dtype == tensor::DType::I8) {
             model->set_kv_cache_precision(core::KVCachePrecision::INT8);
             const auto int8_cache = require(model->create_state(8));
@@ -893,11 +906,19 @@ TEST_P(Gemma4RefTest, KvCachePrecision) {
                 ASSERT_EQ(cache.value.dtype(), tensor::DType::I8);
             }
         }
-        model->set_kv_cache_precision(core::KVCachePrecision::AUTO);
         model->set_kv_cache_precision(core::KVCachePrecision::BF16);
-        const auto unsupported_cache = model->create_state(8);
-        ASSERT_FALSE(unsupported_cache);
-        ASSERT_EQ(unsupported_cache.error().code, ErrorCode::UNSUPPORTED);
+        if (device.profile().accepts_cache(tensor::DType::F32, tensor::DType::BF16)) {
+            const auto bf16_cache = require(model->create_state(8));
+            for (const auto& cache : static_cast<const model::Gemma4State&>(*bf16_cache).layers) {
+                ASSERT_EQ(cache.key.dtype(), tensor::DType::BF16);
+                ASSERT_EQ(cache.value.dtype(), tensor::DType::BF16);
+            }
+        } else {
+            const auto unsupported_cache = model->create_state(8);
+            ASSERT_FALSE(unsupported_cache);
+            ASSERT_EQ(unsupported_cache.error().code, ErrorCode::UNSUPPORTED);
+        }
+        model->set_kv_cache_precision(core::KVCachePrecision::AUTO);
     }
 }
 
@@ -917,7 +938,8 @@ TEST_P(Gemma4RefTest, ReferenceLogits) {
         for (std::size_t index = 0; index < values.size(); ++index) {
             ASSERT_TRUE(std::isfinite(prefill_values[index]))
                 << "Gemma reference mismatch at " << index << ": " << prefill_values[index] << " != " << values[index];
-            ASSERT_LE(std::abs(prefill_values[index] - values[index]), 2e-4F)
+            ASSERT_LE(std::abs(prefill_values[index] - values[index]),
+                      reference_tolerance(qat(), device, 8, values[index]))
                 << "Gemma reference mismatch at " << index << ": " << prefill_values[index] << " != " << values[index];
         }
         auto incremental = require(model->create_state(8));
@@ -931,7 +953,10 @@ TEST_P(Gemma4RefTest, ReferenceLogits) {
             for (std::size_t token = 0; token < actual.size(); ++token) {
                 ASSERT_TRUE(std::isfinite(actual[token]))
                     << "Gemma cached logits differ at " << position << ':' << token;
-                ASSERT_LE(std::abs(actual[token] - values[position * actual.size() + token]), 2e-4F)
+                ASSERT_LE(std::abs(actual[token] - prefill_values[position * actual.size() + token]), 2e-4F)
+                    << "Gemma incremental vs prefill differ at " << position << ':' << token;
+                ASSERT_LE(std::abs(actual[token] - values[position * actual.size() + token]),
+                          reference_tolerance(qat(), device, 8, values[position * actual.size() + token]))
                     << "Gemma cached logits differ at " << position << ':' << token;
             }
         }
@@ -1082,7 +1107,9 @@ TEST_P(Gemma4RefTest, ChunkedPrefill) {
         const auto reference_tail = fixture->values.last(tail_values.size());
         for (std::size_t index = 0; index < tail_values.size(); ++index) {
             ASSERT_TRUE(std::isfinite(tail_values[index])) << "at " << index;
-            ASSERT_LE(std::abs(tail_values[index] - reference_tail[index]), 2e-4F) << "at " << index;
+            ASSERT_LE(std::abs(tail_values[index] - reference_tail[index]),
+                      reference_tolerance(qat(), device, 8, reference_tail[index]))
+                << "at " << index;
         }
     }
 }
@@ -1107,7 +1134,9 @@ TEST_P(Gemma4RefTest, Requantization) {
             const auto packed_values = require(packed_output.data<float>());
             for (std::size_t index = 0; index < values.size(); ++index) {
                 ASSERT_TRUE(std::isfinite(packed_values[index])) << "at " << index;
-                ASSERT_LE(std::abs(packed_values[index] - values[index]), 2e-4F) << "at " << index;
+                ASSERT_LE(std::abs(packed_values[index] - values[index]),
+                          reference_tolerance(qat(), device, 8, values[index]))
+                    << "at " << index;
             }
         } else {
             require(model->set_checkpoint(checkpoint, 8, 4));
@@ -1124,7 +1153,9 @@ TEST_P(Gemma4RefTest, Requantization) {
             const auto restored_values = require(restored.data<float>());
             for (std::size_t index = 0; index < restored_values.size(); ++index) {
                 ASSERT_TRUE(std::isfinite(restored_values[index])) << "at " << index;
-                ASSERT_LE(std::abs(restored_values[index] - values[index]), 2e-4F) << "at " << index;
+                ASSERT_LE(std::abs(restored_values[index] - values[index]),
+                          reference_tolerance(qat(), device, 8, values[index]))
+                    << "at " << index;
             }
         }
     }
@@ -1160,7 +1191,11 @@ TEST_P(Gemma4RefTest, LongPrefill) {
             const auto oracle_values = require(all_logits.data<float>()).last(last_values.size());
             {
                 const auto [gap, at] = difference(last_values, oracle_values);
-                ASSERT_LE(gap, 2e-4F) << "incremental vs all-logits differs by " << gap << " at " << at;
+                // Metal QAT prefill (SDPA) vs single-token decode (5D) can differ by one calibrated int8 step.
+                const float limit =
+                    device != tensor::Device::cpu() && qat() && extended_cache_dtype == tensor::DType::BF16 ? 0.015F
+                                                                                                            : 2e-4F;
+                ASSERT_LE(gap, limit) << "incremental vs all-logits differs by " << gap << " at " << at;
             }
             auto history_state = require(extended->create_state(capacity));
             extended->configure_state(*history_state, true, true);
@@ -1249,7 +1284,7 @@ TEST(Gemma4Test, QatRejectsZeroScales) {
     auto state_ptr = ops::require(sentinel_model->create_state(config["max_position_embeddings"].as<std::size_t>()));
     const auto& state = static_cast<const model::Gemma4State&>(*state_ptr);
     ASSERT_FALSE(std::ranges::any_of(state.layers, [](const auto& layer) {
-        return layer.key.dtype() != tensor::DType::F32 || layer.value.dtype() != tensor::DType::F32;
+        return layer.key.dtype() != tensor::DType::BF16 || layer.value.dtype() != tensor::DType::BF16;
     }));
     const std::array<std::int32_t, 2> uncalibrated_tokens{2, 6};
     const auto uncalibrated_logits = ops::require(sentinel_model->forward(uncalibrated_tokens, *state_ptr));

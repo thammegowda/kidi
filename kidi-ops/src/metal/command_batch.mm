@@ -173,9 +173,10 @@ auto CommandBatch::copy_slice_(const tensor::Tensor& source, tensor::Tensor& des
 }
 auto CommandBatch::scatter_(tensor::Tensor& destination, const tensor::Tensor& updates, const tensor::Tensor& indices)
     -> Result<void> {
+    const bool f32_to_bf16 = destination.dtype() == tensor::DType::BF16 && updates.dtype() == tensor::DType::F32;
     if (impl_->finished || destination.dimensions() != 3 || updates.dimensions() != 3 ||
-        destination.dtype() != updates.dtype() || indices.dtype() != tensor::DType::I32 || indices.dimensions() != 1 ||
-        destination.size(0) != updates.size(0) || destination.size(2) != updates.size(2) ||
+        (destination.dtype() != updates.dtype() && !f32_to_bf16) || indices.dtype() != tensor::DType::I32 ||
+        indices.dimensions() != 1 || destination.size(0) != updates.size(0) || destination.size(2) != updates.size(2) ||
         updates.size(1) != indices.numel() || updates.nbytes() > std::numeric_limits<std::uint32_t>::max())
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid in-place Metal scatter"});
     auto writable = destination.host_bytes();
@@ -213,12 +214,13 @@ auto CommandBatch::scatter_(tensor::Tensor& destination, const tensor::Tensor& u
     }
     auto error = index_error_buffer();
     if (!error) return std::unexpected(std::move(error.error()));
-    const std::uint64_t row_bytes = updates.size(2) * tensor::element_size(updates.dtype());
+    const std::uint64_t row_bytes = updates.size(2) * tensor::element_size(destination.dtype());
     const std::uint64_t rows = updates.size(0) * indices.numel();
     const std::uint32_t copy_mode =
-        (row_bytes % 16 == 0 && target->offset_bytes % 16 == 0 && source->offset_bytes % 16 == 0) ? 2u
-        : (row_bytes % 4 == 0 && target->offset_bytes % 4 == 0 && source->offset_bytes % 4 == 0)  ? 1u
-                                                                                                  : 0u;
+        f32_to_bf16                                                                                 ? 3u
+        : (row_bytes % 16 == 0 && target->offset_bytes % 16 == 0 && source->offset_bytes % 16 == 0) ? 2u
+        : (row_bytes % 4 == 0 && target->offset_bytes % 4 == 0 && source->offset_bytes % 4 == 0)    ? 1u
+                                                                                                    : 0u;
     const struct {
         std::uint64_t capacity, row_bytes, indices, rows;
         std::uint32_t copy_mode;

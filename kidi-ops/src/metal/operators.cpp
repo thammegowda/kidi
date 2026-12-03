@@ -933,30 +933,35 @@ public:
                                    ? graph.slice(operands[index], 1, key_start, key_length)
                                    : operands[index];
                     };
+                    const auto kv_dtype = inputs[1].dtype();
+                    const bool mixed_kv = kv_dtype != inputs[0].dtype();
                     // Additive mask padded to `rank`. Causal attention (attributes[5]) builds it on the device from
                     // the I32 query positions in operand 3.
-                    const auto mask = [&](std::size_t rank) {
+                    const auto mask = [&](std::size_t rank, DType mask_dtype) {
                         const bool causal = spec.attributes.size() >= 7 && spec.attributes[5] == 1;
                         std::vector<std::int64_t> shape{1, 1, queries, key_length};
                         if (!causal) shape.assign(inputs[3].shape().begin(), inputs[3].shape().end());
                         const auto given = shape.size();
                         shape.insert(shape.begin(), rank - given, 1);
                         if (rank == 5 && given == 4) shape[0] = std::exchange(shape[1], 1);
-                        return graph.reshape(causal ? graph.causal_mask(operands[3], key_length, key_start,
-                                                                        spec.attributes[6], inputs[0].dtype())
-                                                    : operands[3],
-                                             shape);
+                        auto value =
+                            causal
+                                ? graph.causal_mask(operands[3], key_length, key_start, spec.attributes[6], mask_dtype)
+                                : (inputs[3].dtype() == mask_dtype ? operands[3] : graph.cast(operands[3], mask_dtype));
+                        return graph.reshape(value, shape);
                     };
-                    if (heads == key_heads && sliced && spec.epsilon == 1.F && queries >= 128 &&
-                        inputs[3].dimensions() <= 4) {
+                    if (sliced && queries >= 128 && inputs[3].dimensions() <= 4 && (mixed_kv || heads == key_heads)) {
                         const std::array<std::int64_t, 4> axes{0, 2, 1, 3};
                         const auto split = [&](std::size_t index, metal::Value operand, std::int64_t length) {
                             const auto batch = static_cast<std::int64_t>(inputs[index].size(0));
-                            return graph.transpose(graph.reshape(operand, {batch, length, heads, head_width}), axes);
+                            const auto h = index == 0 ? heads : key_heads;
+                            return graph.transpose(graph.reshape(operand, {batch, length, h, head_width}), axes);
                         };
+                        auto q = mixed_kv ? graph.cast(operands[0], kv_dtype) : operands[0];
                         auto hidden = graph.scaled_dot_product_attention(
-                            split(0, operands[0], queries), split(1, keys(1), key_length),
-                            split(2, keys(2), key_length), mask(4), spec.epsilon);
+                            split(0, q, queries), split(1, keys(1), key_length), split(2, keys(2), key_length),
+                            mask(4, kv_dtype), spec.epsilon);
+                        if (mixed_kv) hidden = graph.cast(hidden, inputs[0].dtype());
                         output = graph.reshape(graph.transpose(hidden, axes), inputs[0].shape());
                         break;
                     }
@@ -967,28 +972,40 @@ public:
                         return graph.transpose(graph.reshape(operand, {batch, length, key_heads, group, head_width}),
                                                axes);
                     };
-                    const auto query = split(0, operands[0], queries);
-                    auto scores = graph.multiply(graph.matmul(query, split(1, keys(1), key_length), false, true),
-                                                 graph.scalar(spec.epsilon, DType::F32));
-                    scores = graph.add(scores, mask(5));
-                    auto hidden = graph.matmul(graph.softmax(scores, 4), split(2, keys(2), key_length));
+                    // Keep K/V in their storage dtype (e.g. BF16) to avoid widening the full cache; keep softmax in
+                    // F32.
+                    const auto query = split(0, mixed_kv ? graph.cast(operands[0], kv_dtype) : operands[0], queries);
+                    auto scores = graph.matmul(query, split(1, keys(1), key_length), false, true);
+                    if (mixed_kv) scores = graph.cast(scores, DType::F32);
+                    scores =
+                        graph.add(graph.multiply(scores, graph.scalar(spec.epsilon, DType::F32)), mask(5, DType::F32));
+                    auto weights = graph.softmax(scores, 4);
+                    if (mixed_kv) weights = graph.cast(weights, kv_dtype);
+                    auto hidden = graph.matmul(weights, split(2, keys(2), key_length));
+                    if (mixed_kv) hidden = graph.cast(hidden, inputs[0].dtype());
                     const std::array<std::int64_t, 5> merge{0, 3, 1, 2, 4};
                     output = graph.reshape(graph.transpose(hidden, merge), inputs[0].shape());
                     break;
                 }
+                const auto kv_dtype = inputs[1].dtype();
+                const bool mixed_kv = kv_dtype != inputs[0].dtype();
                 const std::array<std::int64_t, 4> axes{0, 2, 1, 3};
                 const auto split = [&](std::size_t index) {
+                    auto value = index == 0 && mixed_kv ? graph.cast(operands[0], kv_dtype) : operands[index];
                     return graph.transpose(
-                        graph.reshape(operands[index],
-                                      {static_cast<std::int64_t>(inputs[index].size(0)),
-                                       static_cast<std::int64_t>(inputs[index].size(1)), heads, head_width}),
+                        graph.reshape(value, {static_cast<std::int64_t>(inputs[index].size(0)),
+                                              static_cast<std::int64_t>(inputs[index].size(1)), heads, head_width}),
                         axes);
                 };
                 auto scores = graph.matmul(split(0), split(1), false, true);
+                if (mixed_kv) scores = graph.cast(scores, DType::F32);
                 const auto scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_width)));
                 scores = graph.multiply(scores, graph.scalar(scale, DType::F32));
                 if (inputs.size() == 4) scores = graph.add(scores, operands[3]);
-                auto hidden = graph.matmul(graph.softmax(scores, 3), split(2));
+                auto weights = graph.softmax(scores, 3);
+                if (mixed_kv) weights = graph.cast(weights, kv_dtype);
+                auto hidden = graph.matmul(weights, split(2));
+                if (mixed_kv) hidden = graph.cast(hidden, inputs[0].dtype());
                 output = graph.reshape(graph.transpose(hidden, axes), inputs[0].shape());
                 break;
             }
@@ -1073,7 +1090,10 @@ public:
                 output = graph.concat(operands, spec.attributes[0]);
                 break;
             case Operation::SCATTER:
-                output = graph.scatter(operands[0], operands[1], operands[2], 1);
+                output = graph.scatter(
+                    operands[0],
+                    inputs[1].dtype() == inputs[0].dtype() ? operands[1] : graph.cast(operands[1], inputs[0].dtype()),
+                    operands[2], 1);
                 break;
             default:
                 throw ops::Failure({ErrorCode::UNSUPPORTED, "unsupported eager Metal operation"});

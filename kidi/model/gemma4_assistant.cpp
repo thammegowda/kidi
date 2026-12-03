@@ -241,19 +241,7 @@ auto Gemma4AssistantImpl::forward(Gemma4Impl& target, const Tensor& hidden, std:
                     Tensor::from_host({1, 1, 1, static_cast<std::int64_t>(mask.size())}, std::span<const float>(mask)));
                 impl_->key_starts[type] = start;
                 impl_->angles[type] = target.assistant_positions(type, state.position);
-                const auto& source = target.assistant_cache(state, type);
-                if (source.key.dtype() == DType::BF16) {
-                    const auto shape = std::vector<std::int64_t>{1, static_cast<std::int64_t>(extent),
-                                                                 static_cast<std::int64_t>(source.key.size(2))};
-                    const auto bytes = extent * source.key.size(2) * tensor::element_size(DType::BF16);
-                    auto key = require(Tensor::from_bytes(shape, DType::BF16,
-                                                          require(source.key.host_bytes()).first(bytes), device()));
-                    auto value = require(Tensor::from_bytes(shape, DType::BF16,
-                                                            require(source.value.host_bytes()).first(bytes), device()));
-                    impl_->caches[type] = {context.cast(key, DType::F32), context.cast(value, DType::F32)};
-                } else {
-                    impl_->caches[type] = source;
-                }
+                impl_->caches[type] = target.assistant_cache(state, type);
             }
             impl_->prefix = state.position;
             impl_->capacity = state.capacity;

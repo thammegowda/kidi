@@ -8,23 +8,22 @@
 namespace kidi::tensor {
 namespace {
 std::atomic<std::uint64_t> registry_version{1};
-std::array<std::atomic<const DeviceProfile*>, static_cast<std::size_t>(DeviceKind::COUNT)> active_profiles{};
+EnumArray<DeviceKind, std::atomic<const DeviceProfile*>> active_profiles{};
 std::mutex profile_mutex;
 std::deque<DeviceProfile> stored_profiles;
 } // namespace
 
 auto device_profile(DeviceKind kind) -> const DeviceProfile& {
-    const auto index = static_cast<std::size_t>(kind);
-    if (index >= static_cast<std::size_t>(DeviceKind::COUNT)) return DEFAULT_DEVICE_PROFILES[0];
-    if (const auto* active = active_profiles[index].load(std::memory_order_acquire)) return *active;
+    if (!DEFAULT_DEVICE_PROFILES.valid(kind)) return DEFAULT_DEVICE_PROFILES[DeviceKind::CPU];
+    if (const auto* active = active_profiles[kind].load(std::memory_order_acquire)) return *active;
     auto backend = BackendRegistry::instance().backend(Device{kind, 0});
-    if (!backend || !(*backend)->is_available(Device{kind, 0})) return DEFAULT_DEVICE_PROFILES[index];
+    if (!backend || !(*backend)->is_available(Device{kind, 0})) return DEFAULT_DEVICE_PROFILES[kind];
     std::scoped_lock lock(profile_mutex);
-    if (const auto* active = active_profiles[index].load(std::memory_order_relaxed)) return *active;
-    DeviceProfile adapted = DEFAULT_DEVICE_PROFILES[index];
+    if (const auto* active = active_profiles[kind].load(std::memory_order_relaxed)) return *active;
+    DeviceProfile adapted = DEFAULT_DEVICE_PROFILES[kind];
     (*backend)->configure_profile(adapted);
     const auto& stored = stored_profiles.emplace_back(adapted);
-    active_profiles[index].store(&stored, std::memory_order_release);
+    active_profiles[kind].store(&stored, std::memory_order_release);
     return stored;
 }
 auto Backend::wrap_host_mutable(Device, std::span<std::byte>, std::shared_ptr<void>) const
@@ -176,10 +175,9 @@ auto BackendRegistry::register_backend(std::shared_ptr<Backend> backend) -> Resu
         backends_.insert_or_assign(kind, std::move(backend));
         registry_version.fetch_add(1, std::memory_order_release);
     }
-    const auto index = static_cast<std::size_t>(kind);
-    if (index < active_profiles.size()) {
+    if (active_profiles.valid(kind)) {
         std::scoped_lock lock(profile_mutex);
-        active_profiles[index].store(nullptr, std::memory_order_release);
+        active_profiles[kind].store(nullptr, std::memory_order_release);
     }
     return {};
 }
@@ -188,13 +186,12 @@ auto BackendRegistry::backend(Device device) const -> Result<std::shared_ptr<Bac
     if (device.index < 0) {
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "tensor device index cannot be negative"});
     }
-    const auto kind_index = static_cast<std::size_t>(device.kind);
-    if (kind_index >= static_cast<std::size_t>(DeviceKind::COUNT)) {
+    if (!DEFAULT_DEVICE_PROFILES.valid(device.kind)) {
         return std::unexpected(Error{ErrorCode::UNSUPPORTED, "no tensor backend registered for " + to_string(device)});
     }
     struct LocalCache {
         std::uint64_t version = 0;
-        std::array<std::shared_ptr<Backend>, static_cast<std::size_t>(DeviceKind::COUNT)> backends{};
+        EnumArray<DeviceKind, std::shared_ptr<Backend>> backends{};
     };
     thread_local LocalCache local;
     const auto current_version = registry_version.load(std::memory_order_acquire);
@@ -202,12 +199,11 @@ auto BackendRegistry::backend(Device device) const -> Result<std::shared_ptr<Bac
         std::scoped_lock lock(mutex_);
         local.backends.fill(nullptr);
         for (const auto& [kind, ptr] : backends_) {
-            const auto idx = static_cast<std::size_t>(kind);
-            if (idx < local.backends.size()) local.backends[idx] = ptr;
+            if (local.backends.valid(kind)) local.backends[kind] = ptr;
         }
         local.version = current_version;
     }
-    const auto& cached = local.backends[kind_index];
+    const auto& cached = local.backends[device.kind];
     if (!cached) {
         return std::unexpected(Error{ErrorCode::UNSUPPORTED, "no tensor backend registered for " + to_string(device)});
     }
