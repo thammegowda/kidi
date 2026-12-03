@@ -162,15 +162,4 @@ auto qwen_mrope_tables(float theta, std::int32_t width, const QwenMRope& mrope, 
             require(Tensor::from_host(shape, std::span<const float>(sine), device))};
 }
 
-auto qwen_causal_mask(std::size_t position, std::size_t length, tensor::Device device) -> Tensor {
-    const auto extent = checked_extent(position, length, 1);
-    checked_extent(position, length, static_cast<std::size_t>(extent));
-    std::vector<float> mask(length * static_cast<std::size_t>(extent), 0.F);
-    for (std::size_t row = 0; row < length; ++row)
-        for (auto key = position + row + 1; key < static_cast<std::size_t>(extent); ++key)
-            mask[row * static_cast<std::size_t>(extent) + key] = -1e9F;
-    return require(
-        Tensor::from_host({1, 1, static_cast<std::int64_t>(length), extent}, std::span<const float>(mask), device));
-}
-
 } // namespace kidi::model

@@ -425,14 +425,13 @@ struct RelativeAttentionGeometry {
 inline float read_kv_val(device const uchar* buf, device const float* scales, uint slot, uint col, uint stride,
                          uint kv_dtype, uint scale_stride, uint scale_group) {
     const ulong idx = ulong(slot) * stride + col;
-    if (kv_dtype == 0u) return ((device const float*)buf)[idx];
-    if (kv_dtype == 1u) return as_type<float>(uint(((device const ushort*)buf)[idx]) << 16);
+    if (kv_dtype == 0u) return as_type<float>(uint(((device const ushort*)buf)[idx]) << 16);
     const float s = scales[ulong(slot) * scale_stride + col / scale_group];
     return float(((device const char*)buf)[idx]) * s;
 }
 
-// One threadgroup per (token, head), one simdgroup per key stride, online softmax. Supports F32 (kv_dtype=0),
-// BF16 (kv_dtype=1), and group-32 INT8 (kv_dtype=2) caches, plus SWA ring modulo indexing (ring_mode=1).
+// One threadgroup per (token, head), one simdgroup per key stride, online softmax. Supports BF16 (kv_dtype=0)
+// and group-scaled INT8 (kv_dtype=1) caches, plus SWA ring modulo indexing (ring_mode=1).
 kernel void relative_attention(device const float* query [[buffer(0)]], device const uchar* key [[buffer(1)]],
                                device const uchar* value [[buffer(2)]], device const float* relative [[buffer(3)]],
                                device const float* sink [[buffer(4)]], device const float* gate [[buffer(5)]],
@@ -465,7 +464,7 @@ kernel void relative_attention(device const float* query [[buffer(0)]], device c
         const float q2 = query[qbase + 64] * scale, q3 = query[qbase + 96] * scale;
         float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
         const uint key_col = key_head * 128 + lane;
-        if (geometry.kv_dtype == 2u && geometry.scale_group == 32u) {
+        if (geometry.kv_dtype == 1u && geometry.scale_group == 32u) {
             const device char* k_i8 = (const device char*)key;
             const device char* v_i8 = (const device char*)value;
             for (int k = first + int(simd); k <= position; k += int(groups)) {
@@ -852,20 +851,13 @@ kernel void gated_delta_rule(device const float* mixed [[buffer(0)]], device con
 }
 
 struct AttentionI8Geometry {
-    uint tokens, heads, key_heads, key_start, extent, width, key_stride, scale_stride, scale_group, mask_rows,
-        mask_stride;
+    uint tokens, heads, key_heads, key_start, extent, width, key_stride, scale_stride, scale_group;
     float scale;
 };
 
-// mask_rows: 0 broadcasts one mask row, 1 reads one row per query, 2 is causal: the operand holds I32 query
-// positions and query `token` sees cache slots key_start + key up to its position.
-inline float attention_i8_bias(constant AttentionI8Geometry& geometry, device const float* mask, uint token, uint key) {
-    if (geometry.mask_rows == 2u) return int(geometry.key_start + key) <= as_type<int>(mask[token]) ? 0.0f : -1e30f;
-    return mask[ulong(geometry.mask_rows ? token : 0u) * geometry.mask_stride + key];
-}
-// Masked GQA over group-scaled I8 KV caches: 1 threadgroup (8 simdgroups) per (token, head), width <= 256.
+// Causal GQA over group-scaled I8 KV caches: 1 threadgroup (8 simdgroups) per (token, head), width <= 256.
 kernel void attention_i8(device const float* query [[buffer(0)]], device const char* key [[buffer(1)]],
-                         device const char* value [[buffer(2)]], device const float* mask [[buffer(3)]],
+                         device const char* value [[buffer(2)]], device const int* positions [[buffer(3)]],
                          device const float* key_scales [[buffer(4)]], device const float* value_scales [[buffer(5)]],
                          device float* output [[buffer(6)]], constant AttentionI8Geometry& geometry [[buffer(7)]],
                          uint2 group [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]],
@@ -876,6 +868,8 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
     const uint values = (width + 31) / 32;
     const uint key_head = head / (geometry.heads / geometry.key_heads);
     const uint row = token * geometry.heads + head;
+    const int max_key = positions[token] - int(geometry.key_start);
+    const uint limit = max_key < 0 ? 0u : min(geometry.extent, uint(max_key) + 1u);
     float peak = -1e30f, total = 0.0f;
     if (width == 256 && geometry.scale_group == 32) {
         const ulong qbase = ulong(row) * 256 + lane;
@@ -885,9 +879,7 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
         const float q6 = query[qbase + 192] * geometry.scale, q7 = query[qbase + 224] * geometry.scale;
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
         const uint key_col = key_head * 256 + lane, s_col = key_head * 8;
-        for (uint k = simd; k < geometry.extent; k += GROUPS) {
-            const float bias = attention_i8_bias(geometry, mask, token, k);
-            if (bias <= -1e20f) continue;
+        for (uint k = simd; k < limit; k += GROUPS) {
             const uint slot = geometry.key_start + k;
             const ulong kbase = ulong(slot) * geometry.key_stride + key_col;
             const ulong sbase = ulong(slot) * geometry.scale_stride + s_col;
@@ -899,7 +891,7 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
                               q2 * (float(key[kbase + 64]) * ks2) + q3 * (float(key[kbase + 96]) * ks3) +
                               q4 * (float(key[kbase + 128]) * ks4) + q5 * (float(key[kbase + 160]) * ks5) +
                               q6 * (float(key[kbase + 192]) * ks6) + q7 * (float(key[kbase + 224]) * ks7);
-            const float logit = simd_sum(dot) + bias;
+            const float logit = simd_sum(dot);
             const float next = max(peak, logit);
             const float decay = precise::exp(peak - next), weight = precise::exp(logit - next);
             total = total * decay + weight;
@@ -933,9 +925,7 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
             q[i] = c < width ? query[ulong(row) * width + c] * geometry.scale : 0.0f;
             accumulator[i] = 0.0f;
         }
-        for (uint k = simd; k < geometry.extent; k += GROUPS) {
-            const float bias = attention_i8_bias(geometry, mask, token, k);
-            if (bias <= -1e20f) continue;
+        for (uint k = simd; k < limit; k += GROUPS) {
             const uint slot = geometry.key_start + k;
             float dot = 0.0f;
             for (uint i = 0; i < values; ++i) {
@@ -946,7 +936,7 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
                     dot += q[i] * (float(key[ulong(slot) * geometry.key_stride + col]) * ks);
                 }
             }
-            const float logit = simd_sum(dot) + bias;
+            const float logit = simd_sum(dot);
             const float next = max(peak, logit);
             const float decay = precise::exp(peak - next), weight = precise::exp(logit - next);
             total = total * decay + weight;
@@ -972,7 +962,7 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
     for (uint i = 1; i < GROUPS; ++i) combined = max(combined, peaks[i]);
     float denominator = 0.0f;
     for (uint i = 0; i < GROUPS; ++i) denominator += totals[i] * precise::exp(peaks[i] - combined);
-    const float inv_denom = 1.0f / denominator;
+    const float inv_denom = denominator > 0.0f ? 1.0f / denominator : 0.0f;
     for (uint col = thread_index; col < width; col += 256) {
         float sum = 0.0f;
         for (uint i = 0; i < GROUPS; ++i) sum += partial[i][col] * precise::exp(peaks[i] - combined);

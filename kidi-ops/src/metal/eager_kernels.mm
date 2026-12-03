@@ -323,8 +323,8 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
         const bool kv_cache = (operation == Operation::RELATIVE_ATTENTION || operation == Operation::ATTENTION) &&
                               (index == 1 || index == 2);
         const auto dt = inputs[index].dtype();
-        const bool ok = dt == DType::F32 || dt == DType::I32 || (kv_cache && (dt == DType::BF16 || dt == DType::I8));
-        if (!ok) return invalid("fused Metal operands are F32");
+        const bool ok = kv_cache ? (dt == DType::BF16 || dt == DType::I8) : (dt == DType::F32 || dt == DType::I32);
+        if (!ok) return invalid("fused Metal operands must be F32 (or BF16/I8 for KV caches)");
     }
     if (output.dtype() != DType::F32 || output.numel() > UINT32_MAX) return invalid("fused Metal output is F32");
     auto shared = pipelines();
@@ -452,8 +452,7 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
             if (*accelerated) return {};
             const bool has_positions = inputs.size() == 7 || inputs.size() == 9;
             const bool has_scales = inputs.size() == 9;
-            const std::uint32_t kv_dtype =
-                inputs[1].dtype() == tensor::DType::F32 ? 0u : (inputs[1].dtype() == tensor::DType::BF16 ? 1u : 2u);
+            const std::uint32_t kv_dtype = inputs[1].dtype() == tensor::DType::BF16 ? 0u : 1u;
             const std::uint32_t scale_stride = has_scales ? u32(inputs[7].size(1)) : 1u;
             const std::uint32_t scale_group = has_scales ? u32(inputs[1].size(1) / inputs[7].size(1)) : 32u;
             const std::uint32_t ring_mode = attributes.size() >= 8 && attributes[7] != 0 ? 1u : 0u;
@@ -534,28 +533,23 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
             break;
         }
         case Operation::ATTENTION: {
-            auto accelerated = encode_attention_i8_mpp(batch, attributes, epsilon, inputs, output);
-            if (!accelerated) return std::unexpected(std::move(accelerated.error()));
-            if (*accelerated) return {};
             const auto tokens = inputs[0].size(1);
-            const auto heads = attributes[0], key_heads = attributes[1], key_start = attributes[2],
-                       extent = attributes[3];
+            const auto heads = attributes[0];
             const auto width = inputs[0].size(2) / heads;
             if (width > 256) return invalid("Metal INT8 attention supports head widths up to 256");
-            const auto scale_stride = u32(inputs[4].size(1));
-            const auto scale_group = u32(inputs[1].size(2) / inputs[4].size(1));
-            const auto& mask = inputs[3];
-            // Mask mode 2: causal attention (attributes[5]) passes I32 query positions as the mask operand.
-            const std::uint32_t mask_rows = attributes.size() > 5 && attributes[5] == 1         ? 2u
-                                            : mask.dimensions() >= 2 && mask.size(-2) == tokens ? 1u
-                                                                                                : 0u;
-            const struct {
-                std::uint32_t tokens, heads, key_heads, key_start, extent, width, key_stride, scale_stride, scale_group,
-                    mask_rows, mask_stride;
-                float scale;
-            } geometry{u32(tokens), u32(heads), u32(key_heads),         u32(key_start),
-                       u32(extent), u32(width), u32(inputs[1].size(2)), scale_stride,
-                       scale_group, mask_rows,  u32(mask.size(-1)),     epsilon};
+            const AttentionI8Geometry geometry{u32(tokens),
+                                               u32(heads),
+                                               u32(attributes[1]),
+                                               u32(attributes[2]),
+                                               u32(attributes[3]),
+                                               u32(width),
+                                               u32(inputs[1].size(2)),
+                                               u32(inputs[4].size(1)),
+                                               u32(inputs[1].size(2) / inputs[4].size(1)),
+                                               epsilon};
+            auto accelerated = encode_attention_i8_mpp(batch, geometry, inputs, output);
+            if (!accelerated) return std::unexpected(std::move(accelerated.error()));
+            if (*accelerated) return {};
             [encoder setComputePipelineState:(*shared)->attention_i8];
             for (std::size_t index = 0; index < 6; ++index) bind(inputs[index], index);
             bind(output, 6);

@@ -464,6 +464,7 @@ struct Context::Impl {
             invalid(key.dtype() != value.dtype(), "attention key and value must share a dtype");
             const bool dynamic_byte_cache = key.dtype() == tensor::DType::I8 && inputs.size() == 6 &&
                                             spec.quantization[0].scales.empty() && spec.quantization[1].scales.empty();
+            invalid(dynamic_byte_cache && !causal_positions, "dynamic INT8 attention requires causal query positions");
             if (key.dtype() == tensor::DType::I8 && !dynamic_byte_cache) {
                 invalid(!device_profile.int8_cache_tokens, "INT8 attention requires a supported backend");
                 const auto head_width = key.size(2) / key_heads;
@@ -1784,14 +1785,9 @@ auto Context::grouped_query_attention(const Tensor& query, const Tensor& key, co
         mask.size(-1) > key.size(1) - key_start)
         throw Failure({ErrorCode::INVALID_ARGUMENT, "grouped attention requires a mask and positive scale"});
     validate_attention_quantization(key, device(), key_quantization, value_quantization);
+    if (key.dtype() == tensor::DType::I8 && key_quantization.dynamic_scales.defined())
+        throw Failure({ErrorCode::UNSUPPORTED, "dynamic INT8 attention requires grouped_query_attention_causal"});
     const auto key_length = !key_start && mask.size(-1) == 1 ? key.size(1) : mask.size(-1);
-    if (key.dtype() == tensor::DType::I8 && key_quantization.dynamic_scales.defined()) {
-        const std::array<std::int64_t, 4> attributes{heads, key_value_heads, key_start,
-                                                     static_cast<std::int64_t>(key_length)};
-        return impl_->run(
-            {Operation::ATTENTION, attributes, query.dtype(), scale},
-            {&query, &key, &value, &mask, &key_quantization.dynamic_scales, &value_quantization.dynamic_scales});
-    }
     const auto parity_math = impl_->precision == core::InferencePrecision::QAT_FP32;
     const std::array<std::int64_t, 5> attributes{heads, key_value_heads, key_start,
                                                  static_cast<std::int64_t>(key_length), parity_math};

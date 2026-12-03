@@ -112,13 +112,9 @@ auto Qwen3_5AttentionImpl::forward(ops::Context& context, const Tensor& input, Q
     };
     const auto keys = prefix(cache.key);
     const auto values = prefix(cache.value);
-    const auto attended =
-        step.mask->defined()
-            ? context.grouped_query_attention(query, keys, values, heads_, key_value_heads_, *step.mask, scale, 0,
-                                              cache.key_quantization, cache.value_quantization)
-            : context.grouped_query_attention_causal(query, keys, values, heads_, key_value_heads_,
-                                                     ops::require(step.positions->reshape({1, 1, tokens, 1})), 0, scale,
-                                                     0, cache.key_quantization, cache.value_quantization);
+    const auto attended = context.grouped_query_attention_causal(
+        query, keys, values, heads_, key_value_heads_, ops::require(step.positions->reshape({1, 1, tokens, 1})), 0,
+        scale, 0, cache.key_quantization, cache.value_quantization);
     return output_->forward(context, context.sigmoid_multiply(gate, attended));
 }
 

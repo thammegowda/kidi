@@ -654,8 +654,7 @@ TEST_P(EagerTest, Int8CacheAttention) {
 // static INT8 caches on CPU (prefill and decode rows) and dynamic INT8 caches (Metal tiled, per-token and decode).
 TEST_P(EagerTest, CausalPositionsMatchExplicitMask) {
     constexpr std::int64_t START = 8, EXTENT = 211, KEYS = START + EXTENT;
-    // Compares causal attention (and masked attention when F32 reference caches are given) with masked attention over
-    // the reference caches, which default to `key` and `value`.
+    // Compares causal attention with masked attention over the reference caches, which default to `key` and `value`.
     const auto check = [&](std::int64_t heads, std::int64_t key_heads, std::int64_t tokens, std::int64_t window,
                            float scale, const tensor::Tensor& key, const tensor::Tensor& value,
                            const ops::BlockwiseQuantization& key_quantization,
@@ -682,23 +681,14 @@ TEST_P(EagerTest, CausalPositionsMatchExplicitMask) {
                                                                     key_heads, mask, scale, START)
                                   : context.grouped_query_attention(query, key, value, heads, key_heads, mask, scale,
                                                                     START, key_quantization, value_quantization);
-        std::vector<std::pair<tensor::Tensor, const char*>> outputs{
-            {context.grouped_query_attention_causal(query, key, value, heads, key_heads, positions, window, scale,
-                                                    START, key_quantization, value_quantization),
-             "causal"}};
-        if (reference_key.defined())
-            outputs.emplace_back(context.grouped_query_attention(query, key, value, heads, key_heads, mask, scale,
-                                                                 START, key_quantization, value_quantization),
-                                 "masked");
+        const auto actual = context.grouped_query_attention_causal(
+            query, key, value, heads, key_heads, positions, window, scale, START, key_quantization, value_quantization);
         context.synchronize();
         const auto expected_values = ops::require(expected.data<float>());
-        for (const auto& [output, kind] : outputs) {
-            const auto actual_values = ops::require(output.data<float>());
-            ASSERT_EQ(actual_values.size(), expected_values.size()) << label;
-            for (std::size_t i = 0; i < expected_values.size(); ++i)
-                ASSERT_NEAR(actual_values[i], expected_values[i], 1e-4F)
-                    << label << " " << kind << " tokens " << tokens << " index " << i;
-        }
+        const auto actual_values = ops::require(actual.data<float>());
+        ASSERT_EQ(actual_values.size(), expected_values.size()) << label;
+        for (std::size_t i = 0; i < expected_values.size(); ++i)
+            ASSERT_NEAR(actual_values[i], expected_values[i], 1e-4F) << label << " tokens " << tokens << " index " << i;
     };
     const auto rows = [&](std::vector<std::int64_t> shape, float step) {
         std::vector<float> values(static_cast<std::size_t>(shape[0] * shape[1] * shape[2]));
@@ -747,6 +737,14 @@ TEST_P(EagerTest, CausalPositionsMatchExplicitMask) {
         check(HEADS, KEY_HEADS, tokens, window, 0.0625F, caches[0], caches[1], key_quantization, value_quantization,
               "dynamic int8", references[0], references[1]);
     }
+    EXPECT_TRUE(fails_with_code(
+        [&] {
+            const auto mask = ops::require(tensor::Tensor::zeros({1, 1, 1, KEYS}, tensor::DType::F32, device));
+            const auto query = ops::require(tensor::Tensor::zeros({1, 1, HEADS * WIDTH}, tensor::DType::F32, device));
+            (void)context.grouped_query_attention(query, caches[0], caches[1], HEADS, KEY_HEADS, mask, 1.F, 0,
+                                                  key_quantization, value_quantization);
+        },
+        ErrorCode::UNSUPPORTED));
     if (device.kind == tensor::DeviceKind::A_GPU)
         EXPECT_TRUE(fails_with_code(
             [&] {

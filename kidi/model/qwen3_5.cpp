@@ -437,14 +437,10 @@ auto Qwen3_5Impl::run(std::span<const std::int32_t> tokens, Qwen3_5State& state,
                             ? qwen_rotary_tables(rope_theta_, rotary_width_, state.position, count, device())
                             : qwen_mrope_tables(rope_theta_, rotary_width_, mrope_,
                                                 qwen_mrope_positions(state.images, state.position, count), device());
-    // Causal attention reads these positions (4 bytes per token) instead of a tokens x keys mask that grows with
-    // the context; only contexts without causal positions build the mask.
     std::vector<std::int32_t> indices(count);
     std::iota(indices.begin(), indices.end(), static_cast<std::int32_t>(state.position));
     const auto positions = require(Tensor::from_host({length}, std::span<const std::int32_t>(indices), device()));
-    const auto masks =
-        context.supports_causal_positions() ? Tensor{} : qwen_causal_mask(state.position, count, device());
-    const layers::Qwen3_5Step step{state.position, &masks, &rotary.cosine, &rotary.sine, &positions};
+    const layers::Qwen3_5Step step{state.position, &rotary.cosine, &rotary.sine, &positions};
 
     auto values = tokens_->forward(context, tokens);
     apply_embedding_spans(context, values, state.images, state.position, hidden_);

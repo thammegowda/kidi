@@ -931,8 +931,9 @@ public:
         }
         if (int8) {
             const auto& scales = inputs[4];
-            if (inputs[1].dtype() != DType::I8 || inputs[2].dtype() != DType::I8 || inputs[1].size(0) != 1 ||
-                scales.dimensions() != 2 || !std::ranges::equal(scales.shape(), inputs[5].shape()) || !scales.size(1) ||
+            if (!causal || inputs[3].dtype() != DType::I32 || inputs[1].dtype() != DType::I8 ||
+                inputs[2].dtype() != DType::I8 || inputs[1].size(0) != 1 || scales.dimensions() != 2 ||
+                !std::ranges::equal(scales.shape(), inputs[5].shape()) || !scales.size(1) ||
                 inputs[1].size(2) % scales.size(1) || scales.size(0) < inputs[1].size(1))
                 return false;
             if (inputs[0].size(2) / heads % (inputs[1].size(2) / scales.size(1))) return false;

@@ -21,10 +21,6 @@ struct RelativeAttentionGeometry {
 inline void load_kv_32_half(device const uchar* buf, device const float* scales, uint slot, uint col_base, uint stride,
                             uint kv_dtype, uint scale_stride, uint scale_group, threadgroup half* dst) {
     if (kv_dtype == 0u) {
-        const device packed_float4* ptr = (const device packed_float4*)(((device const float*)buf) + ulong(slot) * stride + col_base);
-#pragma unroll
-        for (uint v = 0; v < 8; ++v) store_h4(dst + 4 * v, float4(ptr[v]));
-    } else if (kv_dtype == 1u) {
         const device ushort* ptr = ((device const ushort*)buf) + ulong(slot) * stride + col_base;
 #pragma unroll
         for (uint v = 0; v < 32; ++v) dst[v] = half(as_type<float>(uint(ptr[v]) << 16));
@@ -37,7 +33,8 @@ inline void load_kv_32_half(device const uchar* buf, device const float* scales,
 }
 
 // Flash-style tiled relative attention (BQ=32, BK=32, D=128) using Metal 4 Neural Accelerators (FP16 tiles,
-// FP32 online softmax & accumulation). Supports F32, BF16, and group-32 INT8 KV caches + SWA ring modulo.
+// FP32 online softmax & accumulation). Supports BF16 (kv_dtype=0) and group-32 INT8 (kv_dtype=1) KV caches + SWA ring
+// modulo.
 kernel void relative_attention_mpp(device const float* query [[buffer(0)]], device const uchar* key [[buffer(1)]],
                                    device const uchar* value [[buffer(2)]], device const float* relative [[buffer(3)]],
                                    device const float* sink [[buffer(4)]], device const float* gate [[buffer(5)]],
@@ -470,17 +467,9 @@ kernel void packed_gemm_mpp(device const float* input [[buffer(0)]],
 }
 
 struct AttentionI8Geometry {
-    uint tokens, heads, key_heads, key_start, extent, width, key_stride, scale_stride, scale_group, mask_rows,
-        mask_stride;
+    uint tokens, heads, key_heads, key_start, extent, width, key_stride, scale_stride, scale_group;
     float scale;
 };
-
-// mask_rows: 0 broadcasts one mask row, 1 reads one row per query, 2 is causal: the operand holds I32 query
-// positions and query `token` sees cache slots key_start + key up to its position.
-inline float attention_i8_bias(constant AttentionI8Geometry& geometry, device const float* mask, uint token, uint key) {
-    if (geometry.mask_rows == 2u) return int(geometry.key_start + key) <= as_type<int>(mask[token]) ? 0.0f : -1e30f;
-    return mask[ulong(geometry.mask_rows ? token : 0u) * geometry.mask_stride + key];
-}
 
 inline void load_kv_32_i8(device const char* buf, device const float* scales, uint slot, uint col_base, uint stride,
                           uint scale_stride, uint group_idx, threadgroup half* dst) {
@@ -496,9 +485,9 @@ inline void load_kv_32_i8(device const char* buf, device const float* scales, ui
     }
 }
 
-// Flash-style tiled masked GQA over group-32 INT8 KV caches (BQ=32, BK=16, D=256) using Metal 4 matmul2d.
+// Flash-style tiled causal GQA over group-32 INT8 KV caches (BQ=32, BK=16, D=256) using Metal 4 matmul2d.
 kernel void attention_i8_mpp(device const float* query [[buffer(0)]], device const char* key [[buffer(1)]],
-                             device const char* value [[buffer(2)]], device const float* mask [[buffer(3)]],
+                             device const char* value [[buffer(2)]], device const int* positions [[buffer(3)]],
                              device const float* key_scales [[buffer(4)]],
                              device const float* value_scales [[buffer(5)]], device float* output [[buffer(6)]],
                              constant AttentionI8Geometry& geometry [[buffer(7)]],
@@ -513,13 +502,20 @@ kernel void attention_i8_mpp(device const float* query [[buffer(0)]], device con
     threadgroup half KVs[BK * D];      // 8 KB
     threadgroup float Scores[BQ * BK]; // 2 KB
     threadgroup half Ps[BQ * BK];      // 1 KB
+    threadgroup int q_max_key[BQ];
+    threadgroup uint tile_limit;
     threadgroup float q_peak[BQ], q_total[BQ], q_decay[BQ];
-    threadgroup uint tile_active;
 
     if (tid < BQ) {
+        q_max_key[tid] = tid < m ? positions[q0 + tid] - int(geometry.key_start) : -1;
         q_peak[tid] = -1e30f;
         q_total[tid] = 0.0f;
         q_decay[tid] = 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0) {
+        const int best = simd_max(q_max_key[lane]);
+        if (lane == 0) tile_limit = best < 0 ? 0u : min(geometry.extent, uint(best) + 1u);
     }
 
     // Load Q[q0..q0+m-1, head, 0..255]: 128 threads x 2 groups of 32 = 256 groups = 32 x 256.
@@ -559,23 +555,9 @@ kernel void attention_i8_mpp(device const float* query [[buffer(0)]], device con
     const uint kv_col_base = key_head * D + kg * 32u;
     const uint scale_group_idx = key_head * 8u + kg;
 
-    for (uint k0 = 0; k0 < geometry.extent; k0 += BK) {
-        if (tid == 0) tile_active = 0u;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        bool any = false;
-        for (uint idx = tid; idx < m * BK; idx += 128) {
-            const uint qr = idx / BK, kl = k0 + (idx % BK);
-            if (kl < geometry.extent) {
-                const float bias = attention_i8_bias(geometry, mask, q0 + qr, kl);
-                if (bias > -1e20f) any = true;
-            }
-        }
-        if (simd_any(any) && lane == 0) tile_active = 1u;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (!tile_active) continue;
-
+    for (uint k0 = 0; k0 < tile_limit; k0 += BK) {
         const uint k_idx = k0 + kr;
-        const bool k_valid = k_idx < geometry.extent;
+        const bool k_valid = k_idx < tile_limit;
         if (k_valid) {
             load_kv_32_i8(key, key_scales, geometry.key_start + k_idx, kv_col_base, geometry.key_stride,
                           geometry.scale_stride, scale_group_idx, KVs + kr * D + kg * 32u);
@@ -601,11 +583,8 @@ kernel void attention_i8_mpp(device const float* query [[buffer(0)]], device con
         const uint kl = k0 + lane;
         for (uint q = simd * 8; q < simd * 8 + 8; ++q) {
             if (q < m) {
-                float bias = -1e30f;
-                if (lane < BK && kl < geometry.extent)
-                    bias = attention_i8_bias(geometry, mask, q0 + q, kl);
-                const bool valid = bias > -1e20f;
-                const float logit = valid ? (Scores[q * BK + lane] + bias) : -1e30f;
+                const bool valid = lane < BK && kl < tile_limit && int(kl) <= q_max_key[q];
+                const float logit = valid ? Scores[q * BK + lane] : -1e30f;
                 const float bmax = simd_max(logit);
                 const float old_peak = q_peak[q];
                 const float next_peak = max(old_peak, bmax);
@@ -640,7 +619,8 @@ kernel void attention_i8_mpp(device const float* query [[buffer(0)]], device con
         if (cO.is_valid_element(i)) {
             const auto idx = cO.get_multidimensional_index(i);
             const uint col = idx[0], q = idx[1];
-            if (q < m) output[ulong((q0 + q) * geometry.heads + head) * D + col] = cO[i] / q_total[q];
+            if (q < m)
+                output[ulong((q0 + q) * geometry.heads + head) * D + col] = q_total[q] > 0.0f ? cO[i] / q_total[q] : 0.0f;
         }
     }
 }

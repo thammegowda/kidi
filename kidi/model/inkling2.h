@@ -80,14 +80,9 @@ public:
     }
     auto kv_cache_dtype(std::size_t) const -> Result<tensor::DType> override {
         if (device().kind == tensor::DeviceKind::CPU) return tensor::DType::I8;
-        if (device().kind == tensor::DeviceKind::A_GPU) {
-            if (kv_cache_precision_ == core::KVCachePrecision::INT8) return tensor::DType::I8;
-            if (kv_cache_precision_ == core::KVCachePrecision::FP32) return tensor::DType::F32;
-            return tensor::DType::BF16;
-        }
         if (kv_cache_precision_ == core::KVCachePrecision::INT8) return tensor::DType::I8;
         if (kv_cache_precision_ == core::KVCachePrecision::FP32)
-            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "Inkling-2 CUDA KV caches support BF16 or INT8"});
+            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "Inkling-2 GPU KV caches support BF16 or INT8"});
         return tensor::DType::BF16;
     }
     auto preparation_ns() const noexcept -> std::uint64_t override;

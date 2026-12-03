@@ -26,12 +26,16 @@ auto encode_vq_experts(CommandBatch& batch, const tensor::Tensor& input, const t
                        tensor::Tensor& x_rot_scratch, tensor::Tensor& interleaved, tensor::Tensor& pair_scratch,
                        tensor::Tensor& route_scratch, tensor::Tensor& output, std::int32_t dim, bool gated,
                        float gate_cap, float up_cap) -> Result<void>;
+struct AttentionI8Geometry {
+    std::uint32_t tokens, heads, key_heads, key_start, extent, width, key_stride, scale_stride, scale_group;
+    float scale;
+};
 /// Metal 4 Flash-style tiled relative attention (head width 128, tokens >= 16); returns false when Metal 4 is
 /// unavailable so callers fall back to the Metal 3 kernel.
 auto encode_relative_attention_mpp(CommandBatch& batch, std::span<const std::int64_t> attributes,
                                    runtime::TensorInputs inputs, tensor::Tensor& output) -> Result<bool>;
-auto encode_attention_i8_mpp(CommandBatch& batch, std::span<const std::int64_t> attributes, float scale,
-                             runtime::TensorInputs inputs, tensor::Tensor& output) -> Result<bool>;
+auto encode_attention_i8_mpp(CommandBatch& batch, const AttentionI8Geometry& geometry, runtime::TensorInputs inputs,
+                             tensor::Tensor& output) -> Result<bool>;
 auto supports_mpp() -> bool;
 
 class QuantizedLinear {

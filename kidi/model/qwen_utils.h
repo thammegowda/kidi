@@ -36,6 +36,5 @@ auto qwen_mrope_positions(std::span<const EmbeddingSpan> spans, std::size_t star
     -> std::vector<QwenPosition>;
 auto qwen_mrope_tables(float theta, std::int32_t width, const QwenMRope& mrope, std::span<const QwenPosition> positions,
                        tensor::Device device) -> QwenRotaryTables;
-auto qwen_causal_mask(std::size_t position, std::size_t length, tensor::Device device) -> tensor::Tensor;
 
 } // namespace kidi::model

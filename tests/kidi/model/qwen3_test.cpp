@@ -91,14 +91,6 @@ TEST(QwenUtilsTest, RotaryUsesSliceWidthAndPositionOffset) {
     EXPECT_THROW(kidi::model::qwen_rotary_tables(10000.F, 3, 0, 2, kidi::tensor::Device::cpu()), kidi::ops::Failure);
 }
 
-TEST(QwenUtilsTest, CausalMaskIncludesCachedPrefix) {
-    const auto mask = kidi::model::qwen_causal_mask(2, 3, kidi::tensor::Device::cpu());
-    EXPECT_TRUE(std::ranges::equal(mask.shape(), std::array<std::int64_t, 4>{1, 1, 3, 5}));
-    const std::array expected{0.F, 0.F, 0.F, -1e9F, -1e9F, 0.F, 0.F, 0.F, 0.F, -1e9F, 0.F, 0.F, 0.F, 0.F, 0.F};
-    EXPECT_TRUE(std::ranges::equal(kidi::ops::require(mask.data<float>()), expected));
-    EXPECT_THROW(kidi::model::qwen_causal_mask(2, 0, kidi::tensor::Device::cpu()), kidi::ops::Failure);
-}
-
 TEST_F(Qwen3Test, FiniteAndMaskInvariant) {
     ASSERT_TRUE(output.dimensions() == 3 && output.size(0) == 1 && output.size(1) == 2 && output.size(2) == 4)
         << "Qwen3 output shape is invalid";

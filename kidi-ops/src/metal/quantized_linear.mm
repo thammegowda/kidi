@@ -560,48 +560,22 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
 
 auto supports_mpp() -> bool { return mpp_library() != nil; }
 
-auto encode_attention_i8_mpp(CommandBatch& batch, std::span<const std::int64_t> attributes, float scale,
-                             TensorInputs inputs, Tensor& output) -> Result<bool> {
+auto encode_attention_i8_mpp(CommandBatch& batch, const AttentionI8Geometry& geometry, TensorInputs inputs,
+                             Tensor& output) -> Result<bool> {
     id<MTLLibrary> mpp = mpp_library();
-    if (!mpp) return false;
-    const auto tokens = static_cast<std::uint32_t>(inputs[0].size(1));
-    const auto heads = static_cast<std::uint32_t>(attributes[0]);
-    const auto width = static_cast<std::uint32_t>(inputs[0].size(2) / heads);
-    const auto scale_group = static_cast<std::uint32_t>(inputs[1].size(2) / inputs[4].size(1));
-    if (tokens < 16 || width != 256 || scale_group != 32) return false;
+    if (!mpp || geometry.tokens < 16 || geometry.width != 256 || geometry.scale_group != 32) return false;
     auto pipeline = mpp_pipeline(mpp, "attention_i8_mpp");
     if (!pipeline) return false;
     auto handle = batch.compute_encoder();
     if (!handle) return std::unexpected(std::move(handle.error()));
     id<MTLComputeCommandEncoder> encoder = (__bridge id<MTLComputeCommandEncoder>)*handle;
-    const auto& mask = inputs[3];
-    // Mask mode 2: causal attention (attributes[5]) passes I32 query positions as the mask operand.
-    const std::uint32_t mask_rows = attributes.size() > 5 && attributes[5] == 1         ? 2u
-                                    : mask.dimensions() >= 2 && mask.size(-2) == tokens ? 1u
-                                                                                        : 0u;
-    const struct {
-        std::uint32_t tokens, heads, key_heads, key_start, extent, width, key_stride, scale_stride, scale_group,
-            mask_rows, mask_stride;
-        float scale;
-    } geometry{tokens,
-               heads,
-               static_cast<std::uint32_t>(attributes[1]),
-               static_cast<std::uint32_t>(attributes[2]),
-               static_cast<std::uint32_t>(attributes[3]),
-               width,
-               static_cast<std::uint32_t>(inputs[1].size(2)),
-               static_cast<std::uint32_t>(inputs[4].size(1)),
-               scale_group,
-               mask_rows,
-               static_cast<std::uint32_t>(mask.size(-1)),
-               scale};
     [encoder setComputePipelineState:*pipeline];
     Result<void> status;
     for (std::size_t index = 0; index < 6 && status; ++index) status = bind(encoder, inputs[index], index);
     if (status) status = bind(encoder, output, 6);
     [encoder setBytes:&geometry length:sizeof(geometry) atIndex:7];
     if (status)
-        [encoder dispatchThreadgroups:MTLSizeMake((tokens + 31) / 32, heads, 1)
+        [encoder dispatchThreadgroups:MTLSizeMake((geometry.tokens + 31) / 32, geometry.heads, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     if (!status) return std::unexpected(std::move(status.error()));
     return true;
@@ -625,7 +599,7 @@ auto encode_relative_attention_mpp(CommandBatch& batch, std::span<const std::int
     };
     const bool has_positions = inputs.size() == 7 || inputs.size() == 9;
     const bool has_scales = inputs.size() == 9;
-    const std::uint32_t kv_dtype = inputs[1].dtype() == DType::F32 ? 0u : (inputs[1].dtype() == DType::BF16 ? 1u : 2u);
+    const std::uint32_t kv_dtype = inputs[1].dtype() == DType::BF16 ? 0u : 1u;
     const std::uint32_t scale_stride = has_scales ? static_cast<std::uint32_t>(inputs[7].size(1)) : 1u;
     const std::uint32_t scale_group =
         has_scales ? static_cast<std::uint32_t>(inputs[1].size(1) / inputs[7].size(1)) : 32u;

@@ -194,8 +194,10 @@ TEST_F(FusedMetalTest, GatedDeltaNetOperatorsMatchCpu) {
 TEST_F(FusedMetalTest, RelativeAttentionMatchesCpu) {
     constexpr std::int64_t TOKENS = 3, HEADS = 4, KEY_HEADS = 2, WIDTH = 64, EXTENT = 5, CAPACITY = 40;
     const auto [query, query_gpu] = pair({TOKENS, HEADS * WIDTH});
-    const auto [key, key_gpu] = pair({CAPACITY, KEY_HEADS * WIDTH});
-    const auto [value, value_gpu] = pair({CAPACITY, KEY_HEADS * WIDTH});
+    const auto [key_f32, key_f32_gpu] = pair({CAPACITY, KEY_HEADS * WIDTH});
+    const auto [value_f32, value_f32_gpu] = pair({CAPACITY, KEY_HEADS * WIDTH});
+    const auto key = cpu.cast(key_f32, DType::BF16), key_gpu = gpu.cast(key_f32_gpu, DType::BF16);
+    const auto value = cpu.cast(value_f32, DType::BF16), value_gpu = gpu.cast(value_f32_gpu, DType::BF16);
     const auto [relative, relative_gpu] = pair({TOKENS, HEADS, EXTENT});
     const auto [sink, sink_gpu] = pair({TOKENS, HEADS});
     const auto [gate, gate_gpu] = pair({TOKENS, HEADS * WIDTH});
@@ -210,8 +212,11 @@ TEST_F(FusedMetalTest, RelativeAttentionMatchesCpu) {
                                             positions_gpu),
                      cpu.relative_attention(query, key, value, relative, sink, gate, shape, positions), 1e-4F);
         const auto [query128, query128_gpu] = pair({37, HEADS * 128});
-        const auto [key128, key128_gpu] = pair({64, KEY_HEADS * 128});
-        const auto [value128, value128_gpu] = pair({64, KEY_HEADS * 128});
+        const auto [key128_f32, key128_f32_gpu] = pair({64, KEY_HEADS * 128});
+        const auto [value128_f32, value128_f32_gpu] = pair({64, KEY_HEADS * 128});
+        const auto key128 = cpu.cast(key128_f32, DType::BF16), key128_gpu = gpu.cast(key128_f32_gpu, DType::BF16);
+        const auto value128 = cpu.cast(value128_f32, DType::BF16),
+                   value128_gpu = gpu.cast(value128_f32_gpu, DType::BF16);
         const auto [rel128, rel128_gpu] = pair({37, HEADS, EXTENT});
         const auto [sink128, sink128_gpu] = pair({37, HEADS});
         const auto [gate128, gate128_gpu] = pair({37, HEADS * 128});
@@ -786,12 +791,11 @@ TEST_F(FusedMetalTest, Int8GroupedQueryAttentionMatchesCpu) {
     for (const auto [start, tokens] : {std::pair{0, 12}, std::pair{23, 1}}) {
         const auto extent = start + tokens;
         const auto [q_cpu, q_gpu] = pair({1, tokens, HEADS * DIM}, 0.4F);
-        std::vector<float> mask_vals(static_cast<std::size_t>(tokens * extent),
-                                     -std::numeric_limits<float>::infinity());
-        for (int t = 0; t < tokens; ++t) std::fill_n(mask_vals.data() + t * extent, start + t + 1, 0.F);
-        const auto mask_cpu =
-            require(Tensor::from_host({1, 1, tokens, extent}, std::span<const float>(mask_vals), Device::cpu()));
-        const auto mask_gpu = require(mask_cpu.to(Device::apple_gpu()));
+        std::vector<std::int32_t> qpos(static_cast<std::size_t>(tokens));
+        std::iota(qpos.begin(), qpos.end(), static_cast<std::int32_t>(start));
+        const auto qpos_cpu =
+            require(Tensor::from_host({1, 1, tokens, 1}, std::span<const std::int32_t>(qpos), Device::cpu()));
+        const auto qpos_gpu = require(qpos_cpu.to(Device::apple_gpu()));
         const ops::BlockwiseQuantization kq_cpu{.block_size = 32, .dynamic_scales = ks_cpu};
         const ops::BlockwiseQuantization vq_cpu{.block_size = 32, .dynamic_scales = vs_cpu};
         const ops::BlockwiseQuantization kq_gpu{.block_size = 32, .dynamic_scales = ks_gpu};
@@ -805,10 +809,10 @@ TEST_F(FusedMetalTest, Int8GroupedQueryAttentionMatchesCpu) {
             require(require(require(k_gpu.select(0, 0)).narrow(0, 0, extent)).reshape({1, extent, KV}));
         const auto v_sub_gpu =
             require(require(require(v_gpu.select(0, 0)).narrow(0, 0, extent)).reshape({1, extent, KV}));
-        const auto out_cpu = cpu.grouped_query_attention(q_cpu, k_sub_cpu, v_sub_cpu, HEADS, KV_HEADS, mask_cpu, scale,
-                                                         0, kq_cpu, vq_cpu);
-        const auto out_gpu = gpu.grouped_query_attention(q_gpu, k_sub_gpu, v_sub_gpu, HEADS, KV_HEADS, mask_gpu, scale,
-                                                         0, kq_gpu, vq_gpu);
+        const auto out_cpu = cpu.grouped_query_attention_causal(q_cpu, k_sub_cpu, v_sub_cpu, HEADS, KV_HEADS, qpos_cpu,
+                                                                0, scale, 0, kq_cpu, vq_cpu);
+        const auto out_gpu = gpu.grouped_query_attention_causal(q_gpu, k_sub_gpu, v_sub_gpu, HEADS, KV_HEADS, qpos_gpu,
+                                                                0, scale, 0, kq_gpu, vq_gpu);
         expect_close(out_gpu, out_cpu, 1e-4F);
     }
 }
