@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <deque>
@@ -15,8 +16,8 @@
 #include <nlohmann/json.hpp>
 
 #include "kidi/cli/argparse.h"
-#include "kidi/cli/log.h"
 #include "kidi/cli/main.h"
+#include "kidi/log/log.h"
 #include "kidi/audio/wav.h"
 #include "kidi/cli/index.h"
 #include "kidi/cli/serve.h"
@@ -99,23 +100,23 @@ auto configure_cpu_threads(std::int32_t threads, kidi::tensor::Device device) ->
 auto inspect(const std::filesystem::path& directory) -> int {
     auto document = kidi::checkpoint::load_config(directory);
     if (!document) {
-        kidi::cli::log::error("{}", document.error().message);
+        kidi::log::error("{}", document.error().message);
         return 1;
     }
     if (auto validation = kidi::model::validate_model_config((*document)["model"]); !validation) {
-        kidi::cli::log::error("{}", validation.error().message);
+        kidi::log::error("{}", validation.error().message);
         return 1;
     }
     const auto type = (*document)["model"]["type"].as<std::string>();
     if (type == "whisper") {
         auto weights = kidi::checkpoint::Weights::load((*document)["weights_file"].as<std::string>());
         if (!weights) {
-            kidi::cli::log::error("{}", weights.error().message);
+            kidi::log::error("{}", weights.error().message);
             return 1;
         }
         const auto parameter = weights->tensor("model.encoder.conv1.weight");
         if (!parameter) {
-            kidi::cli::log::error("{}", parameter.error().message);
+            kidi::log::error("{}", parameter.error().message);
             return 1;
         }
         std::cout << "format: huggingface\n"
@@ -132,14 +133,14 @@ auto inspect(const std::filesystem::path& directory) -> int {
     if (type == "gemma4") {
         auto weights = kidi::checkpoint::Weights::load((*document)["weights_file"].as<std::string>());
         if (!weights) {
-            kidi::cli::log::error("{}", weights.error().message);
+            kidi::log::error("{}", weights.error().message);
             return 1;
         }
         const bool qat = kidi::checkpoint::native_qat((*document)["model"]);
         const auto embedding = weights->tensor(qat ? "model.language_model.embed_tokens.embedding_quantized"
                                                    : "model.language_model.embed_tokens.weight");
         if (!embedding) {
-            kidi::cli::log::error("{}", embedding.error().message);
+            kidi::log::error("{}", embedding.error().message);
             return 1;
         }
         std::cout << "format: " << (*document)["format_version"].as<int>() << '\n'
@@ -156,12 +157,12 @@ auto inspect(const std::filesystem::path& directory) -> int {
     if (type == "omnivoice") {
         auto weights = kidi::checkpoint::Weights::load((*document)["weights_file"].as<std::string>());
         if (!weights) {
-            kidi::cli::log::error("{}", weights.error().message);
+            kidi::log::error("{}", weights.error().message);
             return 1;
         }
         const auto embedding = weights->tensor("llm.embed_tokens.weight");
         if (!embedding) {
-            kidi::cli::log::error("{}", embedding.error().message);
+            kidi::log::error("{}", embedding.error().message);
             return 1;
         }
         const auto& model = (*document)["model"];
@@ -181,12 +182,12 @@ auto inspect(const std::filesystem::path& directory) -> int {
     if (type == "kokoro") {
         auto weights = kidi::checkpoint::Weights::load((*document)["weights_file"].as<std::string>());
         if (!weights) {
-            kidi::cli::log::error("{}", weights.error().message);
+            kidi::log::error("{}", weights.error().message);
             return 1;
         }
         const auto embedding = weights->tensor("bert.module.embeddings.word_embeddings.weight");
         if (!embedding) {
-            kidi::cli::log::error("{}", embedding.error().message);
+            kidi::log::error("{}", embedding.error().message);
             return 1;
         }
         const auto& model = (*document)["model"];
@@ -203,7 +204,7 @@ auto inspect(const std::filesystem::path& directory) -> int {
     }
     auto package = kidi::checkpoint::Package::load(directory);
     if (!package) {
-        kidi::cli::log::error("{}", package.error().message);
+        kidi::log::error("{}", package.error().message);
         return 1;
     }
     const auto& config = package->config();
@@ -278,6 +279,8 @@ auto load_session(const kidi::cli::Namespace& arguments, const std::filesystem::
                                                           std::numeric_limits<std::size_t>::max() >> 20)
                                                  << 20);
     const auto started = std::chrono::steady_clock::now();
+    kidi::log::info("loading {} (precision={}, kv_cache={})", directory.string(),
+                         arguments.get<std::string>("precision"), arguments.get<std::string>("kv_cache_precision"));
     auto loaded = kidi::inference::Generator::load(directory, {.device = device,
                                                                .precision = *precision,
                                                                .kv_cache_precision = *kv_cache_precision,
@@ -290,6 +293,9 @@ auto load_session(const kidi::cli::Namespace& arguments, const std::filesystem::
     if (!loaded) return std::unexpected(std::move(loaded.error()));
     const auto load_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
+    char elapsed[32];
+    std::snprintf(elapsed, sizeof(elapsed), "%.1fs", static_cast<double>(load_ns) / 1e9);
+    kidi::log::info("model loaded in {}", elapsed);
     return Session{std::move(*loaded),
                    {.maximum_new_tokens = arguments.get<std::size_t>("max_new_tokens"),
                     .context_size = arguments.get<std::size_t>("context_size"),
@@ -306,7 +312,7 @@ auto generate_chat(const kidi::cli::Namespace& arguments, const std::filesystem:
         const auto started = std::chrono::steady_clock::now();
         auto session = load_session(arguments, directory, device, assistant_directory);
         if (!session) {
-            kidi::cli::log::error("{}", session.error().message);
+            kidi::log::error("{}", session.error().message);
             return 1;
         }
         auto& generator = session->generator;
@@ -321,7 +327,7 @@ auto generate_chat(const kidi::cli::Namespace& arguments, const std::filesystem:
                                                      .prefill_tokens_per_step = options.prefill_chunk_size};
         auto configured = generator.configure_serving(limits);
         if (!configured) {
-            kidi::cli::log::error("{}", configured.error().message);
+            kidi::log::error("{}", configured.error().message);
             return 2;
         }
         bool ended = false;
@@ -339,7 +345,7 @@ auto generate_chat(const kidi::cli::Namespace& arguments, const std::filesystem:
                 std::string line;
                 if (!std::getline(input, line)) {
                     if (!input.eof()) {
-                        kidi::cli::log::error("failed reading chat input");
+                        kidi::log::error("failed reading chat input");
                         return 1;
                     }
                     ended = true;
@@ -349,7 +355,7 @@ auto generate_chat(const kidi::cli::Namespace& arguments, const std::filesystem:
                 const auto request = nlohmann::ordered_json::parse(line, nullptr, false);
                 auto valid = validate_chat_request(request);
                 if (!valid) {
-                    kidi::cli::log::error("input line {}: {}", line_number, valid.error().message);
+                    kidi::log::error("input line {}: {}", line_number, valid.error().message);
                     return 2;
                 }
                 auto request_options = options;
@@ -359,7 +365,7 @@ auto generate_chat(const kidi::cli::Namespace& arguments, const std::filesystem:
                 if (!request.contains("template_args")) template_args["enable_thinking"] = false;
                 auto queued = generator.enqueue_chat(request["messages"], request_options, template_args);
                 if (!queued) {
-                    kidi::cli::log::error("input line {}: {}", line_number, queued.error().message);
+                    kidi::log::error("input line {}: {}", line_number, queued.error().message);
                     return queued.error().code == kidi::ErrorCode::INVALID_ARGUMENT ? 2 : 1;
                 }
                 ordered.push_back(
@@ -368,7 +374,7 @@ auto generate_chat(const kidi::cli::Namespace& arguments, const std::filesystem:
             if (!generator.pending_requests()) break;
             auto step = generator.step();
             if (!step) {
-                kidi::cli::log::error("{}", step.error().message);
+                kidi::log::error("{}", step.error().message);
                 return 1;
             }
             const auto& result = *step;
@@ -412,7 +418,7 @@ auto generate_chat(const kidi::cli::Namespace& arguments, const std::filesystem:
             }
             output.flush();
             if (!output) {
-                kidi::cli::log::error("failed writing generation results");
+                kidi::log::error("failed writing generation results");
                 return 1;
             }
         }
@@ -431,7 +437,7 @@ auto generate_chat(const kidi::cli::Namespace& arguments, const std::filesystem:
         }
         return 0;
     } catch (const std::exception& error) {
-        kidi::cli::log::error("{}", error.what());
+        kidi::log::error("{}", error.what());
         return 1;
     }
 }
@@ -442,17 +448,17 @@ auto generate_translation(const kidi::cli::Namespace& arguments, const std::file
     const auto batch_window =
         arguments.contains("batch_window") ? arguments.get<std::int32_t>("batch_window") : batch_size;
     if (batch_size < 1 || batch_size > 256) {
-        kidi::cli::log::error("batch size must be between 1 and 256");
+        kidi::log::error("batch size must be between 1 and 256");
         return 2;
     }
     if (batch_window < batch_size || batch_window > 4096) {
-        kidi::cli::log::error("batch window must be between batch-size and 4096");
+        kidi::log::error("batch window must be between batch-size and 4096");
         return 2;
     }
     auto* profile_ptr = arguments.get<bool>("profile") ? &profile : nullptr;
     auto translator = kidi::inference::Translator::load(directory, device, profile_ptr, batch_size);
     if (!translator) {
-        kidi::cli::log::error("{}", translator.error().message);
+        kidi::log::error("{}", translator.error().message);
         return 1;
     }
 
@@ -474,7 +480,7 @@ auto generate_translation(const kidi::cli::Namespace& arguments, const std::file
             if (!line.empty()) sources.push_back(line);
         auto translations = translator->translate_batch(sources, options, profile_ptr);
         if (!translations) {
-            kidi::cli::log::error("batch ending at input line {}: {}", line_number, translations.error().message);
+            kidi::log::error("batch ending at input line {}: {}", line_number, translations.error().message);
             return false;
         }
         std::size_t index = 0;
@@ -491,7 +497,7 @@ auto generate_translation(const kidi::cli::Namespace& arguments, const std::file
         output.flush();
         pending.clear();
         if (!output) {
-            kidi::cli::log::error("cannot write output: {}", arguments.get<std::string>("output"));
+            kidi::log::error("cannot write output: {}", arguments.get<std::string>("output"));
             return false;
         }
         return true;
@@ -504,7 +510,7 @@ auto generate_translation(const kidi::cli::Namespace& arguments, const std::file
     }
     if (!pending.empty() && !flush()) return 1;
     if (input.bad()) {
-        kidi::cli::log::error("cannot read input: {}", arguments.get<std::string>("input"));
+        kidi::log::error("cannot read input: {}", arguments.get<std::string>("input"));
         return 1;
     }
     if (arguments.get<bool>("stats")) {
@@ -533,24 +539,24 @@ auto prepare_command(const kidi::cli::Namespace& arguments, const std::filesyste
                      kidi::model::Task task) -> std::expected<kidi::tensor::Device, int> {
     const auto threads = arguments.get<std::int32_t>("threads");
     if (threads <= 0) {
-        kidi::cli::log::error("thread count must be positive");
+        kidi::log::error("thread count must be positive");
         return std::unexpected(2);
     }
     auto config = kidi::checkpoint::load_config(directory);
     if (!config) {
-        kidi::cli::log::error("{}", config.error().message);
+        kidi::log::error("{}", config.error().message);
         return std::unexpected(1);
     }
     const auto type = (*config)["model"]["type"].as<std::string>();
     if (!kidi::model::supports_task(type, task)) {
-        kidi::cli::log::error("{} expects a model supporting {}, but this package is {}",
+        kidi::log::error("{} expects a model supporting {}, but this package is {}",
                               arguments.get<std::string>("command"), kidi::model::task_name(task), type);
         return std::unexpected(2);
     }
     const auto required = task == kidi::model::Task::TRANSLATION ? kidi::tensor::TransformerSupport::GENERAL
                                                                  : kidi::tensor::TransformerSupport::QUANTIZED;
     const auto device = inference_device(arguments, required, true, task == kidi::model::Task::TTS && type == "kokoro");
-    kidi::cli::log::info("inference device: {} (backend={})", kidi::tensor::to_string(device),
+    kidi::log::info("inference device: {} (backend={})", kidi::tensor::to_string(device),
                          arguments.get<std::string>("backend"));
     configure_cpu_threads(threads, device);
     return device;
@@ -563,7 +569,7 @@ auto run_with_streams(const kidi::cli::Namespace& arguments,
     const auto& output_path = arguments.get<std::string>("output");
     if (input_path != "-" && output_path != "-" && std::filesystem::exists(output_path) &&
         std::filesystem::equivalent(input_path, output_path)) {
-        kidi::cli::log::error("input and output must be different files");
+        kidi::log::error("input and output must be different files");
         return 2;
     }
     std::ifstream input_file;
@@ -573,7 +579,7 @@ auto run_with_streams(const kidi::cli::Namespace& arguments,
     if (input_path != "-") {
         input_file.open(input_path);
         if (!input_file) {
-            kidi::cli::log::error("cannot open input file: {}", input_path);
+            kidi::log::error("cannot open input file: {}", input_path);
             return 1;
         }
         input = &input_file;
@@ -581,7 +587,7 @@ auto run_with_streams(const kidi::cli::Namespace& arguments,
     if (output_path != "-") {
         output_file.open(output_path);
         if (!output_file) {
-            kidi::cli::log::error("cannot open output file: {}", output_path);
+            kidi::log::error("cannot open output file: {}", output_path);
             return 1;
         }
         output = &output_file;
@@ -612,13 +618,13 @@ auto resolve_hub_argument(const std::filesystem::path& path, const std::filesyst
         const kidi::checkpoint::Hub hub{"https://huggingface.co", cache};
         auto resolved = hub.download(std::string_view(text).substr(1));
         if (!resolved) {
-            kidi::cli::log::error("{}", resolved.error().message);
+            kidi::log::error("{}", resolved.error().message);
             return 1;
         }
         resolved_out = std::move(*resolved);
         return 0;
     } catch (const std::exception& error) {
-        kidi::cli::log::error("{}", error.what());
+        kidi::log::error("{}", error.what());
         return 1;
     }
 }
@@ -644,7 +650,7 @@ auto serve_command(const kidi::cli::Namespace& arguments, const std::filesystem:
         return status;
     auto session = load_session(arguments, directory, *device, assistant_directory);
     if (!session) {
-        kidi::cli::log::error("{}", session.error().message);
+        kidi::log::error("{}", session.error().message);
         return 1;
     }
     session->options.prefix_cache_bytes = arguments.get<std::size_t>("prefix_cache_mib") << 20;
@@ -664,7 +670,7 @@ auto serve_command(const kidi::cli::Namespace& arguments, const std::filesystem:
         return kidi::cli::serve_managed(session->generator, *device, std::move(options), serving, arguments);
 #endif
     if (auto configured = session->generator.configure_serving(serving); !configured) {
-        kidi::cli::log::error("{}", configured.error().message);
+        kidi::log::error("{}", configured.error().message);
         return 2;
     }
     return kidi::cli::serve(session->generator, options);
@@ -673,43 +679,43 @@ auto serve_command(const kidi::cli::Namespace& arguments, const std::filesystem:
 auto transcribe_command(const kidi::cli::Namespace& arguments, const std::filesystem::path& directory) -> int {
     const auto threads = arguments.get<std::int32_t>("threads");
     if (threads <= 0) {
-        kidi::cli::log::error("thread count must be positive");
+        kidi::log::error("thread count must be positive");
         return 2;
     }
     const auto& backend = arguments.get<std::string>("backend");
     if (backend != "auto" && backend != "ynnpack" && !kidi::tensor::parse_cuda_device(backend)) {
-        kidi::cli::log::error("Whisper requires the YNNPACK or CUDA backend");
+        kidi::log::error("Whisper requires the YNNPACK or CUDA backend");
         return 2;
     }
     const auto chunk_seconds = arguments.get<std::size_t>("chunk_seconds");
     const auto maximum_tokens = arguments.get<std::size_t>("max_new_tokens");
     if (!chunk_seconds || chunk_seconds > 30 || !maximum_tokens || maximum_tokens > 444) {
-        kidi::cli::log::error("Whisper requires --chunk-seconds from 1 to 30 and --max-new-tokens from 1 to 444");
+        kidi::log::error("Whisper requires --chunk-seconds from 1 to 30 and --max-new-tokens from 1 to 444");
         return 2;
     }
     const auto& input_path = arguments.get<std::filesystem::path>("input");
     auto reader = kidi::audio::WavReader::open(input_path);
     if (!reader) {
-        kidi::cli::log::error("{}", reader.error().message);
+        kidi::log::error("{}", reader.error().message);
         return 2;
     }
     if (reader->sample_rate() != 16000) {
-        kidi::cli::log::error("Whisper requires a 16 kHz PCM WAV; resample the input before transcription");
+        kidi::log::error("Whisper requires a 16 kHz PCM WAV; resample the input before transcription");
         return 2;
     }
     const auto& output_path = arguments.get<std::string>("output");
     if (output_path != "-" && std::filesystem::exists(output_path) &&
         std::filesystem::equivalent(input_path, output_path)) {
-        kidi::cli::log::error("transcript output must not overwrite the input audio");
+        kidi::log::error("transcript output must not overwrite the input audio");
         return 2;
     }
     const auto device = inference_device(arguments, kidi::tensor::TransformerSupport::QUANTIZED, false);
-    kidi::cli::log::info("inference device: {} (backend={})", kidi::tensor::to_string(device), backend);
+    kidi::log::info("inference device: {} (backend={})", kidi::tensor::to_string(device), backend);
     configure_cpu_threads(threads, device);
     const auto started = std::chrono::steady_clock::now();
     auto transcriber = kidi::inference::Transcriber::load(directory, device);
     if (!transcriber) {
-        kidi::cli::log::error("{}", transcriber.error().message);
+        kidi::log::error("{}", transcriber.error().message);
         return 1;
     }
     const auto load_ns =
@@ -724,7 +730,7 @@ auto transcribe_command(const kidi::cli::Namespace& arguments, const std::filesy
     if (output_path != "-") {
         file.open(output_path);
         if (!file) {
-            kidi::cli::log::error("cannot open output file: {}", output_path);
+            kidi::log::error("cannot open output file: {}", output_path);
             return 1;
         }
         output = &file;
@@ -737,17 +743,17 @@ auto transcribe_command(const kidi::cli::Namespace& arguments, const std::filesy
     for (std::uint64_t chunk = 0; chunk < chunks; ++chunk) {
         auto samples = reader->read(chunk_samples);
         if (!samples) {
-            kidi::cli::log::error("{}", samples.error().message);
+            kidi::log::error("{}", samples.error().message);
             return 2;
         }
-        if (chunks > 1) kidi::cli::log::info("transcribing chunk {}/{}", chunk + 1, chunks);
+        if (chunks > 1) kidi::log::info("transcribing chunk {}/{}", chunk + 1, chunks);
         auto result = transcriber->transcribe(*samples, reader->sample_rate(), options);
         if (!result) {
-            kidi::cli::log::error("chunk {}: {}", chunk + 1, result.error().message);
+            kidi::log::error("chunk {}: {}", chunk + 1, result.error().message);
             return result.error().code == kidi::ErrorCode::INVALID_ARGUMENT ? 2 : 1;
         }
         if (result->token_ids.size() == maximum_tokens) {
-            kidi::cli::log::warn(
+            kidi::log::warn(
                 "chunk {} reached --max-new-tokens {}; output may be incomplete. "
                 "Increase the token limit (up to 444) or reduce --chunk-seconds",
                 chunk + 1, maximum_tokens);
@@ -755,7 +761,7 @@ auto transcribe_command(const kidi::cli::Namespace& arguments, const std::filesy
         }
         *output << result->text << '\n' << std::flush;
         if (!*output) {
-            kidi::cli::log::error("cannot write transcription: {}", output_path);
+            kidi::log::error("cannot write transcription: {}", output_path);
             return 1;
         }
         stats.feature_ns += result->stats.feature_ns;
@@ -785,20 +791,20 @@ auto synthesize_command(const kidi::cli::Namespace& arguments, const std::filesy
     if (duration != "auto") {
         auto seconds = kidi::inference::parse_synthesis_number(duration);
         if (!seconds || *seconds <= 0) {
-            kidi::cli::log::error("duration must be 'auto' or a positive number of seconds");
+            kidi::log::error("duration must be 'auto' or a positive number of seconds");
             return 2;
         }
         duration_seconds = *seconds;
     }
     auto voice = kidi::inference::parse_voice_attributes(arguments.get<std::vector<std::string>>("voice"));
     if (!voice) {
-        kidi::cli::log::error("{}", voice.error().message);
+        kidi::log::error("{}", voice.error().message);
         return 2;
     }
     const auto started = std::chrono::steady_clock::now();
     auto synthesizer = kidi::inference::Synthesizer::load(directory, *device);
     if (!synthesizer) {
-        kidi::cli::log::error("{}", synthesizer.error().message);
+        kidi::log::error("{}", synthesizer.error().message);
         return 1;
     }
     const auto load_ns =
@@ -816,25 +822,25 @@ auto synthesize_command(const kidi::cli::Namespace& arguments, const std::filesy
     };
     auto result = synthesizer->synthesize(arguments.get<std::string>("text"), options);
     if (!result) {
-        kidi::cli::log::error("{}", result.error().message);
+        kidi::log::error("{}", result.error().message);
         return result.error().code == kidi::ErrorCode::INVALID_ARGUMENT ? 2 : 1;
     }
     const auto output = arguments.get<std::filesystem::path>("output");
     auto saved = kidi::audio::save_wav(output, result->samples, result->sample_rate);
     if (!saved) {
-        kidi::cli::log::error("{}", saved.error().message);
+        kidi::log::error("{}", saved.error().message);
         return 1;
     }
     if (arguments.contains("tokens_output")) {
         const auto path = arguments.get<std::filesystem::path>("tokens_output");
         std::ofstream tokens(path);
         if (!tokens) {
-            kidi::cli::log::error("cannot create audio-token output: {}", path.string());
+            kidi::log::error("cannot create audio-token output: {}", path.string());
             return 1;
         }
         tokens << nlohmann::json(result->tokens).dump() << '\n';
         if (!tokens) {
-            kidi::cli::log::error("cannot write audio-token output: {}", path.string());
+            kidi::log::error("cannot write audio-token output: {}", path.string());
             return 1;
         }
     }
@@ -865,7 +871,7 @@ auto format_model_examples(std::string_view task = {}) -> std::string {
 } // namespace
 
 auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const Launcher& launcher) -> int {
-    kidi::cli::log::set_level(kidi::cli::log::Level::INFO);
+    kidi::log::set_level(kidi::log::Level::INFO);
     kidi::cli::ArgumentParser parser("kidi", "Run translation, transcription, text generation and TTS models.");
     parser.version("kidi " + std::string(kidi::version()));
     parser.epilog(format_model_examples());
@@ -1123,7 +1129,7 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
             }
             return 0;
         }
-        kidi::cli::log::set_level(*kidi::cli::log::parse_level(arguments.get<std::string>("log_level")));
+        kidi::log::set_level(*kidi::log::parse_level(arguments.get<std::string>("log_level")));
         const auto& command = arguments.get<std::string>("command");
 #ifdef KIDI_HAS_AGENT
         if (command == "agent") return kidi::cli::managed_agent_command(arguments, launcher);
@@ -1144,10 +1150,10 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
         throw std::logic_error("unhandled command: " + command);
     } catch (const kidi::cli::ParseError& error) {
         std::cerr << error.usage();
-        kidi::cli::log::error("{}", error.what());
+        kidi::log::error("{}", error.what());
         return 2;
     } catch (const std::exception& error) {
-        kidi::cli::log::error("{}", error.what());
+        kidi::log::error("{}", error.what());
         return 1;
     }
 }

@@ -127,6 +127,7 @@ add_library(kidi
     kidi/layers/qwen3_5.cpp
     kidi/layers/transformer.cpp
     kidi/layers/whisper.cpp
+    kidi/log/log.cpp
     kidi/model/gemma4.cpp
     kidi/model/gemma4_assistant.cpp
     kidi/model/gemma4_vision.cpp
@@ -354,7 +355,6 @@ if(NOT EMSCRIPTEN)
 
     add_library(kidi_cli_main STATIC
         kidi/cli/index.cpp
-        kidi/cli/log.cpp
         kidi/cli/main.cpp
         kidi/cli/serve.cpp
     )

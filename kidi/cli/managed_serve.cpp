@@ -2,8 +2,8 @@
 #include "kidi/cli/agent_speech.h"
 
 #include "kidi/checkpoint/hub.h"
-#include "kidi/cli/log.h"
 #include "kidi/core/files.h"
+#include "kidi/log/log.h"
 #include "kidi/agent/chat/transport.h"
 #include "kidi/inference/decoder.h"
 #include "kidi/server/routes.h"
@@ -291,33 +291,75 @@ auto stop_idle_servers(const fs::path& keep) -> void {
     }
 }
 
+auto relay_server_log(const fs::path& log_path, std::uintmax_t& offset) -> void {
+    std::error_code size_error;
+    const auto size = fs::file_size(log_path, size_error);
+    if (size_error || size < offset) {
+        if (!size_error) offset = 0;
+        return;
+    }
+    if (size == offset) return;
+    std::ifstream in(log_path, std::ios::binary);
+    if (!in) return;
+    in.seekg(static_cast<std::streamoff>(offset));
+    std::string chunk(static_cast<std::size_t>(size - offset), '\0');
+    in.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+    const auto read = static_cast<std::size_t>(in.gcount());
+    chunk.resize(read);
+    const auto last_newline = chunk.rfind('\n');
+    if (last_newline == std::string::npos) return;
+    offset += last_newline + 1;
+    std::size_t pos = 0;
+    while (pos <= last_newline) {
+        const auto end = chunk.find('\n', pos);
+        std::string_view line(chunk.data() + pos, end - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.starts_with("[kidi] [info] "))
+            line.remove_prefix(std::string_view("[kidi] [info] ").size());
+        else if (line.starts_with("[kidi] "))
+            line.remove_prefix(std::string_view("[kidi] ").size());
+        if (!line.empty()) log::info("server: {}", line);
+        pos = end + 1;
+    }
+}
+
 auto ensure_server(const std::vector<std::string>& launch, const fs::path& dir, const std::string& model,
                    const fs::path& cache, const Namespace& arguments, bool restart) -> Result<Endpoint> {
     bool waiting_for_server = false;
+    bool logged_wait = false;
+    std::uintmax_t log_offset = 0;
     const auto state = dir / STATE_NAME;
+    const auto log_path = dir / "serve.log";
     const auto deadline = Clock::now() + 30min;
     while (Clock::now() < deadline) {
         {
             auto startup = open_lock(dir / "server.lock", true);
             if (try_lock(startup, core::LockFile::Mode::EXCLUSIVE)) {
+                if (waiting_for_server) relay_server_log(log_path, log_offset);
                 if (std::exchange(restart, false))
                     if (auto stopped = stop_server(dir); !stopped) return std::unexpected(stopped.error());
                 if (const auto endpoint = read_endpoint(state); endpoint && accessible(*endpoint)) return *endpoint;
                 if (waiting_for_server && !fs::exists(state))
                     return std::unexpected(
                         Error{ErrorCode::RUNTIME,
-                              "background inference exited during startup; see " + (dir / "serve.log").string()});
+                              "background inference exited during startup; see " + log_path.string()});
                 fs::remove(state);
                 stop_idle_servers(dir);
-                log::info("starting background inference for {}; log: {}", model, (dir / "serve.log").string());
+                log::info("starting background inference for {}; log: {}", model, log_path.string());
+                log_offset = 0;
+                logged_wait = true;
                 start_server(launch, dir, startup, model, cache, arguments);
+            } else if (!logged_wait) {
+                log::info("waiting for background inference startup for {}; log: {}", model, log_path.string());
+                logged_wait = true;
             }
         }
         waiting_for_server = true;
+        relay_server_log(log_path, log_offset);
         std::this_thread::sleep_for(POLL_INTERVAL);
     }
     return std::unexpected(
-        Error{ErrorCode::IO, "background inference did not become ready; see " + (dir / "serve.log").string()});
+        Error{ErrorCode::IO, "background inference did not become ready; see " + log_path.string()});
 }
 
 auto managed_provider(agent::chat::ChatClientOptions options, const Namespace& arguments, const Launcher& launcher)

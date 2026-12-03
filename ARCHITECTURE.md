@@ -350,7 +350,7 @@ prefix to long-form conditional attention: the current reference-conditioned
 unreferenced single-sentence path retains its previous latency, and 32 steps
 remain available as the quality-first setting.
 
-CLI diagnostics use `kidi::cli::log` on stderr. Translation results and inspection output
+CLI and core diagnostics use `kidi::log` on stderr. Translation results and inspection output
 remain on stdout; machine-readable metric/profile records retain their unadorned
 format on stderr. `kidi --log-level LEVEL COMMAND` controls the human-readable logger.
 

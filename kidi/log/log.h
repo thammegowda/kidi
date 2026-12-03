@@ -8,7 +8,7 @@
 #include <string_view>
 #include <type_traits>
 
-namespace kidi::cli::log {
+namespace kidi::log {
 
 enum class Level { TRACE = 0, DEBUG = 1, INFO = 2, WARN = 3, ERROR = 4, CRITICAL = 5, OFF = 6 };
 
@@ -72,4 +72,4 @@ inline void error(std::string_view fmt, const Args&... args) {
     }
 }
 
-} // namespace kidi::cli::log
+} // namespace kidi::log

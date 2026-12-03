@@ -1,4 +1,4 @@
-#include "kidi/cli/log.h"
+#include "kidi/log/log.h"
 
 #include <atomic>
 #include <cctype>
@@ -16,7 +16,7 @@
 #include <unistd.h>
 #endif
 
-namespace kidi::cli::log {
+namespace kidi::log {
 namespace {
 
 std::atomic<int> active_level{static_cast<int>(Level::INFO)};
@@ -112,7 +112,7 @@ void write(Level level, std::string_view message) {
     if (!ansi.empty()) std::cerr << ansi;
     std::cerr << level_label(level);
     if (!ansi.empty()) std::cerr << "\033[m";
-    std::cerr << "] " << message << '\n';
+    std::cerr << "] " << message << '\n' << std::flush;
 }
 
 void write_args(Level level, std::string_view fmt, std::span<const Arg> args) {
@@ -152,4 +152,4 @@ void write_args(Level level, std::string_view fmt, std::span<const Arg> args) {
     write(level, out);
 }
 
-} // namespace kidi::cli::log
+} // namespace kidi::log

@@ -1,5 +1,5 @@
 #include "kidi/cli/index.h"
-#include "kidi/cli/log.h"
+#include "kidi/log/log.h"
 #include "kidi/checkpoint/config.h"
 #include "kidi/checkpoint/hub.h"
 #include "kidi/checkpoint/weights.h"
