@@ -5,7 +5,7 @@
 
 #include <liteapp/core/base64.h>
 #include <liteapp/workspace/workspace.h>
-#include <liteapp/workspace/jobs.h>
+#include <liteapp/process/jobs.h>
 
 #include <algorithm>
 #include <cctype>
@@ -58,20 +58,24 @@ auto image_magic_mime(std::string_view bytes) -> std::optional<std::string_view>
 // The JSON tool handlers; files and commands go through the shared liteapp workspace.
 struct Tools {
     Workspace workspace;
-    std::shared_ptr<liteapp::workspace::Jobs> jobs;
+    std::shared_ptr<liteapp::process::Jobs> jobs;
 
-    auto job_json(const liteapp::workspace::JobOutput& result) const -> Json {
+    auto job_json(const liteapp::process::JobStatus& job, std::string_view output, std::uint64_t next_offset) const
+        -> Json {
         Json json{
-            {"job_id", result.id},
-            {"command", result.arguments.size() == 3 && result.arguments[0] == "/bin/sh" ? Json(result.arguments[2])
-                                                                                         : Json(result.arguments)},
-            {"output", result.output},
-            {"next_offset", result.next_offset},
-            {"total_bytes", result.total_bytes},
-            {"running", !result.exit_code.has_value()},
-            {"exit_code", result.exit_code ? Json(*result.exit_code) : Json(nullptr)}};
-        if (result.log_limit) json["log_limit"] = true;
+            {"job_id", job.id},
+            {"command", job.arguments.size() == 3 && job.arguments[0] == "/bin/sh" ? Json(job.arguments[2])
+                                                                                   : Json(job.arguments)},
+            {"output", output},
+            {"next_offset", next_offset},
+            {"total_bytes", job.log_bytes},
+            {"running", job.running()},
+            {"exit_code", job.exit_code ? Json(*job.exit_code) : Json(nullptr)}};
+        if (job.log_limit) json["log_limit"] = true;
         return json;
+    }
+    auto job_json(const liteapp::process::JobOutput& page) const -> Json {
+        return job_json(page.job, page.text, page.next_offset);
     }
 
     auto job_id(const Json& args) const -> Result<std::int64_t> {
@@ -153,22 +157,22 @@ struct Tools {
             return invalid("background must be a boolean");
         if (stop.stop_requested()) return cancelled();
         const auto background = args.value("background", false);
-        auto id = jobs->start({"/bin/sh", "-c", *command}, false);
+        auto id = jobs->start({.arguments = {"/bin/sh", "-c", *command}});
         if (!id) return from_liteapp(id.error());
-        std::optional<liteapp::workspace::Jobs::ForegroundWait> wait_guard;
+        std::optional<liteapp::process::Jobs::ForegroundWait> wait_guard;
         if (!background) wait_guard.emplace(*jobs);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(*timeout);
         std::string output;
         std::uint64_t offset = 0;
         bool truncated = false;
-        liteapp::workspace::JobOutput page;
+        liteapp::process::JobOutput page;
         for (;;) {
             const auto now = std::chrono::steady_clock::now();
             const auto wait = background || now >= deadline
                                   ? std::chrono::milliseconds(0)
                                   : std::min(std::chrono::milliseconds(100),
                                              std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now));
-            auto result = jobs->output(*id, offset, 4096, wait, stop);
+            auto result = jobs->read_output(*id, {.offset = offset, .wait = wait}, stop);
             if (!result) {
                 auto stopped = jobs->stop(*id);
                 if (!stopped && stopped.error().code != "closed")
@@ -179,16 +183,16 @@ struct Tools {
             offset = page.next_offset;
             const auto room = workspace.options().limits.max_command_output -
                               std::min(workspace.options().limits.max_command_output, output.size());
-            output.append(page.output, 0, room);
-            truncated = truncated || page.output.size() > room;
-            if (background || (wait_guard && wait_guard->yielded()) || (page.exit_code && offset == page.total_bytes) ||
-                std::chrono::steady_clock::now() >= deadline)
+            output.append(page.text, 0, room);
+            truncated = truncated || page.text.size() > room;
+            if (background || (wait_guard && wait_guard->yielded()) ||
+                (page.job.exit_code && offset == page.job.log_bytes) || std::chrono::steady_clock::now() >= deadline)
                 break;
         }
         auto json = job_json(page);
         json["output"] = std::move(output);
         if (truncated) json["truncated"] = true;
-        if (!background && !page.exit_code) {
+        if (!background && page.job.running()) {
             if (wait_guard && wait_guard->yielded())
                 json["backgrounded"] = true;
             else
@@ -203,7 +207,7 @@ struct Tools {
             auto result = jobs->list();
             if (!result) return from_liteapp(result.error());
             auto json = Json::array();
-            for (const auto& job : *result) json.push_back(job_json(job));
+            for (const auto& job : *result) json.push_back(job_json(job, "", 0));
             return ToolOutput{json.dump(-1, ' ', false, Json::error_handler_t::replace)};
         }
         auto id = job_id(args);
@@ -213,7 +217,8 @@ struct Tools {
         if (!offset) return std::unexpected(offset.error());
         if (!wait) return std::unexpected(wait.error());
         if (*wait > 300000) return invalid("wait_ms must not exceed 300000");
-        auto result = jobs->output(*id, *offset, 4096, std::chrono::milliseconds(*wait), stop);
+        auto result = jobs->read_output(
+            *id, {.offset = static_cast<std::uint64_t>(*offset), .wait = std::chrono::milliseconds(*wait)}, stop);
         if (!result) return from_liteapp(result.error());
         return ToolOutput{job_json(*result).dump(-1, ' ', false, Json::error_handler_t::replace)};
     }
@@ -243,13 +248,13 @@ auto open_workspace_tools(const std::filesystem::path& root, const AgentConfig& 
                                                        .command_timeout = options.command_timeout},
                                             .temporary_prefix = TEMPORARY_PREFIX});
     if (!workspace) return from_liteapp(workspace.error());
-    std::shared_ptr<liteapp::workspace::Jobs> jobs;
+    std::shared_ptr<liteapp::process::Jobs> jobs;
     if (std::ranges::any_of(config.tools, [](const ToolRegistration& tool) {
             return tool.handler == "run_command" || tool.handler == "job_output" || tool.handler == "job_stop";
         })) {
-        auto opened = liteapp::workspace::Jobs::open(root, options.job_options);
+        auto opened = liteapp::process::Jobs::open(root, options.job_options);
         if (!opened) return from_liteapp(opened.error());
-        jobs = std::shared_ptr<liteapp::workspace::Jobs>(std::move(*opened));
+        jobs = std::shared_ptr<liteapp::process::Jobs>(std::move(*opened));
     }
     auto tools = std::make_shared<const Tools>(Tools{std::move(*workspace), jobs});
     const std::vector<Tool> fixed{

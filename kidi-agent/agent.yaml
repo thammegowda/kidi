@@ -56,20 +56,21 @@ speech:
     reference_text: Nice to meet you. # synthesized once so that every reply uses the same voice
     voice: {gender: female, age: young adult, pitch: moderate}
 
-# Remote MCP servers, by name. Their tools are found automatically; `include` picks the ones the agent may use:
-# include: [tool, ...] for exactly those (recommended), or include: all (any tool the server offers, now or later).
-# Without include, a server only backs built-in tools such as web_search. Included tools appear as <name>_<tool> and
-# ask for approval like other web requests. The first use asks to connect the server (a browser sign-in kept in
-# ~/.config/kidi/credentials.json).
+# MCP servers, by name: remote Streamable HTTP (`url`) or local stdio (`command`). `include` picks the tools the
+# agent may use: `include: [tool, ...]` (recommended) or `include: all`. Without `include`, a server only backs
+# built-in tools such as web_search. Included tools appear as <name>_<tool> and ask for approval; remote HTTP
+# servers ask to sign in on first use (saved in ~/.config/kidi/credentials.json).
 mcp_servers:
-  tinyfish: 
+  tinyfish:
     name: TinyFish
     url: https://agent.tinyfish.ai/mcp # free within a daily allowance
-  playwright:
-    name: Playwright
-    command: [npx, -y, "@playwright/mcp@0.0.28", --headless, --isolated]
-    include: [browser_navigate, browser_snapshot, browser_take_screenshot, browser_click, browser_type, browser_console_messages]
-    
+  # Opt-in browser debugging: uncomment to let the agent open pages, read console errors and take screenshots.
+  # Each conversation starts its own headless browser through npx (needs Node.js; downloads the pinned package once).
+  # playwright:
+  #   name: Playwright
+  #   command: [npx, -y, "@playwright/mcp@0.0.86", --headless, --isolated]
+  #   include: [browser_navigate, browser_snapshot, browser_take_screenshot, browser_click, browser_type, browser_console_messages]
+
 # This list is the exposed registry. Remove entries to disable tools.
 # handler selects a compiled implementation; it cannot change that handler's capability. An entry's optional
 # config is read by its handler. Arguments outside parameters are rejected unless additionalProperties is true.

@@ -280,7 +280,17 @@ public:
     }
 
     auto shutdown() -> void {
-        cancel();
+        {
+            const std::lock_guard lock(state_mutex_);
+            if (session_) session_->cancel();
+        }
+        {
+            const std::lock_guard lock(approval_mutex_);
+            turn_cancelled_ = true;
+            if (pending_) pending_->cancelled = true;
+            if (setup_) setup_->declined = true;
+            approval_ready_.notify_all();
+        }
         if (turn_thread_.joinable()) turn_thread_.join();
         files_.close();
         {

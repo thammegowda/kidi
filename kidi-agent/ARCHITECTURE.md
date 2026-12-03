@@ -52,13 +52,13 @@ Host (CLI agent_command / WebAgent)
 
 **Current bug this fixes.** Tools are built once in [`command.cpp`](./src/kidi/agent/command.cpp) and copied into
 every web `make_session()` in [`web.cpp`](./src/kidi/agent/ui/web.cpp). All web conversations therefore share one
-`Jobs`, and when `chat.new` destroys the old session its `Tool::close` calls `close_all()` on jobs the new session is
+`Jobs`, and when `chat.new` destroys the old session its `Tool::close` calls `stop_all()` on jobs the new session is
 using. Replace the hooks with plain ownership:
 
 ```cpp
 struct SessionTools {
     std::vector<Tool> tools;                        // lambdas capture shared_ptr<Jobs>; no close/background hooks
-    std::shared_ptr<liteapp::workspace::Jobs> jobs; // for host /jobs and Ctrl-B; null when commands are off
+    std::shared_ptr<liteapp::process::Jobs> jobs; // for host /jobs and Ctrl-B; null when commands are off
 };
 // Replaces SessionOptions::tools. AgentSession calls it lazily in prepare() (not the constructor, which cannot
 // return a Result), alongside start_provider() and tool discovery.
@@ -70,7 +70,7 @@ Only the session holds long-lived references, so destroying it destroys `Jobs`. 
 
 ## Managed Jobs
 
-`liteapp::workspace::Jobs` already implements the platform layer: a base class that reports `unsupported` and a
+`liteapp::process::Jobs` already implements the platform layer: a base class that reports `unsupported` and a
 POSIX implementation selected by `Jobs::open(directory)`. Each command runs in its own process group with stdout and
 stderr in a private `0600` log, stdin from `/dev/null`, and at most 64 running jobs.
 
@@ -92,8 +92,13 @@ stderr in a private `0600` log, stdin from `/dev/null`, and at most 64 running j
    logs.
 6. **No interactive stdin in v1.** Small models handle prompts poorly. The tools prompt tells them to use
    non-interactive flags (`--yes`, `CI=1`). LiteApp keeps its `input` support for a later tool if needed.
-7. **Known limit:** if kidi-agent is `SIGKILL`ed or crashes, background process groups survive because macOS has no
-   portable parent-death signal. `/jobs` shows only this process's jobs.
+7. **Forced exits.** Job and stdio MCP process groups are registered in a signal-safe table
+   (`liteapp/process/child_groups.h`). A second Ctrl-C in `--web`, SIGTERM/SIGHUP/SIGQUIT in the terminal UI, and
+   Ctrl-C/SIGTERM in one-shot `-p` mode all `SIGKILL` the registered groups before exiting. If kidi-agent is
+   `SIGKILL`ed or crashes, its jobs survive until the next `Jobs::open`. That call sweeps job log directories whose
+   recorded owner (PID plus start time) is gone and kills the recorded job groups whose leader still matches. Stdio
+   MCP servers usually exit on stdin EOF, but anything they spawned is not swept. `/jobs` shows only this process's
+   jobs.
 
 ### Model-facing tools (3)
 
@@ -154,6 +159,9 @@ Rules in `run_turn` (see [`agent.cpp`](./src/kidi/agent/agent.cpp)):
     that can also reach the network. They are approved like `run_command`.
   - **Pin package versions.** `npx -y pkg@latest` runs whatever was published that day.
   - Servers come only from the trusted `--config` or the embedded `agent.yaml`, never from the workspace.
+  - **Opt-in.** The embedded `agent.yaml` ships the Playwright entry commented out. Configured stdio servers are
+    trusted, so on a cache miss discovery starts one without approval just to list its tools. Enabling Playwright by
+    default would make every conversation (and every test) launch `npx` and download a package.
   - Page snapshots and console text are untrusted page data, as with `web_fetch`. Playwright's `--allowed-origins`
     is not a security boundary, so the harness does not present it as one.
 - **Isolation:** pass `--isolated`. Playwright's persistent profile allows only one browser per profile, so parallel
@@ -184,7 +192,10 @@ preserving a clean path to inter-agent messaging and workspace visibility:
 | `agent_read` | `agent_id?`, `wait_ms?` | Waits up to `wait_ms` for a child agent's status/reply; without `agent_id`, lists this session's child agents (and later sibling/workspace peers). |
 | `agent_stop` | `agent_id` | Cancels a descendant child agent (and through RAII, its jobs). Never stops a parent, sibling, or peer session. |
 
-- **Separate ID space from `Jobs`.** Keeping `agent_id` separate from `liteapp::workspace::Jobs` avoids multiplexing
+Subagent tools are offered only when the session has other tools: children inherit the parent's tools, so a plain-chat
+session (`tools: []`) has nothing to delegate and its requests stay tool-free.
+
+- **Separate ID space from `Jobs`.** Keeping `agent_id` separate from `liteapp::process::Jobs` avoids multiplexing
   OS processes and C++ agent threads behind one table, and lets `agent_send` and workspace peer visibility drop into
   `agent_read` without breaking `Jobs`.
 - **Child sessions** have their own history, `Jobs` and stdio MCP, built by the same `make_tools`.

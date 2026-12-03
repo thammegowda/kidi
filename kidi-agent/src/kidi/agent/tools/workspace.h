@@ -3,7 +3,7 @@
 #include "kidi/agent/config.h"
 #include "kidi/agent/net/mcp.h"
 
-#include <liteapp/workspace/jobs.h>
+#include <liteapp/process/jobs.h>
 
 #include <chrono>
 #include <filesystem>
@@ -13,7 +13,7 @@ namespace kidi::agent {
 
 struct SessionTools {
     std::vector<Tool> tools;
-    std::shared_ptr<liteapp::workspace::Jobs> jobs;
+    std::shared_ptr<liteapp::process::Jobs> jobs;
 };
 
 } // namespace kidi::agent
@@ -25,7 +25,7 @@ struct WorkspaceOptions {
     std::size_t max_directory_entries = 1024;
     std::size_t max_command_output = 32 * 1024;
     std::chrono::milliseconds command_timeout{120000};
-    liteapp::workspace::JobOptions job_options{};
+    liteapp::process::JobOptions job_options{};
 };
 
 // Opens one session's tools and its owned Jobs handle over liteapp::workspace::Workspace.

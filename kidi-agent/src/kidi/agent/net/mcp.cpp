@@ -13,6 +13,7 @@
 #include <thread>
 
 #if defined(__unix__) || defined(__APPLE__)
+#include <liteapp/process/child_groups.h>
 #include <liteapp/core/posix.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -254,6 +255,7 @@ public:
             ::_exit(127);
         }
         ::setpgid(pid, pid);
+        liteapp::process::register_child_group(pid);
         auto proc = std::make_unique<PosixStdioProcess>();
         proc->pid_ = pid;
         proc->service_ = service;
@@ -267,22 +269,21 @@ public:
         stdin_.reset();
         stdout_.reset();
         if (pid_ > 0) {
+            // The unreaped leader reserves the group ID, so the group is killed and unregistered before the reap;
+            // the SIGKILL also stops helpers the server spawned (npx starts node, which may start a browser).
             ::kill(-pid_, SIGTERM);
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-            int status = 0;
-            bool exited = false;
             while (std::chrono::steady_clock::now() < deadline) {
-                if (::waitpid(pid_, &status, WNOHANG) != 0) {
-                    exited = true;
+                siginfo_t info{};
+                if (::waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG | WNOWAIT) != 0 ||
+                    info.si_pid != 0)
                     break;
-                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
-            if (!exited) {
-                ::kill(-pid_, SIGKILL);
-                ::kill(pid_, SIGKILL);
-                while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
-                }
+            ::kill(-pid_, SIGKILL);
+            liteapp::process::unregister_child_group(pid_);
+            int status = 0;
+            while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
             }
             pid_ = -1;
         }
@@ -669,9 +670,11 @@ auto mcp_tool_discovery(std::map<std::string, McpServerConfig, std::less<>> conf
                 auto fresh = server->list_tools(stop);
                 if (fresh) {
                     listed = *fresh;
-                    if (auto saved = options.cache->put(cache_key, {{"listed_at", now_seconds()}, {"tools", *fresh}});
-                        !saved)
-                        notice(saved.error().message);
+                    if (options.save_cache)
+                        if (auto saved =
+                                options.cache->put(cache_key, {{"listed_at", now_seconds()}, {"tools", *fresh}});
+                            !saved)
+                            notice(saved.error().message);
                 } else if (cached && cached->contains("tools")) {
                     listed = (*cached)["tools"];
                     notice("Could not refresh " + service + "'s tools (" + fresh.error().message +

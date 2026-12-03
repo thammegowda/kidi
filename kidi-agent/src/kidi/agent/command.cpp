@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <iostream>
 #include <iomanip>
+#include <liteapp/process/child_groups.h>
 #include <mutex>
 #include <sstream>
 #include <set>
@@ -48,7 +49,7 @@ auto configure_parser(cli::ArgumentParser& parser, bool managed) -> void {
     parser.add_argument("--no-save")
         .dest("no_save")
         .action(cli::Action::STORE_TRUE)
-        .help("do not save a local workspace-scoped JSONL transcript");
+        .help("do not save a local workspace-scoped JSONL transcript or write the MCP tool-list cache");
     parser.add_argument("--permissions")
         .default_value(std::string("ask"))
         .choices({"none", "read-only", "ask", "workspace-write", "full-access"})
@@ -88,6 +89,8 @@ auto configure_parser(cli::ArgumentParser& parser, bool managed) -> void {
 
 auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provider, SpeechFactory create_speech)
     -> int {
+    // One-shot runs keep default signal handling; make a Ctrl-C or SIGTERM there stop jobs and MCP servers too.
+    liteapp::process::kill_child_groups_on_fatal_signals();
     const auto& config_path = arguments.get<std::filesystem::path>("config");
     auto config = config_path.empty() ? default_agent_config() : load_agent_config(config_path);
     if (!config) {
@@ -153,12 +156,13 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
     // Listing a server's tools is itself a request, so --permissions none never contacts MCP servers.
     const bool allow_network = options.permissions.network != Access::DENY;
     const bool allow_execute = options.permissions.execute != Access::DENY;
-    auto discover_tools =
-        (!allow_network && !allow_execute)
-            ? net::ToolDiscovery{}
-            : net::mcp_tool_discovery(
-                  config->mcp_servers, servers,
-                  {.workspace = workspace_path, .allow_network = allow_network, .allow_execute = allow_execute});
+    auto discover_tools = (!allow_network && !allow_execute)
+                              ? net::ToolDiscovery{}
+                              : net::mcp_tool_discovery(config->mcp_servers, servers,
+                                                        {.workspace = workspace_path,
+                                                         .allow_network = allow_network,
+                                                         .allow_execute = allow_execute,
+                                                         .save_cache = !arguments.get<bool>("no_save")});
     SessionOptions session_options{.chat = std::move(options_http),
                                    .run = std::move(options),
                                    .make_tools = std::move(make_tools),

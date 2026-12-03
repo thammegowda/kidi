@@ -103,7 +103,7 @@ public:
     auto revoke_grants() -> void;
     auto mode() const -> const std::string&;
     auto tools() const -> const std::vector<Tool>&;
-    auto jobs() const -> std::shared_ptr<liteapp::workspace::Jobs>;
+    auto jobs() const -> std::shared_ptr<liteapp::process::Jobs>;
     auto transcript_path() const -> std::optional<std::filesystem::path>;
     // True once the model cannot start or the transcript cannot be written; the session cannot continue.
     auto failed() const -> bool;

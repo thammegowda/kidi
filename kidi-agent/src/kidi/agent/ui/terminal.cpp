@@ -2,6 +2,8 @@
 
 #include "kidi/agent/ui/markdown.h"
 
+#include <liteapp/process/child_groups.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -113,6 +115,7 @@ auto on_resize(int) -> void {
 }
 
 auto on_terminate(int signal) -> void {
+    liteapp::process::kill_child_groups();
     if (terminal_raw.load()) {
         ::tcsetattr(STDIN_FILENO, TCSANOW, &saved_terminal);
         constexpr char RESTORE[] = "\r\n\033[?2004l\033[?25h";

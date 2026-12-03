@@ -1,7 +1,7 @@
 #include "kidi/agent/tools/workspace.h"
 
 #include <gtest/gtest.h>
-#include <liteapp/workspace/jobs.h>
+#include <liteapp/process/jobs.h>
 
 #include <fstream>
 #include <future>
@@ -16,26 +16,12 @@
 namespace kidi::agent::tools {
 namespace {
 
-TEST(AgentJobs, DefaultImplementationReportsUnsupported) {
-    liteapp::workspace::Jobs jobs;
-    const auto unsupported = [](const auto& result) {
-        ASSERT_FALSE(result);
-        EXPECT_EQ(result.error().code, "unsupported");
-    };
-    unsupported(jobs.start({"/bin/sh"}));
-    unsupported(jobs.output(1, 0, 4096, std::chrono::milliseconds(0)));
-    unsupported(jobs.input(1, "hello"));
-    unsupported(jobs.stop(1));
-    unsupported(jobs.list());
-    jobs.close_all();
-}
-
 class AgentWorkspace : public testing::Test {
 protected:
     std::filesystem::path root_;
     std::filesystem::path outside_;
     std::vector<Tool> tools_;
-    std::shared_ptr<liteapp::workspace::Jobs> jobs_;
+    std::shared_ptr<liteapp::process::Jobs> jobs_;
 
     auto SetUp() -> void override {
 #if defined(__unix__) || defined(__APPLE__)
@@ -178,26 +164,9 @@ TEST_F(AgentWorkspace, JobOutputAndStopSkipApprovalButHideInReadOnly) {
     ASSERT_TRUE(run_turn(readonly_provider, tools_, ro_history, "check", options));
 }
 
-TEST_F(AgentWorkspace, LiteAppInteractiveJobsAndSigpipeSafety) {
-    auto id = jobs_->start({"/bin/sh", "-c", "read answer; printf 'answer=%s' \"$answer\""}, true);
-    ASSERT_TRUE(id) << id.error().message;
-    ASSERT_TRUE(jobs_->input(*id, "yes\n"));
-    auto output = jobs_->output(*id, 0, 4096, std::chrono::milliseconds(1000));
-    ASSERT_TRUE(output) << output.error().message;
-    EXPECT_EQ(output->output, "answer=yes");
-
-    auto closed_id = jobs_->start({"/bin/sh", "-c", "exec 0<&-; printf ready; sleep 30"}, true);
-    ASSERT_TRUE(closed_id) << closed_id.error().message;
-    auto ready = jobs_->output(*closed_id, 0, 4096, std::chrono::milliseconds(1000));
-    ASSERT_TRUE(ready) << ready.error().message;
-    ASSERT_EQ(ready->output, "ready");
-    EXPECT_FALSE(jobs_->input(*closed_id, "hello"));
-    ASSERT_TRUE(jobs_->stop(*closed_id));
-}
-
 TEST_F(AgentWorkspace, ForegroundCommandCanBeBackgroundedViaYield) {
     ASSERT_TRUE(jobs_);
-    EXPECT_FALSE(jobs_->yield()) << "yield returns false when no foreground command is waiting";
+    EXPECT_FALSE(jobs_->yield_foreground()) << "yield_foreground returns false when no foreground command is waiting";
     const auto tool = std::ranges::find(tools_, "run_command", [](const Tool& item) { return item.spec.name; });
     ASSERT_NE(tool, tools_.end());
     std::stop_source stop;
@@ -205,7 +174,7 @@ TEST_F(AgentWorkspace, ForegroundCommandCanBeBackgroundedViaYield) {
         std::async(std::launch::async, [&] { return tool->invoke({{"command", "sleep 30"}}, stop.get_token()); });
     bool requested = false;
     for (int attempt = 0; attempt < 100 && !requested; ++attempt) {
-        requested = jobs_->yield();
+        requested = jobs_->yield_foreground();
         if (!requested) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     if (!requested) stop.request_stop();
@@ -224,11 +193,11 @@ TEST_F(AgentWorkspace, StopSendsSigtermBeforeSigkill) {
         open_workspace_tools(root_ / "workspace", {.job_options = {.stop_grace = std::chrono::milliseconds(500)}});
     ASSERT_TRUE(opened);
     auto id = opened->jobs->start(
-        {"/bin/sh", "-c", "trap 'printf cleaned > cleaned.txt; exit 0' TERM; printf ready; sleep 30"});
+        {.arguments = {"/bin/sh", "-c", "trap 'printf cleaned > cleaned.txt; exit 0' TERM; printf ready; sleep 30"}});
     ASSERT_TRUE(id);
-    auto ready = opened->jobs->output(*id, 0, 64, std::chrono::milliseconds(1000));
+    auto ready = opened->jobs->read_output(*id, {.max_bytes = 64, .wait = std::chrono::milliseconds(1000)});
     ASSERT_TRUE(ready);
-    ASSERT_EQ(ready->output, "ready");
+    ASSERT_EQ(ready->text, "ready");
     ASSERT_TRUE(opened->jobs->stop(*id));
     std::ifstream cleaned(root_ / "workspace" / "cleaned.txt");
     EXPECT_EQ(std::string(std::istreambuf_iterator<char>(cleaned), {}), "cleaned");
@@ -250,11 +219,11 @@ TEST_F(AgentWorkspace, LogCapStopsNoisyJobAndEvictsOldExitedJobs) {
 
     std::vector<std::filesystem::path> log_paths;
     for (int i = 0; i < 4; ++i) {
-        auto id = opened->jobs->start({"/bin/sh", "-c", "printf ok"});
+        auto id = opened->jobs->start({.arguments = {"/bin/sh", "-c", "printf ok"}});
         ASSERT_TRUE(id);
-        auto out = opened->jobs->output(*id, 0, 64, std::chrono::milliseconds(1000));
+        auto out = opened->jobs->read_output(*id, {.max_bytes = 64, .wait = std::chrono::milliseconds(1000)});
         ASSERT_TRUE(out);
-        log_paths.push_back(out->log_path);
+        log_paths.push_back(out->job.log_path);
     }
     auto listed = opened->jobs->list();
     ASSERT_TRUE(listed);
@@ -266,15 +235,15 @@ TEST_F(AgentWorkspace, DestroyingOneSessionLeavesAnotherSessionsJobRunning) {
     auto session_a = open_workspace_tools(root_ / "workspace");
     auto session_b = open_workspace_tools(root_ / "workspace");
     ASSERT_TRUE(session_a && session_b);
-    auto id_a = session_a->jobs->start({"/bin/sh", "-c", "echo $$; exec sleep 30"});
-    auto id_b = session_b->jobs->start({"/bin/sh", "-c", "echo $$; exec sleep 30"});
+    auto id_a = session_a->jobs->start({.arguments = {"/bin/sh", "-c", "echo $$; exec sleep 30"}});
+    auto id_b = session_b->jobs->start({.arguments = {"/bin/sh", "-c", "echo $$; exec sleep 30"}});
     ASSERT_TRUE(id_a && id_b);
-    auto out_a = session_a->jobs->output(*id_a, 0, 64, std::chrono::milliseconds(1000));
-    auto out_b = session_b->jobs->output(*id_b, 0, 64, std::chrono::milliseconds(1000));
+    auto out_a = session_a->jobs->read_output(*id_a, {.max_bytes = 64, .wait = std::chrono::milliseconds(1000)});
+    auto out_b = session_b->jobs->read_output(*id_b, {.max_bytes = 64, .wait = std::chrono::milliseconds(1000)});
     ASSERT_TRUE(out_a && out_b);
-    const auto pid_a = static_cast<pid_t>(std::stoi(out_a->output));
-    const auto pid_b = static_cast<pid_t>(std::stoi(out_b->output));
-    const auto log_a = out_a->log_path;
+    const auto pid_a = static_cast<pid_t>(std::stoi(out_a->text));
+    const auto pid_b = static_cast<pid_t>(std::stoi(out_b->text));
+    const auto log_a = out_a->job.log_path;
 
     session_a->tools.clear();
     session_a->jobs.reset();
@@ -396,9 +365,9 @@ TEST_F(AgentWorkspace, PagedReadPreservesUtf8AndRejectsBadRanges) {
     ASSERT_TRUE(eof);
     EXPECT_EQ(Json::parse(*eof)["content"], "");
     EXPECT_TRUE(Json::parse(*eof)["next_offset"].is_null());
-    for (const auto& args : {Json{{"offset", -1}}, Json{{"offset", 1.5}}, Json{{"offset", text.size() + 1}},
-                            Json{{"offset", 1}}, Json{{"max_bytes", 0}}, Json{{"max_bytes", 1025}},
-                            Json{{"max_bytes", 1}}, Json{{"max_bytes", "4"}}}) {
+    for (const auto& args :
+         {Json{{"offset", -1}}, Json{{"offset", 1.5}}, Json{{"offset", text.size() + 1}}, Json{{"offset", 1}},
+          Json{{"max_bytes", 0}}, Json{{"max_bytes", 1025}}, Json{{"max_bytes", 1}}, Json{{"max_bytes", "4"}}}) {
         auto request = args;
         request["path"] = "text";
         EXPECT_FALSE(invoke("read_file", request)) << request;

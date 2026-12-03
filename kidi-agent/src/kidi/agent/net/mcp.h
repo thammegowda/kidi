@@ -100,6 +100,7 @@ struct DiscoveryOptions {
     std::filesystem::path workspace; // cwd for per-session stdio servers
     bool allow_network = true;
     bool allow_execute = true;
+    bool save_cache = true; // false (--no-save) still reads the cache but never writes it
 };
 auto mcp_tool_discovery(std::map<std::string, McpServerConfig, std::less<>> config, McpServers servers,
                         std::shared_ptr<CredentialStore> cache = {}) -> ToolDiscovery;

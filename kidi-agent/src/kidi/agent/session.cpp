@@ -317,7 +317,7 @@ struct AgentSession::Impl {
     std::set<std::string> session_grants;
     bool tools_ready = false;
     bool discovered = false; // options.discover_tools ran for this conversation
-    std::shared_ptr<liteapp::workspace::Jobs> jobs;
+    std::shared_ptr<liteapp::process::Jobs> jobs;
     std::shared_ptr<Subagents> subagents;
     std::optional<ContextUsage> context;
     std::optional<Speed> speed;
@@ -464,7 +464,8 @@ struct AgentSession::Impl {
                 const std::lock_guard lock(stop_mutex);
                 jobs = std::move(built->jobs);
             }
-            if (options.allow_subagents && options.run.permissions.read != Access::DENY) {
+            // Children get this session's tools, so with no tools (plain chat) there is nothing to delegate.
+            if (options.allow_subagents && !options.tools.empty() && options.run.permissions.read != Access::DENY) {
                 auto manager = std::make_shared<Subagents>(options);
                 {
                     const std::lock_guard lock(stop_mutex);
@@ -706,9 +707,9 @@ auto AgentSession::resume(const std::filesystem::path& path) -> Result<void> {
 auto AgentSession::cancel() -> void { impl_->request_stop(); }
 auto AgentSession::background() -> bool {
     auto session_jobs = jobs();
-    return session_jobs && session_jobs->yield();
+    return session_jobs && session_jobs->yield_foreground();
 }
-auto AgentSession::jobs() const -> std::shared_ptr<liteapp::workspace::Jobs> {
+auto AgentSession::jobs() const -> std::shared_ptr<liteapp::process::Jobs> {
     const std::lock_guard lock(impl_->stop_mutex);
     return impl_->jobs;
 }

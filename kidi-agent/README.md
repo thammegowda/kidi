@@ -77,7 +77,7 @@ and `TERM=dumb` use plain line input; `-p` runs one task. `--color auto|always|n
 Ctrl-C clears the input or cancels the current turn, including running commands; Ctrl-D exits at an empty prompt.
 
 Sessions are saved as private JSONL transcripts under `$XDG_CACHE_HOME/kidi/agent/chats/<workspace-key>/` (default
-`~/.cache`), including tool calls and results. They are local but not encrypted; `--no-save` disables them.
+`~/.cache`), including tool calls and results. They are local but not encrypted; `--no-save` disables them and also stops the MCP tool-list cache from being written.
 
 Before the conversation fills the context, the agent compacts older messages into a continuation handoff. It keeps
 the system prompt, the latest request and the most recent complete tool exchange, using exact token counts from the
@@ -116,7 +116,7 @@ Kidi adds the conversation, approvals, images, speech and settings in [`web/`](w
 | `make_directory` | Create one directory |
 | `run_command` | Run `/bin/sh -c` in the workspace root; use `background` for servers |
 | `job_output`, `job_stop` | List jobs, read output from an offset, and stop a session's jobs |
-| `agent_run`, `agent_read`, `agent_stop` | Delegate focused depth-1 subtasks (at most 2 concurrent; `ASK` becomes `DENY`) |
+| `agent_run`, `agent_read`, `agent_stop` | Delegate focused depth-1 subtasks (at most 2 concurrent; `ASK` becomes `DENY`); offered only when the session has other tools |
 | `web_search` | Search the web; returns up to 10 results as title, URL and snippet |
 | `web_fetch` | Read a web page as compact Markdown, about 1,500 tokens per part, with an offset for the next part |
 
@@ -137,7 +137,8 @@ continues as a job; `background: true` returns immediately. Use `job_output` (om
 `job_id` and `next_offset` to read output) and `job_stop` to stop it (SIGTERM with a 2-second grace period before
 SIGKILL). The first 32 KiB is returned inline and full output is kept in a private temporary log (capped at 64 MiB;
 the newest 16 exited jobs are retained) until the session ends. Destroying a session stops its jobs and removes
-their logs. In the terminal, `/jobs` lists jobs and `/job-stop ID` stops one; Ctrl-B moves a running foreground
+their logs; fatal signals kill them too, and jobs left by a crashed or `SIGKILL`ed agent are stopped the next time an
+agent starts. In the terminal, `/jobs` lists jobs and `/job-stop ID` stops one; Ctrl-B moves a running foreground
 command into the background. Do not use shell `&` for servers: use `background: true`.
 
 **Permissions are not an OS sandbox.** File handlers reject absolute paths, `..`, `.git`, symlinks and special files,
@@ -245,6 +246,20 @@ mcp_servers:
 - MCP tools are network requests: they ask for approval under `--permissions ask`, results are untrusted data, and
   long results are cut at 32 KB. The first use asks you to connect the server (a browser sign-in, renewed
   automatically).
+
+Local servers run as a program instead (`command:` instead of `url:`). Playwright browser debugging is opt-in: uncomment
+the `playwright` entry in [`agent.yaml`](agent.yaml) (needs Node.js), or add it to your own `--config`:
+
+```yaml
+mcp_servers:
+  playwright:
+    name: Playwright
+    command: [npx, -y, "@playwright/mcp@0.0.86", --headless, --isolated]   # pin the version
+    include: [browser_navigate, browser_snapshot, browser_take_screenshot, browser_click, browser_type, browser_console_messages]
+```
+
+Each conversation starts its own server process, which stops when the conversation ends. Its tools run local programs,
+so they ask for approval like `run_command`. Listing the tools when the cache is stale starts the server briefly.
 
 ## Standalone client
 
