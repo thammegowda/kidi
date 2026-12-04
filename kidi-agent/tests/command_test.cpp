@@ -335,7 +335,7 @@ TEST_F(AgentTerminal, EditHistoryPaste) {
     ASSERT_TRUE(wait_task(large_paste.substr(0, 70), from));
     from = output_text_.size();
     send("/he\t\r");
-    ASSERT_TRUE(wait_task("/permissions reset  Revoke", from));
+    ASSERT_TRUE(wait_task("/permissions [MODE|reset]", from));
     send("\004");
     finish();
     EXPECT_NE(output_text_.find("\033[32m"), std::string::npos);
