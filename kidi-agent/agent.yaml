@@ -64,12 +64,13 @@ mcp_servers:
   tinyfish:
     name: TinyFish
     url: https://agent.tinyfish.ai/mcp # free within a daily allowance
-  # Opt-in browser debugging: uncomment to let the agent open pages, read console errors and take screenshots.
+  # Opt-in browser debugging: enable via `/set mcp.playwright on` or the Settings dialog.
   # Each conversation starts its own headless browser through npx (needs Node.js; downloads the pinned package once).
-  # playwright:
-  #   name: Playwright
-  #   command: [npx, -y, "@playwright/mcp@0.0.86", --headless, --isolated]
-  #   include: [browser_navigate, browser_snapshot, browser_take_screenshot, browser_click, browser_type, browser_console_messages]
+  playwright:
+    name: Playwright
+    enabled: false
+    command: [npx, -y, "@playwright/mcp@0.0.86", --headless, --isolated]
+    include: [browser_navigate, browser_snapshot, browser_take_screenshot, browser_click, browser_type, browser_console_messages]
 
 # This list is the exposed registry. Remove entries to disable tools.
 # handler selects a compiled implementation; it cannot change that handler's capability. An entry's optional

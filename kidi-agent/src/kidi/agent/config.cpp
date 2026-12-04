@@ -130,7 +130,7 @@ auto parse_mcp_servers(const Json& servers) -> Result<std::map<std::string, McpS
     std::map<std::string, McpServerConfig, std::less<>> result;
     for (const auto& [key, server] : servers.items()) {
         if (!valid_name(key)) return invalid("mcp_servers names must be 1-64 ASCII letters, digits, '_' or '-'");
-        if (auto valid = fields(server, {}, {"url", "command", "name", "include"}); !valid)
+        if (auto valid = fields(server, {}, {"url", "command", "name", "include", "enabled"}); !valid)
             return invalid("mcp_servers." + key + ": " + valid.error().message.substr(14));
         const bool has_url = server.contains("url");
         const bool has_command = server.contains("command");
@@ -140,6 +140,10 @@ auto parse_mcp_servers(const Json& servers) -> Result<std::map<std::string, McpS
                 return invalid("mcp_servers." + key + "." + field + " must be a nonempty string");
         McpServerConfig entry;
         entry.name = server.value("name", key);
+        if (server.contains("enabled")) {
+            if (!server["enabled"].is_boolean()) return invalid("mcp_servers." + key + ".enabled must be a boolean");
+            entry.enabled = server["enabled"].get<bool>();
+        }
         if (has_url) {
             entry.url = server["url"].get<std::string>();
             // Sign-ins travel only over HTTPS, except to a server on this computer.

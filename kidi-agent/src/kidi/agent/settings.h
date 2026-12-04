@@ -1,0 +1,86 @@
+#pragma once
+
+#include "kidi/agent/agent.h"
+#include "kidi/agent/config.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace kidi::agent {
+
+struct ModelChoice {
+    std::string id;       // e.g. "@thinkingmachines/Inkling-2-Mini" or local path
+    std::string group;    // e.g. "cached", "inkling2", "gemma4"
+    bool cached = false;
+};
+
+struct RuntimeSettings {
+    std::string model;
+    std::string backend = "auto";
+    std::string precision = "auto";
+    std::string kv_cache_precision = "auto";
+    std::size_t context_size = 0; // 0 lets the server fit to free device memory
+    std::int32_t threads = 0;     // 0 uses the default thread count
+    bool mtp = false;
+    bool prompt_lookup = false;
+    std::size_t draft_tokens = 0; // 0 uses the mode default (7 for mtp, 3 for prompt-lookup)
+
+    auto operator==(const RuntimeSettings&) const -> bool = default;
+};
+
+struct AgentSettings {
+    RuntimeSettings runtime;
+    std::string permissions = "ask";
+    std::string reasoning_effort;
+    float temperature = 0.6F;
+    std::size_t max_tokens = 16384;
+    std::string system_prompt;
+    std::map<std::string, bool, std::less<>> mcp_enabled;
+
+    auto operator==(const AgentSettings&) const -> bool = default;
+};
+
+/// Default client settings path: `$XDG_CACHE_HOME/kidi/agent/settings.json`, else `~/.cache/kidi/agent/settings.json`.
+auto default_settings_path() -> std::filesystem::path;
+
+/// Derives base settings from the active `AgentConfig` (`agent.yaml` or `--config`).
+auto default_agent_settings(const AgentConfig& config, std::int32_t default_threads = 0) -> AgentSettings;
+
+/// Loads sparse user overrides from JSON; returns an empty object when the file does not exist.
+auto load_user_settings(const std::filesystem::path& path = default_settings_path()) -> Result<Json>;
+
+/// Applies a JSON override patch onto `target`, validating all values. `null` restores a field from `defaults`.
+auto apply_settings_patch(AgentSettings& target, const Json& patch, const AgentSettings& defaults) -> Result<void>;
+
+/// Serializes only fields where `current` differs from `defaults`.
+auto diff_settings(const AgentSettings& current, const AgentSettings& defaults) -> Json;
+
+/// Persists sparse user overrides atomically (removes the file if empty, or writes `{}`).
+auto save_user_settings(const AgentSettings& current, const AgentSettings& defaults,
+                        const std::filesystem::path& path = default_settings_path()) -> Result<void>;
+
+/// Validates `settings` as a whole (including cross-field rules such as `--mtp` + `--prompt-lookup`).
+auto validate_settings(const AgentSettings& settings) -> Result<void>;
+
+/// Parses and applies one `key = value` update (accepting CLI aliases like `kv-cache`, `effort`, `temp`, `mcp.<id>`).
+/// Sets `runtime_changed` when the updated key requires rebinding the inference server.
+auto set_setting(AgentSettings& target, const AgentSettings& defaults, std::string_view key, std::string_view value,
+                 bool* runtime_changed = nullptr) -> Result<void>;
+
+/// Restores one key (or all keys when `key` is empty) to `defaults`.
+auto reset_setting(AgentSettings& target, const AgentSettings& defaults, std::string_view key = {},
+                   bool* runtime_changed = nullptr) -> Result<void>;
+
+/// Maps a permission mode (`none`, `read-only`, `ask`, `workspace-write`, `full-access`) to `Permissions`.
+auto permissions_for_mode(std::string_view mode) -> Result<Permissions>;
+
+/// Formats a human-readable summary of `current` vs `defaults` (marking overridden entries with `*`).
+auto format_settings(const AgentSettings& current, const AgentSettings& defaults,
+                     const std::filesystem::path& path = {}) -> std::string;
+
+} // namespace kidi::agent

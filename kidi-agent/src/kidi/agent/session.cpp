@@ -395,10 +395,7 @@ struct AgentSession::Impl {
                Notice::WARNING);
     }
 
-    auto start_provider() -> bool {
-        if (provider_started) return static_cast<bool>(provider);
-        provider_started = true;
-        auto chat = options.chat;
+    auto build_provider(chat::ChatClientOptions chat, bool show_busy) -> Result<Provider> {
         if (view.stream)
             chat.on_delta = [this](std::string_view text, bool thinking) {
                 auto& seen = thinking ? streamed_reasoning : streamed_content;
@@ -408,14 +405,13 @@ struct AgentSession::Impl {
                 }
                 view.stream(text, thinking);
             };
-        busy("Starting model");
-        provider = options.create_provider(std::move(chat));
-        idle(!provider);
-        if (!provider) return false;
-        if (!provider->model.empty()) model = provider->model;
-        auto complete = std::move(provider->complete);
-        provider->complete = [this, complete = std::move(complete)](auto messages, auto specs,
-                                                                    std::stop_token token) -> Result<Message> {
+        if (show_busy) busy("Starting model");
+        auto built = options.create_provider(std::move(chat));
+        if (show_busy) idle(!built);
+        if (!built) return std::unexpected(built.error());
+        auto complete = std::move(built->complete);
+        built->complete = [this, complete = std::move(complete)](auto messages, auto specs,
+                                                                 std::stop_token token) -> Result<Message> {
             const auto started = std::chrono::steady_clock::now();
             streamed_content = streamed_reasoning = false;
             auto reply = complete(messages, specs, token);
@@ -436,10 +432,10 @@ struct AgentSession::Impl {
             if (view.reply) view.reply(*reply, streamed_reasoning, streamed_content);
             return reply;
         };
-        if (provider->context) {
-            auto inspect = std::move(provider->context);
-            provider->context = [this, inspect = std::move(inspect)](auto messages, auto specs,
-                                                                     std::stop_token token) -> Result<ContextUsage> {
+        if (built->context) {
+            auto inspect = std::move(built->context);
+            built->context = [this, inspect = std::move(inspect)](auto messages, auto specs,
+                                                                  std::stop_token token) -> Result<ContextUsage> {
                 busy("Checking context");
                 auto usage = inspect(messages, specs, token);
                 idle(!usage);
@@ -447,6 +443,15 @@ struct AgentSession::Impl {
                 return usage;
             };
         }
+        return built;
+    }
+
+    auto start_provider() -> bool {
+        if (provider_started) return static_cast<bool>(provider);
+        provider_started = true;
+        provider = build_provider(options.chat, true);
+        if (!provider) return false;
+        if (!provider->model.empty()) model = provider->model;
         check_context();
         return true;
     }
@@ -720,6 +725,68 @@ auto AgentSession::revoke_grants() -> void { impl_->session_grants.clear(); }
 auto AgentSession::set_system_prompt(std::string prompt) -> void {
     impl_->options.system_prompt = prompt;
     impl_->history.front().content = std::move(prompt);
+}
+
+auto AgentSession::update_chat(chat::ChatClientOptions chat, bool reload_provider) -> Result<void> {
+    auto& state = *impl_;
+    if (reload_provider) {
+        state.options.chat = std::move(chat);
+        if (!state.options.chat.model.empty()) state.model = state.options.chat.model;
+        state.provider = std::unexpected(Error{ErrorCode::RUNTIME, "provider not connected"});
+        state.provider_started = false;
+        state.context.reset();
+        state.speed.reset();
+        state.show_status("Ready");
+        return {};
+    }
+    if (state.provider_started && state.provider) {
+        auto rebuilt = state.build_provider(chat, false);
+        if (!rebuilt) return std::unexpected(rebuilt.error());
+        state.options.chat = std::move(chat);
+        if (!rebuilt->model.empty()) state.model = rebuilt->model;
+        state.provider = std::move(rebuilt);
+        return {};
+    }
+    state.options.chat = std::move(chat);
+    if (!state.options.chat.model.empty()) state.model = state.options.chat.model;
+    return {};
+}
+
+auto AgentSession::connect() -> Result<void> {
+    auto& state = *impl_;
+    state.provider = std::unexpected(Error{ErrorCode::RUNTIME, "provider not connected"});
+    state.provider_started = false;
+    state.context.reset();
+    state.speed.reset();
+    auto built = state.build_provider(state.options.chat, true);
+    if (!built) return std::unexpected(built.error());
+    state.provider = std::move(built);
+    state.provider_started = true;
+    if (!state.provider->model.empty()) state.model = state.provider->model;
+    state.check_context();
+    state.show_status("Ready");
+    return {};
+}
+
+auto AgentSession::update_permissions(std::string mode, Permissions permissions) -> void {
+    impl_->options.mode = std::move(mode);
+    impl_->options.run.permissions = permissions;
+    impl_->options.allow_subagents = impl_->options.mode != "none";
+}
+
+auto AgentSession::update_tools(std::function<Result<SessionTools>()> make_tools, net::ToolDiscovery discover_tools)
+    -> void {
+    auto& state = *impl_;
+    state.options.make_tools = std::move(make_tools);
+    state.options.discover_tools = std::move(discover_tools);
+    state.options.tools.clear();
+    state.tools_ready = false;
+    state.discovered = false;
+    if (state.subagents) {
+        state.subagents->shutdown();
+        const std::lock_guard lock(state.stop_mutex);
+        state.subagents.reset();
+    }
 }
 
 auto AgentSession::mode() const -> const std::string& { return impl_->options.mode; }

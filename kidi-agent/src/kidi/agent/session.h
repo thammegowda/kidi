@@ -96,6 +96,13 @@ public:
     auto background() -> bool;
     // Replaces the system message; the next model request uses it.
     auto set_system_prompt(std::string prompt) -> void;
+    // Updates chat/provider options live. When `reload_provider` is true, drops the active provider so the next turn
+    // (or `connect()`) starts a fresh backend; when false, hot-updates per-request options without restarting the server.
+    auto update_chat(chat::ChatClientOptions chat, bool reload_provider) -> Result<void>;
+    // Connects (or reconnects) the provider eagerly without poisoning the session on failure.
+    auto connect() -> Result<void>;
+    auto update_permissions(std::string mode, Permissions permissions) -> void;
+    auto update_tools(std::function<Result<SessionTools>()> make_tools, net::ToolDiscovery discover_tools) -> void;
 
     auto history() const -> const std::vector<Message>&;
     auto status() const -> SessionStatus;

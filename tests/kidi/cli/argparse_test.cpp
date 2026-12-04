@@ -160,6 +160,13 @@ TEST(ArgparseGroupTest, GroupsRenderSeparatelyAndParseShortFlags) {
     const auto parsed = parser.parse_args(ARGS);
     EXPECT_EQ(parsed.get<std::string>("backend"), "cuda:0");
     EXPECT_EQ(parsed.get<std::string>("precision"), "vq3d-compact");
+    EXPECT_TRUE(parsed.is_provided("backend"));
+    EXPECT_TRUE(parsed.is_provided("precision"));
+
+    constexpr std::array<std::string_view, 2> PARTIAL{"-q", "bf16"};
+    const auto partial = parser.parse_args(PARTIAL);
+    EXPECT_FALSE(partial.is_provided("backend"));
+    EXPECT_TRUE(partial.is_provided("precision"));
 
     EXPECT_THROW(quant.add_argument("-d", "--dup"), std::logic_error);
 }

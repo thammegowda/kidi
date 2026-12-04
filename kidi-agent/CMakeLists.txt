@@ -52,6 +52,7 @@ endif()
 add_library(kidi_agent
     src/kidi/agent/agent.cpp
     src/kidi/agent/config.cpp
+    src/kidi/agent/settings.cpp
     src/kidi/agent/chat/client.cpp
     src/kidi/agent/net/credentials.cpp
     src/kidi/agent/net/http.cpp

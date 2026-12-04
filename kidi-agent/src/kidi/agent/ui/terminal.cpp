@@ -451,8 +451,9 @@ struct Terminal::Impl {
             case 0x09:
                 if (request->remember && input.starts_with('/')) {
                     static constexpr std::string_view COMMANDS[] = {
-                        "/help",    "/exit",    "/reset", "/permissions", "/permissions reset",
-                        "/context", "/compact", "/jobs",  "/job-stop "};
+                        "/help",          "/exit",        "/reset",          "/model",        "/settings",
+                        "/set ",          "/reload",      "/reset-settings", "/permissions",  "/permissions reset",
+                        "/context",       "/compact",     "/jobs",           "/job-stop "};
                     const auto match =
                         std::ranges::find_if(COMMANDS, [&](auto command) { return command.starts_with(input); });
                     if (match != std::end(COMMANDS)) {

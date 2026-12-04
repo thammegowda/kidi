@@ -1,5 +1,7 @@
 #include "kidi/agent/config.h"
+#include "kidi/agent/settings.h"
 
+#include <filesystem>
 #include <gtest/gtest.h>
 
 namespace kidi::agent {
@@ -78,6 +80,9 @@ TEST(AgentConfig, ParsesYamlRegistry) {
     ASSERT_TRUE(shipped->mcp_servers.contains("tinyfish"));
     EXPECT_EQ(shipped->mcp_servers.at("tinyfish").url, "https://agent.tinyfish.ai/mcp");
     EXPECT_EQ(shipped->mcp_servers.at("tinyfish").name, "TinyFish");
+    EXPECT_TRUE(shipped->mcp_servers.at("tinyfish").enabled);
+    ASSERT_TRUE(shipped->mcp_servers.contains("playwright"));
+    EXPECT_FALSE(shipped->mcp_servers.at("playwright").enabled);
     const auto servers = parse_agent_config("version: 1\nprompts: {system: Hi}\ntools: []\nmcp_servers:\n"
                                             "  docs: {url: 'https://docs.test/mcp'}");
     ASSERT_TRUE(servers) << servers.error().message;
@@ -246,6 +251,42 @@ TEST(AgentConfig, RejectsUnboundHandlers) {
     auto tools = configure_tools(*config, std::span(&handler, 1));
     ASSERT_TRUE(tools);
     EXPECT_EQ(tools->front().capability, Capability::WRITE);
+}
+
+TEST(AgentSettings, SparsePersistenceAndValidation) {
+    const auto shipped = default_agent_config();
+    ASSERT_TRUE(shipped);
+    const auto defaults = default_agent_settings(*shipped, 8);
+    AgentSettings current = defaults;
+
+    bool runtime_changed = false;
+    ASSERT_TRUE(set_setting(current, defaults, "temperature", "0.25", &runtime_changed));
+    EXPECT_FALSE(runtime_changed);
+    ASSERT_TRUE(set_setting(current, defaults, "kv-cache", "vq3d", &runtime_changed));
+    EXPECT_TRUE(runtime_changed);
+    ASSERT_TRUE(set_setting(current, defaults, "mcp.playwright", "on", &runtime_changed));
+    EXPECT_FALSE(runtime_changed);
+    EXPECT_FALSE(set_setting(current, defaults, "precision", "bogus"));
+    EXPECT_FALSE(set_setting(current, defaults, "temperature", "5.0"));
+
+    const auto path = std::filesystem::temp_directory_path() / "kidi-agent-settings-unit-test.json";
+    std::filesystem::remove(path);
+    ASSERT_TRUE(save_user_settings(current, defaults, path));
+    const auto loaded_patch = load_user_settings(path);
+    ASSERT_TRUE(loaded_patch);
+    EXPECT_EQ((*loaded_patch)["kv_cache_precision"], "vq3d");
+    EXPECT_EQ((*loaded_patch)["mcp_enabled"]["playwright"], true);
+    EXPECT_FALSE(loaded_patch->contains("permissions")) << "unchanged defaults must stay omitted";
+
+    AgentSettings restored = defaults;
+    ASSERT_TRUE(apply_settings_patch(restored, *loaded_patch, defaults));
+    EXPECT_EQ(restored, current);
+
+    ASSERT_TRUE(reset_setting(current, defaults, "", &runtime_changed));
+    EXPECT_TRUE(runtime_changed);
+    EXPECT_EQ(current, defaults);
+    ASSERT_TRUE(save_user_settings(current, defaults, path));
+    EXPECT_FALSE(std::filesystem::exists(path)) << "resetting all overrides cleans up settings file";
 }
 
 TEST(AgentConfig, MissingFileIsAnError) {

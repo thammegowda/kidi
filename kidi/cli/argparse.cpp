@@ -55,6 +55,10 @@ auto Namespace::contains(std::string_view destination) const -> bool {
     return values_.contains(std::string(destination));
 }
 
+auto Namespace::is_provided(std::string_view destination) const -> bool {
+    return provided_.contains(std::string(destination));
+}
+
 auto Namespace::status() const noexcept -> ParseStatus { return status_; }
 
 auto Namespace::should_exit() const noexcept -> bool { return status_ != ParseStatus::READY; }
@@ -261,6 +265,7 @@ auto ArgumentParser::parse_args(std::span<const std::string_view> arguments) con
                 auto subcommand_result = entry->parser->parse_args(arguments.subspan(index + 1));
                 if (subcommand_result.should_exit()) return subcommand_result;
                 for (const auto& [name, value] : subcommand_result.values_) result.set(name, value);
+                result.provided_.insert(subcommand_result.provided_.begin(), subcommand_result.provided_.end());
                 result.set(subparsers_->destination_, entry->name);
                 return result;
             }
@@ -276,6 +281,7 @@ auto ArgumentParser::parse_args(std::span<const std::string_view> arguments) con
             if (iterator == options_.end()) fail("unrecognized argument '" + std::string(option_name) + "'");
             const auto* argument = iterator->second;
             seen.insert(argument);
+            result.provided_.insert(argument->destination_);
             if (argument->is_flag()) {
                 if (inline_value) fail("argument " + argument->display_name() + " does not take a value");
                 result.set(argument->destination_, argument->action_ == Action::STORE_TRUE);
@@ -299,6 +305,7 @@ auto ArgumentParser::parse_args(std::span<const std::string_view> arguments) con
         }
         const auto* argument = positionals_[positional_index++];
         seen.insert(argument);
+        result.provided_.insert(argument->destination_);
         set_value(result, *argument, token);
     }
 

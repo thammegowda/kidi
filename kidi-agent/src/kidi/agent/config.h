@@ -24,6 +24,7 @@ struct McpServerConfig {
     // Without include, the server only backs built-in tools such as web_search.
     std::vector<std::string> include;
     bool include_all = false;
+    bool enabled = true;
     std::vector<std::string> command; // local stdio MCP argv (mutually exclusive with url)
 };
 

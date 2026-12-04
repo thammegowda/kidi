@@ -546,6 +546,7 @@ auto mcp_servers(const std::map<std::string, McpServerConfig, std::less<>>& serv
     if (!options.credentials) options.credentials = std::make_shared<CredentialStore>();
     McpServers result;
     for (const auto& [key, server] : servers) {
+        if (!server.enabled) continue;
         if (!server.command.empty()) {
             result.emplace(key, McpServer::create(
                                     {.command = server.command, .service = server.name.empty() ? key : server.name}));
@@ -621,6 +622,7 @@ auto mcp_tool_discovery(std::map<std::string, McpServerConfig, std::less<>> conf
         std::vector<Tool> tools;
         std::vector<std::string> taken = taken_names;
         for (const auto& [key, server_config] : config) {
+            if (!server_config.enabled) continue;
             if (!server_config.include_all && server_config.include.empty()) continue;
             const bool is_stdio = !server_config.command.empty();
             if (is_stdio && !options.allow_execute) continue;

@@ -116,6 +116,7 @@ public:
     }
 
     auto contains(std::string_view destination) const -> bool;
+    auto is_provided(std::string_view destination) const -> bool;
     auto status() const noexcept -> ParseStatus;
     auto should_exit() const noexcept -> bool;
     auto output() const noexcept -> std::string_view;
@@ -126,6 +127,7 @@ private:
     auto set(std::string destination, std::any value) -> void;
 
     std::unordered_map<std::string, std::any> values_;
+    std::unordered_set<std::string> provided_;
     ParseStatus status_ = ParseStatus::READY;
     std::string output_;
 };
