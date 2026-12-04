@@ -2,6 +2,8 @@
 
 #include "kidi/agent/ui/markdown.h"
 
+#include <liteapp/process/child_groups.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -113,6 +115,7 @@ auto on_resize(int) -> void {
 }
 
 auto on_terminate(int signal) -> void {
+    liteapp::process::kill_child_groups();
     if (terminal_raw.load()) {
         ::tcsetattr(STDIN_FILENO, TCSANOW, &saved_terminal);
         constexpr char RESTORE[] = "\r\n\033[?2004l\033[?25h";
@@ -216,6 +219,7 @@ struct Terminal::Impl {
     std::size_t live_rows = 0, caret_row = 0;
     bool clear_screen = false, input_open = true;
     std::function<void()> interrupt;
+    std::function<bool()> background;
     bool worker_done = false;
     int worker_result = 1;
     std::exception_ptr worker_exception;
@@ -394,6 +398,10 @@ struct Terminal::Impl {
             }
             return;
         }
+        if (key == 0x02 && !request && background) {
+            if (background()) commit("Moving command to the background...", TerminalTone::CONTEXT);
+            return;
+        }
         if (key == 0x0c) {
             clear_screen = true;
             return;
@@ -443,7 +451,9 @@ struct Terminal::Impl {
             case 0x09:
                 if (request->remember && input.starts_with('/')) {
                     static constexpr std::string_view COMMANDS[] = {
-                        "/help", "/exit", "/reset", "/permissions", "/permissions reset", "/context", "/compact"};
+                        "/help",          "/exit",        "/reset",          "/model",        "/settings",
+                        "/set ",          "/reload",      "/reset-settings", "/permissions",  "/permissions reset",
+                        "/context",       "/compact",     "/jobs",           "/job-stop "};
                     const auto match =
                         std::ranges::find_if(COMMANDS, [&](auto command) { return command.starts_with(input); });
                     if (match != std::end(COMMANDS)) {
@@ -754,11 +764,13 @@ Terminal::~Terminal() = default;
 
 auto Terminal::interactive() const -> bool { return impl_->edit; }
 
-auto Terminal::run_interactive(std::function<int()> worker, std::function<void()> interrupt) -> int {
+auto Terminal::run_interactive(std::function<int()> worker, std::function<void()> interrupt,
+                               std::function<bool()> background_command) -> int {
 #if defined(__unix__) || defined(__APPLE__)
     if (!impl_->edit) return worker();
     auto& state = *impl_;
     state.interrupt = std::move(interrupt);
+    state.background = std::move(background_command);
     if (::tcgetattr(STDIN_FILENO, &saved_terminal) < 0 || ::pipe(state.wake) < 0) return worker();
     if (::pipe(state.capture) < 0) {
         ::close(state.wake[0]);
@@ -853,6 +865,7 @@ auto Terminal::run_interactive(std::function<int()> worker, std::function<void()
     return state.worker_result;
 #else
     (void)interrupt;
+    (void)background_command;
     return worker();
 #endif
 }

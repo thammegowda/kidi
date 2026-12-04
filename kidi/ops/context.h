@@ -174,7 +174,10 @@ public:
                                  std::int32_t key_value_heads, const Tensor& mask, float scale = 1.F,
                                  std::int64_t key_start = 0, const BlockwiseQuantization& key_quantization = {},
                                  const BlockwiseQuantization& value_quantization = {}) -> Tensor;
-    /// CUDA causal attention uses I32 query positions shaped [1, 1, queries, 1]; window 0 means unbounded history.
+    /// Whether grouped_query_attention_causal runs on this context. It needs no mask buffer, so models prefer it.
+    auto supports_causal_positions() const noexcept -> bool;
+    /// Causal attention: query i attends to absolute key positions <= query_positions[i] (I32 [1, 1, queries, 1]),
+    /// limited to the last `window` positions when window > 0. Costs 4 bytes per query, not a queries x keys mask.
     auto grouped_query_attention_causal(const Tensor& query, const Tensor& key, const Tensor& value, std::int32_t heads,
                                         std::int32_t key_value_heads, const Tensor& query_positions,
                                         std::int64_t window, float scale = 1.F, std::int64_t key_start = 0,
@@ -245,6 +248,11 @@ public:
     auto tanh(const Tensor& input) -> Tensor;
     auto static_round(const Tensor& input, float scale) -> Tensor;
     auto greedy_token(const Tensor& logits, TokenOutput output = TokenOutput::HOST) -> Tensor;
+    /// Runs `count` recurrent DSpark Markov drafting steps on device (RNN update + folded INT8 logit correction +
+    /// argmax), returning `I32 [count]` drafted tokens without intermediate host synchronization.
+    auto markov_draft(const Tensor& context_rows, const Tensor& base_logits, const Tensor& fold_bias,
+                      const Tensor& fold_values, const Tensor& fold_scales, const Tensor& recurrent,
+                      const Tensor& markov_table, const Tensor& anchor, std::int64_t vocabulary) -> Tensor;
     auto embedding(const Tensor& indices, const Tensor& weight, const Tensor& scales, std::int32_t width,
                    std::int32_t bits, float multiplier, bool unsigned_packed = false) -> Tensor;
     auto embedding_sum(const Tensor& tokens, const Tensor& weight, const Tensor& scales, std::int32_t width,
@@ -274,6 +282,7 @@ public:
         float log_alpha = 0, log_floor = 0;
         bool ring_mode = false;
         std::int64_t cache_rows = 0;
+        std::int32_t kv_mode = 0; // Batched U64 CUDA caches: 0 = BF16/INT8, 2 = VQ4D (F16), 3 = VQ3D (F16).
     };
     /// RMS-normalizes each [tokens, width] source and mixes them per token with softmax weights from the
     /// [queries, width] pseudo-queries; returns FP32 [queries, tokens, width].
@@ -304,20 +313,21 @@ public:
     /// On CUDA, U64 [tokens] `cache`/`scales` tables write each token into its own request's cache.
     enum class CacheNorm : std::uint8_t { NONE, L2_CLIP, RMS_NORM };
     auto quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input, const Tensor& positions,
-                         CacheNorm norm = CacheNorm::NONE, float norm_param = 0.F) -> void;
+                         CacheNorm norm = CacheNorm::NONE, float norm_param = 0.F, std::int32_t kv_mode = 0) -> void;
     /// Scatters BF16 key and value updates [1, tokens, width] into per-request CUDA caches `key_ptrs` and `value_ptrs`
     /// (U64 [tokens] tables of `capacity`-row caches) at rows `indices` (I32 [tokens]).
     auto scatter_kv_batched_(const Tensor& key_ptrs, const Tensor& value_ptrs, const Tensor& key_updates,
                              const Tensor& value_updates, const Tensor& indices, std::int64_t capacity) -> void;
     /// Returns the raw device address of a contiguous device tensor (CUDA), or 0 when unsupported.
     auto device_address(const Tensor& tensor) const noexcept -> std::uint64_t;
-    /// Unit-RMS-normalizes `destination` and `message` [tokens, width] and writes concatenated BF16 [tokens, 2 *
-    /// width].
-    auto blend_prologue(const Tensor& destination, const Tensor& message, float epsilon) -> Tensor;
+    /// Unit-RMS-normalizes `destination` and `message` [tokens, width] and writes concatenated [tokens, 2 * width]
+    /// (defaults to BF16).
+    auto blend_prologue(const Tensor& destination, const Tensor& message, float epsilon,
+                        std::optional<tensor::DType> output_dtype = std::nullopt) -> Tensor;
     /// Computes mixed = destination * (1 + tanh(forget)) + message * tanh(gain) from [tokens, 2 * width]
-    /// `gain_forget`, RMS-normalizes by `norm` [width], and writes BF16 [tokens, width].
+    /// `gain_forget`, RMS-normalizes by `norm` [width], and writes [tokens, width] (defaults to BF16).
     auto blend_epilogue(const Tensor& destination, const Tensor& message, const Tensor& gain_forget, const Tensor& norm,
-                        float epsilon) -> Tensor;
+                        float epsilon, std::optional<tensor::DType> output_dtype = std::nullopt) -> Tensor;
     auto rms_norm(const Tensor& input, const Tensor& scale, float epsilon,
                   std::optional<tensor::DType> output_dtype = std::nullopt) -> Tensor;
     auto rms_rotary(const Tensor& input, const Tensor& scale, const Tensor& cosine, const Tensor& sine, float epsilon)

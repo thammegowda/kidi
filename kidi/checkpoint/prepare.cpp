@@ -1,6 +1,8 @@
 #include "kidi/checkpoint/prepare.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <mutex>
@@ -9,9 +11,20 @@
 #include <nlohmann/json.hpp>
 
 #include "kidi/core/files.h"
+#include "kidi/log/log.h"
 #include "kidi/ops/context.h"
 
 namespace kidi::checkpoint {
+namespace {
+
+auto format_seconds(double seconds) -> std::string {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%.1fs", seconds);
+    return buffer;
+}
+
+} // namespace
+
 using ops::require;
 
 auto prepare(const std::filesystem::path& path, PreparationHook customize) -> Result<std::filesystem::path> {
@@ -61,7 +74,11 @@ auto prepare(const std::filesystem::path& path, PreparationHook customize) -> Re
         if (valid()) return destination;
         // Another process may be converting the same checkpoint; wait for it rather than converting twice.
         auto process_lock = require(core::LockFile::open(root / ("." + cache_name.string() + ".lock")));
-        require(process_lock.lock());
+        if (!require(process_lock.try_lock())) {
+            log::info("waiting for another process preparing {} checkpoint cache: {}", policy.format,
+                      destination.string());
+            require(process_lock.lock());
+        }
         if (valid()) return destination;
         if (std::filesystem::exists(destination)) {
             std::cerr << "kidi_checkpoint_cache|path=" << destination << "|action=rebuild|reason=stale_or_incomplete\n";
@@ -71,6 +88,8 @@ auto prepare(const std::filesystem::path& path, PreparationHook customize) -> Re
                 throw ops::Failure(
                     {ErrorCode::IO, "cannot replace stale checkpoint cache: " + removal_error.message()});
         }
+        const auto started = std::chrono::steady_clock::now();
+        log::info("preparing {} checkpoint cache (one-time conversion): {}", policy.format, destination.string());
         const auto weights = require(Weights::load(source_path));
         const auto checkpoint = require(policy.convert(config["model"], weights));
         const auto bytes =
@@ -78,6 +97,9 @@ auto prepare(const std::filesystem::path& path, PreparationHook customize) -> Re
                             [](std::uint64_t total, const auto& item) { return total + item.second.nbytes(); });
         if (std::filesystem::space(root).available < bytes + 16 * 1024 * 1024)
             throw ops::Failure({ErrorCode::RUNTIME, "not enough storage for the checkpoint cache"});
+        const auto converted_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        log::info("writing {} checkpoint cache ({} MiB, converted in {}): {}", policy.format,
+                  (bytes + (1ULL << 20) - 1) >> 20, format_seconds(converted_s), destination.string());
         std::random_device random;
         for (int attempt = 0; attempt < 8 && temporary.empty(); ++attempt) {
             auto candidate = root / (".kidi-checkpoint-" + std::to_string(random()));
@@ -102,6 +124,8 @@ auto prepare(const std::filesystem::path& path, PreparationHook customize) -> Re
         if (!stream) throw ops::Failure({ErrorCode::RUNTIME, "failed to write checkpoint metadata"});
         std::filesystem::rename(temporary, destination);
         temporary.clear();
+        const auto total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        log::info("checkpoint cache ready: {} ({})", destination.string(), format_seconds(total_s));
         return destination;
     } catch (const ops::Failure& error) {
         if (!temporary.empty()) {

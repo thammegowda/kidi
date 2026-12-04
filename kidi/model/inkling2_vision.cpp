@@ -4,7 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
+#include <string_view>
 #include <utility>
 
 namespace kidi::model {
@@ -13,6 +16,52 @@ using tensor::DType;
 using tensor::Tensor;
 
 namespace {
+constexpr std::string_view VISION_PREFIX = "model.visual.";
+constexpr std::string_view Q4_VISION_PREFIX = "kidi.q4.vision.";
+
+auto fp16_to_fp32(std::uint16_t h) noexcept -> float {
+    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000U) << 16;
+    const std::uint32_t exp = (h >> 10) & 0x1FU;
+    const std::uint32_t mant = h & 0x3FFU;
+    if (exp == 0) {
+        if (mant == 0) return std::bit_cast<float>(sign);
+        return std::ldexp(static_cast<float>(mant), -24) * (sign ? -1.F : 1.F);
+    }
+    if (exp == 31) return std::bit_cast<float>(sign | 0x7F800000U | (mant << 13));
+    return std::bit_cast<float>(sign | ((exp + 112U) << 23) | (mant << 13));
+}
+
+auto unpack_q4_g32(const Tensor& values, const Tensor& scales) -> Tensor {
+    if (values.dimensions() != 2 || scales.dimensions() != 2 || values.dtype() != DType::U8 ||
+        (scales.dtype() != DType::F16 && scales.dtype() != DType::F32))
+        throw ops::Failure({ErrorCode::INVALID_MANIFEST, "invalid Inkling-2 Q4 vision tensor"});
+    const auto rows = static_cast<std::size_t>(values.size(0));
+    const auto half_cols = static_cast<std::size_t>(values.size(1));
+    const auto cols = half_cols * 2;
+    const auto groups = static_cast<std::size_t>(scales.size(1));
+    if (scales.size(0) != values.size(0) || groups == 0 || cols % groups != 0)
+        throw ops::Failure({ErrorCode::INVALID_MANIFEST, "Inkling-2 Q4 vision scale shape mismatch"});
+    const auto group_size = cols / groups;
+    const auto packed = require(values.data<std::uint8_t>());
+    const auto scale_bytes = require(scales.host_bytes());
+    const bool f16 = scales.dtype() == DType::F16;
+    std::vector<float> out(rows * cols);
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t g = 0; g < groups; ++g) {
+            const float s = f16 ? fp16_to_fp32(reinterpret_cast<const std::uint16_t*>(scale_bytes.data())[r * groups + g])
+                                : reinterpret_cast<const float*>(scale_bytes.data())[r * groups + g];
+            const std::size_t base = r * cols + g * group_size;
+            for (std::size_t c = 0; c < group_size; ++c) {
+                const std::size_t off = base + c;
+                const std::uint8_t nib = (packed[off / 2] >> ((off & 1U) * 4U)) & 0x0FU;
+                const int q = nib >= 8 ? static_cast<int>(nib) - 16 : static_cast<int>(nib);
+                out[off] = static_cast<float>(q) * s;
+            }
+        }
+    }
+    return require(Tensor::from_host({static_cast<std::int64_t>(rows), static_cast<std::int64_t>(cols)},
+                                     std::span<const float>(out), tensor::Device::cpu()));
+}
 auto get(const YAML::Node& config, const char* key) -> std::int32_t { return config[key].as<std::int32_t>(); }
 
 auto intermediate_size(const YAML::Node& config) -> std::int32_t {
@@ -176,7 +225,30 @@ auto Inkling2VisionImpl::state_mapping_specs() const -> std::vector<checkpoint::
 // The checkpoint rotates interleaved (even, odd) channel pairs; reordering each query and key head to
 // [even channels, odd channels] turns that into the half-split rotation `ops::Context::rotary` applies.
 auto Inkling2VisionImpl::set_checkpoint(const checkpoint::Weights& weights) -> Result<void> {
-    auto state = prepare_checkpoint(weights);
+    std::optional<checkpoint::Weights> expanded;
+    try {
+        bool has_q4_vision = false;
+        for (const auto& name : weights.names()) {
+            if (name.starts_with(Q4_VISION_PREFIX) && name.ends_with(".values")) {
+                has_q4_vision = true;
+                break;
+            }
+        }
+        if (has_q4_vision) {
+            expanded.emplace(require(weights.mapped({})));
+            for (const auto& name : weights.names()) {
+                if (!name.starts_with(Q4_VISION_PREFIX) || !name.ends_with(".values")) continue;
+                const auto suffix = name.substr(Q4_VISION_PREFIX.size(),
+                                                name.size() - Q4_VISION_PREFIX.size() - std::string_view(".values").size());
+                const auto vals = require(weights.tensor(name));
+                const auto scs = require(weights.tensor(std::string(Q4_VISION_PREFIX) + suffix + ".scales"));
+                require(expanded->add(std::string(VISION_PREFIX) + suffix, unpack_q4_g32(vals, scs)));
+            }
+        }
+    } catch (const ops::Failure& error) {
+        return std::unexpected(error.error());
+    }
+    auto state = prepare_checkpoint(expanded ? *expanded : weights);
     if (!state) return std::unexpected(std::move(state.error()));
     try {
         const auto hidden = static_cast<std::size_t>(impl_->hidden);

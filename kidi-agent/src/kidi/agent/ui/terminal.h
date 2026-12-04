@@ -28,7 +28,8 @@ public:
     Terminal(const Terminal&) = delete;
     auto operator=(const Terminal&) -> Terminal& = delete;
     auto interactive() const -> bool;
-    auto run_interactive(std::function<int()> worker, std::function<void()> interrupt) -> int;
+    auto run_interactive(std::function<int()> worker, std::function<void()> interrupt,
+                         std::function<bool()> background = {}) -> int;
     auto read(std::string_view prompt, bool remember = true) -> Result<TerminalInput>;
     auto label(std::string_view text, std::string_view color) const -> std::string;
     auto write(std::string_view text, TerminalTone tone = TerminalTone::DEFAULT) -> void;

@@ -11,20 +11,6 @@ auto invalid(std::string message) -> std::unexpected<Error> {
     return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, std::move(message)});
 }
 
-auto role_name(Role role) -> const char* {
-    switch (role) {
-        case Role::SYSTEM:
-            return "system";
-        case Role::USER:
-            return "user";
-        case Role::ASSISTANT:
-            return "assistant";
-        case Role::TOOL:
-            return "tool";
-    }
-    return "invalid";
-}
-
 auto parse_reply(const Json& body, bool allow_truncated, std::size_t max_tokens) -> Result<Message> {
     if (!body.contains("choices") || !body["choices"].is_array() || body["choices"].size() != 1)
         return invalid("chat response must contain exactly one choice");
@@ -110,7 +96,7 @@ auto encode_request(const ChatClientOptions& options, std::span<const Message> m
             request["reasoning_effort"] = options.reasoning_effort;
         }
         for (const auto& message : messages) {
-            Json item{{"role", role_name(message.role)}, {"content", message.content}};
+            Json item{{"role", to_string(message.role)}, {"content", message.content}};
             if (!message.images.empty()) {
                 item["content"] = Json::array({{{"type", "text"}, {"text", message.content}}});
                 for (const auto& image : message.images)

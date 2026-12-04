@@ -4,8 +4,24 @@
 #include "kidi/agent/text.h"
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <thread>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <liteapp/process/child_groups.h>
+#include <liteapp/core/posix.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace kidi::agent::net {
 namespace {
@@ -57,20 +73,40 @@ auto reply_for(const HttpResponse& response, std::uint64_t id) -> std::optional<
 
 } // namespace
 
+struct StdioMcpProcess {
+    virtual ~StdioMcpProcess() = default;
+    virtual auto send(const Json& message) -> Result<void> {
+        (void)message;
+        return failure(ErrorCode::UNSUPPORTED, "stdio MCP servers require POSIX");
+    }
+    virtual auto receive(std::uint64_t id, std::stop_token stop, std::chrono::seconds timeout) -> Result<Json> {
+        (void)id;
+        (void)stop;
+        (void)timeout;
+        return failure(ErrorCode::UNSUPPORTED, "stdio MCP servers require POSIX");
+    }
+};
+
 McpServer::McpServer(McpServerOptions options) : options_(std::move(options)) {
-    if (!options_.transport) options_.transport = curl_transport();
-    if (!options_.credentials) options_.credentials = std::make_shared<CredentialStore>();
+    if (!is_stdio()) {
+        if (!options_.transport) options_.transport = curl_transport();
+        if (!options_.credentials) options_.credentials = std::make_shared<CredentialStore>();
+    }
 }
+
+McpServer::~McpServer() = default;
 
 auto McpServer::create(McpServerOptions options) -> std::shared_ptr<McpServer> {
     return std::shared_ptr<McpServer>(new McpServer(std::move(options)));
 }
 
 auto McpServer::signed_in() const -> bool {
+    if (is_stdio()) return true;
     return options_.credentials->get(options_.url).has_value();
 }
 
 auto McpServer::setup() -> std::shared_ptr<const ToolSetup> {
+    if (is_stdio()) return nullptr;
     auto self = shared_from_this();
     return std::make_shared<const ToolSetup>(ToolSetup{
         options_.service,
@@ -155,8 +191,245 @@ auto McpServer::post(const Json& message, const std::string& token, std::stop_to
     return options_.transport(request, stop);
 }
 
+#if defined(__unix__) || defined(__APPLE__)
+namespace {
+
+constexpr std::size_t MAX_STDIO_BUFFER_BYTES = 16 * 1024 * 1024;
+
+class PosixStdioProcess final : public StdioMcpProcess {
+public:
+    static auto start(const std::vector<std::string>& command, const std::filesystem::path& cwd,
+                      const std::string& service) -> Result<std::unique_ptr<StdioMcpProcess>> {
+        if (command.empty() || command.front().empty())
+            return failure(ErrorCode::INVALID_ARGUMENT, service + ": missing command");
+        int in_socks[2]{-1, -1};
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, in_socks) < 0)
+            return failure(ErrorCode::IO, service + ": create stdin: " + std::strerror(errno));
+        liteapp::posix::FileDescriptor stdin_parent(in_socks[0]);
+        liteapp::posix::FileDescriptor stdin_child(in_socks[1]);
+        if (::fcntl(stdin_parent.get(), F_SETFD, FD_CLOEXEC) < 0 || ::fcntl(stdin_child.get(), F_SETFD, FD_CLOEXEC) < 0)
+            return failure(ErrorCode::IO, service + ": configure stdin: " + std::strerror(errno));
+
+        int out_pipe[2]{-1, -1};
+        if (::pipe(out_pipe) < 0) return failure(ErrorCode::IO, service + ": create stdout: " + std::strerror(errno));
+        liteapp::posix::FileDescriptor stdout_parent(out_pipe[0]);
+        liteapp::posix::FileDescriptor stdout_child(out_pipe[1]);
+        if (::fcntl(stdout_parent.get(), F_SETFD, FD_CLOEXEC) < 0 ||
+            ::fcntl(stdout_child.get(), F_SETFD, FD_CLOEXEC) < 0)
+            return failure(ErrorCode::IO, service + ": configure stdout: " + std::strerror(errno));
+
+        std::filesystem::path stderr_path;
+        liteapp::posix::FileDescriptor stderr_fd;
+        std::error_code ec;
+        if (const auto temp = std::filesystem::temp_directory_path(ec); !ec) {
+            auto pattern = (temp / "kidi-mcp-stderr-XXXXXX").string();
+            const int fd = ::mkstemp(pattern.data());
+            if (fd >= 0) {
+                ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+                stderr_fd = liteapp::posix::FileDescriptor(fd);
+                stderr_path = pattern;
+            }
+        }
+        if (!stderr_fd) stderr_fd = liteapp::posix::FileDescriptor(::open("/dev/null", O_WRONLY | O_CLOEXEC));
+        if (!stderr_fd) return failure(ErrorCode::IO, service + ": open stderr: " + std::strerror(errno));
+
+        std::vector<char*> argv;
+        argv.reserve(command.size() + 1);
+        for (const auto& arg : command) argv.push_back(const_cast<char*>(arg.c_str()));
+        argv.push_back(nullptr);
+        const std::string cwd_str = cwd.empty() ? std::string{} : cwd.string();
+
+        const auto pid = ::fork();
+        if (pid < 0) {
+            if (!stderr_path.empty()) ::unlink(stderr_path.c_str());
+            return failure(ErrorCode::IO, service + ": fork failed: " + std::strerror(errno));
+        }
+        if (pid == 0) {
+            liteapp::posix::reset_child_signals();
+            if (::setpgid(0, 0) < 0) ::_exit(126);
+            if (!cwd_str.empty() && ::chdir(cwd_str.c_str()) < 0) ::_exit(126);
+            if (::dup2(stdin_child.get(), STDIN_FILENO) < 0 || ::dup2(stdout_child.get(), STDOUT_FILENO) < 0 ||
+                ::dup2(stderr_fd.get(), STDERR_FILENO) < 0)
+                ::_exit(126);
+            ::execvp(argv[0], argv.data());
+            ::_exit(127);
+        }
+        ::setpgid(pid, pid);
+        liteapp::process::register_child_group(pid);
+        auto proc = std::make_unique<PosixStdioProcess>();
+        proc->pid_ = pid;
+        proc->service_ = service;
+        proc->stdin_ = std::move(stdin_parent);
+        proc->stdout_ = std::move(stdout_parent);
+        proc->stderr_path_ = std::move(stderr_path);
+        return proc;
+    }
+
+    ~PosixStdioProcess() override {
+        stdin_.reset();
+        stdout_.reset();
+        if (pid_ > 0) {
+            // The unreaped leader reserves the group ID, so the group is killed and unregistered before the reap;
+            // the SIGKILL also stops helpers the server spawned (npx starts node, which may start a browser).
+            ::kill(-pid_, SIGTERM);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            while (std::chrono::steady_clock::now() < deadline) {
+                siginfo_t info{};
+                if (::waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG | WNOWAIT) != 0 ||
+                    info.si_pid != 0)
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            ::kill(-pid_, SIGKILL);
+            liteapp::process::unregister_child_group(pid_);
+            int status = 0;
+            while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
+            }
+            pid_ = -1;
+        }
+        if (!stderr_path_.empty()) ::unlink(stderr_path_.c_str());
+    }
+
+    auto send(const Json& message) -> Result<void> override {
+        std::string payload = message.dump();
+        payload.push_back('\n');
+        std::string_view view(payload);
+        while (!view.empty()) {
+            const auto count = ::send(stdin_.get(), view.data(), view.size(), MSG_NOSIGNAL);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0)
+                return failure(ErrorCode::IO, service_ + ": failed to write to stdio server: " + std::strerror(errno));
+            view.remove_prefix(static_cast<std::size_t>(count));
+        }
+        return {};
+    }
+
+    auto receive(std::uint64_t id, std::stop_token stop, std::chrono::seconds timeout) -> Result<Json> override {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        for (;;) {
+            if (auto found = pop_matching(id)) return *found;
+            if (stop.stop_requested()) return cancelled();
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return failure(ErrorCode::IO, service_ + " timed out waiting for reply");
+            const auto remaining_ms = std::min<int>(
+                100, static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+            pollfd ready{.fd = stdout_.get(), .events = POLLIN, .revents = 0};
+            const auto polled = ::poll(&ready, 1, std::max(1, remaining_ms));
+            if (polled < 0 && errno == EINTR) continue;
+            if (polled < 0) return failure(ErrorCode::IO, service_ + ": poll failed: " + std::strerror(errno));
+            if (polled == 0) continue;
+            std::array<char, 8192> chunk{};
+            const auto count = ::read(stdout_.get(), chunk.data(), chunk.size());
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) {
+                std::string detail = stderr_tail();
+                return failure(ErrorCode::IO,
+                               service_ + " stdio server exited unexpectedly" + (detail.empty() ? "" : ": " + detail));
+            }
+            if (buffer_.size() + static_cast<std::size_t>(count) > MAX_STDIO_BUFFER_BYTES)
+                return failure(ErrorCode::IO, service_ + " stdio response exceeded 16 MiB");
+            buffer_.append(chunk.data(), static_cast<std::size_t>(count));
+        }
+    }
+
+private:
+    auto pop_matching(std::uint64_t id) -> std::optional<Json> {
+        for (;;) {
+            const auto newline = buffer_.find('\n');
+            if (newline == std::string::npos) return std::nullopt;
+            auto line = buffer_.substr(0, newline);
+            buffer_.erase(0, newline + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            auto parsed = Json::parse(line, nullptr, false);
+            if (parsed.is_object() && parsed.contains("id") && parsed["id"] == id) return parsed;
+        }
+    }
+
+    auto stderr_tail() const -> std::string {
+        if (stderr_path_.empty()) return {};
+        std::ifstream in(stderr_path_);
+        std::string text((std::istreambuf_iterator<char>(in)), {});
+        if (text.size() > 400) text = text.substr(text.size() - 400);
+        return std::string(utf8_prefix(text, 400));
+    }
+
+    pid_t pid_{-1};
+    std::string service_;
+    liteapp::posix::FileDescriptor stdin_;
+    liteapp::posix::FileDescriptor stdout_;
+    std::filesystem::path stderr_path_;
+    std::string buffer_;
+};
+
+auto start_stdio_process(const std::vector<std::string>& command, const std::filesystem::path& cwd,
+                         const std::string& service) -> Result<std::unique_ptr<StdioMcpProcess>> {
+    return PosixStdioProcess::start(command, cwd, service);
+}
+
+} // namespace
+#else
+namespace {
+auto start_stdio_process(const std::vector<std::string>&, const std::filesystem::path&, const std::string&)
+    -> Result<std::unique_ptr<StdioMcpProcess>> {
+    return failure(ErrorCode::UNSUPPORTED, "stdio MCP servers require POSIX");
+}
+} // namespace
+#endif
+
+auto McpServer::stdio_request(const std::string& method, Json params, std::stop_token stop,
+                              std::chrono::seconds timeout) -> Result<Json> {
+    const std::lock_guard lock(mutex_);
+    if (!stdio_) {
+        auto started = start_stdio_process(options_.command, options_.working_directory, options_.service);
+        if (!started) return std::unexpected(started.error());
+        stdio_ = std::move(*started);
+        initialized_ = false;
+    }
+    const auto send_rpc = [&](const std::string& rpc_method, const Json& rpc_params,
+                              std::chrono::seconds rpc_timeout) -> Result<Json> {
+        const auto id = next_id_++;
+        if (auto sent = stdio_->send({{"jsonrpc", "2.0"}, {"id", id}, {"method", rpc_method}, {"params", rpc_params}});
+            !sent) {
+            stdio_.reset();
+            initialized_ = false;
+            return std::unexpected(sent.error());
+        }
+        auto reply = stdio_->receive(id, stop, rpc_timeout);
+        if (!reply) {
+            if (!stop.stop_requested()) {
+                stdio_.reset();
+                initialized_ = false;
+            }
+            return std::unexpected(reply.error());
+        }
+        if (reply->contains("error")) {
+            const auto& error = (*reply)["error"];
+            const auto message = error.is_object() ? error.value("message", error.dump()) : error.dump();
+            return failure(ErrorCode::RUNTIME, options_.service + " reported an error: " + message);
+        }
+        return reply->value("result", Json::object());
+    };
+    if (!initialized_) {
+        auto init = send_rpc("initialize",
+                             {{"protocolVersion", PROTOCOL_VERSION},
+                              {"capabilities", Json::object()},
+                              {"clientInfo", {{"name", "kidi-agent"}, {"version", "1.0"}}}},
+                             20s);
+        if (!init) return std::unexpected(init.error());
+        protocol_version_ = init->value("protocolVersion", PROTOCOL_VERSION);
+        if (auto notified = stdio_->send({{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}}); !notified) {
+            stdio_.reset();
+            return std::unexpected(notified.error());
+        }
+        initialized_ = true;
+    }
+    return send_rpc(method, params, timeout);
+}
+
 auto McpServer::request(const std::string& method, Json params, std::stop_token stop, std::chrono::seconds timeout)
     -> Result<Json> {
+    if (is_stdio()) return stdio_request(method, std::move(params), stop, timeout);
     for (int attempt = 0;; ++attempt) {
         if (method != "initialize") {
             bool ready;
@@ -250,11 +523,18 @@ auto McpServer::call_tool(const std::string& name, Json arguments, std::stop_tok
     McpToolResult output;
     output.is_error = result->value("isError", false);
     if (const auto content = result->find("content"); content != result->end() && content->is_array())
-        for (const auto& block : *content)
-            if (block.is_object() && block.value("type", "") == "text") {
+        for (const auto& block : *content) {
+            if (!block.is_object()) continue;
+            const auto type = block.value("type", std::string{});
+            if (type == "text") {
                 if (!output.text.empty()) output.text += '\n';
                 output.text += block.value("text", "");
+            } else if (type == "image") {
+                const auto mime = block.value("mimeType", std::string{});
+                const auto data = block.value("data", std::string{});
+                if (!mime.empty() && !data.empty()) output.images.push_back("data:" + mime + ";base64," + data);
             }
+        }
     if (const auto structured = result->find("structuredContent"); structured != result->end())
         output.structured = *structured;
     return output;
@@ -266,6 +546,12 @@ auto mcp_servers(const std::map<std::string, McpServerConfig, std::less<>>& serv
     if (!options.credentials) options.credentials = std::make_shared<CredentialStore>();
     McpServers result;
     for (const auto& [key, server] : servers) {
+        if (!server.enabled) continue;
+        if (!server.command.empty()) {
+            result.emplace(key, McpServer::create(
+                                    {.command = server.command, .service = server.name.empty() ? key : server.name}));
+            continue;
+        }
         result.emplace(key, McpServer::create({.url = server.url,
                                                .service = server.name.empty() ? key : server.name,
                                                .transport = options.transport,
@@ -288,12 +574,13 @@ auto valid_tool_name(std::string_view name) -> bool {
     });
 }
 
-// One remote tool as an agent tool: network capability, the server's sign-in as its setup, bounded output.
+// One MCP tool as an agent tool: EXECUTE for local stdio servers, NETWORK (+ OAuth setup) for remote HTTP servers.
 auto remote_tool(ToolSpec spec, std::shared_ptr<McpServer> server, std::string name) -> Tool {
     auto setup = server->setup();
+    const auto capability = server->is_stdio() ? Capability::EXECUTE : Capability::NETWORK;
     return Tool{.spec = std::move(spec),
-                .capability = Capability::NETWORK,
-                .invoke = [server, name](const Json& args, std::stop_token stop) -> Result<std::string> {
+                .capability = capability,
+                .invoke = [server, name](const Json& args, std::stop_token stop) -> Result<ToolOutput> {
                     auto reply = server->call_tool(name, args, stop, std::chrono::seconds(120));
                     if (!reply) return std::unexpected(reply.error());
                     auto text =
@@ -304,7 +591,7 @@ auto remote_tool(ToolSpec spec, std::shared_ptr<McpServer> server, std::string n
                     if (text.size() > MAX_OUTPUT) {
                         text = std::string(utf8_prefix(text, MAX_OUTPUT)) + "\n[cut to 32 KB]";
                     }
-                    return text;
+                    return ToolOutput{std::move(text), std::move(reply->images)};
                 },
                 .setup = std::move(setup)};
 }
@@ -320,8 +607,13 @@ auto default_cache_path() -> std::filesystem::path {
 
 auto mcp_tool_discovery(std::map<std::string, McpServerConfig, std::less<>> config, McpServers servers,
                         std::shared_ptr<CredentialStore> cache) -> ToolDiscovery {
-    if (!cache) cache = std::make_shared<CredentialStore>(default_cache_path());
-    return [config = std::move(config), servers = std::move(servers), cache](
+    return mcp_tool_discovery(std::move(config), std::move(servers), DiscoveryOptions{.cache = std::move(cache)});
+}
+
+auto mcp_tool_discovery(std::map<std::string, McpServerConfig, std::less<>> config, McpServers servers,
+                        DiscoveryOptions options) -> ToolDiscovery {
+    if (!options.cache) options.cache = std::make_shared<CredentialStore>(default_cache_path());
+    return [config = std::move(config), servers = std::move(servers), options = std::move(options)](
                const DiscoveryPrompts& prompts, const std::vector<std::string>& taken_names,
                std::stop_token stop) -> std::vector<Tool> {
         const auto notice = [&](const std::string& text) {
@@ -330,15 +622,30 @@ auto mcp_tool_discovery(std::map<std::string, McpServerConfig, std::less<>> conf
         std::vector<Tool> tools;
         std::vector<std::string> taken = taken_names;
         for (const auto& [key, server_config] : config) {
+            if (!server_config.enabled) continue;
             if (!server_config.include_all && server_config.include.empty()) continue;
-            const auto found = servers.find(key);
-            if (found == servers.end()) continue;
-            const auto& server = found->second;
+            const bool is_stdio = !server_config.command.empty();
+            if (is_stdio && !options.allow_execute) continue;
+            if (!is_stdio && !options.allow_network) continue;
+            std::shared_ptr<McpServer> server;
+            std::string cache_key;
+            if (is_stdio) {
+                // Each session gets its own stdio server process so parallel sessions never collide.
+                server = McpServer::create({.command = server_config.command,
+                                            .working_directory = options.workspace,
+                                            .service = server_config.name.empty() ? key : server_config.name});
+                cache_key = "stdio:" + Json(server_config.command).dump();
+            } else {
+                const auto found = servers.find(key);
+                if (found == servers.end()) continue;
+                server = found->second;
+                cache_key = server_config.url;
+            }
             const auto& service = server->service();
             const auto before = tools.size();
             // The tool list comes from the cache while it is fresh; otherwise from the server, which must be
-            // connected first.
-            const auto cached = cache->get(server_config.url);
+            // connected first (for HTTP) or started (for stdio).
+            const auto cached = options.cache->get(cache_key);
             const auto age = now_seconds() - (cached ? cached->value("listed_at", std::int64_t{0}) : 0);
             std::optional<Json> listed;
             if (cached && age >= 0 && age < TOOL_LIST_LIFETIME && cached->contains("tools"))
@@ -365,9 +672,11 @@ auto mcp_tool_discovery(std::map<std::string, McpServerConfig, std::less<>> conf
                 auto fresh = server->list_tools(stop);
                 if (fresh) {
                     listed = *fresh;
-                    if (auto saved = cache->put(server_config.url, {{"listed_at", now_seconds()}, {"tools", *fresh}});
-                        !saved)
-                        notice(saved.error().message);
+                    if (options.save_cache)
+                        if (auto saved =
+                                options.cache->put(cache_key, {{"listed_at", now_seconds()}, {"tools", *fresh}});
+                            !saved)
+                            notice(saved.error().message);
                 } else if (cached && cached->contains("tools")) {
                     listed = (*cached)["tools"];
                     notice("Could not refresh " + service + "'s tools (" + fresh.error().message +

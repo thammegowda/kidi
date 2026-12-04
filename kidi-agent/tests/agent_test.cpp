@@ -1,4 +1,5 @@
 #include "kidi/agent/agent.h"
+#include "kidi/agent/chat/repetition.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -9,9 +10,9 @@ namespace {
 auto test_tool(int& calls, Capability capability = Capability::WRITE) -> Tool {
     return {{"edit", "test edit", {{"type", "object"}}},
             capability,
-            [&calls](const Json&, std::stop_token) -> Result<std::string> {
+            [&calls](const Json&, std::stop_token) -> Result<ToolOutput> {
                 ++calls;
-                return std::string("edited");
+                return ToolOutput{"edited"};
             }};
 }
 
@@ -254,7 +255,7 @@ TEST(Agent, UnknownAndFailedTools) {
     std::vector<Message> history;
     std::vector<Event> events;
     Tool tool{
-        {"fail", "fails", Json::object()}, Capability::READ, [](const Json&, std::stop_token) -> Result<std::string> {
+        {"fail", "fails", Json::object()}, Capability::READ, [](const Json&, std::stop_token) -> Result<ToolOutput> {
             return std::unexpected(Error{ErrorCode::IO, "disk error"});
         }};
     Provider provider = [&](std::span<const Message> messages, auto, std::stop_token) -> Result<Message> {
@@ -299,10 +300,10 @@ TEST(Agent, CancelPairsWholeBatch) {
     int calls = 0;
     Tool tool{{"cancel", "cancel", Json::object()},
               Capability::READ,
-              [&](const Json&, std::stop_token) -> Result<std::string> {
+              [&](const Json&, std::stop_token) -> Result<ToolOutput> {
                   ++calls;
                   source.request_stop();
-                  return std::string("cancelled after effect");
+                  return ToolOutput{"cancelled after effect"};
               }};
     Provider provider = [](auto, auto, std::stop_token) -> Result<Message> {
         return Message{.role = Role::ASSISTANT,
@@ -339,7 +340,7 @@ TEST(Agent, HistoryAndOutputBudgets) {
     options.max_tool_output_bytes = 8;
     Tool tool{{"large", "large output", Json::object()},
               Capability::READ,
-              [](const Json&, std::stop_token) -> Result<std::string> { return std::string(1000, 'x'); }};
+              [](const Json&, std::stop_token) -> Result<ToolOutput> { return ToolOutput{std::string(1000, 'x')}; }};
     std::string expected_error = "max_tool_output_bytes";
     calls = 0;
     provider = [&](std::span<const Message> messages, auto, std::stop_token) -> Result<Message> {
@@ -417,9 +418,9 @@ TEST(Agent, CompactsWithoutReplayingTools) {
     };
     Tool tool{{"large", "large output", Json::object()},
               Capability::READ,
-              [&](const Json&, std::stop_token) -> Result<std::string> {
+              [&](const Json&, std::stop_token) -> Result<ToolOutput> {
                   ++executions;
-                  return std::string(16000, 'x');
+                  return ToolOutput{std::string(16000, 'x')};
               }};
     std::vector<Message> history{{.role = Role::SYSTEM, .content = "Trusted rules"}};
     RunOptions options{.compact_prompt = "Summarize factual progress"};
@@ -508,9 +509,9 @@ TEST(Agent, CompactionLimitsAndLargeTask) {
     };
     Tool tool{{"large", "large output", Json::object()},
               Capability::READ,
-              [&](const Json&, std::stop_token) -> Result<std::string> {
+              [&](const Json&, std::stop_token) -> Result<ToolOutput> {
                   ++executions;
-                  return std::string(16000, 'x');
+                  return ToolOutput{std::string(16000, 'x')};
               }};
     RunOptions options{.compact_prompt = "Summarize", .max_compactions = 1};
     std::vector<Message> history;
@@ -572,6 +573,136 @@ TEST(Agent, LargeFirstRequestStillFits) {
     auto result = run_turn(copied, {}, history, std::string(13000, 'x'), {.compact_prompt = "Summarize"});
     ASSERT_TRUE(result) << result.error().message;
     EXPECT_EQ(result->compactions, 0);
+}
+
+TEST(Agent, ToolImagesBatchWindowCompactionAndNonVision) {
+    const std::string img = "data:image/png;base64,iVBORw0KGgo=";
+    Tool snap{{"snap", "take screenshot", Json::object()},
+              Capability::READ,
+              [&](const Json& args, std::stop_token) -> Result<ToolOutput> {
+                  if (args.value("huge", false))
+                      return ToolOutput{"huge", {"data:image/png;base64," + std::string(3 * 1024 * 1024, 'A')}};
+                  return ToolOutput{"shot " + args.value("id", ""), {img}};
+              }};
+    std::vector<Event> events;
+    Callbacks callbacks{.observe = [&](const Event& event) { events.push_back(event); }};
+
+    // Vision model: 3 screenshots across 2 turns -> single attachment per batch, sliding window keeps only 2 newest,
+    // silent reply after attachment still triggers continue_prompt.
+    int step = 0;
+    Provider vision_provider = [&](std::span<const Message> messages, auto, std::stop_token) -> Result<Message> {
+        ++step;
+        if (step == 1)
+            return Message{.role = Role::ASSISTANT,
+                           .tool_calls = {{"c1", "snap", {{"id", "1"}}}, {"c2", "snap", {{"id", "2"}}}}};
+        if (step == 2) {
+            // Attachment appears once after BOTH tool results, not between them.
+            EXPECT_GE(messages.size(), 5u);
+            if (messages.size() >= 5u) {
+                EXPECT_EQ(messages[messages.size() - 3].role, Role::TOOL);
+                EXPECT_EQ(messages[messages.size() - 2].role, Role::TOOL);
+                EXPECT_TRUE(messages.back().attachment);
+                EXPECT_EQ(messages.back().images.size(), 2u);
+            }
+            return Message{.role = Role::ASSISTANT, .tool_calls = {{"c3", "snap", {{"id", "3"}}}}};
+        }
+        if (step == 3) {
+            std::size_t total_images = 0;
+            for (const auto& message : messages) total_images += message.images.size();
+            EXPECT_EQ(total_images, 2u) << "history must hold at most 2 attachment images";
+            // Return empty reply once to verify continue_prompt fires after a trailing attachment.
+            return Message{.role = Role::ASSISTANT};
+        }
+        EXPECT_EQ(messages.back().content, "go on");
+        return Message{.role = Role::ASSISTANT, .content = "saw bug"};
+    };
+    vision_provider.vision = true;
+    vision_provider.context = counted;
+    vision_provider.summarize = [](auto, std::size_t, std::stop_token) -> Result<Message> {
+        return Message{.role = Role::ASSISTANT, .content = "earlier work"};
+    };
+
+    std::vector<Message> history{{.role = Role::SYSTEM, .content = "Rules"}};
+    RunOptions options{.continue_prompt = "go on", .compact_prompt = "Summarize"};
+    auto turn = run_turn(vision_provider, std::span(&snap, 1), history, "Find the visual bug", options, callbacks);
+    ASSERT_TRUE(turn) << turn.error().message;
+    EXPECT_EQ(turn->text, "saw bug");
+    EXPECT_EQ(std::ranges::count_if(events, [](const Event& e) { return e.kind == EventKind::ATTACHMENT; }), 2);
+
+    // Compaction keeps the real user task ("Find the visual bug"), not an attachment message,
+    // and preserves a trailing tool+attachment batch.
+    std::vector<Message> compact_hist{
+        {.role = Role::SYSTEM, .content = "Rules"},
+        {.role = Role::USER, .content = "Old task"},
+        {.role = Role::ASSISTANT, .content = std::string(16000, 'x')},
+        {.role = Role::USER, .content = "Real current task"},
+        {.role = Role::ASSISTANT, .tool_calls = {{"c9", "snap", {{"id", "9"}}}}},
+        {.role = Role::TOOL, .content = "shot 9", .tool_call_id = "c9"},
+        {.role = Role::USER, .content = "Image from call c9", .images = {img}, .attachment = true},
+    };
+    ASSERT_TRUE(compact_history(vision_provider, {}, compact_hist, options));
+    ASSERT_EQ(compact_hist.size(), 6u);
+    EXPECT_EQ(compact_hist[2].content, "Real current task");
+    EXPECT_EQ(compact_hist[4].tool_call_id, "c9");
+    EXPECT_TRUE(compact_hist[5].attachment);
+    EXPECT_EQ(compact_hist[5].images.size(), 1u);
+
+    // Non-vision model: receives no image parts and gets a note in the tool text.
+    Provider text_only = [&](std::span<const Message> messages, auto, std::stop_token) -> Result<Message> {
+        if (messages.back().role == Role::USER)
+            return Message{.role = Role::ASSISTANT, .tool_calls = {{"t1", "snap", {{"id", "1"}}}}};
+        EXPECT_EQ(messages.back().role, Role::TOOL);
+        EXPECT_NE(messages.back().content.find("cannot view images"), std::string::npos);
+        for (const auto& message : messages) EXPECT_TRUE(message.images.empty());
+        return Message{.role = Role::ASSISTANT, .content = "no vision"};
+    };
+    std::vector<Message> text_hist;
+    auto text_turn = run_turn(text_only, std::span(&snap, 1), text_hist, "check");
+    ASSERT_TRUE(text_turn) << text_turn.error().message;
+    EXPECT_EQ(text_turn->text, "no vision");
+
+    // Oversized image (>2 MiB decoded) is rejected as a tool error.
+    Provider huge_check = [&](std::span<const Message> messages, auto, std::stop_token) -> Result<Message> {
+        if (messages.back().role == Role::USER)
+            return Message{.role = Role::ASSISTANT, .tool_calls = {{"h1", "snap", {{"huge", true}}}}};
+        EXPECT_NE(messages.back().content.find("oversized image"), std::string::npos);
+        return Message{.role = Role::ASSISTANT, .content = "rejected"};
+    };
+    huge_check.vision = true;
+    std::vector<Message> huge_hist;
+    ASSERT_TRUE(run_turn(huge_check, std::span(&snap, 1), huge_hist, "check huge"));
+}
+
+TEST(Agent, RetriesOnceOnRepetitionLoopThenStops) {
+    int calls = 0;
+    std::vector<Event> events;
+    Callbacks callbacks{.observe = [&](const Event& e) { events.push_back(e); }};
+    Provider recovers = [&](std::span<const Message> messages, auto, std::stop_token) -> Result<Message> {
+        if (++calls == 1)
+            return std::unexpected(Error{ErrorCode::RUNTIME, std::string(chat::REPETITION_LOOP_MARKER) + " in reasoning"});
+        EXPECT_NE(messages.back().content.find("repetition loop"), std::string::npos);
+        return Message{.role = Role::ASSISTANT, .content = "fixed handler"};
+    };
+    std::vector<Message> history;
+    const auto ok = run_turn(recovers, {}, history, "fix click handler", {}, callbacks);
+    ASSERT_TRUE(ok) << ok.error().message;
+    EXPECT_EQ(ok->text, "fixed handler");
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(history.size(), 2u) << "transient retry nudge must not be persisted in history";
+    EXPECT_EQ(std::ranges::count_if(events, [](const Event& e) { return e.kind == EventKind::REPETITION_RETRY; }), 1);
+
+    // A second consecutive repetition loop stops cleanly instead of retrying forever.
+    int stuck_calls = 0;
+    Provider stuck = [&](auto, auto, std::stop_token) -> Result<Message> {
+        ++stuck_calls;
+        return std::unexpected(Error{ErrorCode::RUNTIME, std::string(chat::REPETITION_LOOP_MARKER) + " in reasoning"});
+    };
+    std::vector<Message> stuck_history;
+    const auto failed = run_turn(stuck, {}, stuck_history, "fix click handler");
+    ASSERT_FALSE(failed);
+    EXPECT_TRUE(chat::is_repetition_loop_error(failed.error()));
+    EXPECT_EQ(stuck_calls, 2);
+    EXPECT_EQ(stuck_history.size(), 1u);
 }
 
 } // namespace

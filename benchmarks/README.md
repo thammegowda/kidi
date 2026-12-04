@@ -17,6 +17,7 @@ belong under `.cache/`.
 
 | Area | Purpose |
 |---|---|
+| [Agent](agent/README.md) | Fast HumanEval pass@1 and end-to-end `kidi agent` SWE-bench Verified harnesses |
 | [CPU](cpu/) | Stable native reference fixtures |
 | [Gemma 4](gemma4/) | Whole-model runtime and quality probes |
 | [Metal](metal/) | Operator lowering and packed-kernel measurements |
@@ -96,7 +97,7 @@ perplexity:
 ```bash
 build-release/kidi_eval_kl -m MODEL --backend mps --precision checkpoint \
   -i prompts.jsonl --save-ref .cache/benchmarks/ref.bin
-build-release/kidi_eval_kl -m MODEL --backend mps --precision vq3d-hybrid \
+build-release/kidi_eval_kl -m MODEL --backend mps --precision vq3d-compact \
   -i prompts.jsonl --ref .cache/benchmarks/ref.bin
 ```
 

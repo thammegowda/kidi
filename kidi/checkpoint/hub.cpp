@@ -1,6 +1,7 @@
 #include "kidi/checkpoint/hub.h"
 #include "kidi/checkpoint/config.h"
 #include "kidi/checkpoint/weights.h"
+#include "kidi/log/log.h"
 
 #include <algorithm>
 #include <array>
@@ -312,7 +313,7 @@ auto Hub::download(std::string_view reference) const -> Result<std::filesystem::
         if (status.error().code != ErrorCode::IO) return std::unexpected(status.error());
     }
 
-    std::cerr << "[kidi] Resolving @" << reference << " in " << local_.string() << '\n' << std::flush;
+    log::info("resolving @{} in {}", reference, local_.string());
     std::vector<std::string> metadata_cmd{"hf",          "download",    std::string(model_id),
                                           "config.json", "--local-dir", directory->string()};
     if (!revision.empty()) {
@@ -374,7 +375,7 @@ auto Hub::download(std::string_view reference) const -> Result<std::filesystem::
         }
     }
     if (auto valid = validate_downloaded_package(*directory, reference); !valid) return std::unexpected(valid.error());
-    std::cerr << "[kidi] Model ready: " << directory->string() << '\n' << std::flush;
+    log::info("model ready: {}", directory->string());
     return *directory;
 }
 

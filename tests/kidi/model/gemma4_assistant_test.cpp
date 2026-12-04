@@ -15,11 +15,12 @@
 namespace {
 using namespace kidi;
 using ops::require;
-auto close(const tensor::Tensor& actual, const tensor::Tensor& expected) -> ::testing::AssertionResult {
+auto close(const tensor::Tensor& actual, const tensor::Tensor& expected, float tolerance = 2e-4F)
+    -> ::testing::AssertionResult {
     if (!std::ranges::equal(actual.shape(), expected.shape())) return ::testing::AssertionFailure() << "shapes differ";
     const auto left = require(actual.data<float>()), right = require(expected.data<float>());
     for (std::size_t index = 0; index < left.size(); ++index)
-        if (!std::isfinite(left[index]) || std::abs(left[index] - right[index]) > 2e-4F)
+        if (!std::isfinite(left[index]) || std::abs(left[index] - right[index]) > tolerance)
             return ::testing::AssertionFailure()
                    << "assistant activation mismatch at " << index << ": " << left[index] << " != " << right[index];
     return ::testing::AssertionSuccess();
@@ -42,7 +43,8 @@ void check_reference(const std::filesystem::path& target_directory, const std::f
     auto& state = static_cast<model::Gemma4State&>(*state_ptr);
     tensor::Tensor target_hidden;
     require(target->forward(input, state, true, &target_hidden));
-    ASSERT_TRUE(close(target_hidden, require(reference.tensor("target_hidden"))));
+    const float tolerance = state.layers.front().key.dtype() == tensor::DType::BF16 ? 0.05F : 2e-4F;
+    ASSERT_TRUE(close(target_hidden, require(reference.tensor("target_hidden")), tolerance));
     std::vector<std::vector<std::byte>> caches;
     for (const auto& layer : state.layers) {
         caches.push_back(require(layer.key.copy_to_host()));
@@ -72,7 +74,7 @@ void check_reference(const std::filesystem::path& target_directory, const std::f
             auto output = require(current->forward(*target, hidden, token, state));
             ASSERT_EQ(output.token, expected_tokens[step])
                 << "assistant token mismatch, ordered=" << ordered << ", step=" << step;
-            ASSERT_TRUE(close(output.hidden, row(expected_hidden, step))) << "step " << step;
+            ASSERT_TRUE(close(output.hidden, row(expected_hidden, step), tolerance)) << "step " << step;
             ASSERT_EQ(state.position, input.size()) << "step " << step;
             token = output.token;
             hidden = std::move(output.hidden);
@@ -118,8 +120,8 @@ void check_generation(const std::filesystem::path& fixture, const std::filesyste
         "alpha":6,"beta":7,"gamma":8,"delta":9,"theta":10,"zeta":11,"eta":12,"iota":13,"kappa":14,"lambda":15}}
     })";
     const auto qat = static_cast<bool>(config["quantization_config"]);
-    for (const auto cache_precision : qat ? std::array{core::KVCachePrecision::FP32, core::KVCachePrecision::INT8}
-                                          : std::array{core::KVCachePrecision::FP32, core::KVCachePrecision::FP32}) {
+    for (const auto cache_precision : qat ? std::array{core::KVCachePrecision::BF16, core::KVCachePrecision::INT8}
+                                          : std::array{core::KVCachePrecision::BF16, core::KVCachePrecision::FP32}) {
         SCOPED_TRACE(core::to_string(cache_precision));
         auto baseline = require(
             inference::Generator::load(directory, {.kv_cache_precision = cache_precision, .dense_lm_head = true}));

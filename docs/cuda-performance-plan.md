@@ -12,7 +12,7 @@ limitations. Earlier milestone plans and experiment logs remain in Git history.
   cuBLAS and embeds `sm_80` and `sm_90` code; see the [CUDA build notes](../README-dev.md#cuda).
 - Select a GPU with `--backend cuda:N`. There is no silent CPU operator fallback; unsupported alignments and layouts use
   slower CUDA reference kernels.
-- Precision is chosen with `--precision {checkpoint,bf16,q8,q4,vq3d-hybrid}`. On CUDA, `q8` is the W8A16 path, and
+- Precision is chosen with `--precision {checkpoint,bf16,q8,q4,vq3d-compact}`. On CUDA, `q8` is the W8A16 path, and
   `checkpoint` runs native packed INT8 checkpoints on the W8A8 path.
 
 ## Supported Paths

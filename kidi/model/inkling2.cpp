@@ -1,6 +1,7 @@
 #include "kidi/model/inkling2.h"
 #include "kidi/ops/cpu_kernels.h"
 #include "kidi/ops/quantization.h"
+#include "kidi/runtime/ynn/graph.h"
 
 #include <algorithm>
 #include <bit>
@@ -16,6 +17,7 @@ using tensor::Tensor;
 namespace {
 constexpr std::string_view PREFIX = "model.llm.";
 constexpr std::string_view PACKED_PREFIX = "kidi.cpu.packed.";
+constexpr std::string_view Q4_PACKED_PREFIX = "kidi.q4.packed.";
 constexpr std::array STREAMS{"attn", "k", "v", "mlp"};
 constexpr float EPSILON = 1e-6F;
 constexpr std::int32_t CONV_WIDTH = 4;
@@ -33,6 +35,114 @@ auto cpu_projection(std::string_view name) -> bool {
         "rel_logits_proj.proj_t", "down_weight",   "gain_forget_weight", "gate.weight"};
     return name == "unembed.weight" ||
            std::ranges::any_of(SUFFIXES, [&](std::string_view suffix) { return name.ends_with(suffix); });
+}
+
+auto q4_dense_projection(std::string_view name) -> bool {
+    constexpr std::array<std::string_view, 5> SUFFIXES{"qrg_sink.weight", "wkv_dv.weight", "wk_taps.weight",
+                                                       "wv_taps.weight", "wo_ud.weight"};
+    return name == "unembed.weight" ||
+           std::ranges::any_of(SUFFIXES, [&](std::string_view suffix) { return name.ends_with(suffix); });
+}
+
+auto fp32_to_fp16(float value) -> std::uint16_t {
+    const auto bits = std::bit_cast<std::uint32_t>(value);
+    const std::uint16_t sign = static_cast<std::uint16_t>((bits >> 16) & 0x8000U);
+    int exp = static_cast<int>((bits >> 23) & 0xFFU) - 127 + 15;
+    std::uint32_t mant = bits & 0x7FFFFFU;
+    if (exp <= 0) {
+        if (exp < -10) return sign;
+        mant |= 0x800000U;
+        const int shift = 14 - exp;
+        const std::uint32_t half = std::uint32_t{1} << (shift - 1);
+        return static_cast<std::uint16_t>(sign | ((mant + half + ((mant >> shift) & 1U)) >> shift));
+    }
+    if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7BFFU);
+    mant += 0xFFFU + ((mant >> 13) & 1U);
+    if (mant & 0x800000U) {
+        mant = 0;
+        if (++exp >= 31) return static_cast<std::uint16_t>(sign | 0x7BFFU);
+    }
+    return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exp) << 10) | (mant >> 13));
+}
+
+auto fp16_to_fp32(std::uint16_t h) -> float {
+    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000U) << 16;
+    const std::uint32_t exp = (h >> 10) & 0x1FU;
+    const std::uint32_t mant = h & 0x3FFU;
+    if (exp == 0) {
+        if (mant == 0) return std::bit_cast<float>(sign);
+        return std::ldexp(static_cast<float>(mant), -24) * (sign ? -1.F : 1.F);
+    }
+    if (exp == 31) return std::bit_cast<float>(sign | 0x7F800000U | (mant << 13));
+    return std::bit_cast<float>(sign | ((exp + 112U) << 23) | (mant << 13));
+}
+
+/// Packs a host BF16/F32 matrix [rows, width] into symmetric INT4 (-7..+7) with MSE outlier clipping and F16 scales.
+auto pack_q4_mse(const Tensor& weight, std::int32_t group_size = 32) -> ops::PackedWeight {
+    const auto rows = static_cast<std::size_t>(weight.size(0));
+    const auto width = static_cast<std::size_t>(weight.size(1));
+    const auto groups = width / static_cast<std::size_t>(group_size);
+    auto values = require(Tensor::zeros({static_cast<std::int64_t>(rows), static_cast<std::int64_t>(width / 2)},
+                                        DType::U8, tensor::Device::cpu()));
+    auto scales = require(Tensor::empty({static_cast<std::int64_t>(rows), static_cast<std::int64_t>(groups)},
+                                        DType::F16, tensor::Device::cpu()));
+    const auto src_bytes = require(std::as_const(weight).host_bytes());
+    const bool is_bf16 = weight.dtype() == DType::BF16;
+    auto* packed = require(values.data<std::uint8_t>()).data();
+    auto* scale_f16 = reinterpret_cast<std::uint16_t*>(require(scales.host_bytes()).data());
+    constexpr std::array<float, 9> FRACS{0.70F, 0.74F, 0.78F, 0.82F, 0.86F, 0.90F, 0.94F, 0.97F, 1.00F};
+    require(runtime::ynn::parallel_ranges(rows, 32, [&](std::size_t first, std::size_t last) {
+        std::vector<float> buf(static_cast<std::size_t>(group_size));
+        for (std::size_t row = first; row < last; ++row)
+            for (std::size_t group = 0; group < groups; ++group) {
+                const auto base = row * width + group * static_cast<std::size_t>(group_size);
+                float amax = 0.F;
+                if (is_bf16) {
+                    const auto* raw = reinterpret_cast<const std::uint16_t*>(src_bytes.data()) + base;
+                    for (std::int32_t c = 0; c < group_size; ++c) {
+                        const float v = std::bit_cast<float>(static_cast<std::uint32_t>(raw[c]) << 16);
+                        buf[static_cast<std::size_t>(c)] = v;
+                        amax = std::max(amax, std::abs(v));
+                    }
+                } else {
+                    const auto* raw = reinterpret_cast<const float*>(src_bytes.data()) + base;
+                    for (std::int32_t c = 0; c < group_size; ++c) {
+                        buf[static_cast<std::size_t>(c)] = raw[c];
+                        amax = std::max(amax, std::abs(raw[c]));
+                    }
+                }
+                float best_scale = amax == 0.F ? 1.F : amax / 7.F;
+                if (amax > 0.F) {
+                    float best_err = std::numeric_limits<float>::infinity();
+                    for (float frac : FRACS) {
+                        const float s = (amax * frac) / 7.F;
+                        const float inv_s = 1.F / s;
+                        float err = 0.F;
+                        for (std::int32_t c = 0; c < group_size; ++c) {
+                            const float v = buf[static_cast<std::size_t>(c)];
+                            const float q = std::clamp(std::nearbyint(v * inv_s), -7.F, 7.F) * s;
+                            const float d = v - q;
+                            err += d * d;
+                        }
+                        if (err < best_err) {
+                            best_err = err;
+                            best_scale = s;
+                        }
+                    }
+                }
+                const std::uint16_t h = fp32_to_fp16(best_scale);
+                const float eff_scale = fp16_to_fp32(h);
+                scale_f16[row * groups + group] = h;
+                const float inv_s = eff_scale > 0.F ? 1.F / eff_scale : 0.F;
+                for (std::int32_t c = 0; c < group_size; ++c) {
+                    const int q =
+                        static_cast<int>(std::clamp(std::nearbyint(buf[static_cast<std::size_t>(c)] * inv_s), -7.F, 7.F));
+                    const auto offset = base + static_cast<std::size_t>(c);
+                    packed[offset / 2] |= static_cast<std::uint8_t>((q & 0x0F) << ((offset & 1U) * 4U));
+                }
+            }
+    }));
+    return {std::move(values), std::move(scales), {}, 4, group_size};
 }
 
 auto narrow_packed(const ops::PackedWeight& packed, std::int64_t offset, std::int64_t rows) -> ops::PackedWeight {
@@ -101,6 +211,9 @@ auto Inkling2State::cache_bytes() const noexcept -> std::size_t {
     for (const auto& point : rewind_points)
         for (const auto& tensor : point.convs) total += tensor.nbytes();
     for (const auto& tensor : verify_convs) total += tensor.nbytes();
+    for (const auto& tensor : draft_keys) total += tensor.nbytes();
+    for (const auto& tensor : draft_values) total += tensor.nbytes();
+    if (draft_markov.defined()) total += draft_markov.nbytes();
     return total;
 }
 
@@ -156,7 +269,7 @@ Inkling2Impl::Inkling2Impl(const YAML::Node& config)
     if (device().kind != tensor::DeviceKind::CUDA && device().kind != tensor::DeviceKind::CPU &&
         device().kind != tensor::DeviceKind::A_GPU)
         throw ops::Failure({ErrorCode::UNSUPPORTED, "Inkling-2 requires a CPU, CUDA, or Metal backend"});
-    activation_ = device().kind == tensor::DeviceKind::A_GPU ? DType::F32 : DType::BF16;
+    activation_ = DType::BF16;
     context_ = make_context();
 }
 
@@ -203,8 +316,8 @@ auto Inkling2Impl::project_bf16(const Tensor& input, const LinearBinding& bindin
         const auto k = static_cast<std::int64_t>(packed.values.size(1));
         // Small projections skip the cast/quantize/cast op chain, including flattened prefill head rows.
         const auto n = static_cast<std::int64_t>(packed.values.size(0));
-        if (device().kind == tensor::DeviceKind::CPU && tokens > 0 && n * k < (1 << 20) && input.size(1) == k &&
-            packed.group_size == k && input.is_contiguous() && input.is_host_accessible() &&
+        if (device().kind == tensor::DeviceKind::CPU && packed.bits == 8 && tokens > 0 && n * k < (1 << 20) &&
+            input.size(1) == k && packed.group_size == k && input.is_contiguous() && input.is_host_accessible() &&
             (input.dtype() == DType::BF16 || input.dtype() == DType::F32)) {
             thread_local std::vector<float> floats;
             const float* values = nullptr;
@@ -223,12 +336,12 @@ auto Inkling2Impl::project_bf16(const Tensor& input, const LinearBinding& bindin
                                           reinterpret_cast<std::uint16_t*>(require(output.host_bytes()).data())));
             return output;
         }
-        if (device().kind == tensor::DeviceKind::CUDA && activation_ == DType::BF16) {
-            const auto x = input.dtype() == DType::BF16 ? input : context_->cast(input, DType::BF16);
-            return context_->packed_linear(x, packed.values, packed.scales, 8, packed.group_size);
+        if (!device().profile().host && activation_ == DType::BF16) {
+            const auto x = input.dtype() == activation_ ? input : context_->cast(input, activation_);
+            return context_->packed_linear(x, packed.values, packed.scales, packed.bits, packed.group_size);
         }
         const auto x = input.dtype() == DType::F32 ? input : context_->cast(input, DType::F32);
-        const auto y = context_->packed_linear(x, packed.values, packed.scales, 8, packed.group_size);
+        const auto y = context_->packed_linear(x, packed.values, packed.scales, packed.bits, packed.group_size);
         return activation_ == DType::F32 ? y : context_->cast(y, DType::BF16);
     }
     const auto out = context_->linear(input, binding.dense, {}, true);
@@ -264,7 +377,7 @@ auto Inkling2Impl::bind_runtime_weights() -> void {
     };
     embed_staging_ = {};
     runtime_ = {
-        .embed = weight("embed.weight"),
+        .embed = opt_weight("embed.weight"),
         .embed_norm = weight("embed_norm.weight"),
         .output_query = weight("attn_res.output_query"),
         .final_norm = weight("norm.weight"),
@@ -354,11 +467,11 @@ auto Inkling2Impl::int8_preparation(const YAML::Node& config) -> Result<checkpoi
 
 auto Inkling2Impl::vq_preparation(const YAML::Node& config) -> Result<checkpoint::Preparation> {
     if (const auto valid = validate_config(config["model"]); !valid) return std::unexpected(valid.error());
-    const std::string tag(core::to_string(core::InferencePrecision::VQ3D_HYBRID));
+    const std::string tag(core::to_string(core::InferencePrecision::VQ3D_COMPACT));
     return checkpoint::Preparation{
         .source = config["weights_file"].as<std::string>(),
-        .cache_directory = "kidi-inkling2-" + tag + "-v2",
-        .format = "kidi-inkling2-" + tag + "-v2",
+        .cache_directory = "kidi-inkling2-" + tag + "-v1",
+        .format = "kidi-inkling2-" + tag + "-v1",
         .metadata = {{"model_config", YAML::Dump(config["model"])}, {"precision", tag}},
         .convert = vq_checkpoint,
     };
@@ -368,18 +481,22 @@ auto Inkling2Impl::vq_checkpoint(const YAML::Node& config, const checkpoint::Wei
     try {
         const ModuleScope construction(DType::BF16, false, tensor::Device::cpu());
         auto model = require(create(config));
-        require(model->set_checkpoint(weights, {.precision = core::InferencePrecision::VQ3D_HYBRID}));
+        require(model->set_checkpoint(weights, {.precision = core::InferencePrecision::VQ3D_COMPACT}));
         StateDict result;
         const std::array<std::int32_t, 1> version{2};
         result.emplace("kidi.vq.version", require(Tensor::from_host({1}, std::span<const std::int32_t>(version))));
-        // Store dense projections directly as compact row-scaled INT8 (halves dense RAM & skips re-packing on load).
         for (const auto& [name, value] : model->weights_) {
             if (model->packed_.contains(name) && !name.ends_with("rel_logits_proj.proj_t")) continue;
+            if (model->embed_q4_.values.defined() && name == "embed.weight") continue;
             result.emplace(std::string(PREFIX) + name, value);
+        }
+        if (model->embed_q4_.values.defined()) {
+            result.emplace("kidi.q4.embed.values", model->embed_q4_.values);
+            result.emplace("kidi.q4.embed.scales", model->embed_q4_.scales);
         }
         for (const auto& [name, packed] : model->packed_) {
             if (name.ends_with("wk_dv.weight") || name.ends_with("wv_dv.weight")) continue;
-            const auto prefix = std::string(PACKED_PREFIX) + name;
+            const auto prefix = std::string(packed.bits == 4 ? Q4_PACKED_PREFIX : PACKED_PREFIX) + name;
             result.emplace(prefix + ".values", packed.values);
             result.emplace(prefix + ".scales", packed.scales);
         }
@@ -394,6 +511,24 @@ auto Inkling2Impl::vq_checkpoint(const YAML::Node& config, const checkpoint::Wei
                 result.emplace(prefix + ".scales", w.scales);
                 result.emplace(prefix + ".global", w.global);
             }
+        // Pack 2D vision linear weights as Q4-g32-MSE (~174 MiB vs 607 MiB BF16) while keeping small vision tensors verbatim.
+        constexpr std::string_view VISION_PREFIX = "model.visual.";
+        constexpr std::string_view Q4_VISION_PREFIX = "kidi.q4.vision.";
+        for (const auto& name : weights.names()) {
+            if (!name.starts_with(VISION_PREFIX)) continue;
+            auto t = require(weights.tensor(name));
+            const auto suffix = name.substr(VISION_PREFIX.size());
+            if (t.dimensions() == 2 && (t.dtype() == DType::BF16 || t.dtype() == DType::F32) &&
+                t.size(1) % 32 == 0 && suffix.ends_with(".weight") &&
+                suffix.find("embeddings.") == std::string_view::npos) {
+                auto packed = pack_q4_mse(t, 32);
+                const auto qprefix = std::string(Q4_VISION_PREFIX) + suffix;
+                result.emplace(qprefix + ".values", std::move(packed.values));
+                result.emplace(qprefix + ".scales", std::move(packed.scales));
+            } else {
+                result.emplace(name, std::move(t));
+            }
+        }
         return result;
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
@@ -442,13 +577,27 @@ auto Inkling2Impl::load_prepared_vq_checkpoint(const checkpoint::Weights& weight
             return result;
         };
         for (const auto& name : weights.names()) {
-            if (!name.starts_with(PACKED_PREFIX) || !name.ends_with(".values")) continue;
-            const auto local_name = name.substr(
-                PACKED_PREFIX.size(), name.size() - PACKED_PREFIX.size() - std::string_view(".values").size());
-            auto vals = load_packed(name);
-            auto scs = load_packed(std::string(PACKED_PREFIX) + local_name + ".scales");
-            const auto width = static_cast<std::int32_t>(vals.size(1));
-            staged_packed[local_name] = {std::move(vals), std::move(scs), {}, 8, width};
+            if (name.starts_with(PACKED_PREFIX) && name.ends_with(".values")) {
+                const auto local_name = name.substr(
+                    PACKED_PREFIX.size(), name.size() - PACKED_PREFIX.size() - std::string_view(".values").size());
+                auto vals = load_packed(name);
+                auto scs = load_packed(std::string(PACKED_PREFIX) + local_name + ".scales");
+                const auto width = static_cast<std::int32_t>(vals.size(1));
+                staged_packed[local_name] = {std::move(vals), std::move(scs), {}, 8, width};
+            } else if (name.starts_with(Q4_PACKED_PREFIX) && name.ends_with(".values")) {
+                const auto local_name = name.substr(
+                    Q4_PACKED_PREFIX.size(), name.size() - Q4_PACKED_PREFIX.size() - std::string_view(".values").size());
+                const auto load_owned = [&](const std::string& key) {
+                    const auto source = require(weights.tensor(key));
+                    auto result = require(source.to(device()));
+                    source.release_pages(false);
+                    return result;
+                };
+                auto vals = load_owned(name);
+                auto scs = load_owned(std::string(Q4_PACKED_PREFIX) + local_name + ".scales");
+                const auto group = static_cast<std::int32_t>((vals.size(1) * 2) / scs.size(1));
+                staged_packed[local_name] = {std::move(vals), std::move(scs), {}, 4, group};
+            }
         }
         for (std::int32_t layer = 0; layer < layers_; ++layer) {
             if (!local(layer)) continue;
@@ -459,6 +608,29 @@ auto Inkling2Impl::load_prepared_vq_checkpoint(const checkpoint::Weights& weight
                 staged_packed.insert_or_assign(p + "wk_dv.weight", narrow_packed(found->second, 0, half_rows));
                 staged_packed.insert_or_assign(p + "wv_dv.weight", narrow_packed(found->second, half_rows, half_rows));
             }
+        }
+        ops::PackedWeight staged_embed_q4{};
+        if (weights.contains("kidi.q4.embed.values")) {
+            auto vals = require(weights.tensor("kidi.q4.embed.values"));
+            auto scs = require(weights.tensor("kidi.q4.embed.scales"));
+            const auto group = static_cast<std::int32_t>((vals.size(1) * 2) / scs.size(1));
+            if (device().kind == tensor::DeviceKind::CUDA) {
+                staged_embed_q4 = {require(vals.to(device())), require(scs.to(device())), {}, 4, group};
+            } else {
+                auto owned_vals = require(Tensor::empty({static_cast<std::int64_t>(vals.size(0)),
+                                                         static_cast<std::int64_t>(vals.size(1))},
+                                                        DType::U8, tensor::Device::cpu()));
+                auto owned_scs = require(Tensor::empty({static_cast<std::int64_t>(scs.size(0)),
+                                                        static_cast<std::int64_t>(scs.size(1))},
+                                                       scs.dtype(), tensor::Device::cpu()));
+                std::memcpy(require(owned_vals.host_bytes()).data(), require(std::as_const(vals).host_bytes()).data(),
+                            vals.nbytes());
+                std::memcpy(require(owned_scs.host_bytes()).data(), require(std::as_const(scs).host_bytes()).data(),
+                            scs.nbytes());
+                staged_embed_q4 = {std::move(owned_vals), std::move(owned_scs), {}, 4, group};
+            }
+            vals.release_pages(false);
+            scs.release_pages(false);
         }
         // Copy expert banks to preserve decode bandwidth when routes change between tokens.
         const auto load_expert = [&](const std::string& name) {
@@ -474,7 +646,7 @@ auto Inkling2Impl::load_prepared_vq_checkpoint(const checkpoint::Weights& weight
                 const auto type = require(weights.tensor(prefix + ".format"));
                 const auto fmt = static_cast<ops::BlockScaledFormat>(require(type.data<std::int32_t>()).front());
                 if (fmt != ops::BlockScaledFormat::VQ3D && fmt != ops::BlockScaledFormat::VQ4D)
-                    throw ops::Failure({ErrorCode::INVALID_MANIFEST, "invalid prepared Inkling-2 expert format"});
+                    throw ops::Failure({ErrorCode::INVALID_MANIFEST, "invalid prepared Inkling-2 VQ expert format"});
                 const auto group = fmt == ops::BlockScaledFormat::VQ3D ? 48 : 64;
                 if (metal) {
                     const auto src_values = require(weights.tensor(prefix + ".values"));
@@ -497,12 +669,13 @@ auto Inkling2Impl::load_prepared_vq_checkpoint(const checkpoint::Weights& weight
                                                                         load_expert(prefix + ".scales"),
                                                                         load_expert(prefix + ".global"), fmt, group};
             }
-        activation_ = metal ? DType::F32 : DType::BF16;
+        activation_ = DType::BF16;
         auto context = make_context();
         context_->synchronize();
         context_ = std::move(context);
         weights_ = std::move(staged_weights);
         packed_ = std::move(staged_packed);
+        embed_q4_ = std::move(staged_embed_q4);
         experts_weights_.clear();
         stacked_experts_ = std::move(staged_stacks);
         bind_runtime_weights();
@@ -601,13 +774,13 @@ auto Inkling2Impl::load_prepared_checkpoint(const checkpoint::Weights& weights) 
 auto Inkling2Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization)
     -> Result<void> {
     try {
-        const bool vq = quantization.precision == core::InferencePrecision::VQ3D_HYBRID;
+        const bool vq = quantization.precision == core::InferencePrecision::VQ3D_COMPACT;
         if ((quantization.weight_bits != 0 && quantization.weight_bits != 8) ||
             (quantization.precision != core::InferencePrecision::CHECKPOINT &&
              quantization.precision != core::InferencePrecision::Q8 &&
              quantization.precision != core::InferencePrecision::BF16 && !vq))
-            throw ops::Failure({ErrorCode::UNSUPPORTED,
-                                "Inkling-2 supports native checkpoint, INT8, BF16, or VQ3D/VQ4D expert weights"});
+            throw ops::Failure(
+                {ErrorCode::UNSUPPORTED, "Inkling-2 supports native checkpoint, INT8, BF16, or vq3d-compact weights"});
         if (quantization.weight_bits && (quantization.precision == core::InferencePrecision::BF16 || vq))
             throw ops::Failure(
                 {ErrorCode::INVALID_ARGUMENT, "BF16 or VQ precision cannot be combined with weight packing"});
@@ -616,7 +789,7 @@ auto Inkling2Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQua
         if (weights.contains("kidi.vq.version")) {
             if (quantization.weight_bits || (quantization.precision != core::InferencePrecision::CHECKPOINT && !vq))
                 throw ops::Failure({ErrorCode::INVALID_ARGUMENT,
-                                    "prepared Inkling-2 VQ checkpoints require checkpoint or vq3d-hybrid precision"});
+                                    "prepared Inkling-2 VQ checkpoints require checkpoint or vq3d-compact precision"});
             return load_prepared_vq_checkpoint(weights);
         }
         if (cpu && quantization.precision == core::InferencePrecision::BF16)
@@ -856,8 +1029,8 @@ auto Inkling2Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQua
         for (const auto& entry : expert_uploads) {
             if (vq) {
                 // Decode each NVFP4/MXFP8 bank on the CPU in 64-row chunks, then release its mapped pages.
-                // Down projections and the tail after the loop stay VQ3D; the other gate/up banks use smaller VQ4D.
-                const bool vq3d = entry.index == 1 || entry.layer >= core_end_;
+                // Looped core layers (6..17, 3x passes = 75% compute) use VQ3D; single-pass prelude & tail use VQ4D.
+                const bool vq3d = entry.layer >= core_start_ && entry.layer < core_end_;
                 const auto fmt = vq3d ? ops::BlockScaledFormat::VQ3D : ops::BlockScaledFormat::VQ4D;
                 auto packed_vq = require(ops::pack_vq_expert_weights(entry.host_values, entry.host_scales,
                                                                      entry.host_global, entry.index == 0, fmt));
@@ -898,13 +1071,41 @@ auto Inkling2Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQua
             }
         }
         if (!native) loading.synchronize();
-        activation_ = metal ? DType::F32 : DType::BF16;
+        activation_ = DType::BF16;
         auto context = make_context();
         context_->synchronize();
         context_ = std::move(context);
-        // CPU and Metal run dense projections as row-scaled INT8 (halves RAM and avoids MPSGraph constant copies).
+        // vq3d-compact uses uniform Q4-g32-MSE (F16 scales) for embed, unembed, and attention projections while keeping
+        // routers and small tensors in BF16; CPU and Metal otherwise run dense projections as row-scaled INT8.
         decltype(packed_) staged_packed;
-        if (cpu || metal) {
+        ops::PackedWeight staged_embed_q4{};
+        if (vq) {
+            for (const auto& [name, tensor] : staged_weights) {
+                if (tensor.dimensions() != 2 || tensor.dtype() != DType::BF16) continue;
+                if (name == "embed.weight") {
+                    auto host_t = tensor.is_host_accessible() ? tensor : require(tensor.to(tensor::Device::cpu()));
+                    auto p = pack_q4_mse(host_t, 32);
+                    if (device().kind == tensor::DeviceKind::CUDA)
+                        staged_embed_q4 = {
+                            require(p.values.to(device())), require(p.scales.to(device())), {}, 4, p.group_size};
+                    else
+                        staged_embed_q4 = std::move(p);
+                } else if (q4_dense_projection(name)) {
+                    auto host_t = tensor.is_host_accessible() ? tensor : require(tensor.to(tensor::Device::cpu()));
+                    auto p = pack_q4_mse(host_t, 32);
+                    staged_packed[name] = {
+                        require(p.values.to(device())), require(p.scales.to(device())), {}, 4, p.group_size};
+                }
+            }
+            bind_local_kv_packed(staged_weights, staged_packed);
+            for (auto it = staged_weights.begin(); it != staged_weights.end();) {
+                if ((staged_embed_q4.values.defined() && it->first == "embed.weight") ||
+                    (staged_packed.contains(it->first) && !it->first.ends_with("rel_logits_proj.proj_t")))
+                    it = staged_weights.erase(it);
+                else
+                    ++it;
+            }
+        } else if (cpu || metal) {
             for (const auto& [name, tensor] : staged_weights)
                 if (tensor.dimensions() == 2 && tensor.dtype() == DType::BF16 && cpu_projection(name)) {
                     auto host_t = tensor.is_host_accessible() ? tensor : require(tensor.to(tensor::Device::cpu()));
@@ -924,6 +1125,7 @@ auto Inkling2Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQua
         }
         weights_ = std::move(staged_weights);
         packed_ = std::move(staged_packed);
+        embed_q4_ = std::move(staged_embed_q4);
         experts_weights_ = std::move(staged_experts);
         stacked_experts_ = std::move(staged_stacks);
         bind_runtime_weights();
@@ -948,6 +1150,7 @@ auto Inkling2Impl::trim_workspaces() -> void {
 }
 auto Inkling2Impl::accelerator() const -> std::string_view { return context_->accelerator(); }
 auto Inkling2Impl::supports_device_tokens() const -> bool {
+    if (embed_q4_.values.defined() && embed_q4_.values.is_host_accessible()) return false;
     const auto& profile = device().profile();
     return profile.embedding && profile.supports(tensor::TokenSelection::CHAINED_DEVICE);
 }
@@ -973,21 +1176,27 @@ auto Inkling2Impl::create_state(std::size_t capacity) -> Result<std::unique_ptr<
             return require(Tensor::zeros(std::move(shape), activation_, device()));
         };
         const auto cache_dtype = require(kv_cache_dtype(capacity));
-        const auto cache = [&](std::size_t cap) {
-            return require(Tensor::zeros({1, static_cast<std::int64_t>(cap), kv}, cache_dtype, device()));
+        const bool vq3d_cache = cache_dtype == DType::U8 && kv_cache_precision_ == core::KVCachePrecision::VQ3D;
+        const auto cache_width =
+            cache_dtype == DType::U8 ? (vq3d_cache ? static_cast<std::int64_t>(key_heads_) * 44 : kv / 4) : kv;
+        const auto make_cache = [&](std::size_t cap) {
+            return require(Tensor::zeros({1, static_cast<std::int64_t>(cap), cache_width}, cache_dtype, device()));
         };
-        const auto scales = [&](std::size_t cap) {
-            return cache_dtype == DType::I8
-                       ? require(Tensor::zeros({static_cast<std::int64_t>(cap), kv / std::gcd(32, head_width_)},
-                                               DType::F32, device()))
-                       : Tensor{};
+        const auto make_scales = [&](std::size_t cap) {
+            if (cache_dtype == DType::I8)
+                return require(Tensor::zeros({static_cast<std::int64_t>(cap), kv / std::gcd(32, head_width_)},
+                                             DType::F32, device()));
+            if (cache_dtype == DType::U8)
+                return require(Tensor::zeros({static_cast<std::int64_t>(cap), kv / 64}, DType::F16, device()));
+            return Tensor{};
         };
         for (const auto layer : schedule()) {
             const auto cap = local(layer) ? local_cap : global_cap;
-            state->visits.push_back({cache(cap), cache(cap), zeros({1, CONV_WIDTH, kv}), zeros({1, CONV_WIDTH, kv}),
-                                     zeros({1, CONV_WIDTH, hidden_}), zeros({1, CONV_WIDTH, hidden_}), scales(cap),
-                                     scales(cap)});
+            state->visits.push_back({make_cache(cap), make_cache(cap), zeros({1, CONV_WIDTH, kv}),
+                                     zeros({1, CONV_WIDTH, kv}), zeros({1, CONV_WIDTH, hidden_}),
+                                     zeros({1, CONV_WIDTH, hidden_}), make_scales(cap), make_scales(cap)});
         }
+        if (draft_head_) allocate_draft_caches(*state, global_cap);
         return state;
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
@@ -1036,6 +1245,15 @@ auto Inkling2Impl::grow_state(LanguageModelState& base, std::size_t capacity) ->
             visit.key_scales = std::move(key_scales);
             visit.value_scales = std::move(value_scales);
         }
+        for (std::size_t index = 0; index < state->draft_keys.size(); ++index) {
+            const auto draft_cap = global_cap + DRAFT_BLOCK;
+            if (state->draft_keys[index].size(1) >= draft_cap) continue;
+            auto key = enlarge(state->draft_keys[index], 1, draft_cap);
+            auto value = enlarge(state->draft_values[index], 1, draft_cap);
+            context_->synchronize();
+            state->draft_keys[index] = std::move(key);
+            state->draft_values[index] = std::move(value);
+        }
         state->local_capacity = local_cap;
         state->capacity = capacity;
         return {};
@@ -1073,7 +1291,7 @@ auto Inkling2Impl::rewind(LanguageModelState& base, std::size_t position) -> Res
                                      "inside the last CPU verification block"});
     try {
         // Required KV rows are still resident; only the short-convolution rings need restoring.
-        if (position == 0) context_->synchronize();
+        if (position == 0 || (!has_marked && device().kind == tensor::DeviceKind::A_GPU)) context_->synchronize();
         std::size_t index = 0;
         for (auto& visit : state->visits) {
             std::size_t slot = 0;
@@ -1103,6 +1321,7 @@ auto Inkling2Impl::rewind(LanguageModelState& base, std::size_t position) -> Res
         std::erase_if(state->rewind_points, [&](const auto& point) { return point.position > position; });
         // Later steps overwrite rows after `position`; only the accepted part of the block stays valid.
         if (position < state->verify_position) state->verify_convs.clear();
+        if (position == 0 || position - 1 < state->draft_markov_start) state->draft_markov = {};
         state->verify_end = std::min(state->verify_end, position);
         state->position = position;
         std::erase_if(state->images, [&](const EmbeddingSpan& span) { return span.position >= position; });
@@ -1173,6 +1392,7 @@ auto Inkling2Impl::rewind_floor(const LanguageModelState& base, std::size_t posi
 }
 
 auto Inkling2Impl::snapshot_verification(Inkling2State& state) -> void {
+    if (device().kind == tensor::DeviceKind::A_GPU) context_->synchronize();
     const bool allocate = state.verify_convs.empty();
     std::size_t index = 0;
     for (auto& visit : state.visits)
@@ -1306,9 +1526,12 @@ auto Inkling2Impl::attention(std::int32_t layer, const std::array<Tensor, 3>& in
     v = convolve(v, cache.value_conv, lw.v_sconv, v_taps, conv_slot, tail_slots, conv_scale, {}, {},
                  cache.record_rewind ? &cache.rewind_inputs[1] : nullptr, fuse_kv_conv);
     q = context.l2_clip(context.reshape(q, {T, heads_, head_width_}), lw.q_l2_clip, qk_clip_);
-    const bool fuse_kv_norm = cache.key_scales.defined() && device().kind == tensor::DeviceKind::A_GPU &&
-                              head_width_ <= 256 && head_width_ % 32 == 0 &&
-                              (kv / static_cast<std::int64_t>(cache.key_scales.size(1))) == 32;
+    const bool vq_kv = cache.key.dtype() == DType::U8 || cache.table_kv_mode >= 2;
+    const bool fuse_kv_norm =
+        cache.key_scales.defined() &&
+        ((cache.key.dtype() == DType::I8 && device().kind == tensor::DeviceKind::A_GPU && head_width_ <= 256 &&
+          head_width_ % 32 == 0 && (kv / static_cast<std::int64_t>(cache.key_scales.size(1))) == 32) ||
+         (vq_kv && device().kind == tensor::DeviceKind::CUDA && head_width_ == 128));
     if (!fuse_kv_norm) {
         k = context.l2_clip(context.reshape(k, {T, key_heads_, head_width_}), {}, qk_clip_);
         v = context.rms_norm(context.reshape(v, {T, key_heads_, head_width_}), runtime_.ones_head, EPSILON);
@@ -1321,12 +1544,14 @@ auto Inkling2Impl::attention(std::int32_t layer, const std::array<Tensor, 3>& in
     if (cache.key_scales.defined()) {
         if (fuse_kv_norm) {
             context.quantize_cache_(cache.key, cache.key_scales, context.reshape(k, {T, key_heads_, head_width_}),
-                                    write_pos, ops::Context::CacheNorm::L2_CLIP, qk_clip_);
+                                    write_pos, ops::Context::CacheNorm::L2_CLIP, qk_clip_, cache.table_kv_mode);
             context.quantize_cache_(cache.value, cache.value_scales, context.reshape(v, {T, key_heads_, head_width_}),
-                                    write_pos, ops::Context::CacheNorm::RMS_NORM, EPSILON);
+                                    write_pos, ops::Context::CacheNorm::RMS_NORM, EPSILON, cache.table_kv_mode);
         } else {
-            context.quantize_cache_(cache.key, cache.key_scales, k, write_pos);
-            context.quantize_cache_(cache.value, cache.value_scales, v, write_pos);
+            context.quantize_cache_(cache.key, cache.key_scales, k, write_pos, ops::Context::CacheNorm::NONE, 0.F,
+                                    cache.table_kv_mode);
+            context.quantize_cache_(cache.value, cache.value_scales, v, write_pos, ops::Context::CacheNorm::NONE, 0.F,
+                                    cache.table_kv_mode);
         }
     } else if (table) {
         context.scatter_kv_batched_(cache.key, cache.value, context.reshape(k, {1, T, kv}),
@@ -1334,15 +1559,22 @@ auto Inkling2Impl::attention(std::int32_t layer, const std::array<Tensor, 3>& in
     } else {
         auto k_store = require(k.reshape({1, T, kv}));
         auto v_store = require(v.reshape({1, T, kv}));
-        if (k_store.dtype() != cache.key.dtype()) k_store = context.cast(k_store, cache.key.dtype());
-        if (v_store.dtype() != cache.value.dtype()) v_store = context.cast(v_store, cache.value.dtype());
+        const bool direct_bf16 =
+            cache.key.dtype() == DType::BF16 && k_store.dtype() == DType::F32 &&
+            (device().kind == tensor::DeviceKind::CPU || device().kind == tensor::DeviceKind::A_GPU);
+        if (!direct_bf16 && k_store.dtype() != cache.key.dtype()) k_store = context.cast(k_store, cache.key.dtype());
+        if (!direct_bf16 && v_store.dtype() != cache.value.dtype())
+            v_store = context.cast(v_store, cache.value.dtype());
         context.scatter_unique_(cache.key, k_store, write_pos);
         context.scatter_unique_(cache.value, v_store, write_pos);
     }
     const auto capacity = static_cast<std::int64_t>(table ? 0 : cache.key.size(1));
+    const auto key_cols = static_cast<std::int64_t>(table ? 0 : cache.key.size(2));
+    const auto val_cols = static_cast<std::int64_t>(table ? 0 : cache.value.size(2));
     const auto output = context.relative_attention(
-        context.reshape(q, {T, heads_ * head_width_}), table ? cache.key : require(cache.key.reshape({capacity, kv})),
-        table ? cache.value : require(cache.value.reshape({capacity, kv})), relative, sink, gate,
+        context.reshape(q, {T, heads_ * head_width_}),
+        table ? cache.key : require(cache.key.reshape({capacity, key_cols})),
+        table ? cache.value : require(cache.value.reshape({capacity, val_cols})), relative, sink, gate,
         {.heads = heads_,
          .key_heads = key_heads_,
          .start = 0,
@@ -1351,7 +1583,8 @@ auto Inkling2Impl::attention(std::int32_t layer, const std::array<Tensor, 3>& in
          .log_alpha = is_local ? 0.F : log_alpha_,
          .log_floor = is_local ? 0.F : log_floor_,
          .ring_mode = is_local && local_positions.defined(),
-         .cache_rows = cache.table_rows},
+         .cache_rows = cache.table_rows,
+         .kv_mode = cache.table_kv_mode},
         positions, cache.key_scales, cache.value_scales);
     return project_bf16(output, lw.wo_ud);
 }
@@ -1360,10 +1593,10 @@ auto Inkling2Impl::blend(std::int32_t layer, std::size_t stream_index, const Ten
                          const Tensor& norm) -> Tensor {
     auto& context = *context_;
     const auto& ctrl = layer_weights_[static_cast<std::size_t>(layer)].controllers[stream_index];
-    const auto pair = context.blend_prologue(destination, message, EPSILON);
+    const auto pair = context.blend_prologue(destination, message, EPSILON, activation_);
     const auto hidden = project_bf16(pair, ctrl.down);
     const auto gain_forget = project_bf16(hidden, ctrl.gain_forget);
-    return context.blend_epilogue(destination, message, gain_forget, norm, EPSILON);
+    return context.blend_epilogue(destination, message, gain_forget, norm, EPSILON, activation_);
 }
 
 auto Inkling2Impl::moe(std::int32_t layer, const Tensor& input) -> Tensor {
@@ -1540,42 +1773,100 @@ auto Inkling2Impl::visit(std::int32_t layer, Stream stream, Inkling2Visit& cache
     return stream;
 }
 
+auto Inkling2Impl::embed(const Tensor& ids) -> Tensor {
+    auto& context = *context_;
+    if (embed_q4_.values.defined()) {
+        if (!embed_q4_.values.is_host_accessible()) {
+            const auto embedded = context.embedding(ids, embed_q4_.values, embed_q4_.scales, hidden_, 4, 1.F);
+            return require(embedded.reshape({static_cast<std::int64_t>(ids.size(0)), hidden_}));
+        }
+        const auto host_ids = ids.is_host_accessible() ? ids : require(ids.to(tensor::Device::cpu()));
+        const auto indices = require(host_ids.data<std::int32_t>());
+        const auto T = static_cast<std::int64_t>(indices.size());
+        const auto vocab = static_cast<std::size_t>(embed_q4_.values.size(0));
+        const auto half_cols = static_cast<std::size_t>(hidden_ / 2);
+        const auto group = static_cast<std::size_t>(embed_q4_.group_size);
+        const auto group_bytes = group / 2;
+        const auto groups = static_cast<std::size_t>(hidden_) / group;
+        const auto* packed = require(embed_q4_.values.data<std::uint8_t>()).data();
+        const bool f16_scales = embed_q4_.scales.dtype() == DType::F16;
+        const auto scale_bytes = require(std::as_const(embed_q4_.scales).host_bytes());
+        const auto* scales_f16 = reinterpret_cast<const std::uint16_t*>(scale_bytes.data());
+        const auto* scales_f32 = reinterpret_cast<const float*>(scale_bytes.data());
+        std::vector<float> decoded(static_cast<std::size_t>(T * hidden_));
+        for (std::size_t i = 0; i < indices.size(); ++i) {
+            const auto id = indices[i];
+            if (id < 0 || static_cast<std::size_t>(id) >= vocab)
+                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Inkling-2 embedding index outside the vocabulary"});
+            const auto* src_row = packed + static_cast<std::size_t>(id) * half_cols;
+            const auto sc_off = static_cast<std::size_t>(id) * groups;
+            float* dst_row = decoded.data() + i * static_cast<std::size_t>(hidden_);
+            for (std::size_t g = 0; g < groups; ++g) {
+                const float scale = f16_scales ? fp16_to_fp32(scales_f16[sc_off + g]) : scales_f32[sc_off + g];
+                const auto* g_bytes = src_row + g * group_bytes;
+                float* g_dst = dst_row + g * group;
+                for (std::size_t b = 0; b < group_bytes; ++b) {
+                    const std::uint8_t byte = g_bytes[b];
+                    const int lo = static_cast<int>(byte & 0x0FU) - ((byte & 0x08U) ? 16 : 0);
+                    const int hi = static_cast<int>(byte >> 4) - ((byte & 0x80U) ? 16 : 0);
+                    g_dst[2 * b] = static_cast<float>(lo) * scale;
+                    g_dst[2 * b + 1] = static_cast<float>(hi) * scale;
+                }
+            }
+        }
+        auto host_f32 = require(Tensor::from_host({T, hidden_}, std::span<const float>(decoded), device()));
+        return activation_ == DType::F32 ? host_f32 : context.cast(host_f32, activation_);
+    }
+    const auto& embedding = runtime_.embed;
+    if (embedding.device() == device()) return context.gather(embedding, ids, 0);
+    const auto T = static_cast<std::int64_t>(ids.size(0));
+    if (!embed_staging_.defined() || embed_staging_.dtype() != embedding.dtype() ||
+        embed_staging_.device() != device() || static_cast<std::int64_t>(embed_staging_.size(0)) < T) {
+        const auto alloc_rows = std::max<std::int64_t>(T, static_cast<std::int64_t>(MAX_STEP_TOKENS));
+        embed_staging_ = require(Tensor::empty({alloc_rows, hidden_}, embedding.dtype(), device()));
+    }
+    auto rows = static_cast<std::int64_t>(embed_staging_.size(0)) == T ? embed_staging_
+                                                                       : require(embed_staging_.narrow(0, 0, T));
+    const auto source = require(embedding.host_bytes());
+    const auto target = require(rows.host_bytes());
+    const auto stride = embedding.nbytes() / embedding.size(0);
+    const auto indices = require(ids.data<std::int32_t>());
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        const auto id = indices[i];
+        if (id < 0 || static_cast<std::size_t>(id) >= embedding.size(0))
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Inkling-2 embedding index outside the vocabulary"});
+        std::memcpy(target.data() + i * stride, source.data() + id * stride, stride);
+    }
+    return rows;
+}
+
 auto Inkling2Impl::execute_step(const Tensor& ids, const Tensor& positions, const Tensor& local_positions,
                                 const Tensor& conv_slot, const Tensor& tail_slots, std::span<Inkling2Visit> visits,
                                 std::span<const EmbeddingSpan> images, std::size_t position, std::int64_t T,
                                 bool all_logits, std::optional<ops::TokenOutput> select, Tensor* hidden,
-                                bool need_logits) -> Tensor {
+                                bool need_logits, Inkling2State* draft_state) -> Tensor {
     auto& context = *context_;
-    const auto& embedding = runtime_.embed;
-    auto embedded = [&] {
-        if (embedding.device() == device()) return context.gather(embedding, ids, 0);
-        if (!embed_staging_.defined() || embed_staging_.dtype() != embedding.dtype() ||
-            embed_staging_.device() != device() || static_cast<std::int64_t>(embed_staging_.size(0)) < T) {
-            const auto alloc_rows = std::max<std::int64_t>(T, static_cast<std::int64_t>(MAX_STEP_TOKENS));
-            embed_staging_ = require(Tensor::empty({alloc_rows, hidden_}, embedding.dtype(), device()));
-        }
-        auto rows = static_cast<std::int64_t>(embed_staging_.size(0)) == T ? embed_staging_
-                                                                           : require(embed_staging_.narrow(0, 0, T));
-        const auto source = require(embedding.host_bytes());
-        const auto target = require(rows.host_bytes());
-        const auto stride = embedding.nbytes() / embedding.size(0);
-        const auto indices = require(ids.data<std::int32_t>());
-        for (std::size_t i = 0; i < indices.size(); ++i) {
-            const auto id = indices[i];
-            if (id < 0 || static_cast<std::size_t>(id) >= embedding.size(0))
-                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Inkling-2 embedding index outside the vocabulary"});
-            std::memcpy(target.data() + i * stride, source.data() + id * stride, stride);
-        }
-        return rows;
-    }();
+    auto embedded = embed(ids);
     if (embedded.dtype() != activation_) embedded = context.cast(embedded, activation_);
     auto normed = context.rms_norm(embedded, runtime_.embed_norm, EPSILON);
     apply_embedding_spans(context, normed, images, position, hidden_, 0);
     Stream stream{{}, std::move(normed)};
+    const bool collect_taps = draft_head_ && draft_state && !draft_state->draft_keys.empty();
+    std::vector<Tensor> taps;
+    std::size_t next_tap = 0;
+    const auto record_tap = [&](std::size_t completed_visit) {
+        if (collect_taps && next_tap < draft_taps_.size() &&
+            completed_visit == static_cast<std::size_t>(draft_taps_[next_tap])) {
+            taps.push_back(stream.partial);
+            ++next_tap;
+        }
+    };
     std::size_t visit_index = 0;
-    for (std::int32_t layer = 0; layer < core_start_; ++layer)
+    for (std::int32_t layer = 0; layer < core_start_; ++layer) {
+        record_tap(visit_index);
         stream = visit(layer, std::move(stream), visits[visit_index++], positions, local_positions, conv_slot,
                        tail_slots, {});
+    }
     const auto prelude = stream;
     for (std::int32_t pass = 0; pass < passes_; ++pass) {
         BlockList bank;
@@ -1585,24 +1876,36 @@ auto Inkling2Impl::execute_step(const Tensor& ids, const Tensor& positions, cons
             bank.push_back(stream.partial);
             stream = prelude;
         }
-        for (auto layer = core_start_; layer < core_end_; ++layer)
+        for (auto layer = core_start_; layer < core_end_; ++layer) {
+            record_tap(visit_index);
             stream = visit(layer, std::move(stream), visits[visit_index++], positions, local_positions, conv_slot,
                            tail_slots, pass ? bank.span() : std::span<const Tensor>{});
+        }
     }
-    for (auto layer = core_end_; layer < layers_; ++layer)
+    for (auto layer = core_end_; layer < layers_; ++layer) {
+        record_tap(visit_index);
         stream = visit(layer, std::move(stream), visits[visit_index++], positions, local_positions, conv_slot,
                        tail_slots, {});
+    }
 
-    if (!need_logits && !hidden) return {};
+    if (!need_logits && !hidden && !collect_taps) return {};
 
     BlockList sources = stream.blocks;
     sources.push_back(stream.partial);
-    const auto rows = all_logits ? T : 1;
-    if (!all_logits && T > 1)
+    const bool keep_all_rows = all_logits || collect_taps;
+    const auto mix_rows = keep_all_rows ? T : 1;
+    if (!keep_all_rows && T > 1)
         for (auto& source : sources.span()) source = context.slice(source, 0, T - 1, 1);
     const auto mixed =
-        context.reshape(context.residual_mix(sources.span(), runtime_.output_query, EPSILON), {rows, hidden_});
-    const auto normalized = context.rms_norm(mixed, runtime_.final_norm, EPSILON, activation_);
+        context.reshape(context.residual_mix(sources.span(), runtime_.output_query, EPSILON), {mix_rows, hidden_});
+    auto normalized = context.rms_norm(mixed, runtime_.final_norm, EPSILON, activation_);
+    if (collect_taps) {
+        taps.push_back(normalized);
+        store_draft_context(taps, positions, *draft_state);
+        if (!need_logits && !hidden) return {};
+        if (!all_logits && T > 1) normalized = context.slice(normalized, 0, T - 1, 1);
+    }
+    const auto rows = all_logits ? T : 1;
     if (hidden) *hidden = normalized;
     auto logits = project_bf16(normalized, runtime_.unembed);
     if (logits.dtype() != DType::F32) logits = context.cast(logits, DType::F32);
@@ -1626,8 +1929,11 @@ auto Inkling2Impl::run_forward(const Tensor& ids, const Tensor& positions, const
     const bool replay_prefill = device().kind == tensor::DeviceKind::CUDA && !need_logits && T >= 128 &&
                                 std::has_single_bit(static_cast<std::size_t>(T)) && !all_logits && !hidden;
     // Native decode (T == 1) and power-of-two CUDA prefill chunks run inside captured CUDA graphs across positions.
-    // Image slices depend on the request and position, so they cannot use a cached text-only CUDA graph.
-    if ((T == 1 || replay_prefill) && !stacked_experts_.empty() && context.replay_enabled() &&
+    // Image slices depend on the request and position, so they cannot use a cached text-only CUDA graph. CPU steps
+    // stay eager: short convolution, relative attention and cache updates run on the host outside captured operators.
+    if ((T == 1 || replay_prefill) && !draft_head_ &&
+        (!embed_q4_.values.defined() || !embed_q4_.values.is_host_accessible()) &&
+        device().kind != tensor::DeviceKind::CPU && !stacked_experts_.empty() && context.replay_enabled() &&
         !needs_image_step(state, static_cast<std::size_t>(T), hidden_, device())) {
         // Ring caches add the local write slot as a step input, after ids, positions, conv_slot (and tail_slots for
         // T > 1). Each visit passes its caches, plus their scales when INT8, so every request binds to the graph.
@@ -1657,8 +1963,17 @@ auto Inkling2Impl::run_forward(const Tensor& ids, const Tensor& positions, const
                 step.push_back(visit.value_scales);
             }
         }
+        const char* kv_tag = "";
+        if (scaled) {
+            if (state.visits.front().key.dtype() == DType::I8)
+                kv_tag = ":int8";
+            else if (state.visits.front().key.size(2) == static_cast<std::size_t>(key_heads_) * 44)
+                kv_tag = ":vq3d";
+            else
+                kv_tag = ":vq4d";
+        }
         std::string key = (T == 1 ? "inkling2_decode:" : "inkling2_prefill:" + std::to_string(T) + ":") +
-                          std::to_string(state.capacity) + (ring ? ":ring" : "") + (scaled ? ":int8" : "");
+                          std::to_string(state.capacity) + (ring ? ":ring" : "") + kv_tag;
         if (!need_logits)
             key += ":prefill";
         else if (!select)
@@ -1702,7 +2017,12 @@ auto Inkling2Impl::run_forward(const Tensor& ids, const Tensor& positions, const
         return outputs[0];
     }
     return execute_step(ids, positions, local_positions, conv_slot, tail_slots, state.visits, state.images,
-                        state.position, T, all_logits, select, hidden, need_logits);
+                        state.position, T, all_logits, select, hidden, need_logits, draft_head_ ? &state : nullptr);
+}
+
+// Routed experts decode each weight tile once per step, so short steps leave most tokens per expert tile unused.
+auto Inkling2Impl::prefill_chunk_size(std::size_t requested) const -> std::size_t {
+    return std::max(requested, MAX_STEP_TOKENS);
 }
 
 auto Inkling2Impl::prefill(std::span<const std::int32_t> tokens, LanguageModelState& state) -> Result<void> {
@@ -1762,9 +2082,11 @@ auto Inkling2Impl::stage_host_step(std::span<const std::int32_t> tokens, Inkling
         auto& context = *context_;
         const auto T = static_cast<std::int64_t>(tokens.size());
         const auto start = state.position;
-        // Multi-token all-logits steps are speculative verification blocks: keep enough CPU state to roll back
+        // Multi-token all-logits steps are speculative verification blocks: keep enough state to roll back
         // to any accepted prefix without disturbing the prompt rewind point.
-        const bool record_rewind = device().kind == tensor::DeviceKind::CPU && all_logits && T > 1;
+        const bool record_rewind =
+            (device().kind == tensor::DeviceKind::CPU || device().kind == tensor::DeviceKind::A_GPU) && all_logits &&
+            T > 1;
         for (auto& visit : state.visits) visit.record_rewind = record_rewind;
         if (record_rewind)
             snapshot_verification(state);
@@ -1845,8 +2167,9 @@ auto Inkling2Impl::select_batch_tokens(std::span<const std::int32_t> tokens,
                                        std::span<LanguageModelState* const> base_states) -> Result<Tensor> {
     if (tokens.empty() || tokens.size() != base_states.size())
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "batch token count must match states"});
-    if (tokens.size() == 1 || device().kind != tensor::DeviceKind::CUDA || stacked_experts_.empty() ||
-        weight("embed.weight").device() != device())
+    const bool device_embed = embed_q4_.values.defined() ? (embed_q4_.values.device() == device())
+                                                         : (weight("embed.weight").device() == device());
+    if (tokens.size() == 1 || device().kind != tensor::DeviceKind::CUDA || stacked_experts_.empty() || !device_embed)
         return CausalLanguageModel::select_batch_tokens(tokens, base_states);
     try {
         std::vector<Inkling2State*> states;
@@ -1860,12 +2183,17 @@ auto Inkling2Impl::select_batch_tokens(std::span<const std::int32_t> tokens,
         const auto& lead = *states.front();
         const bool scaled = lead.visits.front().key_scales.defined();
         const bool ring = ring_caches(device()) && lead.local_capacity > 0 && lead.local_capacity < lead.capacity;
-        // Batched kernels cover BF16 and INT8 caches of one shape; anything else decodes request by request.
-        if (lead.visits.front().key.dtype() != (scaled ? DType::I8 : DType::BF16))
+        const auto lead_dtype = lead.visits.front().key.dtype();
+        const bool vq_kv = scaled && lead_dtype == DType::U8;
+        const std::int32_t table_kv_mode =
+            vq_kv ? (lead.visits.front().key.size(2) == static_cast<std::size_t>(key_heads_) * 44 ? 3 : 2) : 0;
+        // Batched kernels cover BF16, INT8, and VQ3D/VQ4D caches of one shape; anything else decodes sequentially.
+        if (lead_dtype != (scaled ? (vq_kv ? DType::U8 : DType::I8) : DType::BF16))
             return CausalLanguageModel::select_batch_tokens(tokens, base_states);
         for (std::size_t i = 0; i < states.size(); ++i) {
             if (states[i]->capacity != lead.capacity || states[i]->local_capacity != lead.local_capacity ||
-                states[i]->visits.front().key.dtype() != lead.visits.front().key.dtype())
+                states[i]->visits.front().key.dtype() != lead.visits.front().key.dtype() ||
+                states[i]->visits.front().key.size(2) != lead.visits.front().key.size(2))
                 return CausalLanguageModel::select_batch_tokens(tokens, base_states);
             for (std::size_t j = 0; j < i; ++j)
                 if (states[i] == states[j] || states[i]->visits.front().key.storage_identity() ==
@@ -1926,14 +2254,16 @@ auto Inkling2Impl::select_batch_tokens(std::span<const std::int32_t> tokens,
                 for (std::size_t k = 0; k < table_count; ++k)
                     visit.*kinds[k] = require(operands[first_table + k].select(0, v));
                 visit.table_rows = static_cast<std::int64_t>(lead.visits[static_cast<std::size_t>(v)].key.size(1));
+                visit.table_kv_mode = table_kv_mode;
             }
             return execute_step(operands[0], operands[1], ring ? operands[3] : Tensor{}, operands[2], {}, visits, {}, 0,
                                 B, true, ops::TokenOutput::HOST, nullptr);
         };
         Tensor selected;
         if (context.replay_enabled()) {
+            const char* kv_tag = !scaled ? "" : (table_kv_mode == 3 ? ":vq3d" : table_kv_mode == 2 ? ":vq4d" : ":int8");
             const std::string key = "inkling2_batch:" + std::to_string(B) + ":" + std::to_string(lead.capacity) +
-                                    (ring ? ":ring" : "") + (scaled ? ":int8" : "") + ":token_host";
+                                    (ring ? ":ring" : "") + kv_tag + ":token_host";
             selected = context.replay(
                 key, staged, [&](std::span<const Tensor> operands) { return std::vector{step(operands)}; }, false)[0];
         } else {
@@ -1973,7 +2303,9 @@ auto Inkling2Impl::forward_device_token(const Tensor& token, LanguageModelState&
             to_stage.push_back(lpos);
         }
         const auto staged = context.stage_inputs(to_stage);
-        if (weight("embed.weight").device() != device()) context.synchronize();
+        const bool device_embed = embed_q4_.values.defined() ? (embed_q4_.values.device() == device())
+                                                             : (weight("embed.weight").device() == device());
+        if (!device_embed) context.synchronize();
         const auto output_mode = supports_device_tokens() ? ops::TokenOutput::DEVICE : ops::TokenOutput::HOST;
         auto selected = run_forward(token, staged[0], ring_local ? staged[2] : Tensor{}, staged[1], {}, state, 1, false,
                                     output_mode, nullptr);

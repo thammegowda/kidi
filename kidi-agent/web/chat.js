@@ -390,14 +390,112 @@ export function clear() {
   segment = null;
 }
 
-const HELP = `Commands: /new starts a conversation · /reset clears it · /compact summarizes older history ·
-/context shows token use · /permissions lists session approvals (/permissions reset revokes them)`;
+const SLASH_COMMANDS = [
+  {cmd: '/model', insert: '/model ', desc: 'Open model picker or switch live (/model @owner/model)'},
+  {cmd: '/settings', insert: '/settings', desc: 'Open Settings dialog (or /settings show to print)'},
+  {cmd: '/set', insert: '/set ', desc: 'Change and save a setting (/set effort high, /set mcp.playwright on)'},
+  {cmd: '/reload', insert: '/reload', desc: 'Reload managed background inference server'},
+  {cmd: '/reset-settings', insert: '/reset-settings', desc: 'Restore one setting or all settings to defaults'},
+  {cmd: '/permissions', insert: '/permissions ', desc: 'Show/switch permission mode or /permissions reset'},
+  {cmd: '/tools', insert: '/tools', desc: 'List active tools and their access levels'},
+  {cmd: '/jobs', insert: '/jobs', desc: 'List background shell jobs'},
+  {cmd: '/job-stop', insert: '/job-stop ', desc: 'Stop a running background job by ID'},
+  {cmd: '/context', insert: '/context', desc: 'Show exact prompt and context token counts'},
+  {cmd: '/compact', insert: '/compact', desc: 'Summarize older conversation history'},
+  {cmd: '/reset', insert: '/reset', desc: 'Clear conversation (keep session approvals)'},
+  {cmd: '/new', insert: '/new', desc: 'Start a new conversation'},
+  {cmd: '/help', insert: '/help', desc: 'Show all commands'},
+];
+
+const HELP = SLASH_COMMANDS.map(c => `${c.cmd.padEnd(16)} ${c.desc}`).join('\n');
+
+const slashMenu = document.getElementById('slash-menu');
+let slashMatches = [];
+let slashIndex = 0;
+
+function hideSlashMenu() {
+  slashMenu.hidden = true;
+  slashMatches = [];
+  slashIndex = 0;
+}
+
+function updateSlashMenu() {
+  const value = prompt.value;
+  if (!value.startsWith('/') || value.includes('\n') || value.includes(' ')) {
+    hideSlashMenu();
+    return;
+  }
+  const needle = value.toLowerCase();
+  slashMatches = SLASH_COMMANDS.filter(c => c.cmd.startsWith(needle));
+  if (!slashMatches.length) {
+    hideSlashMenu();
+    return;
+  }
+  slashIndex = Math.min(slashIndex, slashMatches.length - 1);
+  slashMenu.replaceChildren(...slashMatches.map((item, idx) => {
+    const row = element('button', 'slash-item' + (idx === slashIndex ? ' selected' : ''));
+    row.type = 'button';
+    row.append(element('span', 'slash-cmd', item.cmd), element('span', 'slash-desc', item.desc));
+    row.addEventListener('mousedown', event => {
+      event.preventDefault();
+      applySlashChoice(item);
+    });
+    return row;
+  }));
+  slashMenu.hidden = false;
+}
+
+function applySlashChoice(item) {
+  prompt.value = item.insert;
+  resize();
+  hideSlashMenu();
+  prompt.focus();
+  if (!item.insert.endsWith(' ')) send();
+}
 
 async function command(text) {
-  const [name, ...rest] = text.trim().split(/\s+/);
+  const trimmed = text.trim();
+  const [name, ...rest] = trimmed.split(/\s+/);
   try {
-    if (name === '/help') return notice(HELP);
+    if (name === '/help') return notice(HELP, 'context');
     if (name === '/new') return document.getElementById('new-chat').click();
+    if (name === '/settings') {
+      if (rest[0] === 'show') {
+        const s = await call('settings.get');
+        return notice(s.formatted || JSON.stringify(s.active, null, 2), 'context');
+      }
+      document.getElementById('open-settings').click();
+      return;
+    }
+    if (name === '/model') {
+      const target = trimmed.slice(6).trim();
+      if (!target) {
+        document.getElementById('model-btn').click();
+        return;
+      }
+      const res = await call('settings.update', {key: 'model', value: target, apply_now: true});
+      return notice(`Switched model to ${res.active.model || 'default'}${res.reloaded ? ' (loaded)' : ''}.`, 'session');
+    }
+    if (name === '/set') {
+      const space = trimmed.indexOf(' ', 5);
+      if (space === -1) return notice('Usage: /set <key> <value>  (or click Settings)', 'warning');
+      const key = trimmed.slice(5, space).trim();
+      const value = trimmed.slice(space + 1).trim();
+      const res = await call('settings.update', {key, value, apply_now: false});
+      const tail = res.runtime_changed && res.managed ? ' (applies on next turn, or run /reload)' : '';
+      return notice(`Saved ${key}=${value}${tail}.`, 'session');
+    }
+    if (name === '/reload') {
+      await call('server.reload');
+      return notice('Background inference server reloaded.', 'session');
+    }
+    if (name === '/reset-settings') {
+      const key = rest[0] ?? '';
+      const res = await call('settings.reset', {key, apply_now: false});
+      const msg = key ? `Restored ${key} to default` : 'Restored all settings to defaults';
+      const tail = res.runtime_changed && res.managed ? ' (applies on next turn, or run /reload)' : '';
+      return notice(`${msg}${tail}.`, 'session');
+    }
     if (name === '/reset') {
       await call('chat.reset');
       clear();
@@ -409,15 +507,41 @@ async function command(text) {
     }
     if (name === '/context') {
       const usage = await call('chat.context');
-      return notice(`${usage.prompt_tokens} / ${usage.context_tokens} context tokens (including the system prompt and tools)`,
+      return notice(`${usage.prompt_tokens.toLocaleString()} / ${usage.context_tokens.toLocaleString()} context tokens (including the system prompt and tools)`,
         'context');
     }
     if (name === '/permissions') {
-      const result = await call(rest[0] === 'reset' ? 'permissions.reset' : 'permissions.get');
+      const arg = rest[0] ?? '';
+      if (arg === 'reset') {
+        const result = await call('permissions.reset');
+        return notice(`Permission mode: ${result.mode}. Session-approved tools: none`, 'context');
+      }
+      if (arg) {
+        const result = await call('permissions.set', {mode: arg});
+        return notice(`Permission mode: ${result.active.permissions}.`, 'session');
+      }
+      const result = await call('permissions.get');
       return notice(`Permission mode: ${result.mode}. Session-approved tools: ${result.grants.join(', ') || 'none'}`,
         'context');
     }
-    notice(`Unknown command ${name}. ${HELP}`, 'warning');
+    if (name === '/tools') {
+      const res = await call('tools.list');
+      const lines = res.tools.map(t => `${t.name.padEnd(20)} [${t.capability}/${t.access}]`);
+      return notice(lines.length ? lines.join('\n') : 'No active tools in this permission mode.', 'context');
+    }
+    if (name === '/jobs') {
+      const {jobs} = await call('jobs.list');
+      if (!jobs.length) return notice('No jobs.', 'context');
+      return notice(jobs.map(j => `#${j.id} [${j.running ? 'running' : `exit ${j.exit_code}`}] ${j.command}`).join('\n'),
+        'context');
+    }
+    if (name === '/job-stop') {
+      const id = Number(rest[0]);
+      if (!Number.isInteger(id) || id <= 0) return notice('Usage: /job-stop <id>', 'warning');
+      await call('jobs.stop', {id});
+      return notice(`Stopped job #${id}.`, 'context');
+    }
+    notice(`Unknown command ${name}. Type /help for commands.`, 'warning');
   } catch (error) {
     setBusy(false);
     notice(error.message, 'error');
@@ -425,6 +549,7 @@ async function command(text) {
 }
 
 async function send() {
+  hideSlashMenu();
   let text = prompt.value;
   if ((!text.trim() && !hasImages()) || busy) return;
   if (text.trim().startsWith('/') && !hasImages()) {
@@ -450,8 +575,44 @@ function resize() {
   prompt.style.height = Math.min(prompt.scrollHeight, 200) + 'px';
 }
 
-prompt.addEventListener('input', resize);
+prompt.addEventListener('input', () => {
+  resize();
+  updateSlashMenu();
+});
+prompt.addEventListener('blur', () => setTimeout(hideSlashMenu, 120));
 prompt.addEventListener('keydown', event => {
+  if (!slashMenu.hidden && slashMatches.length) {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      slashIndex = (slashIndex + 1) % slashMatches.length;
+      updateSlashMenu();
+      return;
+    }
+    if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      slashIndex = (slashIndex - 1 + slashMatches.length) % slashMatches.length;
+      updateSlashMenu();
+      return;
+    }
+    if (event.key === 'Tab') {
+      event.preventDefault();
+      applySlashChoice(slashMatches[slashIndex]);
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      hideSlashMenu();
+      return;
+    }
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      const exact = slashMatches.find(c => c.cmd === prompt.value.trim());
+      if (!exact) {
+        event.preventDefault();
+        applySlashChoice(slashMatches[slashIndex]);
+        return;
+      }
+    }
+  }
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
     send();
@@ -481,4 +642,12 @@ on('setup_open', onSetupOpen);
 on('setup_done', onSetupDone);
 on('notice', ({text, kind}) => notice(text, kind));
 on('compact', ({started, detail}) => notice(started ? 'Compacting the conversation…' : detail, 'context'));
+on('repetition_retry', ({detail}) => {
+  if (segment?.thinking) {
+    segment.thinking.details.open = false;
+    segment.thinking.summary.textContent = 'Thinking (stopped: repetition loop)';
+  }
+  segment = null;
+  notice(`${detail || 'Repetition loop detected'}; retrying…`, 'warning');
+});
 on('done', onDone);

@@ -1,5 +1,6 @@
 #include "kidi/cli/index.h"
-#include "kidi/cli/log.h"
+#include "kidi/cli/options.h"
+#include "kidi/log/log.h"
 #include "kidi/checkpoint/config.h"
 #include "kidi/checkpoint/hub.h"
 #include "kidi/checkpoint/weights.h"
@@ -178,15 +179,7 @@ auto build_cuda_index(const tensor::Tensor&, search::HnswBuildOptions, std::size
 
 auto configure_index_parser(ArgumentParser& parser) -> void {
     parser.description("Learn and save MODEL/lm_head.hnsw from original Gemma FP32/BF16 output weights.");
-    parser.add_argument("-m", "--model")
-        .type<std::filesystem::path>()
-        .required()
-        .metavar("MODEL")
-        .help("local directory or @owner/model");
-    parser.add_argument("-c", "--cache")
-        .type<std::filesystem::path>()
-        .default_value(kidi::checkpoint::Hub::default_cache())
-        .help("Hugging Face model cache directory");
+    add_model_options(parser);
     parser.add_argument("-o", "--output")
         .type<std::filesystem::path>()
         .default_value(std::filesystem::path{})

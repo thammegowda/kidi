@@ -1,3 +1,4 @@
+#include "kidi/agent/chat/repetition.h"
 #include "kidi/agent/chat/transport.h"
 
 #include <httplib.h>
@@ -17,6 +18,9 @@ public:
     bool done = false, started = false;
     std::size_t text_bytes = 0;
     std::string data;
+    RepetitionDetector reasoning_loop{RepetitionDetector::Stream::REASONING};
+    RepetitionDetector content_loop{RepetitionDetector::Stream::CONTENT};
+    std::map<std::size_t, RepetitionDetector> tool_loops;
 
     auto event(const ChatClientOptions& options) -> Result<void> {
         if (data.empty()) return {};
@@ -46,14 +50,24 @@ public:
             const auto& text = delta[key].get_ref<const std::string&>();
             if ((text_bytes += text.size()) > options.max_response_bytes) return invalid("response too large");
             message[key].get_ref<std::string&>() += text;
-            if (!text.empty()) options.on_delta(text, std::string_view(key) == "reasoning_content");
+            const bool thinking = std::string_view(key) == "reasoning_content";
+            auto& detector = thinking ? reasoning_loop : content_loop;
+            if (const auto loop = detector.append(text); loop) {
+                return std::unexpected(
+                    Error{ErrorCode::RUNTIME, std::string(REPETITION_LOOP_MARKER) + " in " +
+                                                  (thinking ? "reasoning" : "reply") + " (" +
+                                                  std::to_string(loop->period) + "-byte span repeated " +
+                                                  std::to_string(loop->repeats) + " times); stopped generation"});
+            }
+            if (!text.empty()) options.on_delta(text, thinking);
         }
         if (delta.contains("tool_calls") && !delta["tool_calls"].is_null()) {
             if (!delta["tool_calls"].is_array()) return invalid("invalid tool calls");
             for (const auto& fragment : delta["tool_calls"]) {
                 if (!fragment.is_object() || !fragment.contains("index") || !fragment["index"].is_number_unsigned())
                     return invalid("invalid tool call index");
-                auto& call = calls[fragment["index"].get<std::size_t>()];
+                const auto idx = fragment["index"].get<std::size_t>();
+                auto& call = calls[idx];
                 if (call.is_null())
                     call = {{"id", ""}, {"type", "function"}, {"function", {{"name", ""}, {"arguments", ""}}}};
                 if (fragment.contains("type") && fragment["type"] != "function") return invalid("invalid tool type");
@@ -67,11 +81,22 @@ public:
                     for (const auto* field : {"name", "arguments"}) {
                         if (!function.contains(field)) continue;
                         if (!function[field].is_string()) return invalid("invalid function field");
-                        if ((text_bytes += function[field].get_ref<const std::string&>().size()) >
-                            options.max_response_bytes)
+                        const auto& piece = function[field].get_ref<const std::string&>();
+                        if ((text_bytes += piece.size()) > options.max_response_bytes)
                             return invalid("response too large");
-                        call["function"][field].get_ref<std::string&>() +=
-                            function[field].get_ref<const std::string&>();
+                        call["function"][field].get_ref<std::string&>() += piece;
+                        if (std::string_view(field) == "arguments") {
+                            auto& detector =
+                                tool_loops.try_emplace(idx, RepetitionDetector::Stream::TOOL_ARGUMENTS).first->second;
+                            if (const auto loop = detector.append(piece); loop) {
+                                return std::unexpected(
+                                    Error{ErrorCode::RUNTIME, std::string(REPETITION_LOOP_MARKER) +
+                                                                  " in tool arguments (" +
+                                                                  std::to_string(loop->period) + "-byte span repeated " +
+                                                                  std::to_string(loop->repeats) +
+                                                                  " times); stopped generation"});
+                            }
+                        }
                     }
                 }
             }
@@ -193,16 +218,44 @@ auto http_completion(const ChatClientOptions& options, std::string payload, std:
     return body;
 }
 
+auto http_supports_vision(const ChatClientOptions& options) -> bool {
+    const auto path = options.base_url.find('/', 7);
+    if (!options.base_url.starts_with("http://") || path == std::string::npos || path == 7) return false;
+    httplib::Client http(options.base_url.substr(0, path));
+    http.set_connection_timeout(std::chrono::milliseconds(500));
+    http.set_read_timeout(std::chrono::milliseconds(1000));
+    http.set_payload_max_length(64 * 1024);
+    const auto reply = http.Get(options.base_url.substr(path) + "/models");
+    if (!reply || reply->status != 200) return false;
+    const auto json = Json::parse(reply->body, nullptr, false);
+    if (!json.is_object() || !json.contains("data") || !json["data"].is_array() || json["data"].empty()) return false;
+    for (const auto& entry : json["data"]) {
+        if (!entry.is_object()) continue;
+        if (!options.model.empty() && options.model != "kidi-local" && entry.value("id", "") != options.model) continue;
+        if (const auto caps = entry.find("capabilities"); caps != entry.end() && caps->is_object())
+            return caps->value("vision", false);
+    }
+    const auto& first = json["data"][0];
+    if (first.is_object()) {
+        if (const auto caps = first.find("capabilities"); caps != first.end() && caps->is_object())
+            return caps->value("vision", false);
+    }
+    return false;
+}
+
 auto http_provider(ChatClientOptions options) -> Result<Provider> {
     while (options.base_url.ends_with('/')) options.base_url.pop_back();
     const auto path = options.base_url.find('/', 7);
     if (!options.base_url.starts_with("http://") || path == std::string::npos || path == 7 ||
         options.base_url.substr(path) != "/v1" || options.base_url.find_first_of("@?# \t\r\n") != std::string::npos)
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "expected a Kidi server URL: http://host:port/v1"});
-    return completion_provider(std::move(options), [](const ChatClientOptions& config, std::string payload,
-                                                      std::stop_token stop, std::string_view route) {
+    const bool vision = http_supports_vision(options);
+    auto provider = completion_provider(std::move(options), [](const ChatClientOptions& config, std::string payload,
+                                                               std::stop_token stop, std::string_view route) {
         return http_completion(config, std::move(payload), stop, 0, route);
     });
+    if (provider) provider->vision = vision;
+    return provider;
 }
 
 } // namespace kidi::agent::chat

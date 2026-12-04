@@ -2,7 +2,7 @@
 using namespace metal;
 struct ScatterGeometry {
     ulong capacity, row_bytes, indices, rows;
-    uint copy_mode; // 0 = bytes, 1 = uint (4B), 2 = uint4 (16B)
+    uint copy_mode; // 0 = bytes, 1 = uint (4B), 2 = uint4 (16B), 3 = F32 -> BF16 (row_bytes = dst BF16 row bytes)
 };
 kernel void scatter_bytes(device uchar* destination [[buffer(0)]],
                           device const uchar* updates [[buffer(1)]],
@@ -47,7 +47,15 @@ kernel void scatter_bytes(device uchar* destination [[buffer(0)]],
     const ulong batch = row / count;
     const ulong dst_off = (batch * geometry.capacity + ulong(target_idx)) * geometry.row_bytes;
     const ulong src_off = row * geometry.row_bytes;
-    if (geometry.copy_mode == 2u) {
+    if (geometry.copy_mode == 3u) {
+        device ushort* dst = (device ushort*)(destination + dst_off);
+        device const uint* src = (device const uint*)(updates + src_off * 2ul);
+        const ulong n = geometry.row_bytes >> 1;
+        for (ulong i = tid; i < n; i += 256) {
+            const uint bits = src[i];
+            dst[i] = ushort((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+        }
+    } else if (geometry.copy_mode == 2u) {
         device uint4* dst4 = (device uint4*)(destination + dst_off);
         device const uint4* src4 = (device const uint4*)(updates + src_off);
         const ulong n = geometry.row_bytes >> 4;
@@ -61,5 +69,38 @@ kernel void scatter_bytes(device uchar* destination [[buffer(0)]],
         device uchar* dst0 = destination + dst_off;
         device const uchar* src0 = updates + src_off;
         for (ulong i = tid; i < geometry.row_bytes; i += 256) dst0[i] = src0[i];
+    }
+}
+
+struct CopySliceGeometry {
+    ulong outer, source_bytes, destination_bytes, offset_bytes, count;
+    uint copy_mode; // 0 = bytes, 1 = uint (4B), 2 = uint4 (16B)
+};
+kernel void copy_slice_bytes(device const uchar* source [[buffer(0)]],
+                             device uchar* destination [[buffer(1)]],
+                             constant CopySliceGeometry& geometry [[buffer(2)]],
+                             uint index [[thread_position_in_grid]]) {
+    if (ulong(index) >= geometry.count) return;
+    if (geometry.copy_mode == 2u) {
+        const ulong row_units = geometry.source_bytes >> 4;
+        const ulong block = ulong(index) / row_units;
+        const ulong unit = ulong(index) % row_units;
+        const ulong src_off = block * geometry.source_bytes;
+        const ulong dst_off = block * geometry.destination_bytes + geometry.offset_bytes;
+        reinterpret_cast<device uint4*>(destination + dst_off)[unit] =
+            reinterpret_cast<const device uint4*>(source + src_off)[unit];
+    } else if (geometry.copy_mode == 1u) {
+        const ulong row_units = geometry.source_bytes >> 2;
+        const ulong block = ulong(index) / row_units;
+        const ulong unit = ulong(index) % row_units;
+        const ulong src_off = block * geometry.source_bytes;
+        const ulong dst_off = block * geometry.destination_bytes + geometry.offset_bytes;
+        reinterpret_cast<device uint*>(destination + dst_off)[unit] =
+            reinterpret_cast<const device uint*>(source + src_off)[unit];
+    } else {
+        const ulong block = ulong(index) / geometry.source_bytes;
+        const ulong unit = ulong(index) % geometry.source_bytes;
+        destination[block * geometry.destination_bytes + geometry.offset_bytes + unit] =
+            source[block * geometry.source_bytes + unit];
     }
 }

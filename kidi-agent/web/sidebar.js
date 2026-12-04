@@ -5,11 +5,15 @@ import {clear, notice, renderHistory} from './chat.js';
 
 const changesList = document.getElementById('changes-list');
 const changesCount = document.getElementById('changes-count');
+const jobsList = document.getElementById('jobs-list');
+const jobsCount = document.getElementById('jobs-count');
 const sessionsList = document.getElementById('sessions-list');
+const sessionsFilter = document.getElementById('sessions-filter');
 const historyPanel = document.getElementById('history-panel');
 const historyButton = document.getElementById('toggle-history');
 const chatTitle = document.getElementById('chat-title');
 const tree = new FileTree({call, element: document.getElementById('file-tree'), onOpen: openFile});
+let cachedSessions = [];
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -58,35 +62,101 @@ function showHistory(open) {
   if (open) refreshSessions();
 }
 
-export async function refreshSessions() {
+export async function refreshJobs() {
   try {
-    const {sessions} = await call('sessions.list');
-    const current = sessions.find(session => session.current);
-    if (current) setTitle(current.title);
-    if (!sessions.length) {
-      sessionsList.replaceChildren(element('p', 'empty', 'Saved conversations of this workspace appear here.'));
+    const {jobs} = await call('jobs.list');
+    const running = jobs.filter(j => j.running).length;
+    jobsCount.textContent = running ? String(running) : '';
+    if (!jobs.length) {
+      jobsList.replaceChildren(element('p', 'empty', 'Background shell jobs appear here.'));
       return;
     }
-    sessionsList.replaceChildren(...sessions.map(session => {
-      const row = element('button', 'session-row' + (session.current ? ' current' : ''));
-      row.type = 'button';
-      row.append(element('span', 'session-title', session.title || '(untitled)'),
-        element('span', 'session-meta', `${age(session.time_ns)} · ${session.messages} messages`));
-      row.addEventListener('click', async () => {
+    jobsList.replaceChildren(...jobs.map(job => {
+      const row = element('div', 'job-row');
+      const top = element('div', 'job-top');
+      top.append(
+        element('span', 'tool-name', `#${job.id}`),
+        element('span', `chip ${job.running ? 'ask' : (job.exit_code === 0 ? 'allow' : 'deny')}`,
+          job.running ? 'running' : `exit ${job.exit_code}`),
+        element('div', 'spacer'),
+      );
+      if (job.running) {
+        const stop = element('button', 'danger small', 'Stop');
+        stop.type = 'button';
+        stop.addEventListener('click', async () => {
+          try {
+            await call('jobs.stop', {id: job.id});
+            notice(`Stopped job #${job.id}.`, 'context');
+            refreshJobs();
+          } catch (error) {
+            notice(error.message, 'error');
+          }
+        });
+        top.append(stop);
+      }
+      row.append(top, element('div', 'job-cmd', job.command || '(command)'));
+      return row;
+    }));
+  } catch (error) {
+    jobsList.replaceChildren(element('p', 'empty', error.message));
+  }
+}
+
+function renderSessions() {
+  const q = (sessionsFilter?.value ?? '').trim().toLowerCase();
+  const list = cachedSessions.filter(s => !q || (s.title || '').toLowerCase().includes(q));
+  if (!list.length) {
+    sessionsList.replaceChildren(element('p', 'empty',
+      cachedSessions.length ? 'No matching conversations.' : 'Saved conversations of this workspace appear here.'));
+    return;
+  }
+  sessionsList.replaceChildren(...list.map(session => {
+    const item = element('div', 'session-item');
+    const row = element('button', 'session-row' + (session.current ? ' current' : ''));
+    row.type = 'button';
+    row.append(element('span', 'session-title', session.title || '(untitled)'),
+      element('span', 'session-meta', `${age(session.time_ns)} · ${session.messages} messages`));
+    row.addEventListener('click', async () => {
+      try {
+        const {messages} = await call('sessions.open', {id: session.id});
+        renderHistory(messages);
+        setTitle(session.title);
+        showHistory(false);
+        notice('Continuing this conversation.', 'session');
+        refreshSessions();
+        refreshChanges();
+      } catch (error) {
+        notice(error.message, 'error');
+      }
+    });
+    item.append(row);
+    if (!session.current) {
+      const del = element('button', 'session-del', '×');
+      del.type = 'button';
+      del.title = 'Delete conversation';
+      del.addEventListener('click', async event => {
+        event.stopPropagation();
         try {
-          const {messages} = await call('sessions.open', {id: session.id});
-          renderHistory(messages);
-          setTitle(session.title);
-          showHistory(false);
-          notice('Continuing this conversation.', 'session');
-          refreshSessions();
-          refreshChanges();
+          await call('sessions.delete', {id: session.id});
+          cachedSessions = cachedSessions.filter(s => s.id !== session.id);
+          renderSessions();
         } catch (error) {
           notice(error.message, 'error');
         }
       });
-      return row;
-    }));
+      item.append(del);
+    }
+    return item;
+  }));
+}
+
+export async function refreshSessions() {
+  try {
+    const {sessions} = await call('sessions.list');
+    cachedSessions = sessions;
+    const current = sessions.find(session => session.current);
+    if (current) setTitle(current.title);
+    renderSessions();
   } catch (error) {
     sessionsList.replaceChildren(element('p', 'empty', error.message));
   }
@@ -120,14 +190,20 @@ async function newFile() {
 
 document.getElementById('refresh-files').addEventListener('click', refreshFiles);
 document.getElementById('refresh-changes').addEventListener('click', refreshChanges);
+document.getElementById('refresh-jobs').addEventListener('click', refreshJobs);
 document.getElementById('new-file').addEventListener('click', newFile);
+sessionsFilter?.addEventListener('input', renderSessions);
 for (const tab of document.querySelectorAll('.sidebar-tabs [role=tab]'))
   tab.addEventListener('click', () => {
     for (const other of document.querySelectorAll('.sidebar-tabs [role=tab]')) other.classList.toggle('active', other === tab);
     for (const panel of document.querySelectorAll('.sidebar .panel'))
       panel.classList.toggle('active', panel.dataset.panel === tab.dataset.panel);
     if (tab.dataset.panel === 'changes') refreshChanges();
+    if (tab.dataset.panel === 'jobs') refreshJobs();
   });
 
-historyButton.addEventListener('click', () => showHistory(historyPanel.hidden));
+historyButton.addEventListener('click', () => {
+  showHistory(historyPanel.hidden);
+  if (!historyPanel.hidden) sessionsFilter?.focus();
+});
 document.addEventListener('keydown', event => { if (event.key === 'Escape' && !historyPanel.hidden) showHistory(false); });

@@ -1,10 +1,14 @@
 #include "kidi/agent/tools/workspace.h"
 
 #include <gtest/gtest.h>
+#include <liteapp/process/jobs.h>
 
 #include <fstream>
+#include <future>
+#include <thread>
 
 #if defined(__unix__) || defined(__APPLE__)
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -17,6 +21,7 @@ protected:
     std::filesystem::path root_;
     std::filesystem::path outside_;
     std::vector<Tool> tools_;
+    std::shared_ptr<liteapp::process::Jobs> jobs_;
 
     auto SetUp() -> void override {
 #if defined(__unix__) || defined(__APPLE__)
@@ -27,9 +32,10 @@ protected:
         outside_ = root_ / "outside";
         std::filesystem::create_directory(outside_);
         std::filesystem::create_directory(root_ / "workspace");
-        auto tools = workspace_tools(root_ / "workspace", {.max_file_bytes = 1024, .max_directory_entries = 4});
-        ASSERT_TRUE(tools) << tools.error().message;
-        tools_ = std::move(*tools);
+        auto opened = open_workspace_tools(root_ / "workspace", {.max_file_bytes = 1024, .max_directory_entries = 4});
+        ASSERT_TRUE(opened) << opened.error().message;
+        tools_ = std::move(opened->tools);
+        jobs_ = std::move(opened->jobs);
 #else
         GTEST_SKIP() << "POSIX workspace APIs required";
 #endif
@@ -37,13 +43,20 @@ protected:
 
     auto TearDown() -> void override {
         tools_.clear();
+        jobs_.reset();
         if (!root_.empty()) std::filesystem::remove_all(root_);
     }
 
-    auto invoke(std::string_view name, const Json& args, std::stop_token stop = {}) -> Result<std::string> {
+    auto invoke_raw(std::string_view name, const Json& args, std::stop_token stop = {}) -> Result<ToolOutput> {
         for (const auto& tool : tools_)
             if (tool.spec.name == name) return tool.invoke(args, stop);
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "missing test tool"});
+    }
+
+    auto invoke(std::string_view name, const Json& args, std::stop_token stop = {}) -> Result<std::string> {
+        auto result = invoke_raw(name, args, stop);
+        if (!result) return std::unexpected(result.error());
+        return std::move(result->text);
     }
 };
 
@@ -67,13 +80,180 @@ TEST_F(AgentWorkspace, RunCommand) {
     EXPECT_EQ(result["output"], "helloerr\n");
     EXPECT_FALSE(invoke("run_command", {{"command", ""}}));
 
-    auto tools = workspace_tools(root_ / "workspace",
-                                 {.max_command_output = 4, .command_timeout = std::chrono::milliseconds(300)});
-    ASSERT_TRUE(tools);
-    const auto& command = *std::ranges::find(*tools, "run_command", [](const Tool& tool) { return tool.spec.name; });
-    const auto limited = Json::parse(*command.invoke({{"command", "printf 123456; sleep 5"}}, {}));
+    auto opened = open_workspace_tools(root_ / "workspace",
+                                       {.max_command_output = 4, .command_timeout = std::chrono::milliseconds(300)});
+    ASSERT_TRUE(opened);
+    const auto& command =
+        *std::ranges::find(opened->tools, "run_command", [](const Tool& tool) { return tool.spec.name; });
+    const auto& read_job =
+        *std::ranges::find(opened->tools, "job_output", [](const Tool& tool) { return tool.spec.name; });
+    const auto limited = Json::parse(command.invoke({{"command", "printf 123456; sleep 5"}}, {})->text);
     EXPECT_EQ(limited["output"], "1234");
     EXPECT_TRUE(limited["truncated"] && limited["timed_out"]);
+    const auto full = Json::parse(read_job.invoke({{"job_id", limited["job_id"]}, {"offset", 0}}, {})->text);
+    EXPECT_EQ(full["output"], "123456");
+}
+
+TEST_F(AgentWorkspace, BackgroundJobsCanBeReadListedAndStopped) {
+    auto started = invoke("run_command", {{"command", "printf ready; sleep 30"}, {"background", true}});
+    ASSERT_TRUE(started) << started.error().message;
+    auto job = Json::parse(*started);
+    const auto id = job["job_id"].get<int>();
+    auto output = invoke("job_output", {{"job_id", id}, {"offset", job["next_offset"]}, {"wait_ms", 1000}});
+    ASSERT_TRUE(output) << output.error().message;
+    job["output"] = job["output"].get<std::string>() + Json::parse(*output)["output"].get<std::string>();
+    EXPECT_EQ(job["output"], "ready");
+    EXPECT_TRUE(Json::parse(*output)["running"]);
+    // Omitting job_id lists this session's jobs.
+    auto listed = invoke("job_output", Json::object());
+    ASSERT_TRUE(listed);
+    EXPECT_EQ(Json::parse(*listed)[0]["job_id"], id);
+    EXPECT_EQ(Json::parse(*listed)[0]["command"], "printf ready; sleep 30");
+    EXPECT_EQ(Json::parse(*listed)[0]["total_bytes"], 5);
+    ASSERT_TRUE(invoke("job_stop", {{"job_id", id}}));
+    auto stopped = invoke("job_output", {{"job_id", id}});
+    ASSERT_TRUE(stopped);
+    EXPECT_FALSE(Json::parse(*stopped)["running"]);
+    EXPECT_FALSE(invoke("job_stop", {{"job_id", id}}));
+}
+
+TEST_F(AgentWorkspace, JobOutputAndStopSkipApprovalButHideInReadOnly) {
+    int approvals = 0;
+    Callbacks callbacks{.approve = [&](const ToolSpec& spec, const ToolCall&) -> Result<bool> {
+        ++approvals;
+        return spec.name == "run_command";
+    }};
+    RunOptions options;
+    options.permissions.read = Access::ALLOW;
+    options.permissions.execute = Access::ASK;
+    int step = 0;
+    Provider provider = [&](std::span<const Message> messages, std::span<const ToolSpec> specs,
+                            std::stop_token) -> Result<Message> {
+        ++step;
+        if (step == 1) {
+            EXPECT_TRUE(std::ranges::any_of(specs, [](const ToolSpec& s) { return s.name == "job_output"; }));
+            return Message{
+                .role = Role::ASSISTANT,
+                .tool_calls = {{"c1", "run_command", {{"command", "printf hi; sleep 30"}, {"background", true}}}}};
+        }
+        if (step == 2) {
+            const auto job = Json::parse(messages.back().content);
+            return Message{.role = Role::ASSISTANT,
+                           .tool_calls = {{"c2", "job_output", {{"job_id", job["job_id"]}, {"wait_ms", 500}}},
+                                          {"c3", "job_stop", {{"job_id", job["job_id"]}}}}};
+        }
+        return Message{.role = Role::ASSISTANT, .content = "done"};
+    };
+    std::vector<Message> history;
+    auto turn = run_turn(provider, tools_, history, "start and stop", options, callbacks);
+    ASSERT_TRUE(turn) << turn.error().message;
+    EXPECT_EQ(approvals, 1) << "only run_command should prompt; job_output and job_stop must not";
+
+    // In read-only mode (execute == DENY), job_output and job_stop are hidden from the model.
+    options.permissions.execute = Access::DENY;
+    Provider readonly_provider = [&](std::span<const Message>, std::span<const ToolSpec> specs,
+                                     std::stop_token) -> Result<Message> {
+        for (const auto& spec : specs) {
+            EXPECT_NE(spec.name, "run_command");
+            EXPECT_NE(spec.name, "job_output");
+            EXPECT_NE(spec.name, "job_stop");
+        }
+        return Message{.role = Role::ASSISTANT, .content = "ok"};
+    };
+    std::vector<Message> ro_history;
+    ASSERT_TRUE(run_turn(readonly_provider, tools_, ro_history, "check", options));
+}
+
+TEST_F(AgentWorkspace, ForegroundCommandCanBeBackgroundedViaYield) {
+    ASSERT_TRUE(jobs_);
+    EXPECT_FALSE(jobs_->yield_foreground()) << "yield_foreground returns false when no foreground command is waiting";
+    const auto tool = std::ranges::find(tools_, "run_command", [](const Tool& item) { return item.spec.name; });
+    ASSERT_NE(tool, tools_.end());
+    std::stop_source stop;
+    auto result =
+        std::async(std::launch::async, [&] { return tool->invoke({{"command", "sleep 30"}}, stop.get_token()); });
+    bool requested = false;
+    for (int attempt = 0; attempt < 100 && !requested; ++attempt) {
+        requested = jobs_->yield_foreground();
+        if (!requested) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!requested) stop.request_stop();
+    ASSERT_TRUE(requested);
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    auto output = result.get();
+    ASSERT_TRUE(output) << output.error().message;
+    const auto job = Json::parse(output->text);
+    EXPECT_TRUE(job["backgrounded"]);
+    EXPECT_TRUE(job["running"]);
+    ASSERT_TRUE(invoke("job_stop", {{"job_id", job["job_id"]}}));
+}
+
+TEST_F(AgentWorkspace, StopSendsSigtermBeforeSigkill) {
+    auto opened =
+        open_workspace_tools(root_ / "workspace", {.job_options = {.stop_grace = std::chrono::milliseconds(500)}});
+    ASSERT_TRUE(opened);
+    auto id = opened->jobs->start(
+        {.arguments = {"/bin/sh", "-c", "trap 'printf cleaned > cleaned.txt; exit 0' TERM; printf ready; sleep 30"}});
+    ASSERT_TRUE(id);
+    auto ready = opened->jobs->read_output(*id, {.max_bytes = 64, .wait = std::chrono::milliseconds(1000)});
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(ready->text, "ready");
+    ASSERT_TRUE(opened->jobs->stop(*id));
+    std::ifstream cleaned(root_ / "workspace" / "cleaned.txt");
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(cleaned), {}), "cleaned");
+}
+
+TEST_F(AgentWorkspace, LogCapStopsNoisyJobAndEvictsOldExitedJobs) {
+    auto opened = open_workspace_tools(
+        root_ / "workspace",
+        {.job_options = {.max_exited_jobs = 2, .max_log_bytes = 2048, .stop_grace = std::chrono::milliseconds(100)}});
+    ASSERT_TRUE(opened);
+    const auto& run = *std::ranges::find(opened->tools, "run_command", [](const Tool& tool) { return tool.spec.name; });
+    const auto noisy =
+        Json::parse(run.invoke({{"command", "while true; do printf '0123456789abcdef0123456789abcdef'; done"},
+                                {"timeout_ms", 2000}},
+                               {})
+                        ->text);
+    EXPECT_TRUE(noisy["log_limit"]);
+    EXPECT_FALSE(noisy["running"]);
+
+    std::vector<std::filesystem::path> log_paths;
+    for (int i = 0; i < 4; ++i) {
+        auto id = opened->jobs->start({.arguments = {"/bin/sh", "-c", "printf ok"}});
+        ASSERT_TRUE(id);
+        auto out = opened->jobs->read_output(*id, {.max_bytes = 64, .wait = std::chrono::milliseconds(1000)});
+        ASSERT_TRUE(out);
+        log_paths.push_back(out->job.log_path);
+    }
+    auto listed = opened->jobs->list();
+    ASSERT_TRUE(listed);
+    EXPECT_LE(listed->size(), 2u);
+    EXPECT_FALSE(std::filesystem::exists(log_paths.front()));
+}
+
+TEST_F(AgentWorkspace, DestroyingOneSessionLeavesAnotherSessionsJobRunning) {
+    auto session_a = open_workspace_tools(root_ / "workspace");
+    auto session_b = open_workspace_tools(root_ / "workspace");
+    ASSERT_TRUE(session_a && session_b);
+    auto id_a = session_a->jobs->start({.arguments = {"/bin/sh", "-c", "echo $$; exec sleep 30"}});
+    auto id_b = session_b->jobs->start({.arguments = {"/bin/sh", "-c", "echo $$; exec sleep 30"}});
+    ASSERT_TRUE(id_a && id_b);
+    auto out_a = session_a->jobs->read_output(*id_a, {.max_bytes = 64, .wait = std::chrono::milliseconds(1000)});
+    auto out_b = session_b->jobs->read_output(*id_b, {.max_bytes = 64, .wait = std::chrono::milliseconds(1000)});
+    ASSERT_TRUE(out_a && out_b);
+    const auto pid_a = static_cast<pid_t>(std::stoi(out_a->text));
+    const auto pid_b = static_cast<pid_t>(std::stoi(out_b->text));
+    const auto log_a = out_a->job.log_path;
+
+    session_a->tools.clear();
+    session_a->jobs.reset();
+    EXPECT_EQ(::kill(pid_a, 0), -1);
+    EXPECT_EQ(errno, ESRCH);
+    EXPECT_FALSE(std::filesystem::exists(log_a));
+    EXPECT_EQ(::kill(pid_b, 0), 0) << "destroying session A must not kill session B's job";
+    session_b->tools.clear();
+    session_b->jobs.reset();
+    EXPECT_EQ(::kill(pid_b, 0), -1);
 }
 
 TEST_F(AgentWorkspace, RegistryFromYaml) {
@@ -100,7 +280,7 @@ tools:
     std::ofstream(root_ / "workspace" / "file") << "hello";
     auto result = tools->front().invoke({{"path", "file"}}, {});
     ASSERT_TRUE(result);
-    EXPECT_EQ(*result, "hello");
+    EXPECT_EQ(result->text, "hello");
     config->tools.front().handler = "unregistered";
     EXPECT_FALSE(workspace_tools(root_ / "workspace", *config));
 }
@@ -185,9 +365,9 @@ TEST_F(AgentWorkspace, PagedReadPreservesUtf8AndRejectsBadRanges) {
     ASSERT_TRUE(eof);
     EXPECT_EQ(Json::parse(*eof)["content"], "");
     EXPECT_TRUE(Json::parse(*eof)["next_offset"].is_null());
-    for (const auto& args : {Json{{"offset", -1}}, Json{{"offset", 1.5}}, Json{{"offset", text.size() + 1}},
-                            Json{{"offset", 1}}, Json{{"max_bytes", 0}}, Json{{"max_bytes", 1025}},
-                            Json{{"max_bytes", 1}}, Json{{"max_bytes", "4"}}}) {
+    for (const auto& args :
+         {Json{{"offset", -1}}, Json{{"offset", 1.5}}, Json{{"offset", text.size() + 1}}, Json{{"offset", 1}},
+          Json{{"max_bytes", 0}}, Json{{"max_bytes", 1025}}, Json{{"max_bytes", 1}}, Json{{"max_bytes", "4"}}}) {
         auto request = args;
         request["path"] = "text";
         EXPECT_FALSE(invoke("read_file", request)) << request;
@@ -239,6 +419,28 @@ TEST_F(AgentWorkspace, RejectsSpecialAndBinary) {
 TEST_F(AgentWorkspace, LimitsDirectory) {
     for (int i = 0; i < 5; ++i) std::ofstream(root_ / "workspace" / std::to_string(i)) << "x";
     EXPECT_FALSE(invoke("list_files", {{"path", "."}}));
+}
+
+TEST_F(AgentWorkspace, ReadFileReturnsPngAndJpegImages) {
+    const std::string png("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", 16);
+    {
+        std::ofstream out(root_ / "workspace" / "shot.png", std::ios::binary);
+        out.write(png.data(), static_cast<std::streamsize>(png.size()));
+    }
+    auto image = invoke_raw("read_file", {{"path", "shot.png"}});
+    ASSERT_TRUE(image) << image.error().message;
+    ASSERT_EQ(image->images.size(), 1u);
+    EXPECT_TRUE(image->images[0].starts_with("data:image/png;base64,"));
+
+    std::ofstream(root_ / "workspace" / "fake.png", std::ios::binary) << "not a png";
+    EXPECT_FALSE(invoke_raw("read_file", {{"path", "fake.png"}}));
+
+    {
+        std::ofstream big(root_ / "workspace" / "huge.png", std::ios::binary);
+        big.write(png.data(), static_cast<std::streamsize>(png.size()));
+        big << std::string(2 * 1024 * 1024 + 1, '\0');
+    }
+    EXPECT_FALSE(invoke_raw("read_file", {{"path", "huge.png"}}));
 }
 
 } // namespace

@@ -1,4 +1,5 @@
 #include "kidi/agent/chat/client.h"
+#include "kidi/agent/chat/repetition.h"
 #include "kidi/agent/chat/transport.h"
 #include "kidi/agent/tools/workspace.h"
 
@@ -334,10 +335,10 @@ TEST_F(ChatClientTest, HttpToolRoundTrip) {
     int executions = 0;
     Tool tool{{"lookup", "lookup a key", {{"type", "object"}}},
               Capability::READ,
-              [&](const Json& args, std::stop_token) -> Result<std::string> {
+              [&](const Json& args, std::stop_token) -> Result<ToolOutput> {
                   EXPECT_EQ(args["key"], "value");
                   ++executions;
-                  return std::string("found");
+                  return ToolOutput{"found"};
               }};
     std::vector<Message> history;
     auto result = run_turn(*provider, std::span(&tool, 1), history, "look up key");
@@ -455,6 +456,17 @@ TEST_F(ChatClientTest, CancelsPendingRequest) {
     EXPECT_EQ(result.error().message, "cancelled");
 }
 
+TEST_F(ChatClientTest, DetectsVisionCapabilityFromModels) {
+    server_.Get("/v1/models", [](const auto&, auto& reply) {
+        reply.set_content(R"({"object":"list","data":[{"id":"qwen","capabilities":{"vision":true}}]})",
+                          "application/json");
+    });
+    start();
+    auto provider = http_provider({.base_url = base_url_, .model = "qwen"});
+    ASSERT_TRUE(provider);
+    EXPECT_TRUE(provider->vision);
+}
+
 TEST(AgentProvider, RejectsInvalidConfig) {
     EXPECT_FALSE(http_provider({.base_url = "file:///etc/passwd"}));
     EXPECT_FALSE(http_provider({.base_url = "https://user:pass@example.com/v1"}));
@@ -463,6 +475,62 @@ TEST(AgentProvider, RejectsInvalidConfig) {
     EXPECT_FALSE(http_provider({.base_url = "http://user:pass@localhost:18097/v1"}));
     EXPECT_FALSE(http_provider({.max_tokens = 0}));
     EXPECT_FALSE(http_provider({.timeout = std::chrono::milliseconds(0)}));
+}
+
+TEST(AgentProvider, RepetitionDetectorCatchesLoopsAndIgnoresCode) {
+    const std::string sentence =
+        "Actually, the issue is that the button click is too fast. Let me change the button handler to work with clicks.\n\n";
+    RepetitionDetector reasoning(RepetitionDetector::Stream::REASONING);
+    EXPECT_FALSE(reasoning.append("Let me inspect the click handler.\n"));
+    EXPECT_FALSE(reasoning.append(sentence));
+    EXPECT_FALSE(reasoning.append(sentence));
+    EXPECT_FALSE(reasoning.append(sentence));
+    const auto loop = reasoning.append(sentence);
+    ASSERT_TRUE(loop.has_value());
+    EXPECT_EQ(loop->period, sentence.size());
+    EXPECT_GE(loop->repeats, 4u);
+
+    // Mid-sentence detection works without waiting for a newline boundary.
+    RepetitionDetector mid(RepetitionDetector::Stream::REASONING);
+    EXPECT_FALSE(mid.append("prefix: "));
+    std::string four_and_half = sentence + sentence + sentence + sentence + sentence.substr(0, 20);
+    EXPECT_TRUE(mid.append(four_and_half).has_value());
+
+    // Decorative markdown borders, whitespace, and normal repeated code lines must not trip the breaker.
+    RepetitionDetector content(RepetitionDetector::Stream::CONTENT);
+    EXPECT_FALSE(content.append(std::string(300, '-')));
+    EXPECT_FALSE(content.append("| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+                                "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+                                "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+                                "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+                                "| --- | --- | --- | --- | --- | --- | --- | --- |\n"));
+    RepetitionDetector code(RepetitionDetector::Stream::CONTENT);
+    for (int i = 0; i < 4; ++i) EXPECT_FALSE(code.append("    case 0: break;\n"));
+    RepetitionDetector tool_args(RepetitionDetector::Stream::TOOL_ARGUMENTS);
+    for (int i = 0; i < 5; ++i) EXPECT_FALSE(tool_args.append("    const auto value = read_next_row(index);\n"));
+}
+
+TEST_F(ChatClientTest, AbortsStreamingOnRepetitionLoop) {
+    const std::string sentence =
+        "Actually, the issue is that the button click is too fast. Let me change the button handler to work with clicks.\n\n";
+    std::string wire;
+    for (int i = 0; i < 20; ++i) {
+        Json chunk{{"choices", Json::array({{{"index", 0}, {"delta", {{"reasoning_content", sentence}}}}})}};
+        wire += "data: " + chunk.dump() + "\n\n";
+    }
+    wire += "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+    server_.Post("/v1/chat/completions", [&](const auto&, auto& reply) {
+        reply.set_content(wire, "text/event-stream");
+    });
+    start();
+    int deltas = 0;
+    auto provider = http_provider({.base_url = base_url_, .on_delta = [&](auto, auto) { ++deltas; }});
+    ASSERT_TRUE(provider);
+    const auto result = (*provider)({}, {}, {});
+    ASSERT_FALSE(result);
+    EXPECT_TRUE(is_repetition_loop_error(result.error())) << result.error().message;
+    EXPECT_LT(deltas, 6) << "stream must abort as soon as the repetition loop is detected";
 }
 
 TEST(AgentProvider, RejectsInvalidUtf8Input) {

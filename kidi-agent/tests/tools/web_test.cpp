@@ -183,7 +183,11 @@ protected:
     auto tool(std::string_view name) -> Tool& {
         return *std::ranges::find_if(tools_, [&](const Tool& item) { return item.spec.name == name; });
     }
-    auto call(std::string_view name, Json args) -> Result<std::string> { return tool(name).invoke(args, {}); }
+    auto call(std::string_view name, Json args) -> Result<std::string> {
+        auto result = tool(name).invoke(args, {});
+        if (!result) return std::unexpected(result.error());
+        return std::move(result->text);
+    }
 
     auto requested(std::string_view url) const -> std::size_t {
         return static_cast<std::size_t>(std::ranges::count_if(requests_, [&](const net::HttpRequest& request) {

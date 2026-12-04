@@ -1,4 +1,5 @@
 #include "kidi/agent/agent.h"
+#include "kidi/agent/chat/repetition.h"
 
 #include <algorithm>
 #include <set>
@@ -30,6 +31,63 @@ auto history_bytes(std::span<const Message> history) -> std::size_t {
 constexpr std::string_view CONTEXT_TOO_SMALL =
     "context is too small for this task (compacted repeatedly in one turn); history kept. "
     "Restart with a larger --context-size, or omit it to size the context from free memory";
+constexpr std::size_t MAX_TOOL_IMAGE_BYTES = 2 * 1024 * 1024;
+constexpr std::size_t MAX_ATTACHMENT_IMAGES = 2;
+
+auto valid_tool_image(std::string_view url) -> bool {
+    if (!url.starts_with("data:image/")) return false;
+    const auto marker = url.find(";base64,", 11);
+    if (marker == std::string_view::npos || marker == 11) return false;
+    auto payload = url.substr(marker + 8);
+    if (payload.empty()) return false;
+    std::size_t padding = 0;
+    if (payload.ends_with('=')) ++padding;
+    if (payload.size() > 1 && payload[payload.size() - 2] == '=') ++padding;
+    const auto decoded = (payload.size() / 4) * 3 - std::min<std::size_t>(padding, (payload.size() / 4) * 3);
+    return decoded <= MAX_TOOL_IMAGE_BYTES;
+}
+
+auto prune_attachment_images(std::vector<Message>& history) -> void {
+    std::size_t remaining = MAX_ATTACHMENT_IMAGES;
+    for (auto it = history.rbegin(); it != history.rend(); ++it) {
+        auto& message = *it;
+        if (message.role != Role::USER || !message.attachment || message.images.empty()) continue;
+        if (message.images.size() <= remaining) {
+            remaining -= message.images.size();
+            continue;
+        }
+        const auto drop = message.images.size() - remaining;
+        message.images.erase(message.images.begin(), message.images.begin() + static_cast<std::ptrdiff_t>(drop));
+        remaining = 0;
+        std::string updated;
+        std::size_t start = 0, dropped = 0;
+        while (start <= message.content.size()) {
+            const auto end = message.content.find('\n', start);
+            const auto line = end == std::string::npos ? std::string_view(message.content).substr(start)
+                                                       : std::string_view(message.content).substr(start, end - start);
+            if (!updated.empty()) updated += '\n';
+            constexpr std::string_view PREFIX = "Image from call ";
+            if (dropped < drop && line.starts_with(PREFIX)) {
+                updated += "[image from call ";
+                updated += line.substr(PREFIX.size());
+                updated += " omitted]";
+                ++dropped;
+            } else {
+                updated += line;
+            }
+            if (end == std::string::npos) break;
+            start = end + 1;
+        }
+        message.content = std::move(updated);
+    }
+}
+
+auto ends_with_tool_exchange(std::span<const Message> history) -> bool {
+    if (history.empty()) return false;
+    if (history.back().role == Role::TOOL) return true;
+    return history.back().role == Role::USER && history.back().attachment && history.size() >= 2 &&
+           history[history.size() - 2].role == Role::TOOL;
+}
 
 auto prompt_budget(const ContextUsage& usage) -> Result<std::size_t> {
     if (usage.context_tokens < 2) return invalid("model context has no room for an assistant reply");
@@ -60,7 +118,7 @@ auto validate_history(std::span<const Message> history) -> Result<void> {
 }
 
 auto execute(const Tool& tool, const ToolCall& call, std::span<const Message> history, const RunOptions& options,
-             const Callbacks& callbacks, std::stop_token stop) -> Result<std::string> {
+             const Callbacks& callbacks, std::stop_token stop) -> Result<ToolOutput> {
     if (stop.stop_requested()) return std::unexpected(Error{ErrorCode::RUNTIME, "cancelled"});
     if (tool.check)
         if (auto allowed = tool.check(call, history); !allowed) return std::unexpected(allowed.error());
@@ -89,6 +147,7 @@ auto execute(const Tool& tool, const ToolCall& call, std::span<const Message> hi
         case Access::DENY:
             return std::unexpected(Error{ErrorCode::RUNTIME, "permission denied: " + call.name});
         case Access::ASK: {
+            if (tool.skip_approval) break;
             if (!callbacks.approve)
                 return std::unexpected(
                     Error{ErrorCode::RUNTIME, "approval required; no approval callback: " + call.name});
@@ -102,8 +161,15 @@ auto execute(const Tool& tool, const ToolCall& call, std::span<const Message> hi
     }
     if (stop.stop_requested()) return std::unexpected(Error{ErrorCode::RUNTIME, "cancelled"});
     auto result = tool.invoke(call.arguments, stop);
-    if (result && result->size() > options.max_tool_output_bytes)
+    if (result && result->text.size() > options.max_tool_output_bytes)
         return std::unexpected(Error{ErrorCode::RUNTIME, "tool output exceeds max_tool_output_bytes"});
+    if (result) {
+        for (const auto& image : result->images) {
+            if (!valid_tool_image(image))
+                return std::unexpected(
+                    Error{ErrorCode::RUNTIME, "tool returned an invalid or oversized image (>2 MiB)"});
+        }
+    }
     return result;
 }
 
@@ -141,7 +207,7 @@ auto compact_history(const Provider& provider, std::span<const ToolSpec> tools, 
     std::vector<Message> base;
     for (std::size_t i = 0; i < history.size(); ++i) {
         if (history[i].role == Role::SYSTEM) base.push_back(history[i]);
-        if (history[i].role == Role::USER && !history[i].is_summary) task = i;
+        if (history[i].role == Role::USER && !history[i].is_summary && !history[i].attachment) task = i;
     }
     if (task == history.size()) return invalid("no user task to compact");
     base.push_back(history[task]);
@@ -152,10 +218,11 @@ auto compact_history(const Provider& provider, std::span<const ToolSpec> tools, 
             "system prompt, tool schemas and latest request leave too little room; shorten the request or use a larger "
             "--context-size");
 
-    // Retain the latest complete tool exchange only when it leaves ample room for the handoff.
+    // Retain the latest complete tool exchange (including any trailing image attachment) when it leaves room.
     auto tail = history.size();
-    if (!history.empty() && history.back().role == Role::TOOL) {
+    if (ends_with_tool_exchange(history)) {
         tail = history.size() - 1;
+        if (history[tail].attachment && tail) --tail;
         while (tail && history[tail].role == Role::TOOL) --tail;
         auto recent = base;
         recent.insert(recent.end(), history.begin() + tail, history.end());
@@ -308,6 +375,7 @@ auto run_turn(const Provider& provider, std::span<const Tool> tools, std::vector
         history.push_back(std::move(user));
     }
     bool nudged = false;
+    bool repetition_retried = false;
     std::vector<Message> nudge_request;
     for (; turn.model_calls < options.max_model_calls;) {
         if (stop.stop_requested()) return std::unexpected(Error{ErrorCode::RUNTIME, "cancelled"});
@@ -322,12 +390,12 @@ auto run_turn(const Provider& provider, std::span<const Tool> tools, std::vector
             const bool has_older =
                 std::ranges::count_if(history, [](const Message& message) { return message.role != Role::SYSTEM; }) > 1;
             if (has_older && (usage->prompt_tokens >= *budget * 9 / 10 || bytes >= options.max_history_bytes * 3 / 4)) {
-                const bool nudge = !nudge_request.empty();
+                const auto nudge_text = nudge_request.empty() ? std::string{} : nudge_request.back().content;
                 if (auto result = compact(); !result) return std::unexpected(result.error());
                 bytes = history_bytes(history);
-                if (nudge) {
+                if (!nudge_text.empty()) {
                     nudge_request = history;
-                    nudge_request.push_back({.role = Role::USER, .content = options.continue_prompt});
+                    nudge_request.push_back({.role = Role::USER, .content = nudge_text});
                 }
             }
             if (!has_older && usage->prompt_tokens >= *budget)
@@ -343,7 +411,22 @@ auto run_turn(const Provider& provider, std::span<const Tool> tools, std::vector
         ++turn.model_calls;
         auto reply = nudge_request.empty() ? provider(history, specs, stop) : provider(nudge_request, specs, stop);
         nudge_request.clear();
-        if (!reply) return std::unexpected(reply.error());
+        if (!reply) {
+            if (!repetition_retried && !stop.stop_requested() && turn.model_calls < options.max_model_calls &&
+                chat::is_repetition_loop_error(reply.error())) {
+                repetition_retried = true;
+                if (callbacks.observe)
+                    callbacks.observe({.kind = EventKind::REPETITION_RETRY, .detail = reply.error().message});
+                nudge_request = history;
+                nudge_request.push_back(
+                    {.role = Role::USER,
+                     .content = "Your previous response got stuck in a repetition loop and was stopped. "
+                                "Continue concisely from the conversation above without repeating yourself."});
+                continue;
+            }
+            return std::unexpected(reply.error());
+        }
+        repetition_retried = false;
         if (stop.stop_requested()) return std::unexpected(Error{ErrorCode::RUNTIME, "cancelled"});
         if (reply->role != Role::ASSISTANT || !reply->tool_call_id.empty())
             return invalid("provider must return an assistant message");
@@ -358,7 +441,7 @@ auto run_turn(const Provider& provider, std::span<const Tool> tools, std::vector
             return std::unexpected(Error{ErrorCode::RUNTIME, "provider response exceeds max_history_bytes"});
         if (reply->tool_calls.empty()) {
             if (reply->content.empty()) {
-                if (nudged || options.continue_prompt.empty() || history.back().role != Role::TOOL)
+                if (nudged || options.continue_prompt.empty() || !ends_with_tool_exchange(history))
                     return invalid("provider returned an empty assistant response");
                 nudged = true;
                 nudge_request = history;
@@ -377,6 +460,7 @@ auto run_turn(const Provider& provider, std::span<const Tool> tools, std::vector
         const auto calls = reply->tool_calls;
         bytes += message_bytes(*reply);
         history.push_back(std::move(*reply));
+        std::vector<std::pair<std::string, std::string>> batch_images;
         for (const auto& call : calls) {
             reserved -= call.id.size() + 32 + 128;
             ++turn.tool_calls;
@@ -387,12 +471,23 @@ auto run_turn(const Provider& provider, std::span<const Tool> tools, std::vector
                                    .detail = call.arguments.dump(-1, ' ', false, Json::error_handler_t::replace)});
             const auto tool =
                 std::ranges::find_if(tools, [&](const Tool& item) { return item.spec.name == call.name; });
-            auto output = tool == tools.end() ? Result<std::string>(std::unexpected(
+            auto output = tool == tools.end() ? Result<ToolOutput>(std::unexpected(
                                                     Error{ErrorCode::INVALID_ARGUMENT, "unknown tool: " + call.name}))
                                               : execute(*tool, call, history, options, callbacks, stop);
-            auto content =
-                output ? std::move(*output)
-                       : Json{{"error", output.error().message}}.dump(-1, ' ', false, Json::error_handler_t::replace);
+            std::string content;
+            if (output) {
+                content = std::move(output->text);
+                if (!output->images.empty()) {
+                    if (provider.vision) {
+                        for (auto& image : output->images) batch_images.emplace_back(call.id, std::move(image));
+                    } else {
+                        if (!content.empty()) content += '\n';
+                        content += "[tool returned an image; this model cannot view images]";
+                    }
+                }
+            } else {
+                content = Json{{"error", output.error().message}}.dump(-1, ' ', false, Json::error_handler_t::replace);
+            }
             if (content.size() > options.max_history_bytes - bytes - reserved - call.id.size() - 32) {
                 output = std::unexpected(Error{ErrorCode::RUNTIME, "tool result exceeds history budget"});
                 content = R"({"error":"tool result exceeds history budget"})";
@@ -401,6 +496,23 @@ auto run_turn(const Provider& provider, std::span<const Tool> tools, std::vector
             Message result{.role = Role::TOOL, .content = content, .tool_call_id = call.id};
             bytes += message_bytes(result);
             history.push_back(std::move(result));
+        }
+        if (!batch_images.empty()) {
+            Message attachment{.role = Role::USER, .attachment = true};
+            for (auto& [call_id, image] : batch_images) {
+                if (!attachment.content.empty()) attachment.content += '\n';
+                attachment.content += "Image from call " + call_id;
+                attachment.images.push_back(std::move(image));
+            }
+            if (bytes + message_bytes(attachment) <= options.max_history_bytes) {
+                history.push_back(std::move(attachment));
+                prune_attachment_images(history);
+                bytes = history_bytes(history);
+                if (callbacks.observe)
+                    callbacks.observe({.kind = EventKind::ATTACHMENT,
+                                       .detail = history.back().content,
+                                       .images = history.back().images});
+            }
         }
     }
     if (stop.stop_requested()) return std::unexpected(Error{ErrorCode::RUNTIME, "cancelled"});

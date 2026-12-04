@@ -127,6 +127,7 @@ add_library(kidi
     kidi/layers/qwen3_5.cpp
     kidi/layers/transformer.cpp
     kidi/layers/whisper.cpp
+    kidi/log/log.cpp
     kidi/model/gemma4.cpp
     kidi/model/gemma4_assistant.cpp
     kidi/model/gemma4_vision.cpp
@@ -134,6 +135,7 @@ add_library(kidi
     kidi/model/kokoro.cpp
     kidi/model/model.cpp
     kidi/model/omnivoice.cpp
+    kidi/model/inkling2_mtp.cpp
     kidi/model/qwen3.cpp
     kidi/model/qwen3_5.cpp
     kidi/model/inkling2_vision.cpp
@@ -226,6 +228,9 @@ function(kidi_optimize_executable target)
     endif()
 endfunction()
 
+add_library(kidi_cli_options STATIC kidi/cli/options.cpp)
+target_link_libraries(kidi_cli_options PUBLIC kidi::argparse kidi::kidi)
+
 if(KIDI_BUILD_BENCHMARKS)
     add_executable(kidi_tts_bench benchmarks/tts/synthesis.cpp)
     target_link_libraries(kidi_tts_bench PRIVATE kidi::kidi nlohmann_json::nlohmann_json)
@@ -237,7 +242,7 @@ if(KIDI_BUILD_BENCHMARKS)
     target_link_libraries(kidi_whisper_quality PRIVATE kidi::kidi)
     kidi_optimize_executable(kidi_whisper_quality)
     add_executable(kidi_eval_kl benchmarks/quality/eval_kl.cpp)
-    target_link_libraries(kidi_eval_kl PRIVATE kidi::kidi kidi::argparse nlohmann_json::nlohmann_json)
+    target_link_libraries(kidi_eval_kl PRIVATE kidi::kidi kidi_cli_options nlohmann_json::nlohmann_json)
     kidi_optimize_executable(kidi_eval_kl)
     if(UNIX)
         add_executable(kidi_android_baseline benchmarks/android/baseline.cpp)
@@ -353,11 +358,11 @@ if(NOT EMSCRIPTEN)
 
     add_library(kidi_cli_main STATIC
         kidi/cli/index.cpp
-        kidi/cli/log.cpp
         kidi/cli/main.cpp
         kidi/cli/serve.cpp
     )
-    target_link_libraries(kidi_cli_main PUBLIC kidi::argparse kidi::kidi nlohmann_json::nlohmann_json PRIVATE kidi_server)
+    target_link_libraries(kidi_cli_main PUBLIC kidi_cli_options kidi::argparse kidi::kidi nlohmann_json::nlohmann_json
+        PRIVATE kidi_server)
     if(KIDI_ENABLE_CUDA)
         find_package(CUDAToolkit 13 REQUIRED)
         target_compile_definitions(kidi_cli_main PRIVATE KIDI_CUDA_TOOLKIT_VERSION="${CUDAToolkit_VERSION}")
@@ -390,7 +395,7 @@ if(NOT EMSCRIPTEN)
     endif()
 
     if(UNIX AND NOT APPLE)
-        foreach(_kidi_target IN ITEMS kidi_argparse kidi kidi_server kidi_cli_main)
+        foreach(_kidi_target IN ITEMS kidi_argparse kidi_cli_options kidi kidi_server kidi_cli_main)
             target_compile_options(${_kidi_target} PRIVATE -ffunction-sections -fdata-sections)
         endforeach()
     endif()

@@ -130,12 +130,37 @@ auto parse_mcp_servers(const Json& servers) -> Result<std::map<std::string, McpS
     std::map<std::string, McpServerConfig, std::less<>> result;
     for (const auto& [key, server] : servers.items()) {
         if (!valid_name(key)) return invalid("mcp_servers names must be 1-64 ASCII letters, digits, '_' or '-'");
-        if (auto valid = fields(server, {"url"}, {"name", "include"}); !valid)
+        if (auto valid = fields(server, {}, {"url", "command", "name", "include", "enabled"}); !valid)
             return invalid("mcp_servers." + key + ": " + valid.error().message.substr(14));
+        const bool has_url = server.contains("url");
+        const bool has_command = server.contains("command");
+        if (has_url == has_command) return invalid("mcp_servers." + key + " must set exactly one of url or command");
         for (const auto* field : {"url", "name"})
             if (server.contains(field) && !nonempty_string(server[field]))
                 return invalid("mcp_servers." + key + "." + field + " must be a nonempty string");
-        McpServerConfig entry{server.value("name", key), server["url"].get<std::string>(), {}, false};
+        McpServerConfig entry;
+        entry.name = server.value("name", key);
+        if (server.contains("enabled")) {
+            if (!server["enabled"].is_boolean()) return invalid("mcp_servers." + key + ".enabled must be a boolean");
+            entry.enabled = server["enabled"].get<bool>();
+        }
+        if (has_url) {
+            entry.url = server["url"].get<std::string>();
+            // Sign-ins travel only over HTTPS, except to a server on this computer.
+            if (!entry.url.starts_with("https://") && !entry.url.starts_with("http://127.0.0.1") &&
+                !entry.url.starts_with("http://localhost"))
+                return invalid("mcp_servers." + key + ".url must be an https:// address");
+        } else {
+            const auto& command = server["command"];
+            if (!command.is_array() || command.empty())
+                return invalid("mcp_servers." + key + ".command must be a nonempty list of strings");
+            for (const auto& arg : command) {
+                if (!arg.is_string() || arg.get_ref<const std::string&>().empty() ||
+                    arg.get_ref<const std::string&>().find('\0') != std::string::npos)
+                    return invalid("mcp_servers." + key + ".command entries must be nonempty strings without NUL");
+                entry.command.push_back(arg.get<std::string>());
+            }
+        }
         if (server.contains("include")) {
             const auto& include = server["include"];
             if (include == "all") {
@@ -150,11 +175,67 @@ auto parse_mcp_servers(const Json& servers) -> Result<std::map<std::string, McpS
                 return invalid("mcp_servers." + key + ".include must be all or a list of tool names");
             }
         }
-        // Sign-ins travel only over HTTPS, except to a server on this computer.
-        if (!entry.url.starts_with("https://") && !entry.url.starts_with("http://127.0.0.1") &&
-            !entry.url.starts_with("http://localhost"))
-            return invalid("mcp_servers." + key + ".url must be an https:// address");
         result.emplace(key, std::move(entry));
+    }
+    return result;
+}
+
+auto parse_models(const Json& models) -> Result<std::vector<ModelProfile>> {
+    if (!models.is_array()) return invalid("models must be a sequence");
+    std::vector<ModelProfile> result;
+    std::set<std::string> seen;
+    const auto parse_string_list = [](const Json& list, const std::string& label) -> Result<std::vector<std::string>> {
+        if (!list.is_array()) return invalid(label + " must be a list of strings");
+        std::vector<std::string> out;
+        for (const auto& item : list) {
+            if (!nonempty_string(item)) return invalid(label + " entries must be nonempty strings");
+            out.push_back(item.get<std::string>());
+        }
+        return out;
+    };
+    for (const auto& entry : models) {
+        if (auto valid = fields(entry, {"id"},
+                                {"name", "family", "description", "precisions", "kv_cache_precisions",
+                                 "default_precision", "default_kv_cache_precision", "supports_mtp",
+                                 "supports_vision"});
+            !valid)
+            return std::unexpected(valid.error());
+        if (!nonempty_string(entry["id"])) return invalid("models[].id must be a nonempty string");
+        ModelProfile profile;
+        profile.id = entry["id"].get<std::string>();
+        if (!seen.insert(profile.id).second) return invalid("duplicate model id: " + profile.id);
+        for (const auto* field :
+             {"name", "family", "description", "default_precision", "default_kv_cache_precision"}) {
+            if (entry.contains(field) && !nonempty_string(entry[field]))
+                return invalid("models[" + profile.id + "]." + field + " must be a nonempty string");
+        }
+        profile.name = entry.value("name", profile.id);
+        profile.family = entry.value("family", std::string{});
+        profile.description = entry.value("description", std::string{});
+        profile.default_precision = entry.value("default_precision", std::string{});
+        profile.default_kv_cache_precision = entry.value("default_kv_cache_precision", std::string{});
+        if (entry.contains("precisions")) {
+            auto list = parse_string_list(entry["precisions"], "models[" + profile.id + "].precisions");
+            if (!list) return std::unexpected(list.error());
+            profile.precisions = std::move(*list);
+        }
+        if (entry.contains("kv_cache_precisions")) {
+            auto list =
+                parse_string_list(entry["kv_cache_precisions"], "models[" + profile.id + "].kv_cache_precisions");
+            if (!list) return std::unexpected(list.error());
+            profile.kv_cache_precisions = std::move(*list);
+        }
+        if (entry.contains("supports_mtp")) {
+            if (!entry["supports_mtp"].is_boolean())
+                return invalid("models[" + profile.id + "].supports_mtp must be a boolean");
+            profile.supports_mtp = entry["supports_mtp"].get<bool>();
+        }
+        if (entry.contains("supports_vision")) {
+            if (!entry["supports_vision"].is_boolean())
+                return invalid("models[" + profile.id + "].supports_vision must be a boolean");
+            profile.supports_vision = entry["supports_vision"].get<bool>();
+        }
+        result.push_back(std::move(profile));
     }
     return result;
 }
@@ -170,7 +251,7 @@ auto parse_agent_config(std::string_view yaml) -> Result<AgentConfig> {
         auto document = json_value(documents.front(), 0, remaining);
         if (!document) return std::unexpected(document.error());
         if (auto valid = fields(*document, {"version", "prompts", "tools"},
-                                {"sampling", "reasoning_effort", "speech", "mcp_servers"});
+                                {"sampling", "reasoning_effort", "speech", "models", "mcp_servers"});
             !valid)
             return std::unexpected(valid.error());
         if (!(*document)["version"].is_number_integer() || (*document)["version"] != 1)
@@ -221,6 +302,11 @@ auto parse_agent_config(std::string_view yaml) -> Result<AgentConfig> {
             auto speech = parse_speech((*document)["speech"]);
             if (!speech) return std::unexpected(speech.error());
             config.speech = std::move(*speech);
+        }
+        if (document->contains("models")) {
+            auto models = parse_models((*document)["models"]);
+            if (!models) return std::unexpected(models.error());
+            config.models = std::move(*models);
         }
         if (document->contains("mcp_servers")) {
             auto servers = parse_mcp_servers((*document)["mcp_servers"]);

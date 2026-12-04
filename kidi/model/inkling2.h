@@ -26,6 +26,7 @@ struct Inkling2Visit {
     /// Batched CUDA decode: when positive, every tensor above is a U64 [batch] table of per-request device pointers
     /// and each request's KV caches have this many rows.
     std::int64_t table_rows = 0;
+    std::int32_t table_kv_mode = 0; // 0 = BF16/INT8, 2 = VQ4D (F16 scales), 3 = VQ3D (F16 scales).
 };
 
 struct Inkling2State : LanguageModelState {
@@ -42,10 +43,14 @@ struct Inkling2State : LanguageModelState {
     };
     /// Convolution rings saved at sparse rewind points (prompt boundaries and periodic decode checkpoints).
     std::vector<RewindPoint> rewind_points;
-    /// CPU speculative verification: rings at `verify_position` plus each visit's `rewind_inputs` allow
+    /// CPU/Metal speculative verification: rings at `verify_position` plus each visit's `rewind_inputs` allow
     /// rewinding to any position in [verify_position, verify_end].
     std::vector<tensor::Tensor> verify_convs;
     std::size_t verify_position = 0, verify_end = 0;
+    /// DSpark MTP draft-head caches and most recent target-step Markov context rows.
+    std::vector<tensor::Tensor> draft_keys, draft_values;
+    tensor::Tensor draft_markov;
+    std::size_t draft_markov_start = 0;
     /// Image soft tokens that replace normalized token embeddings at their positions.
     std::vector<EmbeddingSpan> images;
 
@@ -79,15 +84,18 @@ public:
         kv_cache_precision_ = precision;
     }
     auto kv_cache_dtype(std::size_t) const -> Result<tensor::DType> override {
-        if (device().kind == tensor::DeviceKind::CPU) return tensor::DType::I8;
-        if (device().kind == tensor::DeviceKind::A_GPU) {
-            if (kv_cache_precision_ == core::KVCachePrecision::INT8) return tensor::DType::I8;
-            if (kv_cache_precision_ == core::KVCachePrecision::FP32) return tensor::DType::F32;
-            return tensor::DType::BF16;
+        if (kv_cache_precision_ == core::KVCachePrecision::VQ3D || kv_cache_precision_ == core::KVCachePrecision::VQ4D) {
+            if ((device().kind != tensor::DeviceKind::CUDA && device().kind != tensor::DeviceKind::A_GPU) ||
+                head_width_ != 128)
+                return std::unexpected(
+                    Error{ErrorCode::UNSUPPORTED, "Inkling-2 VQ KV caches require CUDA or Metal and head_dim=128"});
+            return tensor::DType::U8;
         }
+        if (device().kind == tensor::DeviceKind::CPU) return tensor::DType::I8;
         if (kv_cache_precision_ == core::KVCachePrecision::INT8) return tensor::DType::I8;
         if (kv_cache_precision_ == core::KVCachePrecision::FP32)
-            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "Inkling-2 CUDA KV caches support BF16 or INT8"});
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "Inkling-2 GPU KV caches support BF16, INT8, VQ3D, or VQ4D"});
         return tensor::DType::BF16;
     }
     auto preparation_ns() const noexcept -> std::uint64_t override;
@@ -96,6 +104,11 @@ public:
     auto accelerator() const -> std::string_view override;
     auto supports_state_recycling() const noexcept -> bool override { return true; }
     auto supports_prompt_lookup() const noexcept -> bool override { return true; }
+    auto supports_self_draft() const noexcept -> bool override { return device().kind == tensor::DeviceKind::A_GPU; }
+    auto load_draft_head(const std::filesystem::path& directory) -> Result<void> override;
+    auto self_draft(LanguageModelState& state, std::int32_t last_token, std::size_t limit,
+                    std::vector<std::int32_t>& drafts) -> Result<void> override;
+    auto prefill_chunk_size(std::size_t requested) const -> std::size_t override;
     auto supports_device_tokens() const -> bool override;
     auto create_state(std::size_t capacity) -> Result<std::unique_ptr<LanguageModelState>> override;
     auto grow_state(LanguageModelState& state, std::size_t capacity) -> Result<void> override;
@@ -183,9 +196,15 @@ private:
         BlockList blocks;
         tensor::Tensor partial;
     };
+    static constexpr std::size_t DRAFT_BLOCK = 8;
+    struct DraftHead;
     auto weight(const std::string& name) const -> const tensor::Tensor&;
+    auto embed(const tensor::Tensor& ids) -> tensor::Tensor;
     auto project_bf16(const tensor::Tensor& input, const LinearBinding& binding) -> tensor::Tensor;
     auto bind_runtime_weights() -> void;
+    auto allocate_draft_caches(Inkling2State& state, std::size_t capacity) -> void;
+    auto store_draft_context(std::span<const tensor::Tensor> features, const tensor::Tensor& positions,
+                             Inkling2State& state) -> void;
     auto visit(std::int32_t layer, Stream stream, Inkling2Visit& cache, const tensor::Tensor& positions,
                const tensor::Tensor& local_positions, const tensor::Tensor& conv_slot, const tensor::Tensor& tail_slots,
                std::span<const tensor::Tensor> bank) -> Stream;
@@ -214,7 +233,7 @@ private:
                       const tensor::Tensor& conv_slot, const tensor::Tensor& tail_slots,
                       std::span<Inkling2Visit> visits, std::span<const EmbeddingSpan> images, std::size_t position,
                       std::int64_t T, bool all_logits, std::optional<ops::TokenOutput> select, tensor::Tensor* hidden,
-                      bool need_logits = true) -> tensor::Tensor;
+                      bool need_logits = true, Inkling2State* draft_state = nullptr) -> tensor::Tensor;
     auto make_context() const -> std::unique_ptr<ops::Context>;
     auto local(std::int32_t layer) const -> bool;
     auto schedule() const -> std::vector<std::int32_t>;
@@ -227,7 +246,8 @@ private:
     float route_scale_, gate_cap_, up_cap_, logit_cap_, qk_clip_, relative_clip_, log_alpha_, log_floor_;
     std::vector<std::int32_t> local_layers_;
     std::map<std::string, tensor::Tensor, std::less<>> weights_;
-    std::map<std::string, ops::PackedWeight, std::less<>> packed_; // CPU INT8 dense projections
+    std::map<std::string, ops::PackedWeight, std::less<>> packed_; // CPU/GPU INT8 or Q4 dense projections
+    ops::PackedWeight embed_q4_{}; // Optional resident Q4 embedding table
     struct ExpertWeight {
         tensor::Tensor values, scales, global;
         ops::BlockScaledFormat format = ops::BlockScaledFormat::NVFP4;
@@ -245,6 +265,8 @@ private:
     Inkling2State::StepInputs batch_step_;
     /// Host U64 [visits, batch] pointer tables per cache kind (key, value, four conv rings, INT8 scales).
     std::array<tensor::Tensor, 8> batch_tables_;
+    std::shared_ptr<DraftHead> draft_head_;
+    std::vector<std::int32_t> draft_taps_;
 };
 
 } // namespace kidi::model

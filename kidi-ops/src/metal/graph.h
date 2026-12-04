@@ -87,6 +87,10 @@ public:
                 std::string_view name = {}) -> Value;
     auto scaled_dot_product_attention(Value query, Value key, Value value, Value mask, float scale,
                                       std::string_view name = {}) -> Value;
+    /// Additive [1, 1, queries, keys] mask built on the device from I32 positions [1, 1, queries, 1]: 0 where cache
+    /// slot key_start + k <= position (and within `window` when > 0), else -1e9.
+    auto causal_mask(Value query_positions, std::int64_t keys, std::int64_t key_start, std::int64_t window,
+                     tensor::DType dtype, std::string_view name = {}) -> Value;
     auto reshape(Value value, std::span<const std::int64_t> shape, std::string_view name = {}) -> Value;
     auto reshape(Value value, std::initializer_list<std::int64_t> shape, std::string_view name = {}) -> Value {
         return reshape(value, std::span<const std::int64_t>(shape.begin(), shape.size()), name);

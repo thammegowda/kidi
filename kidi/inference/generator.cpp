@@ -261,6 +261,7 @@ auto sample_token(const model::LanguageModel& model, const tensor::Tensor& logit
 
 struct Generator::DraftBackend {
     std::shared_ptr<model::DraftLanguageModel> drafter;
+    bool self_draft = false;
 
     static auto load(const std::filesystem::path& directory, const YAML::Node& target_config, tensor::Device device)
         -> Result<std::unique_ptr<DraftBackend>> {
@@ -288,6 +289,12 @@ struct Generator::DraftBackend {
             [&](std::int32_t last_token, std::size_t limit, const GreedyState::StopPredicate& is_stop,
                 std::vector<std::int32_t>& drafts) {
                 if (drafter) return drafter->draft(target, hidden, last_token, state, limit, is_stop, drafts);
+                if (self_draft) {
+                    if (auto proposed = target.self_draft(state, last_token, limit, drafts); !proposed) return proposed;
+                    if (const auto stop = std::ranges::find_if(drafts, is_stop); stop != drafts.end())
+                        drafts.erase(stop + 1, drafts.end());
+                    return Result<void>{};
+                }
                 std::vector<std::int32_t> history(prompt.begin(), prompt.end());
                 const auto& generated = search.result().token_ids;
                 history.insert(history.end(), generated.begin(), generated.end());
@@ -358,19 +365,21 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
             config["decode"]["maximum_new_tokens"] = 8192;
         }
         const bool qat = checkpoint::native_qat(config["model"]);
-        const bool speculative = !options.assistant_model.empty() || options.prompt_lookup;
-        if (options.prompt_lookup && !options.assistant_model.empty())
+        const int draft_modes =
+            (!options.assistant_model.empty() ? 1 : 0) + (options.prompt_lookup ? 1 : 0) + (options.mtp ? 1 : 0);
+        const bool speculative = draft_modes > 0;
+        if (draft_modes > 1)
             return std::unexpected(
-                Error{ErrorCode::INVALID_ARGUMENT, "choose either prompt lookup or an assistant model"});
-        if (speculative && !options.device.profile().host)
+                Error{ErrorCode::INVALID_ARGUMENT, "choose at most one of MTP, prompt lookup, or an assistant model"});
+        if (speculative && !options.mtp && !options.device.profile().host)
             return std::unexpected(
-                Error{ErrorCode::UNSUPPORTED, "speculative decoding currently requires CPU target execution"});
+                Error{ErrorCode::UNSUPPORTED, "assistant and prompt-lookup speculation require CPU target execution"});
         if (speculative && (!options.draft_tokens || options.draft_tokens > MAX_DRAFT_TOKENS))
             return std::unexpected(
                 Error{ErrorCode::INVALID_ARGUMENT, "speculative decoding requires 1 to 16 draft tokens"});
         if (!speculative && options.draft_tokens != 3)
             return std::unexpected(
-                Error{ErrorCode::INVALID_ARGUMENT, "draft tokens require an assistant model or prompt lookup"});
+                Error{ErrorCode::INVALID_ARGUMENT, "draft tokens require MTP, an assistant model, or prompt lookup"});
         std::filesystem::path lm_head_index;
         if (!options.dense_lm_head && options.device.profile().host) {
             const auto checkpoint_directory =
@@ -387,7 +396,7 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
             }
         }
         const auto checkpoint_bf16 = !qat && options.precision == core::InferencePrecision::BF16;
-        const auto vq_mode = options.precision == core::InferencePrecision::VQ3D_HYBRID;
+        const auto vq_mode = options.precision == core::InferencePrecision::VQ3D_COMPACT;
         const auto model_type = config["model"]["type"].as<std::string>();
         const auto cuda_w8a16 =
             options.device.kind == tensor::DeviceKind::CUDA && options.precision == core::InferencePrecision::Q8;
@@ -511,6 +520,9 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         if (!options.assistant_model.empty() && !model->supports_assistant_model())
             return std::unexpected(
                 Error{ErrorCode::UNSUPPORTED, "assistant-model speculation is not implemented for this model"});
+        if (options.mtp && !model->supports_self_draft())
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "MTP drafting is not supported for this model/device"});
         if (static_cast<std::size_t>(model->vocabulary_size()) != tokenizer.vocabulary_size())
             return std::unexpected(Error{ErrorCode::INVALID_MANIFEST,
                                          "model output vocabulary must match the tokenizer; "
@@ -534,7 +546,7 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         model->set_kv_cache_precision(options.kv_cache_precision);
         if (auto cache_dtype = model->kv_cache_dtype(1); !cache_dtype)
             return std::unexpected(std::move(cache_dtype.error()));
-        if (speculative && !model->accelerator().empty())
+        if (speculative && !options.mtp && !model->accelerator().empty())
             return std::unexpected(Error{ErrorCode::UNSUPPORTED, "speculative decoding requires a native CPU target"});
         if (!lm_head_index.empty() && weight_bits)
             return std::unexpected(
@@ -543,10 +555,16 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
             if (auto lm = model->configure_lm_head(lm_head_index); !lm) return std::unexpected(std::move(lm.error()));
         }
         std::unique_ptr<DraftBackend> drafter;
-        if (!options.assistant_model.empty())
+        if (!options.assistant_model.empty()) {
             drafter = require(DraftBackend::load(options.assistant_model, config["model"], device));
-        else if (options.prompt_lookup)
+        } else if (options.mtp) {
+            if (auto loaded = model->load_draft_head(directory); !loaded)
+                return std::unexpected(std::move(loaded.error()));
             drafter = std::make_unique<DraftBackend>();
+            drafter->self_draft = true;
+        } else if (options.prompt_lookup) {
+            drafter = std::make_unique<DraftBackend>();
+        }
         Generator result(std::move(config), std::move(tokenizer), std::move(model),
                          {.stop_ids = std::move(stops),
                           .pad_id = pad,
@@ -804,8 +822,7 @@ auto Generator::generate(std::string_view prompt, GenerationOptions options) -> 
                                    .stop_on_eos = !options.ignore_eos};
         tensor::Tensor storage;
         std::optional<std::int32_t> selected;
-        result.stats.device_selection =
-            model_->device().profile().supports(tensor::TokenSelection::DEVICE);
+        result.stats.device_selection = model_->device().profile().supports(tensor::TokenSelection::DEVICE);
         const auto project = [&](std::span<const std::int32_t> input) -> Result<void> {
             if (result.stats.device_selection) {
                 auto token = model_->forward_token(input, *state);
@@ -907,8 +924,7 @@ auto Generator::generate_batch(std::span<const std::string> prompts, GenerationO
             auto& stats = result.rows[row].stats;
             stats.tokenize_ns = elapsed(tokenizing);
             stats.prompt_tokens = tokens.size();
-            stats.device_selection =
-                model_->device().profile().supports(tensor::TokenSelection::BATCHED_DEVICE);
+            stats.device_selection = model_->device().profile().supports(tensor::TokenSelection::BATCHED_DEVICE);
             stats.last_token_prefill = model_->last_token_prefill();
             stats.shared_prefill_tail = model_->shared_prefill_tail();
             if (!maximum || tokens.empty() || tokens.size() >= capacity || maximum > capacity - tokens.size())
@@ -971,8 +987,7 @@ auto Generator::generate_batch(std::span<const std::string> prompts, GenerationO
 auto Generator::configure_serving(ServingOptions options) -> Result<void> {
     try {
         reap_retired();
-        if (!options.decode_ahead_tokens)
-            options.decode_ahead_tokens = model_->device().profile().decode_ahead_tokens;
+        if (!options.decode_ahead_tokens) options.decode_ahead_tokens = model_->device().profile().decode_ahead_tokens;
         if (drafter_ && (options.maximum_active != 1 || options.deferred_tokens || options.decode_ahead_tokens > 1))
             throw ops::Failure(
                 {ErrorCode::UNSUPPORTED,
@@ -1268,8 +1283,7 @@ auto Generator::retain_serving_prefix(QueuedGeneration& request) -> void {
     if (!request.options.prefix_cache_bytes || !request.state || !request.state->sequence_position()) return;
     if (!request.decode && model_->supports_sparse_rewind() &&
         request.state->sequence_position() > request.last_rewind_mark) {
-        if (model_->mark_rewind_point(*request.state))
-            request.last_rewind_mark = request.state->sequence_position();
+        if (model_->mark_rewind_point(*request.state)) request.last_rewind_mark = request.state->sequence_position();
     }
     const auto bytes = request.state->cache_bytes();
     if (bytes > request.options.prefix_cache_bytes) return;

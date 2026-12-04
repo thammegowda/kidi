@@ -1,6 +1,6 @@
 #include "kidi/cli/serve.h"
 
-#include "kidi/cli/log.h"
+#include "kidi/log/log.h"
 #include "kidi/server/routes.h"
 #include <atomic>
 #include <csignal>

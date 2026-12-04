@@ -108,9 +108,20 @@ private:
             saved_indices.assign(indices.begin(), indices.end());
             indices = saved_indices;
         }
-        const auto row_bytes = update.size(2) * tensor::element_size(update.dtype());
+        std::vector<std::uint16_t> converted;
+        const void* source_data = source.data();
+        if (destination.dtype() == DType::BF16 && update.dtype() == DType::F32) {
+            const auto count = update.numel();
+            converted.resize(count);
+            ::ynn::convert_f32_to_bf16_rows(1, count, reinterpret_cast<const float*>(source_data), count,
+                                            converted.data(), count, 0, 1);
+            source_data = converted.data();
+        } else if (destination.dtype() != update.dtype()) {
+            throw ops::Failure({ErrorCode::UNSUPPORTED, "unsupported CPU cache scatter dtype conversion"});
+        }
+        const auto row_bytes = update.size(2) * tensor::element_size(destination.dtype());
         ::ynn::scatter_rows(destination.size(0), destination.size(1), indices.size(), row_bytes, indices.data(),
-                            source.data(), target.data());
+                            source_data, target.data());
     }
 
     OutputPool pool_;
@@ -779,6 +790,8 @@ public:
           head_dim_(inputs[0].size(2) / heads_),
           key_batch_stride_(inputs[1].size(0) == 1 ? 0 : inputs[1].size(1) * inputs[1].size(2)),
           decode_rows_(spec.vector_projection),
+          causal_(spec.attributes.size() >= 7 && spec.attributes[5] == 1),
+          causal_window_(causal_ ? static_cast<std::size_t>(spec.attributes[6]) : 0),
           pool_(&arena) {
         const auto& mask = inputs[3];
         std::array<std::size_t, 4> strides{};
@@ -819,11 +832,13 @@ public:
 private:
     auto attend(TensorInputs inputs, Tensor& output) -> void {
         const auto& query = inputs[0];
-        const auto params = parameters();
+        auto params = parameters();
         const auto query_data = require(query.data<float>());
         const auto key_data = require(inputs[1].data<std::int8_t>());
         const auto value_data = require(inputs[2].data<std::int8_t>());
-        const auto mask_data = require(inputs[3].data<float>());
+        // Causal attention passes I32 query positions where a mask would be.
+        const float* mask_data = causal_ ? nullptr : require(inputs[3].data<float>()).data();
+        if (causal_) params.query_positions = require(inputs[3].data<std::int32_t>()).data();
         auto output_data = require(output.data<float>());
         const auto active_threads =
             (work_items_ <= 1 || work_items_ * key_length_ * head_dim_ <= 16384) ? std::size_t{1} : tasks_;
@@ -836,8 +851,8 @@ private:
         const auto query_stride = heads_ * head_dim_;
         const auto run_range = [&](void* scratch, std::size_t begin, std::size_t end) {
             if (!decode_rows_ || query_length_ == 1) {
-                ::ynn::quantized_attention_f32(params, query_data.data(), key_data.data(), value_data.data(),
-                                               mask_data.data(), output_data.data(), begin, end, scratch);
+                ::ynn::quantized_attention_f32(params, query_data.data(), key_data.data(), value_data.data(), mask_data,
+                                               output_data.data(), begin, end, scratch);
                 return;
             }
             for (auto work = begin; work < end; ++work) {
@@ -847,9 +862,11 @@ private:
                 const auto query_index = query_row % query_length_;
                 const auto key_offset = key_batch_stride_ ? batch * key_batch_stride_ : 0;
                 const auto mask_offset = batch * mask_batch_stride_ + query_index * mask_query_stride_;
+                auto row = decode;
+                if (causal_) row.query_positions = params.query_positions + query_index;
                 ::ynn::quantized_attention_f32(
-                    decode, query_data.data() + query_row * query_stride, key_data.data() + key_offset,
-                    value_data.data() + key_offset, mask_data.data() + mask_offset,
+                    row, query_data.data() + query_row * query_stride, key_data.data() + key_offset,
+                    value_data.data() + key_offset, mask_data ? mask_data + mask_offset : nullptr,
                     output_data.data() + query_row * query_stride, query_head, query_head + 1, scratch);
             }
         };
@@ -880,6 +897,8 @@ private:
             .key_quantization = {key_scales_.data(), key_zero_points_.data(), key_block_size_, key_scales_.size()},
             .value_quantization = {value_scales_.data(), value_zero_points_.data(), value_block_size_,
                                    value_scales_.size()},
+            .causal = causal_,
+            .causal_window = causal_window_,
         };
     }
 
@@ -888,6 +907,8 @@ private:
     std::size_t batch_size_, query_length_, head_dim_, key_batch_stride_;
     float scale_;
     bool decode_rows_;
+    bool causal_;
+    std::size_t causal_window_;
     std::vector<float> key_scales_, value_scales_;
     std::vector<std::int32_t> key_zero_points_, value_zero_points_;
     std::size_t key_block_size_, value_block_size_;
@@ -896,21 +917,39 @@ private:
     OutputPool pool_;
 };
 /// Direct FP32/BF16 attention over `[batch, queries, heads * head_dim]` and `[batch_or_1, total_keys, kv_heads *
-/// head_dim]`, supporting MHA and GQA with optional slice `[key_start, key_length)` and broadcast mask.
+/// head_dim]`, supporting MHA and GQA with optional slice `[key_start, key_length)` and broadcast mask. A single INT8
+/// cache with F32 key/value scales `[rows, groups]` (operands 4 and 5) is read directly.
 class DirectAttentionOp final : public Operator {
 public:
     static auto supports(const OperatorSpec& spec, TensorInputs inputs) -> bool {
-        if (spec.operation != Operation::ATTENTION || (inputs.size() != 3 && inputs.size() != 4)) return false;
+        if (spec.operation != Operation::ATTENTION || (inputs.size() != 3 && inputs.size() != 4 && inputs.size() != 6))
+            return false;
         if (spec.attributes.size() != 1 && spec.attributes.size() < 2) return false;
         if (!spec.quantization[0].scales.empty() || !spec.quantization[1].scales.empty()) return false;
         const auto heads = static_cast<std::size_t>(spec.attributes[0]);
         const auto key_heads = spec.attributes.size() >= 2 ? static_cast<std::size_t>(spec.attributes[1]) : heads;
         if (!heads || !key_heads || heads % key_heads != 0) return false;
+        const bool causal = spec.attributes.size() >= 7 && spec.attributes[5] == 1;
+        const bool int8 = inputs.size() == 6;
         for (std::size_t index = 0; index < inputs.size(); ++index) {
             const auto dt = inputs[index].dtype();
-            if ((dt != DType::F32 && dt != DType::BF16) || !inputs[index].is_contiguous()) return false;
+            const bool positions = causal && index == 3 && dt == DType::I32;
+            const bool codes = int8 && (index == 1 || index == 2) && dt == DType::I8;
+            const bool scales = index >= 4 && dt == DType::F32;
+            if ((!positions && !codes && !scales && dt != DType::F32 && dt != DType::BF16) ||
+                !inputs[index].is_contiguous())
+                return false;
         }
-        return true;
+        if (int8) {
+            const auto& scales = inputs[4];
+            if (!causal || inputs[3].dtype() != DType::I32 || inputs[1].dtype() != DType::I8 ||
+                inputs[2].dtype() != DType::I8 || inputs[1].size(0) != 1 || scales.dimensions() != 2 ||
+                !std::ranges::equal(scales.shape(), inputs[5].shape()) || !scales.size(1) ||
+                inputs[1].size(2) % scales.size(1) || scales.size(0) < inputs[1].size(1))
+                return false;
+            if (inputs[0].size(2) / heads % (inputs[1].size(2) / scales.size(1))) return false;
+        }
+        return !causal || inputs.size() >= 4;
     }
     DirectAttentionOp(const OperatorSpec& spec, tensor::Arena& arena)
         : heads_(static_cast<std::size_t>(spec.attributes[0])),
@@ -918,6 +957,8 @@ public:
           key_start_(spec.attributes.size() >= 4 ? static_cast<std::size_t>(spec.attributes[2]) : 0),
           key_length_(spec.attributes.size() >= 4 ? static_cast<std::size_t>(spec.attributes[3]) : 0),
           explicit_scale_(spec.attributes.size() >= 2),
+          causal_(spec.attributes.size() >= 7 && spec.attributes[5] == 1),
+          causal_window_(causal_ ? static_cast<std::size_t>(spec.attributes[6]) : 0),
           scale_(spec.epsilon),
           out_dtype_(spec.dtype == DType::BF16 ? DType::BF16 : DType::F32),
           pool_(&arena) {}
@@ -952,7 +993,10 @@ private:
         const auto keys = key_length_ ? key_length_ : total_keys;
         std::array<std::size_t, 4> mask_strides{};
         const float* mask = nullptr;
-        if (inputs.size() == 4) {
+        const std::int32_t* query_positions = nullptr;
+        if (causal_) {
+            query_positions = require(inputs[3].data<std::int32_t>()).data();
+        } else if (inputs.size() >= 4) {
             mask = ensure_f32(inputs[3], mask_f32_);
             std::size_t stride = 1;
             for (std::size_t axis = inputs[3].dimensions(); axis-- > 0;) {
@@ -960,6 +1004,8 @@ private:
                 stride *= inputs[3].size(axis);
             }
         }
+        const bool int8 = inputs.size() == 6;
+        const bool kv_bf16 = !int8 && inputs[1].dtype() == DType::BF16;
         const ::ynn::attention_f32_params params{
             batch,
             rows,
@@ -975,12 +1021,24 @@ private:
             mask_strides[2],
             mask_strides[3],
             explicit_scale_ ? scale_ : static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_width))),
+            causal_,
+            causal_window_,
+            query_positions,
+            int8 ? require(inputs[4].data<float>()).data() : nullptr,
+            int8 ? require(inputs[5].data<float>()).data() : nullptr,
+            int8 ? kv_width / inputs[4].size(1) : 0,
+            kv_bf16,
         };
         const auto items = ::ynn::attention_f32_work_items(params);
         if (!items) return;
+        const auto cache = [&](std::size_t index) -> const void* {
+            if (int8) return require(inputs[index].data<std::int8_t>()).data();
+            if (kv_bf16) return require(inputs[index].host_bytes()).data();
+            return require(inputs[index].data<float>()).data();
+        };
         const auto* query_data = ensure_f32(query, q_f32_);
-        const auto* key_data = ensure_f32(inputs[1], k_f32_);
-        const auto* value_data = ensure_f32(inputs[2], v_f32_);
+        const void* key_data = cache(1);
+        const void* value_data = cache(2);
         float* output_data = nullptr;
         if (out_dtype_ == DType::F32) {
             output_data = require(output.data<float>()).data();
@@ -1015,9 +1073,11 @@ private:
 
     std::size_t heads_, key_heads_, key_start_, key_length_;
     bool explicit_scale_;
+    bool causal_;
+    std::size_t causal_window_;
     float scale_;
     DType out_dtype_;
-    std::vector<float> q_f32_, k_f32_, v_f32_, mask_f32_, out_f32_, fallback_scratch_;
+    std::vector<float> q_f32_, mask_f32_, out_f32_, fallback_scratch_;
     OutputPool pool_;
 };
 
@@ -2812,40 +2872,78 @@ private:
         auto out_raw = require(output.host_bytes());
         auto* out_f32 = out_dtype_ == DType::F32 ? reinterpret_cast<float*>(out_raw.data()) : output_f32_.data();
 
-        const auto in_rows = gated_ ? tokens : (tokens * top);
-        std::vector<float> x_rot(in_rows * k_pad, 0.0F);
-        for (std::size_t r = 0; r < in_rows; ++r) {
-            if (inputs[0].dtype() == DType::F32)
-                std::memcpy(x_rot.data() + r * k_pad, in_raw.data() + r * cols * sizeof(float), cols * sizeof(float));
-            else
-                ::ynn::convert_bf16_to_f32_rows(1, cols,
-                                                reinterpret_cast<const std::uint16_t*>(in_raw.data()) + r * cols, cols,
-                                                x_rot.data() + r * k_pad, k_pad, 0, 1);
-            if (had_col) ::ynn::hadamard_transform_rows_f32(x_rot.data() + r * k_pad, 1, cols, had_col);
+        // Group the (token, slot) pairs by expert so each expert's rows are decoded once for all of its tokens.
+        const auto experts = static_cast<std::size_t>(inputs[1].size(0));
+        const auto pairs = tokens * top;
+        const auto expert_of = [&](std::size_t pair) {
+            const float expert = route_vals[pair * 2];
+            if (!(expert >= 0.0F && expert < static_cast<float>(experts)))
+                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "VQ expert index out of range"});
+            return static_cast<std::size_t>(expert);
+        };
+        // Workers reach the caller's scratch through these bindings; naming the thread_local in a lambda would not.
+        thread_local Scratch scratch;
+        auto& [offsets, order, position, active, x_sorted, y_sorted] = scratch;
+        offsets.assign(experts + 1, 0);
+        for (std::size_t p = 0; p < pairs; ++p) ++offsets[expert_of(p) + 1];
+        std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+        order.resize(pairs);
+        position.resize(pairs);
+        {
+            auto next = offsets;
+            for (std::size_t p = 0; p < pairs; ++p) {
+                position[p] = next[expert_of(p)]++;
+                order[position[p]] = p;
+            }
         }
 
-        const auto run_expert_matvec = [&](std::size_t expert, const float* xr, float* dst) {
-            const auto* v = values.data() + expert * rows * row_codes;
-            const auto* s = scales.data() + expert * rows * row_groups;
-            const auto* g = global.data() + expert * rows;
-            ::ynn::vq_linear_rotated_f32(dim_, 1, rows, cols, xr, v, s, g, dst, 0, rows);
-        };
+        // Rotated, zero-padded inputs in expert order: gated projections read token p / top, down projections pair p.
+        x_sorted.resize(pairs * k_pad);
+        y_sorted.resize(pairs * rows);
+        require(ynn::parallel_ranges(pairs, 16, [&](std::size_t j0, std::size_t j1) {
+            for (std::size_t j = j0; j < j1; ++j) {
+                const auto source = gated_ ? order[j] / top : order[j];
+                auto* row = x_sorted.data() + j * k_pad;
+                if (inputs[0].dtype() == DType::F32)
+                    std::memcpy(row, in_raw.data() + source * cols * sizeof(float), cols * sizeof(float));
+                else
+                    ::ynn::convert_bf16_to_f32_rows(
+                        1, cols, reinterpret_cast<const std::uint16_t*>(in_raw.data()) + source * cols, cols, row,
+                        k_pad, 0, 1);
+                std::fill(row + cols, row + k_pad, 0.0F);
+                if (had_col) ::ynn::hadamard_transform_rows_f32(row, 1, cols, had_col);
+            }
+        }));
+
+        // One work item per (routed expert, 64-row tile); 64 rows also align with the row Hadamard blocks.
+        constexpr std::size_t TILE_ROWS = 64;
+        const auto tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
+        active.clear();
+        for (std::size_t e = 0; e < experts; ++e)
+            if (offsets[e + 1] > offsets[e]) active.push_back(e);
+        require(ynn::parallel_ranges(active.size() * tiles, 1, [&](std::size_t i0, std::size_t i1) {
+            for (std::size_t item = i0; item < i1; ++item) {
+                const auto expert = active[item / tiles];
+                const auto first = offsets[expert], count = offsets[expert + 1] - first;
+                const auto r0 = item % tiles * TILE_ROWS;
+                ::ynn::vq_linear_rotated_f32(dim_, count, rows, cols, x_sorted.data() + first * k_pad,
+                                             values.data() + expert * rows * row_codes,
+                                             scales.data() + expert * rows * row_groups, global.data() + expert * rows,
+                                             y_sorted.data() + first * rows, r0, std::min(rows, r0 + TILE_ROWS));
+            }
+        }));
 
         if (gated_) {
             const auto hidden = rows / 2;
-            const auto pairs = tokens * top;
             require(ynn::parallel_ranges(pairs, 1, [&](std::size_t p0, std::size_t p1) {
-                std::vector<float> y_tmp(rows);
                 for (std::size_t p = p0; p < p1; ++p) {
-                    const auto t = p / top;
-                    const auto expert = static_cast<std::size_t>(route_vals[p * 2]);
+                    float* y = y_sorted.data() + position[p] * rows;
+                    if (had_row) ::ynn::hadamard_transform_rows_f32(y, 1, rows, had_row);
                     const float weight = route_vals[p * 2 + 1];
-                    run_expert_matvec(expert, x_rot.data() + t * k_pad, y_tmp.data());
-                    if (had_row) ::ynn::hadamard_transform_rows_f32(y_tmp.data(), 1, rows, had_row);
                     float* dst = out_f32 + p * hidden;
                     for (std::size_t i = 0; i < hidden; ++i) {
-                        const float g = y_tmp[i];
-                        const float u = y_tmp[hidden + i];
+                        const float g = y[i];
+                        const float u = y[hidden + i];
                         const float gc = std::tanh(g / gate_cap_) * gate_cap_;
                         const float uc = std::tanh(u / up_cap_) * up_cap_;
                         dst[i] = (gc / (1.0F + std::exp(-g))) * uc * weight;
@@ -2854,16 +2952,13 @@ private:
             }));
         } else {
             require(ynn::parallel_ranges(tokens, 1, [&](std::size_t t0, std::size_t t1) {
-                std::vector<float> y_tmp(rows);
                 for (std::size_t t = t0; t < t1; ++t) {
                     float* acc = out_f32 + t * rows;
                     std::fill(acc, acc + rows, 0.0F);
+                    // Sum in rotated space (linear!) then un-rotate once after the top-k loop.
                     for (std::size_t slot = 0; slot < top; ++slot) {
-                        const auto p = t * top + slot;
-                        const auto expert = static_cast<std::size_t>(route_vals[p * 2]);
-                        run_expert_matvec(expert, x_rot.data() + p * k_pad, y_tmp.data());
-                        // Sum in rotated space (linear!) then un-rotate once after the top-k loop.
-                        for (std::size_t r = 0; r < rows; ++r) acc[r] += y_tmp[r];
+                        const float* y = y_sorted.data() + position[t * top + slot] * rows;
+                        for (std::size_t r = 0; r < rows; ++r) acc[r] += y[r];
                     }
                     if (had_row) ::ynn::hadamard_transform_rows_f32(acc, 1, rows, had_row);
                 }
@@ -2873,6 +2968,11 @@ private:
             ::ynn::convert_f32_to_bf16_rows(1, output.numel(), out_f32, output.numel(),
                                             reinterpret_cast<std::uint16_t*>(out_raw.data()), output.numel(), 0, 1);
     }
+
+    struct Scratch {
+        std::vector<std::size_t> offsets, order, position, active;
+        std::vector<float> x_sorted, y_sorted;
+    };
 
     bool gated_;
     float gate_cap_, up_cap_;

@@ -23,6 +23,19 @@ enum class DeviceKind {
     COUNT,
 };
 
+/// Fixed array indexed directly by a dense scoped enum whose last enumerator is `COUNT`.
+template <class Enum, class T>
+struct EnumArray {
+    static constexpr std::size_t SIZE = static_cast<std::size_t>(Enum::COUNT);
+    std::array<T, SIZE> values{};
+
+    static constexpr auto valid(Enum key) noexcept -> bool { return static_cast<std::size_t>(key) < SIZE; }
+    constexpr auto operator[](Enum key) noexcept -> T& { return values[static_cast<std::size_t>(key)]; }
+    constexpr auto operator[](Enum key) const noexcept -> const T& { return values[static_cast<std::size_t>(key)]; }
+    constexpr auto fill(const T& value) -> void { values.fill(value); }
+    static constexpr auto size() noexcept -> std::size_t { return SIZE; }
+};
+
 enum class TokenSelection { HOST, DEVICE, BATCHED_DEVICE, CHAINED_DEVICE };
 enum class TransformerSupport { NONE, QUANTIZED, GENERAL };
 enum class AudioExecution { NONE, LOWERED, NATIVE };
@@ -127,15 +140,15 @@ inline constexpr auto CPU_GELU_KERNEL = FeedForwardKernel::COMPOSED;
 inline constexpr auto CPU_GELU_KERNEL = FeedForwardKernel::PACKED_LARGE;
 #endif
 
-consteval auto make_default_device_profiles()
-    -> std::array<DeviceProfile, static_cast<std::size_t>(DeviceKind::COUNT)> {
-    std::array<DeviceProfile, static_cast<std::size_t>(DeviceKind::COUNT)> profiles{};
-    profiles[static_cast<std::size_t>(DeviceKind::CPU)] = {
+consteval auto make_default_device_profiles() -> EnumArray<DeviceKind, DeviceProfile> {
+    EnumArray<DeviceKind, DeviceProfile> profiles{};
+    profiles[DeviceKind::CPU] = {
         .host = true,
         .transformer = TransformerSupport::GENERAL,
         .audio = AudioExecution::LOWERED,
         .embedding = true,
         .int8_cache_tokens = 512,
+        .mixed_cache_dtypes = {DType::BF16},
         .host_access = HostAccess::DIRECT,
         .offset_views = true,
         .gelu_kernel = CPU_GELU_KERNEL,
@@ -144,7 +157,7 @@ consteval auto make_default_device_profiles()
         .crop_history = true,
         .eager_generator = true,
     };
-    profiles[static_cast<std::size_t>(DeviceKind::CUDA)] = {
+    profiles[DeviceKind::CUDA] = {
         .transformer = TransformerSupport::QUANTIZED,
         .audio = AudioExecution::NATIVE,
         .embedding = true,
@@ -158,12 +171,13 @@ consteval auto make_default_device_profiles()
         .crop_history = true,
         .decode_ahead_tokens = 16,
     };
-    profiles[static_cast<std::size_t>(DeviceKind::A_GPU)] = {
+    profiles[DeviceKind::A_GPU] = {
         .transformer = TransformerSupport::GENERAL,
         .audio = AudioExecution::NATIVE,
         .native_packed_bits = PACKED_INT8,
         .token_selection = TokenSelection::BATCHED_DEVICE,
         .fused_attention = true,
+        .mixed_cache_dtypes = {DType::BF16},
         .host_access = HostAccess::DIRECT,
         .projection_residency = ParameterResidency::HOST_QUANTIZED,
         .embedding_residency = ParameterResidency::HOST,
@@ -175,7 +189,7 @@ consteval auto make_default_device_profiles()
         .parameter_binding = ParameterBinding::DYNAMIC_LINEAR,
         .vector_decode_projection = true,
     };
-    profiles[static_cast<std::size_t>(DeviceKind::WEB_GPU)] = {
+    profiles[DeviceKind::WEB_GPU] = {
         .transformer = TransformerSupport::QUANTIZED,
         .audio = AudioExecution::NATIVE,
         .embedding = true,
@@ -195,7 +209,7 @@ consteval auto make_default_device_profiles()
         .parameter_binding = ParameterBinding::DYNAMIC,
         .operator_cache_capacity = 2048,
     };
-    profiles[static_cast<std::size_t>(DeviceKind::VULKAN)] = {
+    profiles[DeviceKind::VULKAN] = {
         .transformer = TransformerSupport::QUANTIZED,
         .embedding = true,
         .native_packed_bits = PACKED_LOW_BIT,
@@ -225,9 +239,7 @@ struct Device {
     std::int32_t index = 0;
 
     auto profile() const -> const DeviceProfile& { return device_profile(kind); }
-    constexpr auto default_profile() const noexcept -> const DeviceProfile& {
-        return DEFAULT_DEVICE_PROFILES[static_cast<std::size_t>(kind)];
-    }
+    constexpr auto default_profile() const noexcept -> const DeviceProfile& { return DEFAULT_DEVICE_PROFILES[kind]; }
     auto parameter_device(ParameterRole role, ParameterKind parameter_kind = ParameterKind::FLOAT) const -> Device {
         return profile().on_host(role, parameter_kind) ? Device::cpu() : *this;
     }

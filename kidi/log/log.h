@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kidi/core/enum.h"
+
 #include <concepts>
 #include <cstdint>
 #include <optional>
@@ -8,9 +10,9 @@
 #include <string_view>
 #include <type_traits>
 
-namespace kidi::cli::log {
+namespace kidi::log {
 
-enum class Level { TRACE = 0, DEBUG = 1, INFO = 2, WARN = 3, ERROR = 4, CRITICAL = 5, OFF = 6 };
+KIDI_DEFINE_ENUM(Level, TRACE, DEBUG, INFO, WARNING, ERROR, CRITICAL, OFF);
 
 struct Arg {
     enum class Kind { STRING, INT, UINT, DOUBLE } kind;
@@ -55,10 +57,10 @@ inline void info(std::string_view fmt, const Args&... args) {
 template <typename... Args>
 inline void warn(std::string_view fmt, const Args&... args) {
     if constexpr (sizeof...(Args) == 0) {
-        write(Level::WARN, fmt);
+        write(Level::WARNING, fmt);
     } else {
         const Arg packed[]{Arg(args)...};
-        write_args(Level::WARN, fmt, packed);
+        write_args(Level::WARNING, fmt, packed);
     }
 }
 
@@ -72,4 +74,4 @@ inline void error(std::string_view fmt, const Args&... args) {
     }
 }
 
-} // namespace kidi::cli::log
+} // namespace kidi::log

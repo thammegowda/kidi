@@ -302,7 +302,11 @@ TEST_F(Inkling2Test, PrefixReuseFallback) {
     auto generator = require(inference::Generator::load(directory, {.device = tensor::Device::cuda()}));
     require(generator.configure_serving({.maximum_active = 1, .maximum_requests = 1, .cache_token_budget = 512}));
     const auto fresh = chat(generator, "What color is the sky?");
-    (void)chat(generator, "What color is grass?");
+    // Diverge before the sparse rewind tail checkpoint so the shared opening tokens cannot be rewound to.
+    (void)chat_messages(generator,
+                        nlohmann::ordered_json{{{"role", "system"}, {"content", "Reply briefly with one color."}},
+                                               {{"role", "user"}, {"content", "What color is grass?"}}},
+                        {{"reasoning_effort", 0.0}}, 16);
     const auto reused = chat(generator, "What color is the sky?");
     EXPECT_TRUE(reused.text == fresh.text && reused.stats.reused_prompt_tokens == 0)
         << "prefix reuse changed the answer or reused a non-rewindable prefix";
@@ -326,7 +330,11 @@ TEST_F(Inkling2Test, PrefixReuseFallback) {
     turns.push_back({{"role", "user"}, {"content", "And the grass?"}});
     const auto [resumed, resumed_response] = answer(turns);
     EXPECT_EQ(resumed.stats.reused_prompt_tokens, first.stats.prompt_tokens);
-    (void)chat(generator, "Name a fruit.");
+    // Evict the cached prefix with a request whose rewind checkpoints do not overlap `turns`.
+    (void)chat_messages(generator,
+                        nlohmann::ordered_json{{{"role", "system"}, {"content", "Reply with one fruit name."}},
+                                               {{"role", "user"}, {"content", "Name a fruit."}}},
+                        direct, 16);
     const auto [full, full_response] = answer(turns);
     EXPECT_EQ(full.stats.reused_prompt_tokens, 0U);
     EXPECT_EQ(resumed_response.content, "Green") << resumed.text;

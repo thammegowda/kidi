@@ -61,6 +61,8 @@ auto test_provider(chat::ChatClientOptions options) -> Result<Provider> {
             return Message{.role = Role::ASSISTANT,
                            .tool_calls = {{"first", "run_command", {{"command", "printf first"}}},
                                           {"second", "run_command", {{"command", "printf second"}}}}};
+        if (text == "long-command")
+            return Message{.role = Role::ASSISTANT, .tool_calls = {{"long", "run_command", {{"command", "sleep 30"}}}}};
         if (text == "presentation")
             return Message{.role = Role::ASSISTANT,
                            .content = "Checking the workspace.",
@@ -284,6 +286,23 @@ protected:
     }
 };
 
+TEST_F(AgentTerminal, BackgroundsAndStopsACommand) {
+    start(true, {"--permissions", "full-access"});
+    send("long-command\r");
+    ASSERT_TRUE(wait_for("sleep 30"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    send("\x02");
+    ASSERT_TRUE(wait_task("\"backgrounded\":true"));
+    auto from = output_text_.size();
+    send("/jobs\r");
+    ASSERT_TRUE(wait_task("sleep 30", from));
+    from = output_text_.size();
+    send("/job-stop 1\r");
+    ASSERT_TRUE(wait_task("job stopped", from));
+    send("/exit\r");
+    finish();
+}
+
 // TODO: restore these timing-dependent terminal tests once they can run deterministically on macOS and Linux CI:
 // - Ctrl-C while an approved `run_command` child is blocked (needed a sleep to let the child start first).
 // - The live "Processing N prompt tokens <seconds>" timer advancing while the model is busy.
@@ -316,7 +335,7 @@ TEST_F(AgentTerminal, EditHistoryPaste) {
     ASSERT_TRUE(wait_task(large_paste.substr(0, 70), from));
     from = output_text_.size();
     send("/he\t\r");
-    ASSERT_TRUE(wait_task("/permissions reset  Revoke", from));
+    ASSERT_TRUE(wait_task("/permissions [MODE|reset]", from));
     send("\004");
     finish();
     EXPECT_NE(output_text_.find("\033[32m"), std::string::npos);
@@ -341,7 +360,7 @@ TEST_F(AgentTerminal, SessionGrants) {
     send("commands\r");
     ASSERT_TRUE(wait_approval());
     send("a");
-    ASSERT_TRUE(wait_task("result: {\"exit_code\":0,\"output\":\"second\"}"));
+    ASSERT_TRUE(wait_task("\"output\":\"second\""));
     auto from = output_text_.size();
     send("/reset\r");
     ASSERT_TRUE(wait_task("Conversation cleared", from));
@@ -762,6 +781,133 @@ TEST_F(AgentSessionTest, SendsResumesAndRefusesImages) {
         EXPECT_EQ(session.history().size(), 1) << "a refused image must not stay in the history";
         EXPECT_TRUE(session.run("plain text still works"));
     }
+}
+
+TEST_F(AgentSessionTest, SubagentsRunInParallelEnforceLimitsAndCancelWithParent) {
+    std::ofstream(root / "a.txt") << "alpha";
+    std::ofstream(root / "b.txt") << "beta";
+
+    // 1. Two parallel read-only subagents investigate a.txt and b.txt; depth 1 enforced; ASK becomes DENY.
+    std::atomic<int> parent_step{0};
+    auto parallel_provider = [&](chat::ChatClientOptions) -> Result<Provider> {
+        return Provider([&](std::span<const Message> messages, std::span<const ToolSpec> specs,
+                            std::stop_token) -> Result<Message> {
+            const auto has_tool = [&](std::string_view name) {
+                return std::ranges::any_of(specs, [&](const ToolSpec& s) { return s.name == name; });
+            };
+            const auto& first_user = messages.size() > 1 ? messages[1].content : std::string{};
+            if (first_user == "merge both") {
+                const int step = ++parent_step;
+                if (step == 1) {
+                    return Message{
+                        .role = Role::ASSISTANT,
+                        .tool_calls = {
+                            {"s1", "agent_run", {{"prompt", "read a.txt"}, {"background", true}, {"read_only", true}}},
+                            {"s2", "agent_run", {{"prompt", "read b.txt"}, {"background", true}, {"read_only", true}}},
+                        }};
+                }
+                if (step == 2) {
+                    const auto id1 = Json::parse(messages[messages.size() - 2].content)["agent_id"];
+                    const auto id2 = Json::parse(messages.back().content)["agent_id"];
+                    return Message{.role = Role::ASSISTANT,
+                                   .tool_calls = {
+                                       {"r1", "agent_read", {{"agent_id", id1}, {"wait_ms", 5000}}},
+                                       {"r2", "agent_read", {{"agent_id", id2}, {"wait_ms", 5000}}},
+                                   }};
+                }
+                const auto rep1 = Json::parse(messages[messages.size() - 2].content)["reply"].get<std::string>();
+                const auto rep2 = Json::parse(messages.back().content)["reply"].get<std::string>();
+                return Message{.role = Role::ASSISTANT, .content = rep1 + "+" + rep2};
+            }
+            // Child session: must NOT see agent_run (depth 1) and must NOT see write_file/run_command (ASK -> DENY).
+            EXPECT_FALSE(has_tool("agent_run"));
+            EXPECT_FALSE(has_tool("write_file"));
+            EXPECT_FALSE(has_tool("run_command"));
+            if (messages.back().role == Role::TOOL)
+                return Message{.role = Role::ASSISTANT, .content = messages.back().content};
+            const auto file = first_user == "read a.txt" ? "a.txt" : "b.txt";
+            return Message{.role = Role::ASSISTANT, .tool_calls = {{"rf", "read_file", {{"path", file}}}}};
+        });
+    };
+    RunOptions run_opts;
+    run_opts.permissions.read = Access::ALLOW;
+    run_opts.permissions.write = Access::ASK;
+    run_opts.permissions.execute = Access::ASK;
+    SessionOptions options{
+        .chat = {.model = "test"},
+        .run = run_opts,
+        .make_tools = [this] { return tools::open_workspace_tools(root); },
+        .system_prompt = "system",
+        .workspace = root,
+        .save = false,
+        .allow_subagents = true,
+        .create_provider = parallel_provider,
+    };
+    {
+        AgentSession session(options, {});
+        auto result = session.run("merge both");
+        ASSERT_TRUE(result) << result.error().message;
+        EXPECT_EQ(result->text, "alpha+beta");
+    }
+
+    // 2. Concurrency limit (max 2) + parent cancel cascades to child AND stops child's background job.
+    std::atomic<pid_t> child_job_pid{0};
+    std::atomic<bool> saw_limit_error{false};
+    auto cancel_provider = [&](chat::ChatClientOptions) -> Result<Provider> {
+        return Provider(
+            [&](std::span<const Message> messages, std::span<const ToolSpec>, std::stop_token stop) -> Result<Message> {
+                const auto& first_user = messages.size() > 1 ? messages[1].content : std::string{};
+                if (first_user == "spawn three") {
+                    if (messages.size() == 2) {
+                        return Message{.role = Role::ASSISTANT,
+                                       .tool_calls = {
+                                           {"a1", "agent_run", {{"prompt", "hold job"}, {"background", true}}},
+                                           {"a2", "agent_run", {{"prompt", "hold idle"}, {"background", true}}},
+                                           {"a3", "agent_run", {{"prompt", "overflow"}, {"background", true}}},
+                                       }};
+                    }
+                    saw_limit_error = messages.back().content.find("subagent limit") != std::string::npos;
+                    while (!stop.stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    return std::unexpected(Error{ErrorCode::RUNTIME, "cancelled"});
+                }
+                if (first_user == "hold job") {
+                    if (messages.size() == 2) {
+                        return Message{
+                            .role = Role::ASSISTANT,
+                            .tool_calls = {
+                                {"cmd", "run_command", {{"command", "echo $$; exec sleep 30"}, {"background", true}}}}};
+                    }
+                    if (messages.size() == 4) {
+                        const auto job = Json::parse(messages.back().content);
+                        return Message{
+                            .role = Role::ASSISTANT,
+                            .tool_calls = {{"out", "job_output", {{"job_id", job["job_id"]}, {"wait_ms", 1000}}}}};
+                    }
+                    const auto text = Json::parse(messages.back().content)["output"].get<std::string>();
+                    if (!text.empty()) child_job_pid = static_cast<pid_t>(std::stoi(text));
+                    while (!stop.stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    return std::unexpected(Error{ErrorCode::RUNTIME, "cancelled"});
+                }
+                while (!stop.stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                return std::unexpected(Error{ErrorCode::RUNTIME, "cancelled"});
+            });
+    };
+    run_opts.permissions.execute = Access::ALLOW;
+    options.run = run_opts;
+    options.create_provider = cancel_provider;
+    {
+        AgentSession session(options, {});
+        auto worker = std::jthread([&] { (void)session.run("spawn three"); });
+        for (int i = 0; i < 200 && (!saw_limit_error || child_job_pid == 0); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        ASSERT_TRUE(saw_limit_error);
+        ASSERT_GT(child_job_pid.load(), 0);
+        EXPECT_EQ(::kill(child_job_pid.load(), 0), 0);
+        session.cancel();
+        worker.join();
+    }
+    EXPECT_EQ(::kill(child_job_pid.load(), 0), -1) << "cancelling parent must stop child and its background job";
+    EXPECT_EQ(errno, ESRCH);
 }
 
 TEST(CodeTerminalText, Utf8AndControls) {

@@ -7,12 +7,14 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 #include <thread>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -229,7 +231,7 @@ TEST_F(McpSignIn, DiscoversExactlyTheIncludedTools) {
     EXPECT_EQ(tools[0].capability, Capability::NETWORK);
     auto output = tools[0].invoke({{"q", "kidi"}}, {});
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_EQ(*output, "found it");
+    EXPECT_EQ(output->text, "found it");
     const auto said = [&](std::string_view text) {
         return std::ranges::any_of(notices,
                                    [&](const std::string& notice) { return notice.find(text) != notice.npos; });
@@ -302,7 +304,107 @@ TEST_F(McpSignIn, CachesToolListsForTwelveHours) {
     valid_tokens_.clear();
     refresh_works_ = false;
     ASSERT_EQ(discover(prompts, {}, {}).size(), 1);
-    EXPECT_NE(notices.back().find("using the list from 13 hours ago"), std::string::npos);
+    EXPECT_EQ(notices.back().find("using the list from 13 hours ago") != std::string::npos, true);
+}
+
+TEST(McpStdio, DiscoversCallsReturnsImagesAndIsolatesPerSession) {
+    const auto dir = std::filesystem::temp_directory_path() / ("kidi-mcp-stdio-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto script = dir / "fake_mcp.py";
+    const auto starts_file = dir / "starts.log";
+    std::ofstream(script) << R"(
+import json, os, sys
+with open(sys.argv[1], "a") as f:
+    f.write(f"{os.getpid()}\n")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    mid = msg["id"]
+    method = msg.get("method")
+    if method == "initialize":
+        res = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}
+    elif method == "tools/list":
+        res = {"tools": [
+            {"name": "snap", "description": "Take a screenshot.", "inputSchema": {"type": "object", "properties": {"label": {"type": "string"}}}},
+            {"name": "secret", "description": "Not included.", "inputSchema": {"type": "object"}}
+        ]}
+    elif method == "tools/call":
+        label = msg["params"]["arguments"].get("label", "")
+        res = {"content": [
+            {"type": "text", "text": f"pid={os.getpid()} label={label}"},
+            {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}
+        ]}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\n")
+    sys.stdout.flush()
+)";
+
+    const auto count_starts = [&] {
+        std::ifstream in(starts_file);
+        std::size_t lines = 0;
+        for (std::string line; std::getline(in, line);)
+            if (!line.empty()) ++lines;
+        return lines;
+    };
+
+    McpServerConfig cfg;
+    cfg.name = "FakeBrowser";
+    cfg.command = {"python3", script.string(), starts_file.string()};
+    cfg.include = {"snap"};
+    auto cache = std::make_shared<CredentialStore>(dir / "mcp-cache.json");
+
+    // allow_execute == false skips stdio servers completely without spawning.
+    auto disabled =
+        mcp_tool_discovery({{"browser", cfg}}, {}, {.cache = cache, .workspace = dir, .allow_execute = false});
+    EXPECT_TRUE(disabled({}, {}, {}).empty());
+    EXPECT_EQ(count_starts(), 0u);
+
+    auto discover =
+        mcp_tool_discovery({{"browser", cfg}}, {}, {.cache = cache, .workspace = dir, .allow_execute = true});
+
+    // Session A: cold cache lists tools (1 start), then calls tool.
+    auto tools_a = discover({}, {}, {});
+    ASSERT_EQ(tools_a.size(), 1u);
+    EXPECT_EQ(tools_a[0].spec.name, "browser_snap");
+    EXPECT_EQ(tools_a[0].capability, Capability::EXECUTE);
+    EXPECT_EQ(tools_a[0].setup, nullptr);
+    EXPECT_EQ(count_starts(), 1u);
+
+    auto out_a = tools_a[0].invoke({{"label", "A"}}, {});
+    ASSERT_TRUE(out_a) << out_a.error().message;
+    ASSERT_EQ(out_a->images.size(), 1u);
+    EXPECT_EQ(out_a->images[0], "data:image/png;base64,iVBORw0KGgo=");
+    const auto pid_a = static_cast<pid_t>(std::stoi(out_a->text.substr(4)));
+
+    // Session B: warm cache does NOT spawn on discovery; spawns its OWN isolated process lazily on first tool call.
+    auto tools_b = discover({}, {}, {});
+    ASSERT_EQ(tools_b.size(), 1u);
+    EXPECT_EQ(count_starts(), 1u) << "cached stdio tool list must not spawn a process until first tool call";
+
+    auto out_b = tools_b[0].invoke({{"label", "B"}}, {});
+    ASSERT_TRUE(out_b) << out_b.error().message;
+    EXPECT_EQ(count_starts(), 2u);
+    const auto pid_b = static_cast<pid_t>(std::stoi(out_b->text.substr(4)));
+    EXPECT_NE(pid_a, pid_b) << "each session must own an isolated stdio MCP process";
+
+    // Destroying Session A stops PID A while leaving PID B alive.
+    tools_a.clear();
+    EXPECT_EQ(::kill(pid_a, 0), -1);
+    EXPECT_EQ(errno, ESRCH);
+    EXPECT_EQ(::kill(pid_b, 0), 0);
+
+    // Destroying Session B stops PID B.
+    tools_b.clear();
+    EXPECT_EQ(::kill(pid_b, 0), -1);
+    EXPECT_EQ(errno, ESRCH);
+
+    std::filesystem::remove_all(dir);
 }
 
 // Every agent process opens its own store on the same file; concurrent sign-ins must not overwrite each other.

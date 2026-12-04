@@ -162,6 +162,16 @@ fi
 grep -q 'background inference exited during startup' "$root/q4.log"
 grep -q 'quantization group must divide projection width' "$lowbit_runtime"/kidi-agent-*/*/serve.log
 
+# --mtp rejects conflicting speculation or explicit non-greedy temperature before spawning a daemon.
+if "$kidi" agent --model "$model" --mtp --prompt-lookup --workspace "$root" -p clash > /dev/null 2> "$root/mtp_clash.log"; then
+    exit 1
+fi
+grep -q 'mutually exclusive' "$root/mtp_clash.log"
+if "$kidi" agent --model "$model" --mtp --temperature 0.6 --workspace "$root" -p temp > /dev/null 2> "$root/mtp_temp.log"; then
+    exit 1
+fi
+grep -q 'requires greedy decoding' "$root/mtp_temp.log"
+
 # Real inference with a tiny context: accumulate tasks, compact and continue.
 # The template measures long text without requiring the tiny fixture to
 # understand summaries; summarization still runs through actual inference.

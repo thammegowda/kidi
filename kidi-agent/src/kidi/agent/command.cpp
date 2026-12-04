@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <iostream>
 #include <iomanip>
+#include <liteapp/process/child_groups.h>
 #include <mutex>
 #include <sstream>
 #include <set>
@@ -48,7 +49,7 @@ auto configure_parser(cli::ArgumentParser& parser, bool managed) -> void {
     parser.add_argument("--no-save")
         .dest("no_save")
         .action(cli::Action::STORE_TRUE)
-        .help("do not save a local workspace-scoped JSONL transcript");
+        .help("do not save a local workspace-scoped JSONL transcript or write the MCP tool-list cache");
     parser.add_argument("--permissions")
         .default_value(std::string("ask"))
         .choices({"none", "read-only", "ask", "workspace-write", "full-access"})
@@ -86,84 +87,317 @@ auto configure_parser(cli::ArgumentParser& parser, bool managed) -> void {
         .help("serve the --web UI live from a checkout's kidi-agent/web, per its assets.txt (UI edits need a reload)");
 }
 
-auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provider, SpeechFactory create_speech)
-    -> int {
+auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provider, SpeechFactory create_speech,
+                   ManagedRuntime runtime) -> int {
+    // One-shot runs keep default signal handling; make a Ctrl-C or SIGTERM there stop jobs and MCP servers too.
+    liteapp::process::kill_child_groups_on_fatal_signals();
     const auto& config_path = arguments.get<std::filesystem::path>("config");
     auto config = config_path.empty() ? default_agent_config() : load_agent_config(config_path);
     if (!config) {
         std::cerr << "kidi-agent: " << terminal_text(config.error().message) << '\n';
         return 1;
     }
-    if (const auto& system = arguments.get<std::string>("system"); !system.empty()) config->system_prompt = system;
-    chat::ChatClientOptions options_http{
-        .model = arguments.contains("model") ? arguments.get<std::string>("model") : "kidi-local",
-        .max_tokens = arguments.get<std::size_t>("max_tokens"),
-        .timeout = std::chrono::milliseconds(arguments.get<std::int64_t>("timeout_ms")),
-    };
-    const auto temperature = arguments.get<double>("temperature");
-    if (temperature > 2 || (temperature < 0 && temperature != -1)) {
-        std::cerr << "kidi-agent: --temperature must be in [0, 2]\n";
+    const bool managed = static_cast<bool>(runtime.create_provider);
+    const bool save_enabled = !arguments.get<bool>("no_save");
+    const auto settings_path = default_settings_path();
+    const auto default_threads = arguments.contains("threads") ? arguments.get<std::int32_t>("threads") : 0;
+    const auto defaults = default_agent_settings(*config, default_threads);
+    AgentSettings persisted = defaults;
+    if (auto loaded = load_user_settings(settings_path); !loaded) {
+        std::cerr << "kidi-agent: warning: ignoring " << settings_path.string() << ": "
+                  << terminal_text(loaded.error().message) << '\n';
+    } else if (!loaded->empty()) {
+        if (auto applied = apply_settings_patch(persisted, *loaded, defaults); !applied) {
+            std::cerr << "kidi-agent: warning: ignoring invalid user settings in " << settings_path.string() << ": "
+                      << terminal_text(applied.error().message) << '\n';
+            persisted = defaults;
+        }
+    }
+
+    AgentSettings active = persisted;
+    // Explicit CLI flags override persisted user settings for this invocation without mutating settings.json.
+    if (arguments.is_provided("model")) active.runtime.model = arguments.get<std::string>("model");
+    if (arguments.contains("backend") && arguments.is_provided("backend"))
+        active.runtime.backend = arguments.get<std::string>("backend");
+    if (arguments.contains("precision") && arguments.is_provided("precision"))
+        active.runtime.precision = arguments.get<std::string>("precision");
+    if (arguments.contains("kv_cache_precision") && arguments.is_provided("kv_cache_precision"))
+        active.runtime.kv_cache_precision = arguments.get<std::string>("kv_cache_precision");
+    if (arguments.contains("context_size") && arguments.is_provided("context_size"))
+        active.runtime.context_size = arguments.get<std::size_t>("context_size");
+    if (arguments.contains("threads") && arguments.is_provided("threads"))
+        active.runtime.threads = arguments.get<std::int32_t>("threads");
+    if (arguments.contains("mtp") && arguments.is_provided("mtp")) {
+        active.runtime.mtp = arguments.get<bool>("mtp");
+        if (active.runtime.mtp) active.runtime.prompt_lookup = false;
+    }
+    if (arguments.contains("prompt_lookup") && arguments.is_provided("prompt_lookup")) {
+        active.runtime.prompt_lookup = arguments.get<bool>("prompt_lookup");
+        if (active.runtime.prompt_lookup) active.runtime.mtp = false;
+    }
+    if (arguments.contains("mtp") && arguments.contains("prompt_lookup") && arguments.is_provided("mtp") &&
+        arguments.is_provided("prompt_lookup") && arguments.get<bool>("mtp") && arguments.get<bool>("prompt_lookup")) {
+        std::cerr << "kidi-agent: --mtp and --prompt-lookup are mutually exclusive\n";
         return 1;
     }
-    options_http.temperature = temperature >= 0 ? static_cast<float>(temperature) : config->sampling.temperature;
-    options_http.top_p = config->sampling.top_p;
-    options_http.top_k = config->sampling.top_k;
-    const auto& effort = arguments.get<std::string>("reasoning_effort");
-    options_http.reasoning_effort = effort.empty() ? config->reasoning_effort : effort;
-    if (arguments.contains("base_url")) {
-        options_http.base_url = arguments.get<std::string>("base_url");
+    if (arguments.contains("draft_tokens") && arguments.is_provided("draft_tokens"))
+        active.runtime.draft_tokens = arguments.get<std::size_t>("draft_tokens");
+    if (arguments.is_provided("permissions")) active.permissions = arguments.get<std::string>("permissions");
+    if (arguments.is_provided("reasoning_effort"))
+        active.reasoning_effort = arguments.get<std::string>("reasoning_effort");
+    if (arguments.is_provided("temperature")) {
+        const auto temperature = arguments.get<double>("temperature");
+        if (temperature < 0 || temperature > 2) {
+            std::cerr << "kidi-agent: --temperature must be in [0, 2]\n";
+            return 1;
+        }
+        active.temperature = static_cast<float>(temperature);
     }
-    auto servers = net::mcp_servers(config->mcp_servers);
-    auto tools = tools::workspace_tools(arguments.get<std::filesystem::path>("workspace"), *config, {}, servers);
-    if (!tools) {
-        std::cerr << "kidi-agent: " << terminal_text(tools.error().message) << '\n';
+    if (arguments.is_provided("max_tokens")) active.max_tokens = arguments.get<std::size_t>("max_tokens");
+    if (arguments.is_provided("system")) {
+        if (const auto& system = arguments.get<std::string>("system"); !system.empty()) active.system_prompt = system;
+    }
+    if (auto valid = validate_settings(active); !valid) {
+        std::cerr << "kidi-agent: " << terminal_text(valid.error().message) << '\n';
         return 1;
     }
-    if (!options_http.max_tokens || options_http.timeout.count() <= 0) {
+
+    const auto timeout_ms = arguments.get<std::int64_t>("timeout_ms");
+    if (timeout_ms <= 0) {
         std::cerr << "kidi-agent: positive --max-tokens and --timeout-ms are required\n";
         return 1;
     }
-    RunOptions options{.max_model_calls = arguments.get<std::size_t>("max_steps"),
+    const auto base_url = arguments.contains("base_url") ? arguments.get<std::string>("base_url") : std::string{};
+    const auto build_chat = [&](const AgentSettings& s) -> chat::ChatClientOptions {
+        chat::ChatClientOptions opts{
+            .model = managed ? s.runtime.model : (s.runtime.model.empty() ? std::string("kidi-local") : s.runtime.model),
+            .max_tokens = s.max_tokens,
+            .temperature = s.temperature,
+            .top_p = config->sampling.top_p,
+            .top_k = config->sampling.top_k,
+            .reasoning_effort = s.reasoning_effort,
+            .timeout = std::chrono::milliseconds(timeout_ms),
+        };
+        if (!base_url.empty()) opts.base_url = base_url;
+        return opts;
+    };
+    const auto build_config = [&](const AgentSettings& s) -> AgentConfig {
+        AgentConfig effective = *config;
+        effective.system_prompt = s.system_prompt;
+        for (auto& [name, server] : effective.mcp_servers) {
+            if (const auto found = s.mcp_enabled.find(name); found != s.mcp_enabled.end())
+                server.enabled = found->second;
+        }
+        std::erase_if(effective.tools, [&](const ToolRegistration& tool) {
+            if (!tool.config.is_object() || !tool.config.contains("server") || !tool.config["server"].is_string())
+                return false;
+            const auto name = tool.config["server"].get<std::string>();
+            const auto found = effective.mcp_servers.find(name);
+            return found != effective.mcp_servers.end() && !found->second.enabled;
+        });
+        return effective;
+    };
+
+    const auto workspace_path = arguments.get<std::filesystem::path>("workspace");
+    struct ToolBundle {
+        std::function<Result<SessionTools>()> make_tools;
+        net::ToolDiscovery discover_tools;
+        std::string system_prompt;
+    };
+    const auto build_tools = [&](const AgentSettings& s, const Permissions& perms) -> Result<ToolBundle> {
+        auto effective = build_config(s);
+        auto servers = net::mcp_servers(effective.mcp_servers);
+        auto make_tools = [workspace_path, effective, servers]() -> Result<SessionTools> {
+            return tools::open_workspace_tools(workspace_path, effective, {}, servers);
+        };
+        auto probe_tools = make_tools();
+        if (!probe_tools) return std::unexpected(probe_tools.error());
+        const bool has_offered_tools = std::ranges::any_of(probe_tools->tools, [&](const Tool& tool) {
+            return perms.access(tool.capability) != Access::DENY;
+        });
+        std::string system_prompt = effective.system_prompt;
+        if (!effective.tools_prompt.empty() && has_offered_tools) {
+            if (!system_prompt.ends_with('\n')) system_prompt += '\n';
+            system_prompt += effective.tools_prompt;
+        }
+        // Listing a server's tools is itself a request, so --permissions none never contacts MCP servers.
+        const bool allow_network = perms.network != Access::DENY;
+        const bool allow_execute = perms.execute != Access::DENY;
+        auto discover_tools = (!allow_network && !allow_execute)
+                                  ? net::ToolDiscovery{}
+                                  : net::mcp_tool_discovery(effective.mcp_servers, servers,
+                                                            {.workspace = workspace_path,
+                                                             .allow_network = allow_network,
+                                                             .allow_execute = allow_execute,
+                                                             .save_cache = save_enabled});
+        return ToolBundle{std::move(make_tools), std::move(discover_tools), std::move(system_prompt)};
+    };
+
+    auto perms = permissions_for_mode(active.permissions);
+    if (!perms) {
+        std::cerr << "kidi-agent: " << terminal_text(perms.error().message) << '\n';
+        return 1;
+    }
+    auto bundle = build_tools(active, *perms);
+    if (!bundle) {
+        std::cerr << "kidi-agent: " << terminal_text(bundle.error().message) << '\n';
+        return 1;
+    }
+
+    const auto merge_models = [config_models = config->models, list_fn = runtime.list_models]() {
+        const auto discovered = list_fn ? list_fn() : std::vector<ModelChoice>{};
+        std::vector<ModelChoice> out;
+        std::set<std::string> seen;
+        for (const auto& profile : config_models) {
+            const auto found = std::ranges::find(discovered, profile.id, &ModelChoice::id);
+            ModelChoice choice{
+                .id = profile.id,
+                .group = profile.family.empty() ? (found != discovered.end() ? found->group : std::string("chat"))
+                                                : profile.family,
+                .cached = found != discovered.end() && found->cached,
+                .name = profile.name,
+                .description = profile.description,
+                .precisions = profile.precisions,
+                .kv_cache_precisions = profile.kv_cache_precisions,
+                .default_precision = profile.default_precision,
+                .default_kv_cache_precision = profile.default_kv_cache_precision,
+                .supports_mtp = profile.supports_mtp,
+                .supports_vision = profile.supports_vision,
+            };
+            seen.insert(choice.id);
+            out.push_back(std::move(choice));
+        }
+        for (const auto& entry : discovered) {
+            if (seen.insert(entry.id).second) out.push_back(entry);
+        }
+        return out;
+    };
+    runtime.list_models = merge_models;
+
+    auto runtime_state = std::make_shared<RuntimeSettings>(active.runtime);
+    auto live_settings = std::make_shared<AgentSettings>(active);
+    auto pending_restart = std::make_shared<bool>(arguments.contains("restart") && arguments.get<bool>("restart"));
+    ProviderFactory provider_factory =
+        managed ? ProviderFactory([runtime_state, pending_restart,
+                                   fn = std::move(runtime.create_provider)](chat::ChatClientOptions chat) {
+                      const bool do_restart = std::exchange(*pending_restart, false);
+                      return fn(std::move(chat), *runtime_state, do_restart);
+                  })
+                : std::move(create_provider);
+
+    RunOptions options{.permissions = *perms,
+                       .max_model_calls = arguments.get<std::size_t>("max_steps"),
                        .max_tool_calls = arguments.get<std::size_t>("max_tool_calls"),
                        .continue_prompt = config->continue_prompt,
                        .compact_prompt = config->compact_prompt};
-    const auto& mode = arguments.get<std::string>("permissions");
-    const bool read_only = mode == "none" || mode == "read-only";
-    options.permissions.read = mode == "none" ? Access::DENY : Access::ALLOW;
-    options.permissions.write = read_only ? Access::DENY : mode == "ask" ? Access::ASK : Access::ALLOW;
-    options.permissions.execute = read_only ? Access::DENY : mode == "full-access" ? Access::ALLOW : Access::ASK;
-    // Web requests send queries and addresses off this computer, so they are approved unless access is full.
-    options.permissions.network = mode == "none" ? Access::DENY : mode == "full-access" ? Access::ALLOW : Access::ASK;
-    const auto offered = [&](const Tool& tool) { return options.permissions.access(tool.capability) != Access::DENY; };
-    if (!config->tools_prompt.empty() && std::ranges::any_of(*tools, offered)) {
-        if (!config->system_prompt.ends_with('\n')) config->system_prompt += '\n';
-        config->system_prompt += config->tools_prompt;
-    }
     const auto& prompt = arguments.get<std::string>("prompt");
     const bool interactive = prompt.empty();
-    // Listing a server's tools is itself a request, so --permissions none never contacts MCP servers.
-    auto discover_tools = options.permissions.network == Access::DENY
-                              ? net::ToolDiscovery{}
-                              : net::mcp_tool_discovery(config->mcp_servers, servers);
-    SessionOptions session_options{.chat = std::move(options_http),
+    SessionOptions session_options{.chat = build_chat(active),
                                    .run = std::move(options),
-                                   .tools = std::move(*tools),
-                                   .system_prompt = config->system_prompt,
-                                   .workspace = arguments.get<std::filesystem::path>("workspace"),
-                                   .mode = mode,
-                                   .save = !arguments.get<bool>("no_save"),
+                                   .make_tools = std::move(bundle->make_tools),
+                                   .system_prompt = std::move(bundle->system_prompt),
+                                   .workspace = workspace_path,
+                                   .mode = active.permissions,
+                                   .save = save_enabled,
                                    .announce_transcript = interactive,
-                                   .create_provider = std::move(create_provider),
-                                   .discover_tools = std::move(discover_tools)};
+                                   .allow_subagents = active.permissions != "none",
+                                   .create_provider = std::move(provider_factory),
+                                   .discover_tools = std::move(bundle->discover_tools)};
 #if defined(KIDI_AGENT_WEB)
     if (arguments.get<bool>("web")) {
         if (!interactive) {
             std::cerr << "kidi-agent: --web and --prompt cannot be combined\n";
             return 1;
         }
+        ui::WebController controller{
+            .managed = managed,
+            .save_enabled = save_enabled,
+            .settings_path = settings_path,
+            .defaults = defaults,
+            .persisted = persisted,
+            .active = active,
+        };
+        for (const auto& [name, server] : config->mcp_servers) {
+            std::string target;
+            if (!server.url.empty()) {
+                target = server.url;
+            } else {
+                for (std::size_t i = 0; i < server.command.size(); ++i) {
+                    if (i) target += ' ';
+                    target += server.command[i];
+                }
+            }
+            controller.mcp_servers.push_back({
+                .name = name,
+                .transport = server.url.empty() ? "stdio" : "http",
+                .target = std::move(target),
+                .default_enabled = server.enabled,
+            });
+        }
+        controller.list_models = runtime.list_models;
+        controller.apply_settings = [&, runtime_state, live_settings](AgentSession& live_session, SessionOptions& opts,
+                                                                      const AgentSettings& next,
+                                                                      bool reload_provider,
+                                                                      bool connect_now) -> Result<void> {
+            const auto& previous = *live_settings;
+            const bool tools_changed =
+                next.permissions != previous.permissions || next.mcp_enabled != previous.mcp_enabled;
+            const bool prompt_changed = next.system_prompt != previous.system_prompt;
+            ToolBundle next_bundle;
+            auto next_permissions = opts.run.permissions;
+            if (tools_changed || prompt_changed) {
+                auto permissions = permissions_for_mode(next.permissions);
+                if (!permissions) return std::unexpected(permissions.error());
+                next_permissions = *permissions;
+                auto built = build_tools(next, next_permissions);
+                if (!built) return std::unexpected(built.error());
+                next_bundle = std::move(*built);
+            }
+            const auto next_chat = build_chat(next);
+            const auto prev_runtime = *runtime_state;
+            *runtime_state = next.runtime;
+            if (auto updated = live_session.update_chat(next_chat, reload_provider); !updated) {
+                *runtime_state = prev_runtime;
+                return updated;
+            }
+            if (connect_now) {
+                if (auto connected = live_session.connect(); !connected) {
+                    *runtime_state = prev_runtime;
+                    (void)live_session.update_chat(opts.chat, true);
+                    return connected;
+                }
+            }
+            if (tools_changed) {
+                live_session.update_permissions(next.permissions, next_permissions);
+                live_session.update_tools(next_bundle.make_tools, next_bundle.discover_tools);
+            }
+            if (tools_changed || prompt_changed) live_session.set_system_prompt(next_bundle.system_prompt);
+            opts.chat = next_chat;
+            opts.mode = next.permissions;
+            opts.run.permissions = next_permissions;
+            opts.allow_subagents = next.permissions != "none";
+            if (tools_changed) {
+                opts.make_tools = std::move(next_bundle.make_tools);
+                opts.discover_tools = std::move(next_bundle.discover_tools);
+            }
+            if (tools_changed || prompt_changed) opts.system_prompt = std::move(next_bundle.system_prompt);
+            *live_settings = next;
+            return {};
+        };
+        controller.reload_server = [managed, pending_restart](AgentSession& live_session) -> Result<void> {
+            if (!managed)
+                return std::unexpected(
+                    Error{ErrorCode::UNSUPPORTED, "connected to an external server; reload requires managed mode"});
+            *pending_restart = true;
+            if (auto connected = live_session.connect(); !connected) {
+                *pending_restart = false;
+                return connected;
+            }
+            return {};
+        };
         auto speech = create_speech ? create_speech(config->speech) : Speech{};
         return ui::web_agent(std::move(session_options), std::move(speech), arguments.get<std::int32_t>("port"),
-                         arguments.get<std::filesystem::path>("web_assets"));
+                             arguments.get<std::filesystem::path>("web_assets"), std::move(controller));
     }
 #else
     static_cast<void>(create_speech);
@@ -213,6 +447,8 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
             terminal.write("[context] Compacting conversation...\n", TerminalTone::CONTEXT);
         if (event.kind == EventKind::COMPACT_FINISH)
             terminal.write("[context] " + terminal_text(event.detail) + "\n", TerminalTone::CONTEXT);
+        if (event.kind == EventKind::REPETITION_RETRY)
+            terminal.write("[agent] " + terminal_text(event.detail) + "; retrying...\n", TerminalTone::WARNING);
     };
     // Fixed-width fields first so live updates do not shift the bar; the changing phase goes last.
     const auto show_status = [&](const SessionStatus& status, std::string_view phase) {
@@ -321,14 +557,220 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
             if (line == "/exit") break;
             if (line == "/help") {
                 terminal.write(
-                    "/exit               Quit\n/reset              Clear conversation (keep session approvals)\n"
-                    "/permissions        Show mode and session approvals\n"
-                    "/permissions reset  Revoke session approvals (keep the CLI permission mode)\n"
-                    "/context            Show exact prompt and context token counts\n"
-                    "/compact            Summarize older history (keep session approvals)\n"
-                    "Arrows edit and recall tasks; Alt-Enter or Ctrl-J adds a line; Tab completes commands.\n"
+                    "/exit                 Quit\n"
+                    "/reset                Clear conversation (keep session approvals)\n"
+                    "/settings             Show active settings and saved overrides\n"
+                    "/model [MODEL]        List/pick a model or switch live\n"
+                    "/set KEY VALUE        Change and save a setting (e.g. precision, kv-cache, effort, temp, mcp.playwright)\n"
+                    "/reload               Apply pending runtime settings or restart background server\n"
+                    "/reset-settings [KEY] Restore one setting or all settings to defaults\n"
+                    "/permissions [MODE|reset]\n"
+                    "                      Show mode/approvals, reset approvals, or switch permission mode\n"
+                    "/context              Show exact prompt and context token counts\n"
+                    "/compact              Summarize older history (keep session approvals)\n"
+                    "/jobs                 List jobs\n"
+                    "/job-stop ID          Stop a job\n"
+                    "Ctrl-B backgrounds a running command; Ctrl-C cancels. Arrows edit and recall tasks;\n"
+                    "Alt-Enter or Ctrl-J adds a line; Tab completes commands.\n"
                     "Scroll, select and copy the transcript with your terminal.\n",
                     TerminalTone::DIM);
+                continue;
+            }
+            const auto apply_live = [&](const AgentSettings& next, bool reload_provider,
+                                        bool connect_now) -> Result<void> {
+                const bool tools_changed =
+                    next.permissions != active.permissions || next.mcp_enabled != active.mcp_enabled;
+                const bool prompt_changed = next.system_prompt != active.system_prompt;
+                ToolBundle next_bundle;
+                Permissions next_permissions;
+                if (tools_changed || prompt_changed) {
+                    auto next_perms = permissions_for_mode(next.permissions);
+                    if (!next_perms) return std::unexpected(next_perms.error());
+                    next_permissions = *next_perms;
+                    auto built = build_tools(next, *next_perms);
+                    if (!built) return std::unexpected(built.error());
+                    next_bundle = std::move(*built);
+                }
+                if (tools_changed) {
+                    session->update_permissions(next.permissions, next_permissions);
+                    session->update_tools(std::move(next_bundle.make_tools), std::move(next_bundle.discover_tools));
+                }
+                if (tools_changed || prompt_changed) session->set_system_prompt(std::move(next_bundle.system_prompt));
+                const auto prev_runtime = *runtime_state;
+                *runtime_state = next.runtime;
+                if (auto updated = session->update_chat(build_chat(next), reload_provider); !updated) {
+                    *runtime_state = prev_runtime;
+                    return updated;
+                }
+                if (connect_now) {
+                    if (auto connected = session->connect(); !connected) {
+                        *runtime_state = prev_runtime;
+                        (void)session->update_chat(build_chat(active), true);
+                        return connected;
+                    }
+                }
+                active = next;
+                return {};
+            };
+            const auto persist_settings = [&]() {
+                if (!save_enabled) return;
+                if (auto saved = save_user_settings(persisted, defaults, settings_path); !saved)
+                    terminal.write("Warning: could not save settings: " + terminal_text(saved.error().message) + "\n",
+                                   TerminalTone::WARNING);
+            };
+            if (line == "/settings") {
+                terminal.write(format_settings(active, defaults, save_enabled ? settings_path : std::filesystem::path{}),
+                               TerminalTone::CONTEXT);
+                continue;
+            }
+            if (line == "/reload") {
+                if (!managed) {
+                    terminal.write("Connected to an external server; /reload applies only to managed servers.\n",
+                                   TerminalTone::WARNING);
+                    continue;
+                }
+                *pending_restart = true;
+                if (auto connected = session->connect(); !connected) {
+                    *pending_restart = false;
+                    terminal.write("Reload failed: " + terminal_text(connected.error().message) + "\n",
+                                   TerminalTone::ERROR);
+                } else {
+                    terminal.write("Background server reloaded (" + terminal_text(session->status().model) + ").\n",
+                                   TerminalTone::SESSION);
+                }
+                continue;
+            }
+            if (line == "/model" || line.starts_with("/model ")) {
+                std::string chosen = line.size() > 7 ? line.substr(7) : std::string{};
+                while (!chosen.empty() && chosen.front() == ' ') chosen.erase(chosen.begin());
+                if (chosen.empty()) {
+                    const auto models = runtime.list_models ? runtime.list_models() : std::vector<ModelChoice>{};
+                    const auto current_model = session->status().model;
+                    terminal.write("Current model: " +
+                                       terminal_text(current_model.empty() ? "default (Gemma 4 E2B)" : current_model) +
+                                       "\n",
+                                   TerminalTone::CONTEXT);
+                    for (std::size_t i = 0; i < models.size(); ++i) {
+                        const bool is_cur = models[i].id == active.runtime.model || models[i].id == current_model;
+                        terminal.write((is_cur ? "* " : "  ") + std::to_string(i + 1) + ". " +
+                                           terminal_text(models[i].id) + (models[i].cached ? "  [cached]" : "") + "\n",
+                                       TerminalTone::CONTEXT);
+                    }
+                    auto pick = terminal.read("Model number, @owner/model, path, or Enter to cancel: ", false);
+                    if (!pick || pick->state != InputState::LINE || pick->text.empty()) continue;
+                    chosen = pick->text;
+                    std::size_t index = 0;
+                    const bool numeric =
+                        !chosen.empty() && chosen.size() <= 9 &&
+                        std::ranges::all_of(chosen, [](unsigned char c) { return c >= '0' && c <= '9'; });
+                    if (numeric) {
+                        index = static_cast<std::size_t>(std::stoul(chosen));
+                        if (index >= 1 && index <= models.size()) chosen = models[index - 1].id;
+                    }
+                }
+                AgentSettings next = active;
+                bool runtime_changed = false;
+                if (auto res = set_setting(next, defaults, "model", chosen, &runtime_changed); !res) {
+                    terminal.write(terminal_text(res.error().message) + "\n", TerminalTone::ERROR);
+                    continue;
+                }
+                if (auto applied = apply_live(next, true, managed); !applied) {
+                    terminal.write("Failed to switch model: " + terminal_text(applied.error().message) + "\n",
+                                   TerminalTone::ERROR);
+                    continue;
+                }
+                (void)set_setting(persisted, defaults, "model", chosen);
+                persist_settings();
+                terminal.write("Switched model to " +
+                                   terminal_text(session->status().model.empty() ? chosen : session->status().model) +
+                                   (save_enabled ? " (saved).\n" : " (session only).\n"),
+                               TerminalTone::SESSION);
+                continue;
+            }
+            if (line == "/set" || line.starts_with("/set ")) {
+                const auto rest = line.size() > 5 ? std::string_view(line).substr(5) : std::string_view{};
+                const auto sep = rest.find(' ');
+                if (sep == std::string_view::npos) {
+                    terminal.write("Usage: /set <key> <value>  (run /settings to see keys)\n", TerminalTone::WARNING);
+                    continue;
+                }
+                const auto key = rest.substr(0, sep);
+                const auto value = rest.substr(sep + 1);
+                AgentSettings next = active;
+                bool runtime_changed = false;
+                if (auto res = set_setting(next, defaults, key, value, &runtime_changed); !res) {
+                    terminal.write(terminal_text(res.error().message) + "\n", TerminalTone::ERROR);
+                    continue;
+                }
+                if (auto applied = apply_live(next, runtime_changed, false); !applied) {
+                    terminal.write(terminal_text(applied.error().message) + "\n", TerminalTone::ERROR);
+                    continue;
+                }
+                (void)set_setting(persisted, defaults, key, value);
+                persist_settings();
+                std::string note = save_enabled ? "Saved " : "Set ";
+                note += terminal_text(key) + "=" + terminal_text(value);
+                if (runtime_changed && managed) note += " (applies on next turn, or run /reload now)";
+                terminal.write(note + ".\n", TerminalTone::SESSION);
+                continue;
+            }
+            if (line == "/reset-settings" || line.starts_with("/reset-settings ")) {
+                const auto key = line.size() > 16 ? std::string_view(line).substr(16) : std::string_view{};
+                AgentSettings next = active;
+                bool runtime_changed = false;
+                if (auto res = reset_setting(next, defaults, key, &runtime_changed); !res) {
+                    terminal.write(terminal_text(res.error().message) + "\n", TerminalTone::ERROR);
+                    continue;
+                }
+                if (auto applied = apply_live(next, runtime_changed, false); !applied) {
+                    terminal.write(terminal_text(applied.error().message) + "\n", TerminalTone::ERROR);
+                    continue;
+                }
+                (void)reset_setting(persisted, defaults, key);
+                persist_settings();
+                std::string msg = key.empty() ? "Restored all settings to defaults" : ("Restored " + terminal_text(key));
+                if (runtime_changed && managed) msg += " (applies on next turn, or run /reload now)";
+                terminal.write(msg + ".\n", TerminalTone::SESSION);
+                continue;
+            }
+            if (line == "/jobs" || line.starts_with("/job-stop ")) {
+                const bool list = line == "/jobs";
+                auto session_jobs = session->jobs();
+                if (!session_jobs) {
+                    terminal.write(list ? "No jobs.\n" : "No jobs running.\n", TerminalTone::CONTEXT);
+                    continue;
+                }
+                if (list) {
+                    auto listed = session_jobs->list();
+                    if (!listed) {
+                        terminal.write(terminal_text(listed.error().message) + "\n", TerminalTone::ERROR);
+                        continue;
+                    }
+                    if (listed->empty()) {
+                        terminal.write("No jobs.\n", TerminalTone::CONTEXT);
+                        continue;
+                    }
+                    for (const auto& job : *listed) {
+                        const auto cmd = job.arguments.size() == 3 && job.arguments[0] == "/bin/sh"
+                                             ? job.arguments[2]
+                                             : (job.arguments.empty() ? std::string{} : job.arguments.front());
+                        const auto status =
+                            job.exit_code ? "exited(" + std::to_string(*job.exit_code) + ")" : "running";
+                        terminal.write("#" + std::to_string(job.id) + " [" + status + "] " + terminal_text(cmd) + "\n",
+                                       TerminalTone::CONTEXT);
+                    }
+                } else {
+                    const auto id = Json::parse(line.substr(10), nullptr, false);
+                    if (!id.is_number_unsigned() || id == 0) {
+                        terminal.write("Usage: /job-stop ID\n", TerminalTone::WARNING);
+                        continue;
+                    }
+                    auto stopped = session_jobs->stop(id.get<std::int64_t>());
+                    if (stopped)
+                        terminal.write("job stopped\n", TerminalTone::CONTEXT);
+                    else
+                        terminal.write(terminal_text(stopped.error().message) + "\n", TerminalTone::ERROR);
+                }
                 continue;
             }
             if (line == "/compact") {
@@ -346,8 +788,23 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                     return 1;
                 continue;
             }
-            if (line == "/permissions" || line == "/permissions reset") {
-                if (line == "/permissions reset") session->revoke_grants();
+            if (line == "/permissions" || line.starts_with("/permissions ")) {
+                const auto arg = line.size() > 13 ? std::string_view(line).substr(13) : std::string_view{};
+                if (arg == "reset") {
+                    session->revoke_grants();
+                } else if (!arg.empty()) {
+                    AgentSettings next = active;
+                    if (auto res = set_setting(next, defaults, "permissions", arg); !res) {
+                        terminal.write(terminal_text(res.error().message) + "\n", TerminalTone::ERROR);
+                        continue;
+                    }
+                    if (auto applied = apply_live(next, false, false); !applied) {
+                        terminal.write(terminal_text(applied.error().message) + "\n", TerminalTone::ERROR);
+                        continue;
+                    }
+                    (void)set_setting(persisted, defaults, "permissions", arg);
+                    persist_settings();
+                }
                 auto result = "Permission mode: " + session->mode() + "\nSession-approved tools:";
                 for (const auto& name : session->grants()) result += ' ' + terminal_text(name);
                 if (session->grants().empty()) result += " none";
@@ -366,7 +823,8 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
         }
         return 0;
     };
-    return terminal.run_interactive(interactive_loop, [&] { session->cancel(); });
+    return terminal.run_interactive(
+        interactive_loop, [&] { session->cancel(); }, [&] { return session->background(); });
 }
 
 } // namespace kidi::agent

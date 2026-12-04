@@ -9,8 +9,10 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -645,6 +647,122 @@ TEST_P(EagerTest, Int8CacheAttention) {
         }
     }
     if (device == tensor::Device::cpu()) context.set_precision(core::InferencePrecision::CHECKPOINT);
+}
+
+// Attention by I32 query positions must match the equivalent additive mask, for queries that end before the end of
+// the keys and a key range starting at START: FP32 caches (prefill, sliding windows, single-step GQA-8, Metal SDPA),
+// static INT8 caches on CPU (prefill and decode rows) and dynamic INT8 caches (Metal tiled, per-token and decode).
+TEST_P(EagerTest, CausalPositionsMatchExplicitMask) {
+    constexpr std::int64_t START = 8, EXTENT = 211, KEYS = START + EXTENT;
+    // Compares causal attention with masked attention over the reference caches, which default to `key` and `value`.
+    const auto check = [&](std::int64_t heads, std::int64_t key_heads, std::int64_t tokens, std::int64_t window,
+                           float scale, const tensor::Tensor& key, const tensor::Tensor& value,
+                           const ops::BlockwiseQuantization& key_quantization,
+                           const ops::BlockwiseQuantization& value_quantization, const char* label,
+                           const tensor::Tensor& reference_key = {}, const tensor::Tensor& reference_value = {}) {
+        const auto width = static_cast<std::int64_t>(key.size(2)) / key_heads;
+        std::vector<float> query_values(tokens * heads * width), mask_values(tokens * EXTENT, -1e9F);
+        std::vector<std::int32_t> position_values(tokens);
+        for (std::size_t i = 0; i < query_values.size(); ++i) query_values[i] = std::sin(static_cast<float>(i) * 0.19F);
+        for (std::int64_t row = 0; row < tokens; ++row) {
+            const auto position = START + EXTENT - tokens - 5 + row;
+            position_values[row] = static_cast<std::int32_t>(position);
+            for (std::int64_t slot = START; slot <= position; ++slot)
+                if (!window || position - slot < window) mask_values[row * EXTENT + slot - START] = 0.F;
+        }
+        const auto query = ops::require(
+            tensor::Tensor::from_host({1, tokens, heads * width}, std::span<const float>(query_values), device));
+        const auto mask = ops::require(
+            tensor::Tensor::from_host({1, 1, tokens, EXTENT}, std::span<const float>(mask_values), device));
+        const auto positions = ops::require(
+            tensor::Tensor::from_host({1, 1, tokens, 1}, std::span<const std::int32_t>(position_values), device));
+        const auto expected = reference_key.defined()
+                                  ? context.grouped_query_attention(query, reference_key, reference_value, heads,
+                                                                    key_heads, mask, scale, START)
+                                  : context.grouped_query_attention(query, key, value, heads, key_heads, mask, scale,
+                                                                    START, key_quantization, value_quantization);
+        const auto actual = context.grouped_query_attention_causal(
+            query, key, value, heads, key_heads, positions, window, scale, START, key_quantization, value_quantization);
+        context.synchronize();
+        const auto expected_values = ops::require(expected.data<float>());
+        const auto actual_values = ops::require(actual.data<float>());
+        ASSERT_EQ(actual_values.size(), expected_values.size()) << label;
+        const float tolerance = key.dtype() == tensor::DType::BF16 && reference_key.defined() ? 5e-3F : 1e-4F;
+        for (std::size_t i = 0; i < expected_values.size(); ++i)
+            ASSERT_NEAR(actual_values[i], expected_values[i], tolerance)
+                << label << " tokens " << tokens << " index " << i;
+    };
+    const auto rows = [&](std::vector<std::int64_t> shape, float step) {
+        std::vector<float> values(static_cast<std::size_t>(shape[0] * shape[1] * shape[2]));
+        for (std::size_t i = 0; i < values.size(); ++i) values[i] = std::cos(static_cast<float>(i) * step);
+        return ops::require(tensor::Tensor::from_host(std::move(shape), std::span<const float>(values), device));
+    };
+    for (const auto [heads, key_heads, tokens, window, scale] :
+         {std::tuple{4, 2, 24, 0, 0.25F}, {4, 2, 3, 16, 0.25F}, {8, 1, 1, 12, 0.25F}, {4, 4, 130, 0, 1.F}}) {
+        constexpr std::int64_t WIDTH = 32;
+        const auto key = rows({1, KEYS, key_heads * WIDTH}, 0.07F), value = rows({1, KEYS, key_heads * WIDTH}, 0.11F);
+        check(heads, key_heads, tokens, window, scale, key, value, {}, {}, "fp32");
+        if (device.profile().accepts_cache(tensor::DType::F32, tensor::DType::BF16)) {
+            const auto bf16_key = context.cast(key, tensor::DType::BF16);
+            const auto bf16_value = context.cast(value, tensor::DType::BF16);
+            check(heads, key_heads, tokens, window, scale, bf16_key, bf16_value, {}, {}, "bf16",
+                  context.cast(bf16_key, tensor::DType::F32), context.cast(bf16_value, tensor::DType::F32));
+        }
+        if (device != tensor::Device::cpu()) continue;
+        const ops::BlockwiseQuantization key_quantization{{0.05F}, {0}, WIDTH}, value_quantization{{0.02F}, {0}, WIDTH};
+        const auto byte_key = context.cast(key, tensor::DType::I8, 0.05F);
+        const auto byte_value = context.cast(value, tensor::DType::I8, 0.02F);
+        check(heads, key_heads, tokens, window, scale, byte_key, byte_value, key_quantization, value_quantization,
+              "static int8");
+        const ops::DecodeScope decoding(true);
+        check(heads, key_heads, tokens, window, scale, byte_key, byte_value, key_quantization, value_quantization,
+              "static int8 decode rows");
+    }
+    constexpr std::int64_t HEADS = 4, KEY_HEADS = 2, WIDTH = 256, GROUP = 32;
+    std::vector<std::int32_t> slots(KEYS);
+    std::iota(slots.begin(), slots.end(), 0);
+    const auto all_slots =
+        ops::require(tensor::Tensor::from_host({KEYS}, std::span<const std::int32_t>(slots), device));
+    std::array<tensor::Tensor, 2> caches, scales, references;
+    for (std::size_t index = 0; index < 2; ++index) {
+        caches[index] = ops::require(tensor::Tensor::zeros({1, KEYS, KEY_HEADS * WIDTH}, tensor::DType::I8, device));
+        scales[index] =
+            ops::require(tensor::Tensor::zeros({KEYS, KEY_HEADS * WIDTH / GROUP}, tensor::DType::F32, device));
+        context.quantize_cache_(caches[index], scales[index], rows({KEYS, KEY_HEADS, WIDTH}, index ? 0.029F : 0.013F),
+                                all_slots);
+        context.synchronize();
+        const auto codes = ops::require(caches[index].data<std::int8_t>());
+        const auto factors = ops::require(scales[index].data<float>());
+        std::vector<float> dequantized(codes.size());
+        for (std::size_t i = 0; i < codes.size(); ++i) dequantized[i] = factors[i / GROUP] * codes[i];
+        references[index] = ops::require(
+            tensor::Tensor::from_host({1, KEYS, KEY_HEADS * WIDTH}, std::span<const float>(dequantized), device));
+    }
+    const ops::BlockwiseQuantization key_quantization{.block_size = GROUP, .dynamic_scales = scales[0]};
+    const ops::BlockwiseQuantization value_quantization{.block_size = GROUP, .dynamic_scales = scales[1]};
+    for (const auto [tokens, window] : {std::pair{40, 0}, {3, 0}, {1, 0}, {40, 16}, {1, 16}}) {
+        if (window && device.kind == tensor::DeviceKind::A_GPU) continue;
+        check(HEADS, KEY_HEADS, tokens, window, 0.0625F, caches[0], caches[1], key_quantization, value_quantization,
+              "dynamic int8", references[0], references[1]);
+    }
+    EXPECT_TRUE(fails_with_code(
+        [&] {
+            const auto mask = ops::require(tensor::Tensor::zeros({1, 1, 1, KEYS}, tensor::DType::F32, device));
+            const auto query = ops::require(tensor::Tensor::zeros({1, 1, HEADS * WIDTH}, tensor::DType::F32, device));
+            (void)context.grouped_query_attention(query, caches[0], caches[1], HEADS, KEY_HEADS, mask, 1.F, 0,
+                                                  key_quantization, value_quantization);
+        },
+        ErrorCode::UNSUPPORTED));
+    if (device.kind == tensor::DeviceKind::A_GPU)
+        EXPECT_TRUE(fails_with_code(
+            [&] {
+                const auto positions = ops::require(tensor::Tensor::zeros({1, 1, 1, 1}, tensor::DType::I32, device));
+                const auto query =
+                    ops::require(tensor::Tensor::zeros({1, 1, HEADS * WIDTH}, tensor::DType::F32, device));
+                (void)context.grouped_query_attention_causal(query, caches[0], caches[1], HEADS, KEY_HEADS, positions,
+                                                             16, 1.F, 0, key_quantization, value_quantization);
+            },
+            ErrorCode::UNSUPPORTED));
 }
 
 TEST_P(EagerTest, LongGqa) {

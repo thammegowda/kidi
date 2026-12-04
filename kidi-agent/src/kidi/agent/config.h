@@ -15,14 +15,30 @@ struct ToolRegistration {
     Json config = Json::object(); // the entry's optional `config` mapping, interpreted by its handler
 };
 
-// An agent.yaml `mcp_servers` entry: a remote MCP server that tools refer to by its key.
+// An agent.yaml `mcp_servers` entry: either a remote Streamable HTTP server (`url`) or a local stdio server
+// (`command`).
 struct McpServerConfig {
-    std::string name;        // what users call it, such as "TinyFish"; the key when unset
-    std::string url;         // its MCP endpoint (Streamable HTTP)
+    std::string name; // what users call it, such as "TinyFish" or "Playwright"; the key when unset
+    std::string url;  // remote Streamable HTTP MCP endpoint (mutually exclusive with command)
     // The server's tools the agent may use, by exact name (`include: [a, b]`), or all of them (`include: all`).
     // Without include, the server only backs built-in tools such as web_search.
     std::vector<std::string> include;
     bool include_all = false;
+    bool enabled = true;
+    std::vector<std::string> command; // local stdio MCP argv (mutually exclusive with url)
+};
+
+struct ModelProfile {
+    std::string id;          // e.g. "@thinkingmachines/Inkling-2-Mini"
+    std::string name;        // display name, defaults to id
+    std::string family;      // e.g. "inkling2", "gemma4", "qwen3_5"
+    std::string description;
+    std::vector<std::string> precisions;
+    std::vector<std::string> kv_cache_precisions;
+    std::string default_precision;
+    std::string default_kv_cache_precision;
+    bool supports_mtp = false;
+    bool supports_vision = false;
 };
 
 struct AgentConfig {
@@ -38,6 +54,7 @@ struct AgentConfig {
     // Sent as the request's reasoning_effort when nonempty; summaries always use "none".
     std::string reasoning_effort;
     SpeechConfig speech;
+    std::vector<ModelProfile> models;
     std::map<std::string, McpServerConfig, std::less<>> mcp_servers;
     std::vector<ToolRegistration> tools;
 };

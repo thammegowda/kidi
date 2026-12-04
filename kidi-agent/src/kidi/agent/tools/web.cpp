@@ -461,22 +461,28 @@ auto web_tool_handlers(WebToolOptions options) -> std::vector<ToolHandler> {
          [options](const Json& config) -> Result<Tool> {
              auto provider = search_provider(config, options.servers);
              if (!provider) return std::unexpected(provider.error());
-             return Tool{.spec = {.name = "web_search"},
-                         .capability = Capability::NETWORK,
-                         .invoke = [provider = *provider](const Json& args, std::stop_token stop) {
-                             return search(provider, args, stop);
-                         },
-                         .setup = provider->server->setup()};
+             return Tool{
+                 .spec = {.name = "web_search"},
+                 .capability = Capability::NETWORK,
+                 .invoke = [provider = *provider](const Json& args, std::stop_token stop) -> Result<ToolOutput> {
+                     auto result = search(provider, args, stop);
+                     if (!result) return std::unexpected(result.error());
+                     return ToolOutput{std::move(*result)};
+                 },
+                 .setup = provider->server->setup()};
          }},
         {"web_fetch",
          [options](const Json&) -> Result<Tool> {
              auto fetch = std::make_shared<WebFetch>(options);
              return Tool{.spec = {.name = "web_fetch"},
                          .capability = Capability::NETWORK,
-                         .invoke = [fetch](const Json& args, std::stop_token stop) { return fetch->fetch(args, stop); },
-                         .check = [fetch](const ToolCall& call, std::span<const Message> history) {
-                             return fetch->check(call, history);
-                         }};
+                         .invoke = [fetch](const Json& args, std::stop_token stop) -> Result<ToolOutput> {
+                             auto result = fetch->fetch(args, stop);
+                             if (!result) return std::unexpected(result.error());
+                             return ToolOutput{std::move(*result)};
+                         },
+                         .check = [fetch](const ToolCall& call,
+                                          std::span<const Message> history) { return fetch->check(call, history); }};
          }},
     };
 }

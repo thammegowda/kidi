@@ -51,6 +51,11 @@ auto make_attention_mask(tensor::Device device, std::size_t position, std::size_
         }
     return require(Tensor::from_host(shape, std::span<const float>(values), device));
 }
+// Attention by query positions (4 bytes per token) instead of a queries x keys mask. QAT parity math keeps masks for
+// its PyTorch-ordered CPU kernel.
+auto use_structured_mask(const ops::Context& context) -> bool {
+    return context.supports_causal_positions() && context.precision() != core::InferencePrecision::QAT_FP32;
+}
 auto quant_bits(const YAML::Node& config, const std::string& name) -> std::int32_t {
     const auto quantization = config["quantization_config"];
     if (!quantization) return 0;
@@ -544,6 +549,7 @@ auto Gemma4Impl::kv_cache_dtype(std::size_t capacity) const -> Result<DType> {
         return *requested;
     }
     if (byte_cache_supported) return DType::I8;
+    if (impl_->context.precision() == core::InferencePrecision::QAT_FP32) return DType::F32;
     // AUTO never picks a lossy FP8/FP4 cache; those stay explicit opt-ins.
     for (const auto candidate : {DType::BF16, DType::F32})
         if (profile.accepts_cache(activation, candidate)) return candidate;
@@ -713,8 +719,9 @@ auto Gemma4Impl::run_batch(std::span<const std::int32_t> tokens, std::span<Langu
             for (std::size_t producer = 0; producer < state->layers.size(); ++producer) {
                 for (const auto* tensor : {&state->layers[producer].key, &state->layers[producer].value})
                     if (!tensor->defined() || tensor->device() != device() ||
-                        (tensor->dtype() != DType::F32 && tensor->dtype() != DType::I8) || tensor->dimensions() != 3 ||
-                        tensor->size(0) != 1 || tensor->size(1) != state->capacity ||
+                        (tensor->dtype() != DType::F32 && tensor->dtype() != DType::I8 &&
+                         tensor->dtype() != DType::BF16) ||
+                        tensor->dimensions() != 3 || tensor->size(0) != 1 || tensor->size(1) != state->capacity ||
                         tensor->size(2) != impl_->key_heads * impl_->head_width[impl_->kind[producer]])
                         throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid batched cache geometry"});
                 for (std::size_t previous = 0; previous < row; ++previous) {
@@ -771,11 +778,12 @@ auto Gemma4Impl::attention_inputs(Gemma4State& state, std::span<LanguageModelSta
     result.key_extents.resize(requests);
     result.query_positions.resize(requests);
     std::vector<std::array<std::array<Tensor, 2>, 2>> row_angles(requests);
+    const bool structured_mask = use_structured_mask(impl_->context);
     for (std::size_t row = 0; row < requests; ++row) {
         const auto& request = batch_states.empty() ? state : static_cast<const Gemma4State&>(*batch_states[row]);
         const auto extent = std::min(request.capacity, ((request.position + step_count + 127) / 128) * 128);
         result.key_extents[row] = extent;
-        if (device().kind == tensor::DeviceKind::CUDA) {
+        if (structured_mask) {
             std::vector<std::int32_t> positions(step_count);
             for (std::size_t query = 0; query < step_count; ++query)
                 positions[query] = static_cast<std::int32_t>(request.position + query);
@@ -791,7 +799,7 @@ auto Gemma4Impl::attention_inputs(Gemma4State& state, std::span<LanguageModelSta
                                   0};
         for (int type = 0; type < 2; ++type) {
             const auto start = result.key_starts[row][type], count = extent - start;
-            if (device().kind != tensor::DeviceKind::CUDA)
+            if (!structured_mask)
                 result.masks[row][type] =
                     make_attention_mask(device(), request.position, step_count, start, count, type, impl_->window);
             row_angles[row][type] = impl_->positions(type, request.position, step_count);
@@ -856,7 +864,7 @@ auto Gemma4Impl::captured_step(const Tensor& tokens, Gemma4State& state, Gemma4S
     // Key extents follow the context's step policy: 128-position buckets and local-attention crops on CPU, Vulkan and
     // WebGPU, coarser fixed shapes when an accelerator compiles the step.
     const auto extent = context.step_extent(position + length, state.capacity);
-    const bool structured_mask = device.kind == tensor::DeviceKind::CUDA;
+    const bool structured_mask = use_structured_mask(context);
     const bool crop = state.crop_local_attention && device.profile().crop_history && context.crop_local_attention();
     const std::array<std::size_t, 2> key_starts{crop && position + 1 > static_cast<std::size_t>(impl_->window)
                                                     ? ((position + 1 - impl_->window) / 128) * 128
@@ -1028,7 +1036,7 @@ auto Gemma4Impl::prefill_impl(std::span<const std::int32_t> tokens, Gemma4State&
             const bool cache_only = layer + 1 == impl_->shared_begin;
             const auto input = cache_only ? Tensor{} : per_layer_input(per_layer, layer, length);
             const auto type = impl_->kind[layer];
-            const bool structured_mask = device().kind == tensor::DeviceKind::CUDA;
+            const bool structured_mask = use_structured_mask(context);
             segments[0] = {&state.layers[impl_->cache_layer[layer]],
                            state.position,
                            tokens.size(),
@@ -1121,7 +1129,7 @@ auto Gemma4Impl::project(std::span<const std::int32_t> tokens, Gemma4State& stat
             const auto type = impl_->kind[layer];
             for (std::size_t row = 0; row < requests; ++row) {
                 auto& request = batch_states.empty() ? state : static_cast<Gemma4State&>(*batch_states[row]);
-                const bool structured_mask = device().kind == tensor::DeviceKind::CUDA;
+                const bool structured_mask = use_structured_mask(context);
                 segments[row] = {&request.layers[impl_->cache_layer[layer]],
                                  request.position + query_offset,
                                  batch_states.empty() ? static_cast<std::size_t>(active_length) : step_count,

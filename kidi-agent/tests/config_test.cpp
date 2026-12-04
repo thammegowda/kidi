@@ -1,5 +1,7 @@
 #include "kidi/agent/config.h"
+#include "kidi/agent/settings.h"
 
+#include <filesystem>
 #include <gtest/gtest.h>
 
 namespace kidi::agent {
@@ -78,6 +80,9 @@ TEST(AgentConfig, ParsesYamlRegistry) {
     ASSERT_TRUE(shipped->mcp_servers.contains("tinyfish"));
     EXPECT_EQ(shipped->mcp_servers.at("tinyfish").url, "https://agent.tinyfish.ai/mcp");
     EXPECT_EQ(shipped->mcp_servers.at("tinyfish").name, "TinyFish");
+    EXPECT_TRUE(shipped->mcp_servers.at("tinyfish").enabled);
+    ASSERT_TRUE(shipped->mcp_servers.contains("playwright"));
+    EXPECT_FALSE(shipped->mcp_servers.at("playwright").enabled);
     const auto servers = parse_agent_config("version: 1\nprompts: {system: Hi}\ntools: []\nmcp_servers:\n"
                                             "  docs: {url: 'https://docs.test/mcp'}");
     ASSERT_TRUE(servers) << servers.error().message;
@@ -116,16 +121,16 @@ TEST(AgentConfig, BindsOnlyListedHandlers) {
     std::vector<Tool> handlers{
         {{.name = "native_read"},
          Capability::READ,
-         [&](const Json& args, std::stop_token) -> Result<std::string> {
+         [&](const Json& args, std::stop_token) -> Result<ToolOutput> {
              ++calls;
              EXPECT_EQ(args["path"], "file");
-             return std::string("contents");
+             return ToolOutput{"contents"};
          }},
         {{.name = "unlisted"},
          Capability::WRITE,
-         [](const Json&, std::stop_token) -> Result<std::string> {
+         [](const Json&, std::stop_token) -> Result<ToolOutput> {
              ADD_FAILURE() << "unlisted handler executed";
-             return std::string{};
+             return ToolOutput{};
          }},
     };
     auto tools = configure_tools(*config, handlers);
@@ -135,22 +140,24 @@ TEST(AgentConfig, BindsOnlyListedHandlers) {
     EXPECT_EQ(tools->front().capability, Capability::READ);
     auto output = tools->front().invoke({{"path", "file"}}, {});
     ASSERT_TRUE(output);
-    EXPECT_EQ(*output, "contents");
+    EXPECT_EQ(output->text, "contents");
     EXPECT_EQ(calls, 1);
     config->tools.front().config = {{"mode", "fast"}};
     auto configured = configure_tools(*config, handlers);
     ASSERT_FALSE(configured) << "a handler without config rejects one";
     EXPECT_NE(configured.error().message.find("takes no config"), std::string::npos);
-    const std::vector<ToolHandler> factories{{"native_read", [](const Json& settings) -> Result<Tool> {
-        return Tool{{.name = "native_read"}, Capability::READ,
-                    [mode = settings.value("mode", "")](const Json&, std::stop_token) -> Result<std::string> {
-                        return mode;
-                    }};
-    }}};
+    const std::vector<ToolHandler> factories{
+        {"native_read", [](const Json& settings) -> Result<Tool> {
+             return Tool{{.name = "native_read"},
+                         Capability::READ,
+                         [mode = settings.value("mode", "")](const Json&, std::stop_token) -> Result<ToolOutput> {
+                             return ToolOutput{mode};
+                         }};
+         }}};
     configured = configure_tools(*config, factories);
     ASSERT_TRUE(configured) << configured.error().message;
     EXPECT_EQ(configured->front().spec.name, "inspect");
-    EXPECT_EQ(*configured->front().invoke({}, {}), "fast");
+    EXPECT_EQ(configured->front().invoke({}, {})->text, "fast");
     config->tools.clear();
     tools = configure_tools(*config, handlers);
     ASSERT_TRUE(tools);
@@ -191,14 +198,52 @@ TEST(AgentConfig, RejectsInvalidRegistry) {
         EXPECT_EQ(result.error().code, ErrorCode::INVALID_MANIFEST);
     }
     EXPECT_FALSE(parse_agent_config(std::string(256 * 1024 + 1, ' ')));
+
+    // Stdio MCP servers require command (nonempty string list) and are mutually exclusive with url.
+    auto stdio_ok = parse_agent_config(R"(
+version: 1
+prompts: {system: Hi}
+mcp_servers:
+  browser:
+    name: Browser
+    command: [npx, -y, "@playwright/mcp@0.0.1", --headless, --isolated]
+    include: [browser_navigate, browser_take_screenshot]
+tools: []
+)");
+    ASSERT_TRUE(stdio_ok) << stdio_ok.error().message;
+    ASSERT_TRUE(stdio_ok->mcp_servers.contains("browser"));
+    EXPECT_EQ(stdio_ok->mcp_servers["browser"].command.size(), 5u);
+    EXPECT_TRUE(stdio_ok->mcp_servers["browser"].url.empty());
+
+    EXPECT_FALSE(parse_agent_config(R"(
+version: 1
+prompts: {system: Hi}
+mcp_servers:
+  both: {url: https://x.test/mcp, command: [echo, hi]}
+tools: []
+)"));
+    EXPECT_FALSE(parse_agent_config(R"(
+version: 1
+prompts: {system: Hi}
+mcp_servers:
+  neither: {name: Empty}
+tools: []
+)"));
+    EXPECT_FALSE(parse_agent_config(R"(
+version: 1
+prompts: {system: Hi}
+mcp_servers:
+  empty_cmd: {command: []}
+tools: []
+)"));
 }
 
 TEST(AgentConfig, RejectsUnboundHandlers) {
     auto config = parse_agent_config(CUSTOM_CONFIG);
     ASSERT_TRUE(config);
     EXPECT_FALSE(configure_tools(*config, std::span<const Tool>{}));
-    Tool handler{{.name = "native_read"}, Capability::WRITE, [](const Json&, std::stop_token) -> Result<std::string> {
-                     return std::string("write");
+    Tool handler{{.name = "native_read"}, Capability::WRITE, [](const Json&, std::stop_token) -> Result<ToolOutput> {
+                     return ToolOutput{"write"};
                  }};
     const std::vector<Tool> duplicates{handler, handler};
     EXPECT_FALSE(configure_tools(*config, duplicates));
@@ -206,6 +251,61 @@ TEST(AgentConfig, RejectsUnboundHandlers) {
     auto tools = configure_tools(*config, std::span(&handler, 1));
     ASSERT_TRUE(tools);
     EXPECT_EQ(tools->front().capability, Capability::WRITE);
+}
+
+TEST(AgentSettings, SparsePersistenceAndValidation) {
+    const auto shipped = default_agent_config();
+    ASSERT_TRUE(shipped);
+    const auto defaults = default_agent_settings(*shipped, 8);
+    AgentSettings current = defaults;
+
+    bool runtime_changed = false;
+    ASSERT_TRUE(set_setting(current, defaults, "temperature", "0.25", &runtime_changed));
+    EXPECT_FALSE(runtime_changed);
+    ASSERT_TRUE(set_setting(current, defaults, "kv-cache", "vq3d", &runtime_changed));
+    EXPECT_TRUE(runtime_changed);
+    ASSERT_TRUE(set_setting(current, defaults, "mcp.playwright", "on", &runtime_changed));
+    EXPECT_FALSE(runtime_changed);
+    EXPECT_FALSE(set_setting(current, defaults, "precision", "bogus"));
+    EXPECT_FALSE(set_setting(current, defaults, "temperature", "5.0"));
+
+    const auto path = std::filesystem::temp_directory_path() / "kidi-agent-settings-unit-test.json";
+    std::filesystem::remove(path);
+    ASSERT_TRUE(save_user_settings(current, defaults, path));
+    const auto loaded_patch = load_user_settings(path);
+    ASSERT_TRUE(loaded_patch);
+    EXPECT_EQ((*loaded_patch)["kv_cache_precision"], "vq3d");
+    EXPECT_EQ((*loaded_patch)["mcp_enabled"]["playwright"], true);
+    EXPECT_FALSE(loaded_patch->contains("permissions")) << "unchanged defaults must stay omitted";
+
+    AgentSettings restored = defaults;
+    ASSERT_TRUE(apply_settings_patch(restored, *loaded_patch, defaults));
+    EXPECT_EQ(restored, current);
+
+    ASSERT_TRUE(reset_setting(current, defaults, "", &runtime_changed));
+    EXPECT_TRUE(runtime_changed);
+    EXPECT_EQ(current, defaults);
+    ASSERT_TRUE(save_user_settings(current, defaults, path));
+    EXPECT_FALSE(std::filesystem::exists(path)) << "resetting all overrides cleans up settings file";
+
+    const auto full_json = settings_to_json(defaults);
+    AgentSettings round_tripped = defaults;
+    ASSERT_TRUE(apply_settings_patch(round_tripped, full_json, defaults));
+    EXPECT_EQ(round_tripped, defaults);
+
+    const auto choices = settings_choices_json();
+    EXPECT_TRUE(choices.contains("precision") && choices["precision"].is_array());
+    EXPECT_TRUE(choices.contains("kv_cache_precision") && choices["kv_cache_precision"].is_array());
+    EXPECT_TRUE(choices.contains("permissions") && choices["permissions"].is_array());
+    EXPECT_TRUE(choices.contains("reasoning_effort") && choices["reasoning_effort"].is_array());
+
+    ASSERT_FALSE(shipped->models.empty());
+    const auto inkling =
+        std::ranges::find(shipped->models, "@thinkingmachines/Inkling-2-Mini", &ModelProfile::id);
+    ASSERT_NE(inkling, shipped->models.end());
+    EXPECT_TRUE(std::ranges::contains(inkling->precisions, "vq3d-compact"));
+    EXPECT_TRUE(std::ranges::contains(inkling->kv_cache_precisions, "vq3d"));
+    EXPECT_TRUE(inkling->supports_mtp);
 }
 
 TEST(AgentConfig, MissingFileIsAnError) {

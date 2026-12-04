@@ -98,6 +98,7 @@ struct ModelLoadOptions {
     bool dense_lm_head = false;
     std::filesystem::path assistant_model{};
     bool prompt_lookup = false;
+    bool mtp = false;
     std::size_t draft_tokens = 3;
 };
 

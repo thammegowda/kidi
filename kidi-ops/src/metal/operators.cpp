@@ -205,6 +205,7 @@ public:
     std::size_t dynamic_count;
     bool scatter = false;
     bool greedy = false;
+    bool markov_draft = false;
     bool vector_projection = false;
     bool eager = false;
     bool quantize_int8 = false;
@@ -227,13 +228,20 @@ public:
                                              std::int64_t{2}};
             auto scratch = stream.acquire(temporary_shape, DType::F32);
             require(metal::encode_greedy_token(stream.commands(), inputs[0], scratch, output));
+        } else if (markov_draft) {
+            const auto vocab = attributes[0];
+            const auto rank = static_cast<std::int64_t>(inputs[3].size(1));
+            const auto parts = (vocab + 127) / 128;
+            auto state_latent = stream.acquire(std::array{2 * rank}, DType::F32);
+            auto partials = stream.acquire(std::array{parts, std::int64_t{2}}, DType::F32);
+            require(metal::encode_markov_draft(stream.commands(), inputs, state_latent, partials, output, vocab));
         } else if (quantize_int8) {
             require(metal::encode_quantize_int8(stream.commands(), epsilon, inputs[0], output));
         } else if (audio_mode == AudioMode::CONV1D || audio_mode == AudioMode::SNAKE_CONV1D) {
             auto columns = stream.acquire(audio_intermediate_shape, DType::F32);
             const auto* alpha = audio_mode == AudioMode::SNAKE_CONV1D ? &audio_constant : nullptr;
             require(metal::encode_audio_unfold(stream.commands(), inputs[0], alpha, columns, audio_attributes[0],
-                                             audio_attributes[1], audio_attributes[2], audio_attributes[3]));
+                                               audio_attributes[1], audio_attributes[2], audio_attributes[3]));
             require(quantized->encode(stream.commands(), columns, output));
         } else if (audio_mode == AudioMode::SNAKE_LINEAR) {
             auto activated = stream.acquire(inputs[0].shape(), DType::F32);
@@ -241,8 +249,8 @@ public:
             require(quantized->encode(stream.commands(), activated, output));
         } else if (audio_mode == AudioMode::CONV_TRANSPOSE_FOLD) {
             require(metal::encode_conv_transpose_fold(stream.commands(), inputs[0], audio_constant, output,
-                                                    audio_attributes[0], audio_attributes[1], audio_attributes[2],
-                                                    audio_attributes[3]));
+                                                      audio_attributes[0], audio_attributes[1], audio_attributes[2],
+                                                      audio_attributes[3]));
         } else if (audio_mode == AudioMode::SNAKE) {
             require(metal::encode_snake(stream.commands(), inputs[0], audio_constant, output));
         } else if (eager)
@@ -251,10 +259,21 @@ public:
             if (operation == Operation::QUANTIZE_CACHE) {
                 auto cache = inputs[2];
                 auto scales = inputs[3];
-                require(
-                    metal::encode_quantize_cache_i8(stream.commands(), inputs[0], inputs[1], cache, scales, attributes));
+                if (cache.dtype() == DType::U8)
+                    require(metal::encode_quantize_cache_vq(stream.commands(), inputs[0], inputs[1], cache, scales));
+                else
+                    require(metal::encode_quantize_cache_i8(stream.commands(), inputs[0], inputs[1], cache, scales,
+                                                            attributes));
             } else {
-                require(metal::encode_fused(stream.commands(), operation, attributes, epsilon, inputs, output));
+                Tensor scratch;
+                if (operation == Operation::RELATIVE_ATTENTION && inputs[0].size(0) >= 1 && inputs[0].size(0) <= 15 &&
+                    inputs[0].size(1) == attributes[0] * 128) {
+                    const std::array scratch_shape{static_cast<std::int64_t>(inputs[0].size(0)) * attributes[0] * 16 *
+                                                   130};
+                    scratch = stream.acquire(scratch_shape, DType::F32);
+                }
+                require(metal::encode_fused(stream.commands(), operation, attributes, epsilon, inputs, output,
+                                            scratch.defined() ? &scratch : nullptr));
             }
         } else if (vq != VqMode::NONE) {
             const bool gated = vq == VqMode::EXPERT_GATE;
@@ -267,18 +286,40 @@ public:
             const auto k_pad = ((cols + group - 1) / group) * group;
             const auto in_rows = gated ? tokens : (tokens * top);
             const std::array x_shape{static_cast<std::int64_t>(in_rows), static_cast<std::int64_t>(k_pad)};
-            auto x_rot = stream.acquire(x_shape, DType::F32);
             Tensor route_scratch, pair_scratch, interleaved;
             const auto rows = tiled ? inputs[1].size(1) * 64 : inputs[1].size(1);
+            bool use_mpp = false;
             if (tiled) {
-                constexpr std::size_t MAX_PREFILL_FLOATS = (64 << 20) / sizeof(float);
+                constexpr std::size_t MAX_PREFILL_HALVES = (64 << 20) / sizeof(std::uint16_t);
                 if (tokens >= 16 && metal::supports_mpp() && inputs[1].storage_offset() % 16 == 0 &&
-                    (gated || tokens * top <= MAX_PREFILL_FLOATS / rows)) {
-                    const auto route_words = metal::vq_expert_route_words(tokens, top, inputs[1].size(0));
+                    (gated || tokens * top <= MAX_PREFILL_HALVES / rows)) {
+                    const auto pairs = tokens * top;
+                    const auto experts = static_cast<std::size_t>(inputs[1].size(0));
+                    const auto route_words =
+                        (tokens <= 2048 && top <= 16 && experts && experts <= 256)
+                            ? static_cast<std::int64_t>(pairs + 1 + 3 * ((pairs + 31) / 32 + experts))
+                            : std::int64_t{0};
                     if (route_words) {
                         route_scratch = stream.acquire(std::array{route_words}, DType::I32);
+                        if (gated) {
+                            const std::array sorted_shape{static_cast<std::int64_t>(pairs),
+                                                          static_cast<std::int64_t>(k_pad)};
+                            interleaved = stream.acquire(sorted_shape, DType::F16);
+                        } else {
+                            const std::array projection_shape{static_cast<std::int64_t>(pairs),
+                                                              static_cast<std::int64_t>(rows)};
+                            pair_scratch = stream.acquire(projection_shape, DType::F16);
+                        }
+                        use_mpp = true;
+                    }
+                } else if (tokens >= 2 && tokens < 16 && inputs[1].storage_offset() % 16 == 0) {
+                    const auto pairs = tokens * top;
+                    const auto experts = static_cast<std::size_t>(inputs[1].size(0));
+                    if (top <= 16 && experts && experts <= 256) {
+                        const auto route_words = static_cast<std::int64_t>(pairs + 1 + 3 * ((pairs + 3) / 4 + experts));
+                        route_scratch = stream.acquire(std::array{route_words}, DType::I32);
                         if (!gated) {
-                            const std::array projection_shape{static_cast<std::int64_t>(tokens * top),
+                            const std::array projection_shape{static_cast<std::int64_t>(pairs),
                                                               static_cast<std::int64_t>(rows)};
                             pair_scratch = stream.acquire(projection_shape, DType::F32);
                         }
@@ -303,23 +344,25 @@ public:
                     pair_scratch = stream.acquire(projection_shape, DType::F32);
                 }
             }
-            require(metal::encode_vq_experts(stream.commands(), inputs[0], inputs[1], inputs[2], inputs[3], routes, x_rot,
-                                           interleaved, pair_scratch, route_scratch, output, vq_dim, gated, gate_cap,
-                                           up_cap));
+            auto x_rot = stream.acquire(x_shape, use_mpp ? DType::F16 : DType::F32);
+            require(metal::encode_vq_experts(stream.commands(), inputs[0], inputs[1], inputs[2], inputs[3], routes,
+                                             x_rot, interleaved, pair_scratch, route_scratch, output, vq_dim, gated,
+                                             gate_cap, up_cap));
         } else if (quantized)
             require(quantized->encode(stream.commands(), inputs[0], output));
         else if (gated_feed_forward) {
             auto [packed, reusable] = stream.packed_input(inputs[0], packed_input_scale);
-            if (!reusable) require(metal::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0], packed));
+            if (!reusable)
+                require(metal::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0], packed));
             auto hidden_shape = std::vector<std::int64_t>(inputs[0].shape().begin(), inputs[0].shape().end());
             hidden_shape.back() = ffn_gate_up_weight.size(0) / 2;
             auto hidden = stream.packed_intermediate(hidden_shape);
             require(metal::encode_packed_gate_up(stream.commands(), packed, ffn_gate_up_weight, ffn_gate_up_scales,
-                                               hidden, packed_input_scale, ffn_gate_up_output_scale,
-                                               ffn_down_input_scale));
+                                                 hidden, packed_input_scale, ffn_gate_up_output_scale,
+                                                 ffn_down_input_scale));
             require(metal::encode_packed_linear(stream.commands(), hidden, ffn_down_weight, ffn_down_scales, output,
-                                              packed_bits, static_cast<std::int32_t>(hidden.size(-1)),
-                                              ffn_down_input_scale, ffn_down_output_scale, false));
+                                                packed_bits, static_cast<std::int32_t>(hidden.size(-1)),
+                                                ffn_down_input_scale, ffn_down_output_scale, false));
         } else if (packed_bits) {
             const auto rows = inputs[0].numel() / inputs[0].size(-1);
             const bool integer_w8 = !prefill_executable && !vector_projection && rows >= 4 && packed_bits == 8 &&
@@ -332,18 +375,18 @@ public:
                 auto [packed, reusable] = stream.packed_input(inputs[0], packed_input_scale);
                 calibrated_input = std::move(packed);
                 if (!reusable)
-                    require(
-                        metal::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0], calibrated_input));
+                    require(metal::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0],
+                                                        calibrated_input));
             } else if (mpp_f16_i8) {
                 auto [half, reusable] = stream.half_input(inputs[0]);
                 calibrated_input = std::move(half);
                 if (!reusable)
-                    require(
-                        metal::encode_eager(stream.commands(), Operation::CAST, 0.F, inputs.first(1), calibrated_input));
+                    require(metal::encode_eager(stream.commands(), Operation::CAST, 0.F, inputs.first(1),
+                                                calibrated_input));
             } else if (packed_input_scale > 0) {
                 calibrated_input = stream.acquire(inputs[0].shape(), prefill_executable ? DType::F16 : DType::F32);
                 require(metal::encode_eager(stream.commands(), Operation::STATIC_ROUND, packed_input_scale,
-                                          inputs.first(1), calibrated_input));
+                                            inputs.first(1), calibrated_input));
             }
             if (prefill_executable) {
                 auto weight = prefill_weight;
@@ -352,7 +395,7 @@ public:
                                                                    static_cast<std::int64_t>(inputs[0].size(-1))};
                     weight = stream.acquire(matrix_shape, DType::F16);
                     require(metal::encode_expand_packed_weight(stream.commands(), packed_weight, packed_scales, weight,
-                                                             packed_bits, packed_group));
+                                                               packed_bits, packed_group));
                 }
                 const std::array feeds{calibrated_input.defined() ? calibrated_input : inputs[0], weight};
                 auto projected = packed_output_scale > 0 ? stream.acquire(shape, DType::F32) : output;
@@ -360,7 +403,7 @@ public:
                 require(prefill_executable->encode(stream.commands(), feeds, outputs));
                 if (packed_output_scale > 0)
                     require(metal::encode_eager(stream.commands(), Operation::STATIC_ROUND, packed_output_scale,
-                                              {&projected}, output));
+                                                {&projected}, output));
             } else {
                 require(metal::encode_packed_linear(
                     stream.commands(), calibrated_input.defined() ? calibrated_input : inputs[0], packed_weight,
@@ -427,8 +470,9 @@ public:
         const bool vq = operation == Operation::EXPERT_LINEAR && spec.attributes.size() == 7 &&
                         (spec.attributes[3] == static_cast<std::int64_t>(ops::BlockScaledFormat::VQ3D) ||
                          spec.attributes[3] == static_cast<std::int64_t>(ops::BlockScaledFormat::VQ4D));
-        const bool dynamic_i8_attention =
-            operation == Operation::ATTENTION && inputs.size() == 6 && inputs[1].dtype() == DType::I8;
+        const bool dynamic_i8_attention = operation == Operation::ATTENTION && inputs.size() == 6 &&
+                                          inputs[1].dtype() == DType::I8 && spec.attributes.size() > 5 &&
+                                          spec.attributes[5] == 1;
         const bool fused = operation == Operation::ROUTE_EXPERTS || operation == Operation::RESIDUAL_MIX ||
                            operation == Operation::SHORT_CONVOLUTION || operation == Operation::L2_CLIP ||
                            operation == Operation::RELATIVE_ATTENTION || operation == Operation::QUANTIZE_CACHE ||
@@ -443,32 +487,64 @@ public:
             invalid(inputs[index].device() != tensor::Device::apple_gpu() || !inputs[index].is_contiguous() ||
                         !inputs[index].numel(),
                     "Metal fused operands must be nonempty contiguous Apple GPU tensors");
-        if (spec.dtype != DType::F32 || inputs[0].dtype() != DType::F32)
+        const auto float_activation = [](DType dt) { return dt == DType::F32 || dt == DType::BF16; };
+        const bool bf16_capable = vq || operation == Operation::ROUTE_EXPERTS || operation == Operation::RESIDUAL_MIX ||
+                                  operation == Operation::SHORT_CONVOLUTION || operation == Operation::L2_CLIP ||
+                                  operation == Operation::RELATIVE_ATTENTION ||
+                                  operation == Operation::QUANTIZE_CACHE || operation == Operation::BLEND_PROLOGUE ||
+                                  operation == Operation::BLEND_EPILOGUE;
+        if (bf16_capable) {
+            if (!float_activation(spec.dtype) || !float_activation(inputs[0].dtype()))
+                throw ops::Failure({ErrorCode::UNSUPPORTED, std::string("Metal ") +
+                                                                std::string(runtime::operation_name(operation)) +
+                                                                " requires F32 or BF16 activations"});
+        } else if (spec.dtype != DType::F32 || inputs[0].dtype() != DType::F32) {
             throw ops::Failure({ErrorCode::UNSUPPORTED, std::string("Metal ") +
                                                             std::string(runtime::operation_name(operation)) +
                                                             " requires F32 activations"});
+        }
         if (fused)
             for (std::size_t index = 0; index < inputs.size(); ++index) {
                 const bool integer =
                     (operation == Operation::SHORT_CONVOLUTION && spec.attributes.size() > 1 && index == 3) ||
                     (operation == Operation::RELATIVE_ATTENTION && index == 6) ||
-                    (operation == Operation::QUANTIZE_CACHE && index == 1);
+                    (operation == Operation::QUANTIZE_CACHE && index == 1) || (dynamic_i8_attention && index == 3);
                 const bool kv_cache =
                     (operation == Operation::RELATIVE_ATTENTION || dynamic_i8_attention) && (index == 1 || index == 2);
                 const bool qcache_dst = operation == Operation::QUANTIZE_CACHE && index == 2;
+                const bool kv_scale = (operation == Operation::RELATIVE_ATTENTION && (index == 7 || index == 8)) ||
+                                      (operation == Operation::QUANTIZE_CACHE && index == 3);
+                const bool act_operand =
+                    bf16_capable &&
+                    ((operation == Operation::RESIDUAL_MIX && index + 1 < inputs.size()) ||
+                     (operation == Operation::SHORT_CONVOLUTION &&
+                      (index == 0 || (spec.attributes.size() > 1 && index == 1) ||
+                       (spec.attributes.size() == 1 && index == 2) || (spec.attributes.size() > 1 && index >= 4))) ||
+                     (operation == Operation::RELATIVE_ATTENTION &&
+                      (index == 0 || index == 3 || index == 4 || index == 5)) ||
+                     (operation == Operation::BLEND_EPILOGUE && index == 2) ||
+                     ((operation == Operation::ROUTE_EXPERTS || operation == Operation::L2_CLIP ||
+                       operation == Operation::QUANTIZE_CACHE) &&
+                      index == 0));
                 if (kv_cache) {
-                    invalid(inputs[index].dtype() != DType::F32 && inputs[index].dtype() != DType::BF16 &&
-                                inputs[index].dtype() != DType::I8,
-                            "invalid Metal relative attention KV cache dtype");
+                    invalid(inputs[index].dtype() != DType::BF16 && inputs[index].dtype() != DType::I8 &&
+                                inputs[index].dtype() != DType::U8,
+                            "invalid Metal attention KV cache dtype (BF16, I8, or U8 required)");
                 } else if (qcache_dst) {
-                    invalid(inputs[index].dtype() != DType::I8, "Metal INT8 cache quantization expects I8 cache");
+                    invalid(inputs[index].dtype() != DType::I8 && inputs[index].dtype() != DType::U8,
+                            "Metal cache quantization expects I8 or U8 cache");
+                } else if (kv_scale) {
+                    invalid(inputs[index].dtype() != DType::F32 && inputs[index].dtype() != DType::F16,
+                            "Metal KV cache scales must be F32 or F16");
+                } else if (act_operand) {
+                    invalid(!float_activation(inputs[index].dtype()), "invalid Metal fused activation dtype");
                 } else {
                     invalid(inputs[index].dtype() != (integer ? DType::I32 : DType::F32),
                             "invalid Metal fused operand dtype");
                 }
             }
         auto result = std::make_unique<MetalOperator>(stream_);
-        result->dtype = DType::F32;
+        result->dtype = spec.dtype;
         result->operation = operation;
         result->epsilon = spec.epsilon;
         result->attributes.assign(spec.attributes.begin(), spec.attributes.end());
@@ -541,7 +617,7 @@ public:
                             input.dimensions() != 2 || queries.size(1) != input.size(1),
                         "invalid Metal residual mix geometry");
                 for (std::size_t index = 0; index + 1 < inputs.size(); ++index)
-                    invalid(inputs[index].dtype() != DType::F32 ||
+                    invalid(!float_activation(inputs[index].dtype()) ||
                                 !std::ranges::equal(inputs[index].shape(), input.shape()),
                             "Metal residual mix source shapes and dtypes must match");
                 shape = {static_cast<std::int64_t>(queries.size(0)), static_cast<std::int64_t>(input.size(0)),
@@ -581,6 +657,13 @@ public:
             result->shape = {static_cast<std::int64_t>(inputs[0].numel() / inputs[0].size(-1))};
             return result;
         }
+        if (spec.operation == Operation::MARKOV_DRAFT) {
+            result->markov_draft = true;
+            result->dynamic_count = inputs.size();
+            result->attributes.assign(spec.attributes.begin(), spec.attributes.end());
+            result->shape = {static_cast<std::int64_t>(inputs[0].size(0))};
+            return result;
+        }
         if (spec.operation == Operation::CAST && spec.dtype == DType::I8 && spec.epsilon > 0) {
             result->quantize_int8 = true;
             result->epsilon = spec.epsilon;
@@ -602,10 +685,16 @@ public:
         }
         if (auto fused = prepare_inkling(spec, inputs)) return fused;
         bool device_fp32 = true;
-        for (std::size_t index = 0; index < inputs.size(); ++index)
+        bool device_same_float = inputs.size() > 0 &&
+                                 (inputs[0].dtype() == DType::F32 || inputs[0].dtype() == DType::BF16) &&
+                                 spec.dtype == inputs[0].dtype();
+        for (std::size_t index = 0; index < inputs.size(); ++index) {
             device_fp32 &= inputs[index].dtype() == DType::F32 && inputs[index].device() == tensor::Device::apple_gpu();
-        if (device_fp32 && spec.operation == Operation::SLICE && inputs.size() == 1 && inputs[0].is_contiguous() &&
-            spec.attributes.size() == 3 && spec.attributes[0] >= 0 &&
+            device_same_float &=
+                inputs[index].dtype() == inputs[0].dtype() && inputs[index].device() == tensor::Device::apple_gpu();
+        }
+        if (device_same_float && spec.operation == Operation::SLICE && inputs.size() == 1 &&
+            inputs[0].is_contiguous() && spec.attributes.size() == 3 && spec.attributes[0] >= 0 &&
             static_cast<std::size_t>(spec.attributes[0]) < inputs[0].dimensions() && spec.attributes[1] >= 0 &&
             spec.attributes[2] > 0 &&
             static_cast<std::uint64_t>(spec.attributes[1]) + static_cast<std::uint64_t>(spec.attributes[2]) <=
@@ -618,7 +707,7 @@ public:
             result->shape[static_cast<std::size_t>(spec.attributes[0])] = spec.attributes[2];
             return result;
         }
-        if (device_fp32 && spec.operation == Operation::CONCAT && inputs.size() >= 1 && inputs.size() <= 4 &&
+        if (device_same_float && spec.operation == Operation::CONCAT && inputs.size() >= 1 && inputs.size() <= 4 &&
             spec.attributes.size() == 1 && spec.attributes[0] >= 0 &&
             static_cast<std::size_t>(spec.attributes[0]) < inputs[0].dimensions()) {
             const auto axis = static_cast<std::size_t>(spec.attributes[0]);
@@ -640,17 +729,24 @@ public:
                 return result;
             }
         }
+        const bool eager_rms_bf16 = spec.operation == Operation::RMS_NORM && inputs.size() == 2 &&
+                                    inputs[0].device() == tensor::Device::apple_gpu() &&
+                                    inputs[1].device() == tensor::Device::apple_gpu() &&
+                                    inputs[1].dtype() == DType::F32 &&
+                                    ((inputs[0].dtype() == DType::BF16 && spec.dtype == DType::BF16) ||
+                                     (inputs[0].dtype() == DType::F32 && spec.dtype == DType::BF16));
         const bool simple_binary =
             (spec.operation == Operation::ADD || spec.operation == Operation::MULTIPLY) &&
             (std::ranges::equal(inputs[0].shape(), inputs[1].shape()) || inputs[1].numel() == 1 ||
              (inputs[0].dimensions() > 0 && inputs[1].dimensions() == 1 && inputs[1].size(0) == inputs[0].size(-1)));
-        if (device_fp32 &&
-            (spec.operation == Operation::RMS_NORM || spec.operation == Operation::RMS_NORM_RESIDUAL ||
-             spec.operation == Operation::RMS_ROTARY || spec.operation == Operation::ROTARY ||
-             spec.operation == Operation::GELU_MULTIPLY || spec.operation == Operation::SILU_MULTIPLY ||
-             spec.operation == Operation::SILU_GATE || spec.operation == Operation::TANH ||
-             spec.operation == Operation::SIGMOID_MULTIPLY || spec.operation == Operation::STATIC_ROUND ||
-             (spec.operation == Operation::GELU && spec.attributes[0]) || simple_binary)) {
+        if (eager_rms_bf16 ||
+            (device_fp32 &&
+             (spec.operation == Operation::RMS_NORM || spec.operation == Operation::RMS_NORM_RESIDUAL ||
+              spec.operation == Operation::RMS_ROTARY || spec.operation == Operation::ROTARY ||
+              spec.operation == Operation::GELU_MULTIPLY || spec.operation == Operation::SILU_MULTIPLY ||
+              spec.operation == Operation::SILU_GATE || spec.operation == Operation::TANH ||
+              spec.operation == Operation::SIGMOID_MULTIPLY || spec.operation == Operation::STATIC_ROUND ||
+              (spec.operation == Operation::GELU && spec.attributes[0]) || simple_binary))) {
             result->eager = true;
             result->operation = spec.operation;
             result->epsilon = spec.epsilon;
@@ -772,8 +868,8 @@ public:
                     stream_.retain(device_weight);
                     stream_.retain(device_scales);
                     stream_.retain(expanded);
-                    require(metal::encode_expand_packed_weight(stream_.commands(), device_weight, device_scales, expanded,
-                                                             8, result->packed_group));
+                    require(metal::encode_expand_packed_weight(stream_.commands(), device_weight, device_scales,
+                                                               expanded, 8, result->packed_group));
                     found =
                         prefill_weights_.emplace(key, PrefillWeight{inputs[1], inputs[2], std::move(expanded)}).first;
                     stream_.expanded_bytes += found->second.value.nbytes();
@@ -852,8 +948,8 @@ public:
                         stream_.retain(result->packed_scales);
                         stream_.retain(expanded);
                         require(metal::encode_expand_packed_weight(stream_.commands(), result->packed_weight,
-                                                                 result->packed_scales, expanded, result->packed_bits,
-                                                                 result->packed_group));
+                                                                   result->packed_scales, expanded, result->packed_bits,
+                                                                   result->packed_group));
                         found = prefill_weights_.emplace(key, PrefillWeight{inputs[1], inputs[2], std::move(expanded)})
                                     .first;
                         stream_.expanded_bytes += found->second.value.nbytes();
@@ -923,73 +1019,89 @@ public:
                 const auto head_width = static_cast<std::int64_t>(inputs[0].size(2)) / heads;
                 if (spec.attributes.size() >= 2) {
                     const auto key_heads = spec.attributes[1];
-                    if (heads == key_heads && spec.attributes.size() == 4 && spec.epsilon == 1.F &&
-                        inputs[0].size(1) >= 128 && inputs[3].dimensions() <= 4) {
+                    const auto queries = static_cast<std::int64_t>(inputs[0].size(1));
+                    const bool sliced = spec.attributes.size() >= 4;
+                    const auto key_start = sliced ? spec.attributes[2] : 0;
+                    const auto key_length = sliced ? spec.attributes[3] : static_cast<std::int64_t>(inputs[1].size(1));
+                    // Keys or values restricted to cache slots [key_start, key_start + key_length).
+                    const auto keys = [&](std::size_t index) {
+                        return key_start || key_length != static_cast<std::int64_t>(inputs[index].size(1))
+                                   ? graph.slice(operands[index], 1, key_start, key_length)
+                                   : operands[index];
+                    };
+                    const auto kv_dtype = inputs[1].dtype();
+                    const bool mixed_kv = kv_dtype != inputs[0].dtype();
+                    // Additive mask padded to `rank`. Causal attention (attributes[5]) builds it on the device from
+                    // the I32 query positions in operand 3.
+                    const auto mask = [&](std::size_t rank, DType mask_dtype) {
+                        const bool causal = spec.attributes.size() >= 7 && spec.attributes[5] == 1;
+                        std::vector<std::int64_t> shape{1, 1, queries, key_length};
+                        if (!causal) shape.assign(inputs[3].shape().begin(), inputs[3].shape().end());
+                        const auto given = shape.size();
+                        shape.insert(shape.begin(), rank - given, 1);
+                        if (rank == 5 && given == 4) shape[0] = std::exchange(shape[1], 1);
+                        auto value =
+                            causal
+                                ? graph.causal_mask(operands[3], key_length, key_start, spec.attributes[6], mask_dtype)
+                                : (inputs[3].dtype() == mask_dtype ? operands[3] : graph.cast(operands[3], mask_dtype));
+                        return graph.reshape(value, shape);
+                    };
+                    if (sliced && queries >= 128 && inputs[3].dimensions() <= 4 && (mixed_kv || heads == key_heads)) {
                         const std::array<std::int64_t, 4> axes{0, 2, 1, 3};
-                        const auto split = [&](std::size_t index) {
-                            auto operand = operands[index];
-                            auto length = static_cast<std::int64_t>(inputs[index].size(1));
-                            if (index != 0 && spec.attributes.size() == 4) {
-                                length = spec.attributes[3];
-                                if (spec.attributes[2] || length != static_cast<std::int64_t>(inputs[index].size(1)))
-                                    operand = graph.slice(operand, 1, spec.attributes[2], length);
-                            }
-                            return graph.transpose(
-                                graph.reshape(operand, {static_cast<std::int64_t>(inputs[index].size(0)), length, heads,
-                                                        head_width}),
-                                axes);
+                        const auto split = [&](std::size_t index, metal::Value operand, std::int64_t length) {
+                            const auto batch = static_cast<std::int64_t>(inputs[index].size(0));
+                            const auto h = index == 0 ? heads : key_heads;
+                            return graph.transpose(graph.reshape(operand, {batch, length, h, head_width}), axes);
                         };
-                        std::vector<std::int64_t> mask_shape(4 - inputs[3].dimensions(), 1);
-                        mask_shape.insert(mask_shape.end(), inputs[3].shape().begin(), inputs[3].shape().end());
-                        const auto mask = graph.reshape(operands[3], mask_shape);
-                        auto hidden =
-                            graph.scaled_dot_product_attention(split(0), split(1), split(2), mask, spec.epsilon);
+                        auto q = mixed_kv ? graph.cast(operands[0], kv_dtype) : operands[0];
+                        auto hidden = graph.scaled_dot_product_attention(
+                            split(0, q, queries), split(1, keys(1), key_length), split(2, keys(2), key_length),
+                            mask(4, kv_dtype), spec.epsilon);
+                        if (mixed_kv) hidden = graph.cast(hidden, inputs[0].dtype());
                         output = graph.reshape(graph.transpose(hidden, axes), inputs[0].shape());
                         break;
                     }
                     const std::array<std::int64_t, 5> axes{0, 2, 3, 1, 4};
-                    const auto split = [&](std::size_t index) {
-                        auto operand = operands[index];
-                        auto length = static_cast<std::int64_t>(inputs[index].size(1));
-                        if (index != 0 && spec.attributes.size() == 4) {
-                            length = spec.attributes[3];
-                            if (spec.attributes[2] || length != static_cast<std::int64_t>(inputs[index].size(1)))
-                                operand = graph.slice(operand, 1, spec.attributes[2], length);
-                        }
-                        return graph.transpose(
-                            graph.reshape(operand, {static_cast<std::int64_t>(inputs[index].size(0)), length, key_heads,
-                                                    index == 0 ? heads / key_heads : 1, head_width}),
-                            axes);
+                    const auto split = [&](std::size_t index, metal::Value operand, std::int64_t length) {
+                        const auto batch = static_cast<std::int64_t>(inputs[index].size(0));
+                        const auto group = index == 0 ? heads / key_heads : 1;
+                        return graph.transpose(graph.reshape(operand, {batch, length, key_heads, group, head_width}),
+                                               axes);
                     };
-                    const auto query = split(0), key = split(1), value = split(2);
-                    std::vector<std::int64_t> mask_shape(5 - inputs[3].dimensions(), 1);
-                    mask_shape.insert(mask_shape.end(), inputs[3].shape().begin(), inputs[3].shape().end());
-                    if (inputs[3].dimensions() == 4) {
-                        mask_shape[0] = inputs[3].size(0);
-                        mask_shape[1] = 1;
-                    }
-                    const auto mask = graph.reshape(operands[3], mask_shape);
-                    auto scores =
-                        graph.multiply(graph.matmul(query, key, false, true), graph.scalar(spec.epsilon, DType::F32));
-                    scores = graph.add(scores, mask);
-                    auto hidden = graph.matmul(graph.softmax(scores, 4), value);
+                    // Keep K/V in their storage dtype (e.g. BF16) to avoid widening the full cache; keep softmax in
+                    // F32.
+                    const auto query = split(0, mixed_kv ? graph.cast(operands[0], kv_dtype) : operands[0], queries);
+                    auto scores = graph.matmul(query, split(1, keys(1), key_length), false, true);
+                    if (mixed_kv) scores = graph.cast(scores, DType::F32);
+                    scores =
+                        graph.add(graph.multiply(scores, graph.scalar(spec.epsilon, DType::F32)), mask(5, DType::F32));
+                    auto weights = graph.softmax(scores, 4);
+                    if (mixed_kv) weights = graph.cast(weights, kv_dtype);
+                    auto hidden = graph.matmul(weights, split(2, keys(2), key_length));
+                    if (mixed_kv) hidden = graph.cast(hidden, inputs[0].dtype());
                     const std::array<std::int64_t, 5> merge{0, 3, 1, 2, 4};
                     output = graph.reshape(graph.transpose(hidden, merge), inputs[0].shape());
                     break;
                 }
+                const auto kv_dtype = inputs[1].dtype();
+                const bool mixed_kv = kv_dtype != inputs[0].dtype();
                 const std::array<std::int64_t, 4> axes{0, 2, 1, 3};
                 const auto split = [&](std::size_t index) {
+                    auto value = index == 0 && mixed_kv ? graph.cast(operands[0], kv_dtype) : operands[index];
                     return graph.transpose(
-                        graph.reshape(operands[index],
-                                      {static_cast<std::int64_t>(inputs[index].size(0)),
-                                       static_cast<std::int64_t>(inputs[index].size(1)), heads, head_width}),
+                        graph.reshape(value, {static_cast<std::int64_t>(inputs[index].size(0)),
+                                              static_cast<std::int64_t>(inputs[index].size(1)), heads, head_width}),
                         axes);
                 };
                 auto scores = graph.matmul(split(0), split(1), false, true);
+                if (mixed_kv) scores = graph.cast(scores, DType::F32);
                 const auto scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_width)));
                 scores = graph.multiply(scores, graph.scalar(scale, DType::F32));
                 if (inputs.size() == 4) scores = graph.add(scores, operands[3]);
-                auto hidden = graph.matmul(graph.softmax(scores, 3), split(2));
+                auto weights = graph.softmax(scores, 3);
+                if (mixed_kv) weights = graph.cast(weights, kv_dtype);
+                auto hidden = graph.matmul(weights, split(2));
+                if (mixed_kv) hidden = graph.cast(hidden, inputs[0].dtype());
                 output = graph.reshape(graph.transpose(hidden, axes), inputs[0].shape());
                 break;
             }
@@ -1074,7 +1186,10 @@ public:
                 output = graph.concat(operands, spec.attributes[0]);
                 break;
             case Operation::SCATTER:
-                output = graph.scatter(operands[0], operands[1], operands[2], 1);
+                output = graph.scatter(
+                    operands[0],
+                    inputs[1].dtype() == inputs[0].dtype() ? operands[1] : graph.cast(operands[1], inputs[0].dtype()),
+                    operands[2], 1);
                 break;
             default:
                 throw ops::Failure({ErrorCode::UNSUPPORTED, "unsupported eager Metal operation"});

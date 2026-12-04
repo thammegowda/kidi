@@ -442,7 +442,7 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
             // scale tables, all with attributes[8] rows.
             const bool batched = key.type == Type::U64;
             fail((count != 6 && count != 7 && count != 9) ||
-                     (batched ? descriptor.attribute_count != 9
+                     (batched ? (descriptor.attribute_count != 9 && descriptor.attribute_count != 10)
                               : descriptor.attribute_count != 7 && descriptor.attribute_count != 8) ||
                      heads <= 0 || key_heads <= 0 || heads % key_heads || input.rank != 2 || input.shape[1] % heads,
                  "relative attention heads");
@@ -474,27 +474,38 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
             fail(count >= 7 && (descriptor.inputs[6].type != Type::I32 ||
                                 descriptor.inputs[6].elements() != static_cast<std::size_t>(tokens)),
                  "relative attention positions");
-            fail(width % 32 || width > 256 || key.rank != 2 || key.shape[1] != key_heads * width ||
+            const bool vq_kv = count == 9 && key.type == Type::U8 && value.type == Type::U8;
+            const bool valid_key_cols =
+                vq_kv ? (key.shape[1] == key_heads * 32 || key.shape[1] == key_heads * 44)
+                      : (key.shape[1] == key_heads * width);
+            fail(width % 32 || width > 256 || (vq_kv && width != 128) || key.rank != 2 || !valid_key_cols ||
                      !std::equal(key.shape.begin(), key.shape.begin() + 2, value.shape.begin()) ||
                      attributes[2] < 0 || attributes[2] + tokens > key.shape[0] || attributes[3] < 0 || extent < 0 ||
                      descriptor.inputs[3].elements() != static_cast<std::size_t>(tokens * heads * extent) ||
                      descriptor.inputs[4].elements() != static_cast<std::size_t>(tokens * heads) ||
                      descriptor.inputs[5].elements() != input.elements(),
                  "relative attention geometry");
-            // INT8 caches carry F32 scales [rows, groups]; groups of 32 columns never straddle a head.
+            // INT8 caches carry F32 scales [rows, groups]; VQ caches carry F16/F32 scales [rows, key_heads * 2].
             const auto& key_scales = descriptor.inputs[7];
-            fail(count == 9 && (key.type != Type::I8 || value.type != Type::I8 || key_scales.type != Type::F32 ||
-                                key_scales.rank != 2 || key_scales.shape[0] != key.shape[0] ||
-                                key_scales.shape[1] * 32 != key.shape[1] ||
-                                !std::equal(key_scales.shape.begin(), key_scales.shape.begin() + 2,
-                                            descriptor.inputs[8].shape.begin()) ||
-                                descriptor.inputs[8].type != Type::F32),
-                 "relative attention INT8 cache");
-            fail(count != 9 && (key.type == Type::I8 || value.type == Type::I8), "relative attention cache scales");
+            const auto& val_scales = descriptor.inputs[8];
+            const bool valid_scales =
+                count != 9 ||
+                (key_scales.rank == 2 && key_scales.shape[0] == key.shape[0] &&
+                 std::equal(key_scales.shape.begin(), key_scales.shape.begin() + 2, val_scales.shape.begin()) &&
+                 key_scales.type == val_scales.type &&
+                 (vq_kv ? ((key_scales.type == Type::F16 || key_scales.type == Type::F32) &&
+                           key_scales.shape[1] == key_heads * 2)
+                        : (key.type == Type::I8 && value.type == Type::I8 && key_scales.type == Type::F32 &&
+                           key_scales.shape[1] * 32 == key.shape[1])));
+            fail(!valid_scales, "relative attention quantized cache");
+            fail(count != 9 &&
+                     (key.type == Type::I8 || value.type == Type::I8 || key.type == Type::U8 || value.type == Type::U8),
+                 "relative attention cache scales");
             break;
         }
         case Op::QUANTIZE_CACHE: {
             // rows [tokens, width] -> cache I8 [capacity, width] and scales F32 [capacity, width / 32] at positions,
+            // or VQ U8 [capacity, key_heads * {32,44}] and scales F16/F32 [capacity, key_heads * 2],
             // or batched U64 pointer tables [tokens] when cache.type == Type::U64.
             const auto& positions = descriptor.inputs[1];
             const auto& cache = descriptor.inputs[2];
@@ -506,6 +517,18 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
                          cache.shape[0] != input.shape[0] || scales.type != Type::U64 || scales.rank != 1 ||
                          scales.shape[0] != input.shape[0],
                      "batched INT8 cache update");
+            } else if (cache.type == Type::U8) {
+                const auto rows = cache.rank == 3 ? cache.shape[1] : cache.shape[0];
+                const auto code_cols = cache.shape[cache.rank - 1];
+                const auto key_heads = input.shape[1] / 128;
+                fail(count != 4 || input.rank != 2 || (input.type != Type::F32 && input.type != Type::BF16) ||
+                         positions.type != Type::I32 ||
+                         positions.elements() != static_cast<std::size_t>(input.shape[0]) ||
+                         (cache.rank != 2 && !(cache.rank == 3 && cache.shape[0] == 1)) || input.shape[1] % 128 ||
+                         (code_cols != key_heads * 32 && code_cols != key_heads * 44) ||
+                         (scales.type != Type::F16 && scales.type != Type::F32) || scales.rank != 2 ||
+                         scales.shape[0] != rows || scales.shape[1] != key_heads * 2,
+                     "VQ cache update");
             } else {
                 const auto rows = cache.rank == 3 ? cache.shape[1] : cache.shape[0];
                 const auto width = cache.shape[cache.rank - 1];
@@ -1320,12 +1343,20 @@ struct Program::Impl {
                 accumulators.reset(allocate(descriptor.output.elements() * sizeof(int), device));
             }
         } else if (operation == Op::RELATIVE_ATTENTION) {
+            const bool batched_vq = descriptor.inputs[1].type == Type::U64 && descriptor.attribute_count >= 10 &&
+                                    descriptor.attributes[9] >= 2;
+            if (descriptor.inputs[1].type == Type::U8 || batched_vq) vq_codebook = vq_device_codebook(device);
             if (const auto bytes = relative_attention_workspace_bytes(descriptor)) {
                 if (descriptor.projection_cache)
                     shared_workspace = descriptor.projection_cache->workspace(device, bytes);
                 else
                     scratch.reset(allocate(bytes, device));
             }
+        } else if (operation == Op::QUANTIZE_CACHE &&
+                   (descriptor.inputs[2].type == Type::U8 ||
+                    (descriptor.inputs[2].type == Type::U64 && descriptor.attribute_count >= 4 &&
+                     descriptor.attributes[3] >= 2))) {
+            vq_codebook = vq_device_codebook(device);
         } else if (operation == Op::EXPERT_LINEAR && vq_format(descriptor.attributes[3])) {
             vq_codebook = vq_device_codebook(device);
             const auto bytes = vq_expert_workspace_bytes(descriptor);
@@ -1615,7 +1646,8 @@ void Program::run(const Tensor* inputs, int count, void* output) {
                operation == Op::BLOCK_SCALED_LINEAR || operation == Op::ROUTE_EXPERTS ||
                operation == Op::BLEND_PROLOGUE || operation == Op::BLEND_EPILOGUE) {
         fused_operation(launch, operation, execution_stream,
-                        impl_->shared_workspace ? impl_->shared_workspace.get() : impl_->scratch.get());
+                        impl_->shared_workspace ? impl_->shared_workspace.get() : impl_->scratch.get(),
+                        impl_->vq_codebook);
     } else if (operation == Op::EXPERT_LINEAR && vq_format(descriptor.attributes[3])) {
         vq_expert_linear(launch, impl_->vq_codebook,
                          impl_->shared_workspace ? impl_->shared_workspace.get() : impl_->scratch.get(),

@@ -1,9 +1,11 @@
 #include "kidi/cli/managed_serve.h"
 #include "kidi/cli/agent_speech.h"
+#include "kidi/cli/options.h"
 
+#include "kidi/checkpoint/config.h"
 #include "kidi/checkpoint/hub.h"
-#include "kidi/cli/log.h"
 #include "kidi/core/files.h"
+#include "kidi/log/log.h"
 #include "kidi/agent/chat/transport.h"
 #include "kidi/inference/decoder.h"
 #include "kidi/server/routes.h"
@@ -18,6 +20,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <limits>
+#include <set>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -128,52 +131,112 @@ auto executable() -> fs::path {
 #endif
 }
 
-auto choose_model(std::string model) -> std::string {
+auto choose_model(std::string model) -> Result<std::string> {
     if (model.empty()) {
         const checkpoint::Hub hub;
-        if (!hub.resolve(DEFAULT_MODEL) && hub.resolve(FULL_MODEL)) return FULL_MODEL;
-        return DEFAULT_MODEL;
+        if (!hub.resolve(DEFAULT_MODEL) && hub.resolve(FULL_MODEL)) return std::string(FULL_MODEL);
+        return std::string(DEFAULT_MODEL);
     }
-    return model.starts_with('@') ? model : fs::canonical(model).string();
+    if (model.starts_with('@')) return model;
+    std::error_code ec;
+    const auto resolved = fs::canonical(model, ec);
+    if (ec) return std::unexpected(Error{ErrorCode::IO, "cannot locate model '" + model + "': " + ec.message()});
+    return resolved.string();
 }
 
-auto effective_precision(const Namespace& arguments, const std::string& model) -> std::string {
-    const auto prec = arguments.get<std::string>("precision");
-    if (prec != "auto") return prec;
+auto default_cpu_threads() -> std::int32_t {
+    // CPU decode scales to roughly 16 threads; beyond that the per-token dispatch overhead dominates.
+    constexpr std::int32_t DEFAULT_THREADS = 16;
+    return std::clamp(static_cast<std::int32_t>(std::thread::hardware_concurrency()), 1, DEFAULT_THREADS);
+}
+
+auto effective_precision(const agent::RuntimeSettings& runtime, const std::string& model) -> std::string {
+    if (runtime.precision != "auto") return runtime.precision;
 #if defined(__APPLE__)
-    const auto& backend = arguments.get<std::string>("backend");
-    const bool metal = backend == "auto" || backend == "mps";
-    if (metal && model.find("Inkling-2") != std::string::npos) return "vq3d-hybrid";
+    const bool metal = runtime.backend == "auto" || runtime.backend == "mps";
+    if (metal && model.find("Inkling-2") != std::string::npos) return "vq3d-compact";
 #endif
     return "checkpoint";
 }
 
+auto list_available_models() -> std::vector<agent::ModelChoice> {
+    std::vector<agent::ModelChoice> models;
+    std::set<std::string> seen;
+    const checkpoint::Hub hub;
+    std::error_code ec;
+    const auto root = hub.local();
+    if (fs::is_directory(root, ec)) {
+        for (const auto& owner : fs::directory_iterator(root, ec)) {
+            if (!owner.is_directory(ec)) continue;
+            const auto owner_name = owner.path().filename().string();
+            if (owner_name.empty() || owner_name.front() == '.') continue;
+            for (const auto& repo : fs::directory_iterator(owner.path(), ec)) {
+                if (!repo.is_directory(ec)) continue;
+                const auto repo_name = repo.path().filename().string();
+                if (repo_name.empty() || repo_name.front() == '.') continue;
+                if (!fs::exists(repo.path() / "config.json", ec)) continue;
+                // Only include chat/agentic checkpoints (skip ASR/TTS/translation caches like Whisper or OmniVoice).
+                std::string family;
+                if (auto cfg = checkpoint::load_config(repo.path()); cfg) {
+                    const auto task = (*cfg)["task"] ? (*cfg)["task"].as<std::string>("") : std::string{};
+                    if (task != "chat") continue;
+                    family = (*cfg)["model"] && (*cfg)["model"]["type"] ? (*cfg)["model"]["type"].as<std::string>("")
+                                                                        : std::string{};
+                } else {
+                    continue;
+                }
+                const auto id = "@" + owner_name + "/" + repo_name;
+                if (seen.insert(id).second) models.push_back({.id = id, .group = family.empty() ? "cached" : family, .cached = true});
+            }
+        }
+    }
+    std::ranges::sort(models, {}, &agent::ModelChoice::id);
+    for (const auto& group : checkpoint::package_examples("chat")) {
+        for (const auto& example : group.examples) {
+            if (const auto found = std::ranges::find(models, example, &agent::ModelChoice::id); found != models.end()) {
+                found->group = group.type;
+                continue;
+            }
+            seen.insert(example);
+            models.push_back({example, group.type, static_cast<bool>(hub.resolve(example))});
+        }
+    }
+    return models;
+}
+
 auto start_server(const std::vector<std::string>& launch, const fs::path& dir, const core::LockFile& startup,
-                  const std::string& model, const fs::path& cache, const Namespace& arguments) -> void {
+                  const std::string& model, const fs::path& cache, const agent::RuntimeSettings& runtime,
+                  const std::string& log_level) -> void {
     const auto log = open_file(dir / "serve.log", O_WRONLY | O_CREAT | O_TRUNC);
     const auto input = open_file("/dev/null", O_RDONLY);
-    const auto requested_ctx = arguments.get<std::size_t>("context_size");
+    const auto requested_ctx = runtime.context_size;
     const auto cache_tokens = requested_ctx ? requested_ctx : std::size_t{16384};
-    const auto precision = effective_precision(arguments, model);
+    const auto precision = effective_precision(runtime, model);
+    const auto threads = runtime.threads > 0 ? runtime.threads : default_cpu_threads();
+    const bool speculative = runtime.prompt_lookup || runtime.mtp;
+    const auto drafts = runtime.draft_tokens ? runtime.draft_tokens : (runtime.mtp ? std::size_t{7} : std::size_t{3});
     std::vector<std::string> flags{
-        "--log-level=" + arguments.get<std::string>("log_level"),
+        "--log-level=" + log_level,
         "serve",
         "--model=" + model,
         "--cache=" + cache.string(),
-        "--backend=" + arguments.get<std::string>("backend"),
+        "--backend=" + runtime.backend,
         "--precision=" + precision,
-        "--kv-cache-precision=" + arguments.get<std::string>("kv_cache_precision"),
-        "--threads=" + std::to_string(arguments.get<std::int32_t>("threads")),
+        "--kv-cache-precision=" + runtime.kv_cache_precision,
+        "--threads=" + std::to_string(threads),
         "--context-size=" + std::to_string(requested_ctx),
         "--cache-tokens=" + std::to_string(cache_tokens),
-        arguments.get<bool>("prompt_lookup") ? "--max-active=1" : "--max-active=2",
+        speculative ? "--max-active=1" : "--max-active=2",
         "--managed-dir=" + dir.string(),
         "--managed-lock-fd=" + std::to_string(startup.native_handle()),
     };
     flags.insert(flags.begin(), launch.begin(), launch.end());
-    if (arguments.get<bool>("prompt_lookup")) {
+    if (runtime.prompt_lookup) {
         flags.push_back("--prompt-lookup");
-        flags.push_back("--draft-tokens=" + std::to_string(arguments.get<std::size_t>("draft_tokens")));
+        flags.push_back("--draft-tokens=" + std::to_string(drafts));
+    } else if (runtime.mtp) {
+        flags.push_back("--mtp");
+        flags.push_back("--draft-tokens=" + std::to_string(drafts));
     }
     std::vector<char*> argv;
     for (auto& flag : flags) argv.push_back(flag.data());
@@ -284,58 +347,118 @@ auto stop_idle_servers(const fs::path& keep) -> void {
     }
 }
 
+auto relay_server_log(const fs::path& log_path, std::uintmax_t& offset) -> void {
+    std::error_code size_error;
+    const auto size = fs::file_size(log_path, size_error);
+    if (size_error || size < offset) {
+        if (!size_error) offset = 0;
+        return;
+    }
+    if (size == offset) return;
+    std::ifstream in(log_path, std::ios::binary);
+    if (!in) return;
+    in.seekg(static_cast<std::streamoff>(offset));
+    std::string chunk(static_cast<std::size_t>(size - offset), '\0');
+    in.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+    const auto read = static_cast<std::size_t>(in.gcount());
+    chunk.resize(read);
+    const auto last_newline = chunk.rfind('\n');
+    if (last_newline == std::string::npos) return;
+    offset += last_newline + 1;
+    std::size_t pos = 0;
+    while (pos <= last_newline) {
+        const auto end = chunk.find('\n', pos);
+        std::string_view line(chunk.data() + pos, end - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.starts_with("[kidi] [info] "))
+            line.remove_prefix(std::string_view("[kidi] [info] ").size());
+        else if (line.starts_with("[kidi] "))
+            line.remove_prefix(std::string_view("[kidi] ").size());
+        if (!line.empty()) log::info("server: {}", line);
+        pos = end + 1;
+    }
+}
+
 auto ensure_server(const std::vector<std::string>& launch, const fs::path& dir, const std::string& model,
-                   const fs::path& cache, const Namespace& arguments, bool restart) -> Result<Endpoint> {
+                   const fs::path& cache, const agent::RuntimeSettings& runtime, const std::string& log_level,
+                   bool restart) -> Result<Endpoint> {
     bool waiting_for_server = false;
+    bool logged_wait = false;
+    std::uintmax_t log_offset = 0;
     const auto state = dir / STATE_NAME;
+    const auto log_path = dir / "serve.log";
     const auto deadline = Clock::now() + 30min;
     while (Clock::now() < deadline) {
         {
             auto startup = open_lock(dir / "server.lock", true);
             if (try_lock(startup, core::LockFile::Mode::EXCLUSIVE)) {
+                if (waiting_for_server) relay_server_log(log_path, log_offset);
                 if (std::exchange(restart, false))
                     if (auto stopped = stop_server(dir); !stopped) return std::unexpected(stopped.error());
                 if (const auto endpoint = read_endpoint(state); endpoint && accessible(*endpoint)) return *endpoint;
                 if (waiting_for_server && !fs::exists(state))
                     return std::unexpected(
                         Error{ErrorCode::RUNTIME,
-                              "background inference exited during startup; see " + (dir / "serve.log").string()});
+                              "background inference exited during startup; see " + log_path.string()});
                 fs::remove(state);
                 stop_idle_servers(dir);
-                log::info("starting background inference for {}; log: {}", model, (dir / "serve.log").string());
-                start_server(launch, dir, startup, model, cache, arguments);
+                log::info("starting background inference for {}; log: {}", model, log_path.string());
+                log_offset = 0;
+                logged_wait = true;
+                start_server(launch, dir, startup, model, cache, runtime, log_level);
+            } else if (!logged_wait) {
+                log::info("waiting for background inference startup for {}; log: {}", model, log_path.string());
+                logged_wait = true;
             }
         }
         waiting_for_server = true;
+        relay_server_log(log_path, log_offset);
         std::this_thread::sleep_for(POLL_INTERVAL);
     }
     return std::unexpected(
-        Error{ErrorCode::IO, "background inference did not become ready; see " + (dir / "serve.log").string()});
+        Error{ErrorCode::IO, "background inference did not become ready; see " + log_path.string()});
 }
 
-auto managed_provider(agent::chat::ChatClientOptions options, const Namespace& arguments, const Launcher& launcher)
-    -> Result<agent::Provider> {
-    const auto lookup = arguments.get<bool>("prompt_lookup");
-    const auto drafts = arguments.get<std::size_t>("draft_tokens");
-    if ((!lookup && drafts != 3) || !drafts || drafts > inference::MAX_DRAFT_TOKENS)
+auto managed_provider(agent::chat::ChatClientOptions options, const agent::RuntimeSettings& runtime,
+                      const std::string& log_level, bool restart, bool cli_temperature_positive,
+                      const Launcher& launcher) -> Result<agent::Provider> {
+    const auto lookup = runtime.prompt_lookup;
+    const auto mtp = runtime.mtp;
+    if (lookup && mtp)
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "--mtp and --prompt-lookup are mutually exclusive"});
+    const bool has_drafts = runtime.draft_tokens != 0;
+    const auto drafts = has_drafts ? runtime.draft_tokens : (mtp ? std::size_t{7} : std::size_t{3});
+    if ((has_drafts && !lookup && !mtp) || !drafts || drafts > inference::MAX_DRAFT_TOKENS)
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT,
-                                     "--draft-tokens requires --prompt-lookup and a cap from 1 to 16"});
-    options.model = choose_model(std::move(options.model));
+                                     "--draft-tokens requires --mtp or --prompt-lookup and a cap from 1 to 16"});
+    if (lookup || mtp) {
+        if (cli_temperature_positive)
+            return std::unexpected(
+                Error{ErrorCode::INVALID_ARGUMENT,
+                      std::string(mtp ? "--mtp" : "--prompt-lookup") + " requires greedy decoding (--temperature 0)"});
+        if (options.temperature > 0) {
+            log::info("using greedy decoding (temperature 0) for {}", mtp ? "--mtp" : "--prompt-lookup");
+            options.temperature = 0.F;
+        }
+    }
+    auto model = choose_model(runtime.model.empty() ? std::move(options.model) : runtime.model);
+    if (!model) return std::unexpected(model.error());
+    options.model = std::move(*model);
     const auto launch = launcher.command.empty() ? std::vector<std::string>{executable().string()} : launcher.command;
     struct stat binary{};
     if (stat((launcher.binary.empty() ? executable() : launcher.binary).c_str(), &binary) < 0)
         fail_io("cannot identify kidi executable");
     const auto cache = fs::absolute(checkpoint::Hub::default_cache()).lexically_normal();
-    const auto& backend = arguments.get<std::string>("backend");
+    const auto& backend = runtime.backend;
+    const auto threads = runtime.threads > 0 ? runtime.threads : default_cpu_threads();
     const auto* visible_devices =
         (backend == "auto" || backend.starts_with("cuda")) ? std::getenv("CUDA_VISIBLE_DEVICES") : nullptr;
     const auto identity =
         agent::Json::array(
             {binary.st_dev, binary.st_ino, binary.st_mtime, binary.st_size, options.model, cache.string(), backend,
              visible_devices ? agent::Json(visible_devices) : agent::Json(nullptr),
-             effective_precision(arguments, options.model), arguments.get<std::string>("kv_cache_precision"),
-             arguments.get<std::size_t>("context_size"), arguments.get<std::int32_t>("threads"),
-             arguments.get<bool>("prompt_lookup"), arguments.get<std::size_t>("draft_tokens")})
+             effective_precision(runtime, options.model), runtime.kv_cache_precision, runtime.context_size, threads,
+             lookup, mtp, (lookup || mtp) ? drafts : std::size_t{0}})
             .dump();
     const auto dir = runtime_directory() / std::to_string(std::hash<std::string>{}(identity));
     if (!private_directory(dir, true)) throw std::runtime_error("not a private directory: " + dir.string());
@@ -347,11 +470,12 @@ auto managed_provider(agent::chat::ChatClientOptions options, const Namespace& a
         std::this_thread::sleep_for(POLL_INTERVAL);
     }
     if (futimens(lease->file.native_handle(), nullptr) < 0) fail_io("cannot record managed server session start");
-    auto endpoint = ensure_server(launch, dir, options.model, cache, arguments, arguments.get<bool>("restart"));
+    auto endpoint = ensure_server(launch, dir, options.model, cache, runtime, log_level, restart);
     if (!endpoint) return std::unexpected(endpoint.error());
     options.base_url = "http://127.0.0.1:" + std::to_string(endpoint->port) + "/v1";
 
-    return agent::chat::completion_provider(
+    const bool vision = agent::chat::http_supports_vision(options);
+    auto provider = agent::chat::completion_provider(
         std::move(options),
         [lease = std::move(lease), dir, endpoint = *endpoint](const agent::chat::ChatClientOptions& http_options,
                                                               std::string payload, std::stop_token stop,
@@ -360,6 +484,8 @@ auto managed_provider(agent::chat::ChatClientOptions options, const Namespace& a
             if (!result) result.error().message += "; see " + (dir / "serve.log").string();
             return result;
         });
+    if (provider) provider->vision = vision;
+    return provider;
 }
 
 /// Largest context that fits in three quarters of free device memory, leaving the rest for activations, other
@@ -378,38 +504,16 @@ auto fitted_context_size(inference::Generator& generator, tensor::Device device)
 
 auto configure_managed_agent_parser(ArgumentParser& parser) -> void {
     agent::configure_parser(parser, true);
-    parser.add_argument("--backend")
-        .default_value(std::string("auto"))
-        .help("inference backend; auto prefers CUDA, then Metal, then CPU");
-    parser.add_argument("--precision")
-        .default_value(std::string("auto"))
-        .choices({"auto", "checkpoint", "bf16", "q8", "q4", "vq3d-hybrid"})
-        .help("weight quantization policy (auto selects vq3d-hybrid for Inkling-2 on Metal)");
-    parser.add_argument("--kv-cache-precision")
-        .dest("kv_cache_precision")
-        .default_value(std::string("auto"))
-        .choices({"auto", "bf16", "fp32", "int8"})
-        .help("KV-cache dtype; auto picks the model and device default");
-    parser.add_argument("--context-size")
-        .dest("context_size")
-        .default_value<std::size_t>(0)
-        .help("background server context tokens (default: model configuration); larger contexts use more memory");
-    // CPU decode scales to roughly 16 threads; beyond that the per-token dispatch overhead dominates.
-    constexpr std::int32_t DEFAULT_THREADS = 16;
-    parser.add_argument("-j", "--threads")
-        .default_value(std::clamp(static_cast<std::int32_t>(std::thread::hardware_concurrency()), 1, DEFAULT_THREADS))
-        .help("CPU inference threads for the background server");
-    parser.add_argument("--restart")
+    auto& runtime = add_runtime_options(parser, {.threads = default_cpu_threads(), .include_profile = false});
+    runtime.add_argument("-r", "--restart")
         .action(Action::STORE_TRUE)
         .help("stop the background server for this model/backend/context and start a fresh one");
-    parser.add_argument("--prompt-lookup")
-        .dest("prompt_lookup")
-        .action(Action::STORE_TRUE)
-        .help("enable CPU Inkling-2 prompt-lookup speculation; requires --temperature 0");
-    parser.add_argument("--draft-tokens")
-        .dest("draft_tokens")
-        .default_value<std::size_t>(3)
-        .help("adaptive prompt-lookup draft cap, 1 to 16 (starts at 1)");
+    add_quantization_options(
+        parser,
+        {.allow_auto_precision = true,
+         .context_help =
+             "background server context tokens (default: fitted to device memory); larger contexts use more memory"});
+    add_speculative_options(parser, false);
 }
 
 auto configure_managed_serve_parser(ArgumentParser& parser) -> void {
@@ -418,12 +522,20 @@ auto configure_managed_serve_parser(ArgumentParser& parser) -> void {
 }
 
 auto managed_agent_command(const Namespace& arguments, const Launcher& launcher) -> int {
+    const auto log_level = arguments.get<std::string>("log_level");
+    const bool cli_temp_pos = arguments.is_provided("temperature") && arguments.get<double>("temperature") > 0;
+    agent::ManagedRuntime managed{
+        .create_provider =
+            [log_level, cli_temp_pos, &launcher](agent::chat::ChatClientOptions options,
+                                                 const agent::RuntimeSettings& runtime, bool restart) {
+                return managed_provider(std::move(options), runtime, log_level, restart, cli_temp_pos, launcher);
+            },
+        .list_models = list_available_models,
+    };
     return agent::agent_command(
-        arguments,
-        [&](agent::chat::ChatClientOptions options) {
-            return managed_provider(std::move(options), arguments, launcher);
-        },
-        [&](const agent::SpeechConfig& speech) { return agent_speech(arguments.get<std::string>("backend"), speech); });
+        arguments, {},
+        [&](const agent::SpeechConfig& speech) { return agent_speech(arguments.get<std::string>("backend"), speech); },
+        std::move(managed));
 }
 
 auto protect_managed_lock(const Namespace& arguments) -> void {
@@ -484,8 +596,7 @@ auto serve_managed(inference::Generator& generator, tensor::Device device, Serve
         log::error("cannot start managed server: {}", running.error().message);
         return 1;
     }
-    if (auto written = core::write_atomic(state, agent::Json{{"port", *port}, {"pid", pid}}.dump() + '\n');
-        !written)
+    if (auto written = core::write_atomic(state, agent::Json{{"port", *port}, {"pid", pid}}.dump() + '\n'); !written)
         throw std::runtime_error("cannot write managed server state: " + written.error().message);
     unlock(startup);
     log::info("serving {} on http://127.0.0.1:{}/v1 (PID {}); state: {}", options.model_name, *port, pid,
