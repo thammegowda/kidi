@@ -59,6 +59,17 @@ speech:
 # Curated catalog of agentic-capable models and the weight / KV-cache precisions each supports.
 # Drives the Web UI model & precision dropdowns and `/model`; users can still enter any custom `@owner/model` or path.
 models:
+  - id: "@thammegowda/Inkling-2-Mini-pi-adapted-vq3dc"
+    name: Inkling-2 Mini (pi-adapted, vq3dc)
+    family: inkling2
+    description: Pre-packed 8.2 GiB VQ3D-compact Inkling-2 Mini with pi agent adapter & Q4 vision
+    precisions: [auto, vq3d-compact, checkpoint]
+    kv_cache_precisions: [auto, vq3d, vq4d, int8, bf16]
+    default_precision: vq3d-compact
+    default_kv_cache_precision: vq3d
+    supports_mtp: true
+    supports_vision: true
+
   - id: "@thinkingmachines/Inkling-2-Mini"
     name: Inkling-2 Mini
     family: inkling2
@@ -68,7 +79,7 @@ models:
     default_precision: vq3d-compact
     default_kv_cache_precision: vq3d
     supports_mtp: true
-    supports_vision: false
+    supports_vision: true
 
   - id: "@google/gemma-4-E2B-it-qat-mobile-transformers"
     name: Gemma 4 E2B (QAT Mobile)

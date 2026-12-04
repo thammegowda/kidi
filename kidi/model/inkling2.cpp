@@ -511,6 +511,24 @@ auto Inkling2Impl::vq_checkpoint(const YAML::Node& config, const checkpoint::Wei
                 result.emplace(prefix + ".scales", w.scales);
                 result.emplace(prefix + ".global", w.global);
             }
+        // Pack 2D vision linear weights as Q4-g32-MSE (~174 MiB vs 607 MiB BF16) while keeping small vision tensors verbatim.
+        constexpr std::string_view VISION_PREFIX = "model.visual.";
+        constexpr std::string_view Q4_VISION_PREFIX = "kidi.q4.vision.";
+        for (const auto& name : weights.names()) {
+            if (!name.starts_with(VISION_PREFIX)) continue;
+            auto t = require(weights.tensor(name));
+            const auto suffix = name.substr(VISION_PREFIX.size());
+            if (t.dimensions() == 2 && (t.dtype() == DType::BF16 || t.dtype() == DType::F32) &&
+                t.size(1) % 32 == 0 && suffix.ends_with(".weight") &&
+                suffix.find("embeddings.") == std::string_view::npos) {
+                auto packed = pack_q4_mse(t, 32);
+                const auto qprefix = std::string(Q4_VISION_PREFIX) + suffix;
+                result.emplace(qprefix + ".values", std::move(packed.values));
+                result.emplace(qprefix + ".scales", std::move(packed.scales));
+            } else {
+                result.emplace(name, std::move(t));
+            }
+        }
         return result;
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
