@@ -1177,12 +1177,12 @@ auto Context::packed_linear(const Tensor& input, const Tensor& weight, const Ten
         throw Failure({ErrorCode::UNSUPPORTED, std::string(core::to_string(impl_->precision)) +
                                                    " is not implemented for packed projections on this device"});
     const std::array<std::int64_t, 3> attributes{bits, group_size, std::bit_cast<std::int32_t>(output_scale)};
-    const auto output_dtype =
-        (device().kind == tensor::DeviceKind::CUDA || device().kind == tensor::DeviceKind::A_GPU) && bits == 8 &&
-                input.dtype() == tensor::DType::BF16 && input_scale == 0.F && output_scale == 0.F &&
-                (!bound_zero || !bound_zero->defined())
-            ? input.dtype()
-            : tensor::DType::F32;
+    const auto output_dtype = ((device().kind == tensor::DeviceKind::CUDA && bits == 8) ||
+                               (device().kind == tensor::DeviceKind::A_GPU && (bits == 2 || bits == 4 || bits == 8))) &&
+                                      input.dtype() == tensor::DType::BF16 && input_scale == 0.F &&
+                                      output_scale == 0.F && (!bound_zero || !bound_zero->defined())
+                                  ? input.dtype()
+                                  : tensor::DType::F32;
     if (bound_zero && bound_zero->defined())
         return impl_->run({Operation::PACKED_LINEAR, attributes, output_dtype, input_scale},
                           {&input, &weight, &scales, bound_zero});

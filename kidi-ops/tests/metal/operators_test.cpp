@@ -891,6 +891,37 @@ TEST_F(FusedMetalTest, Bf16ActivationsMatchCpu) {
         expect_close(y_gpu, host({tokens, 256}, expected), 1e-2F);
     }
 
+    // 2b. Packed INT4 linear with F16 scales on BF16 input -> BF16 output (T=1 GEMV + T=8 GEMM).
+    for (const std::int64_t tokens : {1, 8}) {
+        const auto [in_cpu, in_gpu_f32] = pair({tokens, 128}, 0.5F);
+        const auto in_bf_cpu = bf16_cpu(in_cpu);
+        const auto w_dense = host({64, 128}, random_values(64 * 128, random, 0.3F));
+        const auto packed = require(ops::pack_weight(w_dense, 4, 32));
+        const auto scales_f16 = cpu.cast(packed.scales, DType::F16);
+        const auto scales_round = cpu.cast(scales_f16, DType::F32);
+        const auto w_gpu = require(packed.values.to(Device::apple_gpu()));
+        const auto s_gpu = require(scales_f16.to(Device::apple_gpu()));
+        const auto y_gpu = gpu.packed_linear(bf16_gpu(in_gpu_f32), w_gpu, s_gpu, 4, 32);
+        EXPECT_EQ(y_gpu.dtype(), DType::BF16);
+        const auto x_vals = require(in_bf_cpu.data<float>());
+        const auto w_bytes = require(packed.values.data<std::uint8_t>());
+        const auto s_vals = require(scales_round.data<float>());
+        std::vector<float> expected(static_cast<std::size_t>(tokens * 64), 0.F);
+        for (std::int64_t t = 0; t < tokens; ++t)
+            for (std::int64_t col = 0; col < 64; ++col) {
+                double acc = 0.0;
+                for (std::int64_t k = 0; k < 128; ++k) {
+                    const std::uint8_t byte = w_bytes[static_cast<std::size_t>(col * 64 + k / 2)];
+                    int q = (byte >> ((k & 1) * 4)) & 0x0F;
+                    if (q & 8) q -= 16;
+                    acc += static_cast<double>(x_vals[static_cast<std::size_t>(t * 128 + k)]) * q *
+                           s_vals[static_cast<std::size_t>(col * 4 + k / 32)];
+                }
+                expected[static_cast<std::size_t>(t * 64 + col)] = static_cast<float>(acc);
+            }
+        expect_close(y_gpu, host({tokens, 64}, expected), 2e-2F);
+    }
+
     // 3. Mixed BF16 + F32 residual_mix, blend_prologue/epilogue (BF16), l2_clip (BF16).
     const auto [s0_c, s0_g] = pair({3, 64}, 0.5F);
     const auto [s1_c, s1_g] = pair({3, 64}, 0.5F);
