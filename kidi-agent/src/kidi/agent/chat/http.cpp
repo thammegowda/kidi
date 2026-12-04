@@ -1,3 +1,4 @@
+#include "kidi/agent/chat/repetition.h"
 #include "kidi/agent/chat/transport.h"
 
 #include <httplib.h>
@@ -17,6 +18,9 @@ public:
     bool done = false, started = false;
     std::size_t text_bytes = 0;
     std::string data;
+    RepetitionDetector reasoning_loop{RepetitionDetector::Stream::REASONING};
+    RepetitionDetector content_loop{RepetitionDetector::Stream::CONTENT};
+    std::map<std::size_t, RepetitionDetector> tool_loops;
 
     auto event(const ChatClientOptions& options) -> Result<void> {
         if (data.empty()) return {};
@@ -46,14 +50,24 @@ public:
             const auto& text = delta[key].get_ref<const std::string&>();
             if ((text_bytes += text.size()) > options.max_response_bytes) return invalid("response too large");
             message[key].get_ref<std::string&>() += text;
-            if (!text.empty()) options.on_delta(text, std::string_view(key) == "reasoning_content");
+            const bool thinking = std::string_view(key) == "reasoning_content";
+            auto& detector = thinking ? reasoning_loop : content_loop;
+            if (const auto loop = detector.append(text); loop) {
+                return std::unexpected(
+                    Error{ErrorCode::RUNTIME, std::string(REPETITION_LOOP_MARKER) + " in " +
+                                                  (thinking ? "reasoning" : "reply") + " (" +
+                                                  std::to_string(loop->period) + "-byte span repeated " +
+                                                  std::to_string(loop->repeats) + " times); stopped generation"});
+            }
+            if (!text.empty()) options.on_delta(text, thinking);
         }
         if (delta.contains("tool_calls") && !delta["tool_calls"].is_null()) {
             if (!delta["tool_calls"].is_array()) return invalid("invalid tool calls");
             for (const auto& fragment : delta["tool_calls"]) {
                 if (!fragment.is_object() || !fragment.contains("index") || !fragment["index"].is_number_unsigned())
                     return invalid("invalid tool call index");
-                auto& call = calls[fragment["index"].get<std::size_t>()];
+                const auto idx = fragment["index"].get<std::size_t>();
+                auto& call = calls[idx];
                 if (call.is_null())
                     call = {{"id", ""}, {"type", "function"}, {"function", {{"name", ""}, {"arguments", ""}}}};
                 if (fragment.contains("type") && fragment["type"] != "function") return invalid("invalid tool type");
@@ -67,11 +81,22 @@ public:
                     for (const auto* field : {"name", "arguments"}) {
                         if (!function.contains(field)) continue;
                         if (!function[field].is_string()) return invalid("invalid function field");
-                        if ((text_bytes += function[field].get_ref<const std::string&>().size()) >
-                            options.max_response_bytes)
+                        const auto& piece = function[field].get_ref<const std::string&>();
+                        if ((text_bytes += piece.size()) > options.max_response_bytes)
                             return invalid("response too large");
-                        call["function"][field].get_ref<std::string&>() +=
-                            function[field].get_ref<const std::string&>();
+                        call["function"][field].get_ref<std::string&>() += piece;
+                        if (std::string_view(field) == "arguments") {
+                            auto& detector =
+                                tool_loops.try_emplace(idx, RepetitionDetector::Stream::TOOL_ARGUMENTS).first->second;
+                            if (const auto loop = detector.append(piece); loop) {
+                                return std::unexpected(
+                                    Error{ErrorCode::RUNTIME, std::string(REPETITION_LOOP_MARKER) +
+                                                                  " in tool arguments (" +
+                                                                  std::to_string(loop->period) + "-byte span repeated " +
+                                                                  std::to_string(loop->repeats) +
+                                                                  " times); stopped generation"});
+                            }
+                        }
                     }
                 }
             }

@@ -453,6 +453,9 @@ private:
         if (event.kind == EventKind::COMPACT_FINISH) {
             broadcast("compact", {{"started", false}, {"detail", event.detail}});
         }
+        if (event.kind == EventKind::REPETITION_RETRY) {
+            broadcast("repetition_retry", {{"detail", event.detail}});
+        }
     }
 
     auto approve(const ToolSpec& spec, const ToolCall& call, bool unsandboxed) -> Result<Approval> {

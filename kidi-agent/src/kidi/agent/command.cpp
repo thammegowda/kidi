@@ -430,6 +430,8 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
             terminal.write("[context] Compacting conversation...\n", TerminalTone::CONTEXT);
         if (event.kind == EventKind::COMPACT_FINISH)
             terminal.write("[context] " + terminal_text(event.detail) + "\n", TerminalTone::CONTEXT);
+        if (event.kind == EventKind::REPETITION_RETRY)
+            terminal.write("[agent] " + terminal_text(event.detail) + "; retrying...\n", TerminalTone::WARNING);
     };
     // Fixed-width fields first so live updates do not shift the bar; the changing phase goes last.
     const auto show_status = [&](const SessionStatus& status, std::string_view phase) {

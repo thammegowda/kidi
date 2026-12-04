@@ -1,4 +1,5 @@
 #include "kidi/agent/agent.h"
+#include "kidi/agent/chat/repetition.h"
 
 #include <algorithm>
 #include <set>
@@ -374,6 +375,7 @@ auto run_turn(const Provider& provider, std::span<const Tool> tools, std::vector
         history.push_back(std::move(user));
     }
     bool nudged = false;
+    bool repetition_retried = false;
     std::vector<Message> nudge_request;
     for (; turn.model_calls < options.max_model_calls;) {
         if (stop.stop_requested()) return std::unexpected(Error{ErrorCode::RUNTIME, "cancelled"});
@@ -388,12 +390,12 @@ auto run_turn(const Provider& provider, std::span<const Tool> tools, std::vector
             const bool has_older =
                 std::ranges::count_if(history, [](const Message& message) { return message.role != Role::SYSTEM; }) > 1;
             if (has_older && (usage->prompt_tokens >= *budget * 9 / 10 || bytes >= options.max_history_bytes * 3 / 4)) {
-                const bool nudge = !nudge_request.empty();
+                const auto nudge_text = nudge_request.empty() ? std::string{} : nudge_request.back().content;
                 if (auto result = compact(); !result) return std::unexpected(result.error());
                 bytes = history_bytes(history);
-                if (nudge) {
+                if (!nudge_text.empty()) {
                     nudge_request = history;
-                    nudge_request.push_back({.role = Role::USER, .content = options.continue_prompt});
+                    nudge_request.push_back({.role = Role::USER, .content = nudge_text});
                 }
             }
             if (!has_older && usage->prompt_tokens >= *budget)
@@ -409,7 +411,22 @@ auto run_turn(const Provider& provider, std::span<const Tool> tools, std::vector
         ++turn.model_calls;
         auto reply = nudge_request.empty() ? provider(history, specs, stop) : provider(nudge_request, specs, stop);
         nudge_request.clear();
-        if (!reply) return std::unexpected(reply.error());
+        if (!reply) {
+            if (!repetition_retried && !stop.stop_requested() && turn.model_calls < options.max_model_calls &&
+                chat::is_repetition_loop_error(reply.error())) {
+                repetition_retried = true;
+                if (callbacks.observe)
+                    callbacks.observe({.kind = EventKind::REPETITION_RETRY, .detail = reply.error().message});
+                nudge_request = history;
+                nudge_request.push_back(
+                    {.role = Role::USER,
+                     .content = "Your previous response got stuck in a repetition loop and was stopped. "
+                                "Continue concisely from the conversation above without repeating yourself."});
+                continue;
+            }
+            return std::unexpected(reply.error());
+        }
+        repetition_retried = false;
         if (stop.stop_requested()) return std::unexpected(Error{ErrorCode::RUNTIME, "cancelled"});
         if (reply->role != Role::ASSISTANT || !reply->tool_call_id.empty())
             return invalid("provider must return an assistant message");

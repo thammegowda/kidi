@@ -36,8 +36,9 @@ struct AttentionI8Geometry {
 auto encode_quantize_cache_vq(CommandBatch& batch, const tensor::Tensor& input, const tensor::Tensor& positions,
                               tensor::Tensor& cache, tensor::Tensor& scales) -> Result<void>;
 /// Relative attention over Hadamard-rotated VQ3D/VQ4D U8 KV caches (width == 128), with 16-way split-KV decode.
-auto encode_relative_attention_vq(CommandBatch& batch, std::span<const std::int64_t> attributes, TensorInputs inputs,
-                                  tensor::Tensor& output, tensor::Tensor* scratch) -> Result<void>;
+auto encode_relative_attention_vq(CommandBatch& batch, std::span<const std::int64_t> attributes,
+                                  runtime::TensorInputs inputs, tensor::Tensor& output, tensor::Tensor* scratch)
+    -> Result<void>;
 auto encode_relative_attention_mpp(CommandBatch& batch, std::span<const std::int64_t> attributes,
                                    runtime::TensorInputs inputs, tensor::Tensor& output) -> Result<bool>;
 auto encode_attention_i8_mpp(CommandBatch& batch, const AttentionI8Geometry& geometry, runtime::TensorInputs inputs,

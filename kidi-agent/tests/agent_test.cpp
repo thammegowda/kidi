@@ -1,4 +1,5 @@
 #include "kidi/agent/agent.h"
+#include "kidi/agent/chat/repetition.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -670,6 +671,38 @@ TEST(Agent, ToolImagesBatchWindowCompactionAndNonVision) {
     huge_check.vision = true;
     std::vector<Message> huge_hist;
     ASSERT_TRUE(run_turn(huge_check, std::span(&snap, 1), huge_hist, "check huge"));
+}
+
+TEST(Agent, RetriesOnceOnRepetitionLoopThenStops) {
+    int calls = 0;
+    std::vector<Event> events;
+    Callbacks callbacks{.observe = [&](const Event& e) { events.push_back(e); }};
+    Provider recovers = [&](std::span<const Message> messages, auto, std::stop_token) -> Result<Message> {
+        if (++calls == 1)
+            return std::unexpected(Error{ErrorCode::RUNTIME, std::string(chat::REPETITION_LOOP_MARKER) + " in reasoning"});
+        EXPECT_NE(messages.back().content.find("repetition loop"), std::string::npos);
+        return Message{.role = Role::ASSISTANT, .content = "fixed handler"};
+    };
+    std::vector<Message> history;
+    const auto ok = run_turn(recovers, {}, history, "fix click handler", {}, callbacks);
+    ASSERT_TRUE(ok) << ok.error().message;
+    EXPECT_EQ(ok->text, "fixed handler");
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(history.size(), 2u) << "transient retry nudge must not be persisted in history";
+    EXPECT_EQ(std::ranges::count_if(events, [](const Event& e) { return e.kind == EventKind::REPETITION_RETRY; }), 1);
+
+    // A second consecutive repetition loop stops cleanly instead of retrying forever.
+    int stuck_calls = 0;
+    Provider stuck = [&](auto, auto, std::stop_token) -> Result<Message> {
+        ++stuck_calls;
+        return std::unexpected(Error{ErrorCode::RUNTIME, std::string(chat::REPETITION_LOOP_MARKER) + " in reasoning"});
+    };
+    std::vector<Message> stuck_history;
+    const auto failed = run_turn(stuck, {}, stuck_history, "fix click handler");
+    ASSERT_FALSE(failed);
+    EXPECT_TRUE(chat::is_repetition_loop_error(failed.error()));
+    EXPECT_EQ(stuck_calls, 2);
+    EXPECT_EQ(stuck_history.size(), 1u);
 }
 
 } // namespace

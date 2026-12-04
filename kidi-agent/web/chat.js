@@ -642,4 +642,12 @@ on('setup_open', onSetupOpen);
 on('setup_done', onSetupDone);
 on('notice', ({text, kind}) => notice(text, kind));
 on('compact', ({started, detail}) => notice(started ? 'Compacting the conversation…' : detail, 'context'));
+on('repetition_retry', ({detail}) => {
+  if (segment?.thinking) {
+    segment.thinking.details.open = false;
+    segment.thinking.summary.textContent = 'Thinking (stopped: repetition loop)';
+  }
+  segment = null;
+  notice(`${detail || 'Repetition loop detected'}; retrying…`, 'warning');
+});
 on('done', onDone);

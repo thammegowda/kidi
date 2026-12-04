@@ -124,7 +124,15 @@ struct RunOptions {
     std::size_t max_summary_calls = 16;
 };
 
-enum class EventKind { MODEL_START, TOOL_START, TOOL_FINISH, ATTACHMENT, COMPACT_START, COMPACT_FINISH };
+enum class EventKind {
+    MODEL_START,
+    TOOL_START,
+    TOOL_FINISH,
+    ATTACHMENT,
+    COMPACT_START,
+    COMPACT_FINISH,
+    REPETITION_RETRY
+};
 
 struct Event {
     EventKind kind;
