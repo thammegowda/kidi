@@ -43,22 +43,7 @@ auto complete_length(std::FILE* file, std::uintmax_t size) -> std::optional<std:
 } // namespace
 
 auto transcript_message(const Message& message) -> Json {
-    const char* role = "system";
-    switch (message.role) {
-        case Role::SYSTEM:
-            role = "system";
-            break;
-        case Role::USER:
-            role = "user";
-            break;
-        case Role::ASSISTANT:
-            role = "assistant";
-            break;
-        case Role::TOOL:
-            role = "tool";
-            break;
-    }
-    Json record{{"type", "message"}, {"role", role}, {"content", message.content}};
+    Json record{{"type", "message"}, {"role", to_string(message.role)}, {"content", message.content}};
     if (!message.reasoning_content.empty()) record["reasoning_content"] = message.reasoning_content;
     if (!message.tool_call_id.empty()) record["tool_call_id"] = message.tool_call_id;
     if (message.is_summary) record["is_summary"] = true;
@@ -163,13 +148,10 @@ auto Transcript::read(const std::filesystem::path& path, std::vector<Json>& reco
 }
 
 auto message_from_record(const Json& record) -> Result<Message> {
-    static constexpr std::pair<std::string_view, Role> ROLES[] = {
-        {"system", Role::SYSTEM}, {"user", Role::USER}, {"assistant", Role::ASSISTANT}, {"tool", Role::TOOL}};
-    const auto role = record.value("role", "");
-    const auto found = std::ranges::find(ROLES, role, &std::pair<std::string_view, Role>::first);
-    if (found == std::end(ROLES) || !record.contains("content") || !record["content"].is_string())
+    const auto role = core::parse_enum<Role>(record.value("role", ""));
+    if (!role || !record.contains("content") || !record["content"].is_string())
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "transcript: invalid message record"});
-    Message message{.role = found->second, .content = record["content"].get<std::string>()};
+    Message message{.role = *role, .content = record["content"].get<std::string>()};
     message.reasoning_content = record.value("reasoning_content", "");
     message.tool_call_id = record.value("tool_call_id", "");
     message.is_summary = record.value("is_summary", false);

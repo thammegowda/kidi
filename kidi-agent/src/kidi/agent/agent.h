@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kidi/core/enum.h"
 #include "kidi/core/error.h"
 
 #include <nlohmann/json.hpp>
@@ -26,9 +27,9 @@ inline auto failure(ErrorCode code, std::string message) -> std::unexpected<Erro
 
 inline auto cancelled() -> std::unexpected<Error> { return failure(ErrorCode::RUNTIME, "cancelled"); }
 
-enum class Role { SYSTEM, USER, ASSISTANT, TOOL };
-enum class Capability { READ, WRITE, EXECUTE, NETWORK, CUSTOM };
-enum class Access { DENY, ASK, ALLOW };
+KIDI_DEFINE_ENUM(Role, SYSTEM, USER, ASSISTANT, TOOL);
+KIDI_DEFINE_ENUM(Capability, READ, WRITE, EXECUTE, NETWORK, CUSTOM);
+KIDI_DEFINE_ENUM(Access, DENY, ASK, ALLOW);
 
 struct ToolCall {
     std::string id;

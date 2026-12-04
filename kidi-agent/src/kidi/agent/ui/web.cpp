@@ -118,25 +118,6 @@ auto written_path(const liteapp::workspace::Workspace& workspace, const Json& ar
     return *path;
 }
 
-auto capability_name(Capability cap) -> std::string_view {
-    switch (cap) {
-    case Capability::READ: return "read";
-    case Capability::WRITE: return "write";
-    case Capability::EXECUTE: return "execute";
-    case Capability::NETWORK: return "network";
-    }
-    return "unknown";
-}
-
-auto access_name(Access access) -> std::string_view {
-    switch (access) {
-    case Access::ALLOW: return "allow";
-    case Access::ASK: return "ask";
-    case Access::DENY: return "deny";
-    }
-    return "deny";
-}
-
 class WebAgent {
 public:
     WebAgent(SessionOptions options, Speech speech, liteapp::workspace::Workspace workspace, WebController controller)
@@ -956,10 +937,12 @@ private:
         for (const auto& tool : *active_tools) {
             const auto access = effective_perms.access(tool.capability);
             const bool granted = grants.contains(tool.spec.name);
+            const auto access_label =
+                granted && access == Access::ASK ? std::string_view("granted") : to_string(access);
             items.push_back({{"name", tool.spec.name},
                              {"description", clip(tool.spec.description, 240)},
-                             {"capability", std::string(capability_name(tool.capability))},
-                             {"access", granted && access == Access::ASK ? "granted" : std::string(access_name(access))},
+                             {"capability", to_string(tool.capability)},
+                             {"access", access_label},
                              {"granted", granted}});
         }
         return JsonValue{{"mode", session_->mode()}, {"grants", grants}, {"tools", std::move(items)}};
