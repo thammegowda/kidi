@@ -869,6 +869,8 @@ inline void vq_group_dot_const_multi(uint4 w4, const device float* xb0, const de
 
 // Expert-grouped small-batch (verify) VQ MoE gated projection (tile_size <= 4):
 // reads each active expert's codes/scales once across colliding tokens in the verify block.
+// Supports 128, 256, or 512 threads (1, 2, or 4 k-slices x 128 rows) so devices with lower
+// maxTotalThreadsPerThreadgroup still execute the verify path.
 template <typename Out>
 kernel void vq_tiled_verify_gated_impl(device const float* x_rot [[buffer(0)]], device const uchar* values [[buffer(1)]],
                                        device const uchar* scales [[buffer(2)]],
@@ -877,6 +879,7 @@ kernel void vq_tiled_verify_gated_impl(device const float* x_rot [[buffer(0)]], 
                                        device Out* output [[buffer(6)]], constant VqGeometry& geom [[buffer(7)]],
                                        uint2 group [[threadgroup_position_in_grid]],
                                        uint tid [[thread_index_in_threadgroup]],
+                                       uint2 tg_size [[threads_per_threadgroup]],
                                        uint lane [[thread_index_in_simdgroup]]) {
     const uint half_blocks = geom.rows / 128u;
     const uint pairs = geom.tokens * geom.top;
@@ -895,6 +898,7 @@ kernel void vq_tiled_verify_gated_impl(device const float* x_rot [[buffer(0)]], 
     threadgroup float had_buf[128];
     threadgroup float had_out[128];
 
+    const uint k_slices = tg_size.x >> 7;
     const uint k_id = tid >> 7;
     const uint sub_tid = tid & 127u;
     const uint blocks = geom.rows / 64u;
@@ -912,12 +916,12 @@ kernel void vq_tiled_verify_gated_impl(device const float* x_rot [[buffer(0)]], 
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     if (count == 1u) {
-        for (uint g = k_id; g < geom.n_groups; g += 4u) {
+        for (uint g = k_id; g < geom.n_groups; g += k_slices) {
             const float d = vq_group_dot_const(blk_vals + ulong(g) * 1024ul, x0 + ulong(g) * g_elems, lut);
             a0 = fma(d, float(blk_scales[ulong(g) * 64ul]), a0);
         }
     } else if (count == 2u) {
-        for (uint g = k_id; g < geom.n_groups; g += 4u) {
+        for (uint g = k_id; g < geom.n_groups; g += k_slices) {
             const uint4 w4 = *reinterpret_cast<const device uint4*>(blk_vals + ulong(g) * 1024ul);
             const float sc = float(blk_scales[ulong(g) * 64ul]);
             const ulong off = ulong(g) * g_elems;
@@ -927,7 +931,7 @@ kernel void vq_tiled_verify_gated_impl(device const float* x_rot [[buffer(0)]], 
             a1 = fma(d1, sc, a1);
         }
     } else if (count == 3u) {
-        for (uint g = k_id; g < geom.n_groups; g += 4u) {
+        for (uint g = k_id; g < geom.n_groups; g += k_slices) {
             const uint4 w4 = *reinterpret_cast<const device uint4*>(blk_vals + ulong(g) * 1024ul);
             const float sc = float(blk_scales[ulong(g) * 64ul]);
             const ulong off = ulong(g) * g_elems;
@@ -938,7 +942,7 @@ kernel void vq_tiled_verify_gated_impl(device const float* x_rot [[buffer(0)]], 
             a2 = fma(d2, sc, a2);
         }
     } else {
-        for (uint g = k_id; g < geom.n_groups; g += 4u) {
+        for (uint g = k_id; g < geom.n_groups; g += k_slices) {
             const uint4 w4 = *reinterpret_cast<const device uint4*>(blk_vals + ulong(g) * 1024ul);
             const float sc = float(blk_scales[ulong(g) * 64ul]);
             const ulong off = ulong(g) * g_elems;
@@ -959,7 +963,9 @@ kernel void vq_tiled_verify_gated_impl(device const float* x_rot [[buffer(0)]], 
         if (k_id > 0u) red[k_id - 1u][sub_tid] = acc_m;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (k_id == 0u) {
-            float v = (acc_m + red[0][sub_tid] + red[1][sub_tid] + red[2][sub_tid]) * gs;
+            float sum = acc_m;
+            for (uint k = 1u; k < k_slices; ++k) sum += red[k - 1u][sub_tid];
+            float v = sum * gs;
             for (uint dist = 1; dist < 32; dist <<= 1) {
                 const float partner = simd_shuffle_xor(v, dist);
                 v = (lane & dist) ? (partner - v) : (v + partner);
@@ -985,19 +991,21 @@ kernel void vq_tiled_verify_gated_impl(device const float* x_rot [[buffer(0)]], 
 }
 template [[host_name("vq_tiled_verify_gated")]] kernel void vq_tiled_verify_gated_impl<float>(
     device const float*, device const uchar*, device const uchar*, device const float*, device const uint*,
-    device const float*, device float*, constant VqGeometry&, uint2, uint, uint);
+    device const float*, device float*, constant VqGeometry&, uint2, uint, uint2, uint);
 template [[host_name("vq_tiled_verify_gated_bf16")]] kernel void vq_tiled_verify_gated_impl<bfloat>(
     device const float*, device const uchar*, device const uchar*, device const float*, device const uint*,
-    device const float*, device bfloat*, constant VqGeometry&, uint2, uint, uint);
+    device const float*, device bfloat*, constant VqGeometry&, uint2, uint, uint2, uint);
 
 // Expert-grouped small-batch (verify) VQ MoE down projection (tile_size <= 4):
-// 256 threads = 4 k-slices x 64 rows, writes global-scaled FP32 pair partials for vq_reduce_expert_rows_had64_f32.
+// 64, 128, or 256 threads (1, 2, or 4 k-slices x 64 rows), writes global-scaled FP32 pair partials for
+// vq_reduce_expert_rows_had64_f32.
 kernel void vq_tiled_verify_down(device const float* x_rot [[buffer(0)]], device const uchar* values [[buffer(1)]],
                                  device const uchar* scales [[buffer(2)]],
                                  device const float* global_scale [[buffer(3)]], device const uint* work [[buffer(4)]],
                                  device float* pair_out [[buffer(5)]], constant VqGeometry& geom [[buffer(6)]],
                                  uint2 group [[threadgroup_position_in_grid]],
-                                 uint tid [[thread_index_in_threadgroup]]) {
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint2 tg_size [[threads_per_threadgroup]]) {
     const uint blocks = geom.rows / 64u;
     const uint pairs = geom.tokens * geom.top;
     const device uint* tiles = work + pairs;
@@ -1013,6 +1021,7 @@ kernel void vq_tiled_verify_down(device const float* x_rot [[buffer(0)]], device
 
     threadgroup float red[3][64];
 
+    const uint k_slices = tg_size.x >> 6;
     const uint k_id = tid >> 6;
     const uint r = tid & 63u;
     const uint blk = group.x;
@@ -1028,12 +1037,12 @@ kernel void vq_tiled_verify_down(device const float* x_rot [[buffer(0)]], device
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     if (count == 1u) {
-        for (uint g = k_id; g < geom.n_groups; g += 4u) {
+        for (uint g = k_id; g < geom.n_groups; g += k_slices) {
             const float d = vq_group_dot_const(blk_vals + ulong(g) * 1024ul, x0 + ulong(g) * g_elems, lut);
             a0 = fma(d, float(blk_scales[ulong(g) * 64ul]), a0);
         }
     } else if (count == 2u) {
-        for (uint g = k_id; g < geom.n_groups; g += 4u) {
+        for (uint g = k_id; g < geom.n_groups; g += k_slices) {
             const uint4 w4 = *reinterpret_cast<const device uint4*>(blk_vals + ulong(g) * 1024ul);
             const float sc = float(blk_scales[ulong(g) * 64ul]);
             const ulong off = ulong(g) * g_elems;
@@ -1043,7 +1052,7 @@ kernel void vq_tiled_verify_down(device const float* x_rot [[buffer(0)]], device
             a1 = fma(d1, sc, a1);
         }
     } else if (count == 3u) {
-        for (uint g = k_id; g < geom.n_groups; g += 4u) {
+        for (uint g = k_id; g < geom.n_groups; g += k_slices) {
             const uint4 w4 = *reinterpret_cast<const device uint4*>(blk_vals + ulong(g) * 1024ul);
             const float sc = float(blk_scales[ulong(g) * 64ul]);
             const ulong off = ulong(g) * g_elems;
@@ -1054,7 +1063,7 @@ kernel void vq_tiled_verify_down(device const float* x_rot [[buffer(0)]], device
             a2 = fma(d2, sc, a2);
         }
     } else {
-        for (uint g = k_id; g < geom.n_groups; g += 4u) {
+        for (uint g = k_id; g < geom.n_groups; g += k_slices) {
             const uint4 w4 = *reinterpret_cast<const device uint4*>(blk_vals + ulong(g) * 1024ul);
             const float sc = float(blk_scales[ulong(g) * 64ul]);
             const ulong off = ulong(g) * g_elems;
@@ -1074,7 +1083,11 @@ kernel void vq_tiled_verify_down(device const float* x_rot [[buffer(0)]], device
         const uint pm = (m == 0u) ? p0 : (m == 1u) ? p1 : (m == 2u) ? p2 : p3;
         if (k_id > 0u) red[k_id - 1u][r] = acc_m;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (k_id == 0u) pair_out[ulong(pm) * geom.rows + row] = (acc_m + red[0][r] + red[1][r] + red[2][r]) * gs;
+        if (k_id == 0u) {
+            float sum = acc_m;
+            for (uint k = 1u; k < k_slices; ++k) sum += red[k - 1u][r];
+            pair_out[ulong(pm) * geom.rows + row] = sum * gs;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }

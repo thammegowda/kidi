@@ -1414,14 +1414,14 @@ kernel void markov_fold_argmax_part_impl(device const float* state_latent [[buff
     float best = -INFINITY;
     int token = INT_MAX;
     bool invalid = false;
-    const bool aligned32 = (geom.rank & 31u) == 0u;
+    const bool aligned128 = (geom.rank & 127u) == 0u;
 
     for (uint pass = 0u; pass < 4u; ++pass) {
         const uint v = tg_id * 128u + pass * 32u + simd * 4u + sub;
         if (v < geom.vocab) {
             const device char4* w4 = reinterpret_cast<const device char4*>(fold_values + ulong(v) * geom.rank);
             float acc = 0.0f;
-            if (aligned32) {
+            if (aligned128) {
                 for (uint base = 0u; base < r4; base += 32u) {
                     const uint c4 = base + sl * 4u;
                     const uint4 raw = *reinterpret_cast<const device uint4*>(w4 + c4);

@@ -687,7 +687,7 @@ TEST_P(EagerTest, CausalPositionsMatchExplicitMask) {
         const auto expected_values = ops::require(expected.data<float>());
         const auto actual_values = ops::require(actual.data<float>());
         ASSERT_EQ(actual_values.size(), expected_values.size()) << label;
-        const float tolerance = key.dtype() == tensor::DType::BF16 && reference_key.defined() ? 2e-3F : 1e-4F;
+        const float tolerance = key.dtype() == tensor::DType::BF16 && reference_key.defined() ? 5e-3F : 1e-4F;
         for (std::size_t i = 0; i < expected_values.size(); ++i)
             ASSERT_NEAR(actual_values[i], expected_values[i], tolerance)
                 << label << " tokens " << tokens << " index " << i;

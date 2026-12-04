@@ -533,8 +533,13 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
                 if (status) status = bind(encoder, output, 6);
                 if (!status) return status;
                 [encoder setBytes:&geom length:sizeof(geom) atIndex:7];
+                const NSUInteger max_tg = (*pipe).maxTotalThreadsPerThreadgroup;
+                if (max_tg < 128u)
+                    return std::unexpected(
+                        Error{ErrorCode::RUNTIME, "Metal vq_tiled_verify_gated requires >= 128 threads/threadgroup"});
+                const NSUInteger tg = max_tg >= 512u ? 512u : max_tg >= 256u ? 256u : 128u;
                 [encoder dispatchThreadgroups:MTLSizeMake((rows / 2) / 64, m_tiles, 1)
-                        threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                        threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
                 return {};
             }
             auto pipe = vq_pipeline("vq_tiled_verify_down", static_cast<std::uint32_t>(dim));
@@ -548,8 +553,13 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
             if (status) status = bind(encoder, pair_scratch, 5);
             if (!status) return status;
             [encoder setBytes:&geom length:sizeof(geom) atIndex:6];
+            const NSUInteger max_tg = (*pipe).maxTotalThreadsPerThreadgroup;
+            if (max_tg < 64u)
+                return std::unexpected(
+                    Error{ErrorCode::RUNTIME, "Metal vq_tiled_verify_down requires >= 64 threads/threadgroup"});
+            const NSUInteger tg = max_tg >= 256u ? 256u : max_tg >= 128u ? 128u : 64u;
             [encoder dispatchThreadgroups:MTLSizeMake(rows / 64, m_tiles, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
             auto reduce =
                 vq_pipeline(out_bf16 ? "vq_reduce_expert_rows_had64_f32_bf16" : "vq_reduce_expert_rows_had64_f32",
                             static_cast<std::uint32_t>(dim));

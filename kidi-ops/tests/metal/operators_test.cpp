@@ -978,7 +978,7 @@ TEST_F(FusedMetalTest, Bf16ActivationsMatchCpu) {
 
 TEST_F(FusedMetalTest, MarkovDraftMatchesCpuReference) {
     // Exercises fused Metal GPU Markov drafting (RNN update + INT8 fold GEMV + base logits + bias + argmax)
-    // across both BF16 and F32 base_logits and multiple ranks (general and 32-aligned coalesced path).
+    // across both BF16 and F32 base_logits and multiple ranks (general and 128-aligned coalesced path).
     for (const auto rank : {std::int64_t{64}, std::int64_t{256}}) {
         for (const auto base_dtype : {DType::BF16, DType::F32}) {
             SCOPED_TRACE(std::string("rank=") + std::to_string(rank) + (base_dtype == DType::BF16 ? " BF16" : " F32"));
