@@ -25,8 +25,11 @@ struct FlashAttentionArgs {
     FlashView sink;
     FlashView gate;
     /// INT8 key and value caches: F32 scales [rows, width / 32], one per 32 columns.
+    /// VQ3D/VQ4D caches: U8 codes + F16/F32 scales [rows, key_heads * 2], with `vq_mode` (2=VQ4D, 3=VQ3D) and `vq_codebook`.
     FlashView key_scales;
     FlashView value_scales;
+    const float* vq_codebook = nullptr;
+    int vq_mode = 0;
     bool has_mask = false;
     bool has_relative = false;
     std::int64_t batches = 1;

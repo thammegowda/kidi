@@ -1508,9 +1508,12 @@ auto Inkling2Impl::attention(std::int32_t layer, const std::array<Tensor, 3>& in
     v = convolve(v, cache.value_conv, lw.v_sconv, v_taps, conv_slot, tail_slots, conv_scale, {}, {},
                  cache.record_rewind ? &cache.rewind_inputs[1] : nullptr, fuse_kv_conv);
     q = context.l2_clip(context.reshape(q, {T, heads_, head_width_}), lw.q_l2_clip, qk_clip_);
-    const bool fuse_kv_norm = cache.key_scales.defined() && cache.key.dtype() == DType::I8 &&
-                              device().kind == tensor::DeviceKind::A_GPU && head_width_ <= 256 &&
-                              head_width_ % 32 == 0 && (kv / static_cast<std::int64_t>(cache.key_scales.size(1))) == 32;
+    const bool vq_kv = cache.key.dtype() == DType::U8 || cache.table_kv_mode >= 2;
+    const bool fuse_kv_norm =
+        cache.key_scales.defined() &&
+        ((cache.key.dtype() == DType::I8 && device().kind == tensor::DeviceKind::A_GPU && head_width_ <= 256 &&
+          head_width_ % 32 == 0 && (kv / static_cast<std::int64_t>(cache.key_scales.size(1))) == 32) ||
+         (vq_kv && device().kind == tensor::DeviceKind::CUDA && head_width_ == 128));
     if (!fuse_kv_norm) {
         k = context.l2_clip(context.reshape(k, {T, key_heads_, head_width_}), {}, qk_clip_);
         v = context.rms_norm(context.reshape(v, {T, key_heads_, head_width_}), runtime_.ones_head, EPSILON);
@@ -1523,12 +1526,14 @@ auto Inkling2Impl::attention(std::int32_t layer, const std::array<Tensor, 3>& in
     if (cache.key_scales.defined()) {
         if (fuse_kv_norm) {
             context.quantize_cache_(cache.key, cache.key_scales, context.reshape(k, {T, key_heads_, head_width_}),
-                                    write_pos, ops::Context::CacheNorm::L2_CLIP, qk_clip_);
+                                    write_pos, ops::Context::CacheNorm::L2_CLIP, qk_clip_, cache.table_kv_mode);
             context.quantize_cache_(cache.value, cache.value_scales, context.reshape(v, {T, key_heads_, head_width_}),
-                                    write_pos, ops::Context::CacheNorm::RMS_NORM, EPSILON);
+                                    write_pos, ops::Context::CacheNorm::RMS_NORM, EPSILON, cache.table_kv_mode);
         } else {
-            context.quantize_cache_(cache.key, cache.key_scales, k, write_pos);
-            context.quantize_cache_(cache.value, cache.value_scales, v, write_pos);
+            context.quantize_cache_(cache.key, cache.key_scales, k, write_pos, ops::Context::CacheNorm::NONE, 0.F,
+                                    cache.table_kv_mode);
+            context.quantize_cache_(cache.value, cache.value_scales, v, write_pos, ops::Context::CacheNorm::NONE, 0.F,
+                                    cache.table_kv_mode);
         }
     } else if (table) {
         context.scatter_kv_batched_(cache.key, cache.value, context.reshape(k, {1, T, kv}),
@@ -1560,7 +1565,8 @@ auto Inkling2Impl::attention(std::int32_t layer, const std::array<Tensor, 3>& in
          .log_alpha = is_local ? 0.F : log_alpha_,
          .log_floor = is_local ? 0.F : log_floor_,
          .ring_mode = is_local && local_positions.defined(),
-         .cache_rows = cache.table_rows},
+         .cache_rows = cache.table_rows,
+         .kv_mode = cache.table_kv_mode},
         positions, cache.key_scales, cache.value_scales);
     return project_bf16(output, lw.wo_ud);
 }
@@ -2159,12 +2165,17 @@ auto Inkling2Impl::select_batch_tokens(std::span<const std::int32_t> tokens,
         const auto& lead = *states.front();
         const bool scaled = lead.visits.front().key_scales.defined();
         const bool ring = ring_caches(device()) && lead.local_capacity > 0 && lead.local_capacity < lead.capacity;
-        // Batched kernels cover BF16 and INT8 caches of one shape; anything else decodes request by request.
-        if (lead.visits.front().key.dtype() != (scaled ? DType::I8 : DType::BF16))
+        const auto lead_dtype = lead.visits.front().key.dtype();
+        const bool vq_kv = scaled && lead_dtype == DType::U8;
+        const std::int32_t table_kv_mode =
+            vq_kv ? (lead.visits.front().key.size(2) == static_cast<std::size_t>(key_heads_) * 44 ? 3 : 2) : 0;
+        // Batched kernels cover BF16, INT8, and VQ3D/VQ4D caches of one shape; anything else decodes sequentially.
+        if (lead_dtype != (scaled ? (vq_kv ? DType::U8 : DType::I8) : DType::BF16))
             return CausalLanguageModel::select_batch_tokens(tokens, base_states);
         for (std::size_t i = 0; i < states.size(); ++i) {
             if (states[i]->capacity != lead.capacity || states[i]->local_capacity != lead.local_capacity ||
-                states[i]->visits.front().key.dtype() != lead.visits.front().key.dtype())
+                states[i]->visits.front().key.dtype() != lead.visits.front().key.dtype() ||
+                states[i]->visits.front().key.size(2) != lead.visits.front().key.size(2))
                 return CausalLanguageModel::select_batch_tokens(tokens, base_states);
             for (std::size_t j = 0; j < i; ++j)
                 if (states[i] == states[j] || states[i]->visits.front().key.storage_identity() ==
@@ -2225,14 +2236,16 @@ auto Inkling2Impl::select_batch_tokens(std::span<const std::int32_t> tokens,
                 for (std::size_t k = 0; k < table_count; ++k)
                     visit.*kinds[k] = require(operands[first_table + k].select(0, v));
                 visit.table_rows = static_cast<std::int64_t>(lead.visits[static_cast<std::size_t>(v)].key.size(1));
+                visit.table_kv_mode = table_kv_mode;
             }
             return execute_step(operands[0], operands[1], ring ? operands[3] : Tensor{}, operands[2], {}, visits, {}, 0,
                                 B, true, ops::TokenOutput::HOST, nullptr);
         };
         Tensor selected;
         if (context.replay_enabled()) {
+            const char* kv_tag = !scaled ? "" : (table_kv_mode == 3 ? ":vq3d" : table_kv_mode == 2 ? ":vq4d" : ":int8");
             const std::string key = "inkling2_batch:" + std::to_string(B) + ":" + std::to_string(lead.capacity) +
-                                    (ring ? ":ring" : "") + (scaled ? ":int8" : "") + ":token_host";
+                                    (ring ? ":ring" : "") + kv_tag + ":token_host";
             selected = context.replay(
                 key, staged, [&](std::span<const Tensor> operands) { return std::vector{step(operands)}; }, false)[0];
         } else {

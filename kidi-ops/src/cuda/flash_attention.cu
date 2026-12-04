@@ -44,6 +44,35 @@ __device__ __forceinline__ float read_flash_scalar(const void* data, int type, s
 
 __device__ __forceinline__ int kv_swizzle_chunk(int row, int chunk) { return chunk ^ (row & 7); }
 
+__device__ __forceinline__ void flash_hadamard128(float (&v)[4], int lane) {
+    constexpr float INV_SQRT_128 = 0.08838834764831844F;
+    {
+        const float a = v[0], b = v[1], c = v[2], d = v[3];
+        v[0] = a + b;
+        v[1] = a - b;
+        v[2] = c + d;
+        v[3] = c - d;
+    }
+    {
+        const float a = v[0], b = v[2], c = v[1], d = v[3];
+        v[0] = a + b;
+        v[2] = a - b;
+        v[1] = c + d;
+        v[3] = c - d;
+    }
+#pragma unroll
+    for (int delta = 1; delta <= 16; delta <<= 1) {
+        const float sign = (lane & delta) ? -1.F : 1.F;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float other = __shfl_xor_sync(0xffffffff, v[i], delta);
+            v[i] = other + sign * v[i];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= INV_SQRT_128;
+}
+
 __device__ __forceinline__ int p_swizzle_chunk(int row, int chunk) { return chunk ^ ((row >> 1) & 3); }
 
 template <int HeadDim, bool FloatIO, bool HasRelative = false>
@@ -528,7 +557,7 @@ __device__ __forceinline__ unsigned pack_bf16(float low, float high) {
     return reinterpret_cast<const unsigned&>(packed);
 }
 
-template <int HeadDim, bool FloatIO, bool HasRelative = false>
+template <int HeadDim, bool FloatIO, bool HasRelative = false, bool VqKv = false>
 __global__ void __launch_bounds__(FaConfig<HeadDim>::Threads)
     flash_attention_fa2(FlashAttentionArgs args, int g_pack, int q_per_cta, int head_groups, int q_tiles,
                         std::int64_t m_s0, std::int64_t m_s2) {
@@ -544,6 +573,7 @@ __global__ void __launch_bounds__(FaConfig<HeadDim>::Threads)
     auto* q_smem = reinterpret_cast<__nv_bfloat16*>(smem_raw);
     auto* k_smem = q_smem + Config::Rows * HeadDim;
     auto* v_smem = k_smem + 2 * Bc * HeadDim;
+    auto* vq_lut = reinterpret_cast<float4*>(v_smem + 2 * Bc * HeadDim);
     __shared__ int bounds[4];
 
     const int tid = threadIdx.x;
@@ -553,6 +583,14 @@ __global__ void __launch_bounds__(FaConfig<HeadDim>::Threads)
     const int tid4 = lane & 3;
     const int row_warp = warp % Config::RowWarps;
     const int d_start = (warp / Config::RowWarps) * Config::OutCols;
+    if constexpr (VqKv) {
+        const auto* cb = reinterpret_cast<const float4*>(args.vq_codebook);
+        for (int idx_c = tid; idx_c < 256; idx_c += Threads) {
+            const float4 c = cb[idx_c & 127];
+            const float s = (idx_c & 128) ? -1.F : 1.F;
+            vq_lut[idx_c] = make_float4(c.x * s, c.y * s, c.z * s, c.w * s);
+        }
+    }
 
     int idx = blockIdx.x;
     const int q_tile = q_tiles - 1 - idx % q_tiles; // latest (most expensive causal) tiles first
@@ -633,21 +671,141 @@ __global__ void __launch_bounds__(FaConfig<HeadDim>::Threads)
         }
     }
 
+    if constexpr (VqKv) {
+        ptx::cp_async_fence();
+        ptx::cp_async_wait<0>();
+        __syncthreads();
+        // Rotate the 64 Q rows in q_smem by H_128 in-place so Q·K^T matches the rotated VQ3D/VQ4D K cache.
+        for (int i = 0; i < 16; ++i) {
+            const int r = warp * 16 + i;
+            auto* ptr = q_smem + r * 128 + kv_swizzle_chunk(r, lane >> 1) * 8 + (lane & 1) * 4;
+            const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ptr));
+            const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ptr + 2));
+            float qv[4] = {p0.x, p0.y, p1.x, p1.y};
+            flash_hadamard128(qv, lane);
+            *reinterpret_cast<__nv_bfloat162*>(ptr) = __floats2bfloat162_rn(qv[0], qv[1]);
+            *reinterpret_cast<__nv_bfloat162*>(ptr + 2) = __floats2bfloat162_rn(qv[2], qv[3]);
+        }
+        __syncthreads();
+    }
+
+    const auto* k_u8 = static_cast<const std::uint8_t*>(resolve_view(args.key));
+    const auto* v_u8 = static_cast<const std::uint8_t*>(resolve_view(args.value));
+    const void* k_sc_raw = resolve_view(args.key_scales);
+    const void* v_sc_raw = resolve_view(args.value_scales);
+    const bool vq_f16_scales = args.key_scales.type == static_cast<int>(Type::F16);
+    const auto vq_scale_cols = args.key_heads * 2;
+    const int vq3_c0 = (lane * 4) / 3;
+    const int vq3_r0 = (lane * 4) - vq3_c0 * 3;
+    const int vq3_c1 = vq3_c0 + 1;
+    const int vq3_w0 = vq3_c0 >> 2;
+    const int vq3_sh0 = (vq3_c0 & 3) * 8;
+    const int vq3_w1 = vq3_c1 >> 2;
+    const int vq3_sh1 = (vq3_c1 & 3) * 8;
+    const bool vq3_c0_low = vq3_c0 < 22;
+    const bool vq3_c1_low = vq3_c1 < 22;
+    const auto decode_vq3_from_words = [&](__nv_bfloat16* dst, std::uint32_t word, int word_base, float s0, float s1) {
+        const std::uint8_t code0 =
+            static_cast<std::uint8_t>((__shfl_sync(0xffffffff, word, word_base + vq3_w0) >> vq3_sh0) & 0xffu);
+        const std::uint8_t code1 =
+            static_cast<std::uint8_t>((__shfl_sync(0xffffffff, word, word_base + vq3_w1) >> vq3_sh1) & 0xffu);
+        const float4 a = vq_lut[code0];
+        const float4 b = vq_lut[code1];
+        const float sa = vq3_c0_low ? s0 : s1;
+        const float sb = vq3_c1_low ? s0 : s1;
+        float e0, e1, e2, e3;
+        if (vq3_r0 == 0) {
+            e0 = a.x * sa;
+            e1 = a.y * sa;
+            e2 = a.z * sa;
+            e3 = b.x * sb;
+        } else if (vq3_r0 == 1) {
+            e0 = a.y * sa;
+            e1 = a.z * sa;
+            e2 = b.x * sb;
+            e3 = b.y * sb;
+        } else {
+            e0 = a.z * sa;
+            e1 = b.x * sb;
+            e2 = b.y * sb;
+            e3 = b.z * sb;
+        }
+        *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(e0, e1);
+        *reinterpret_cast<__nv_bfloat162*>(dst + 2) = __floats2bfloat162_rn(e2, e3);
+    };
+
     auto load_tile = [&](int buffer, int first_key) {
-        for (int v = tid; v < Bc * KChunks; v += Threads) {
-            const int row = v / KChunks;
-            const int chunk = v % KChunks;
-            const int key = first_key + row;
-            const bool valid = key < keys;
-            const auto cache_row = valid ? key_row(args, key) : 0;
-            const int slot = (buffer * Bc + row) * HeadDim + kv_swizzle_chunk(row, chunk) * 8;
-            if (int8) {
-                load_int8_chunk(k_smem + slot, k_codes, k_scales, cache_row, head_column + chunk * 8, kv_stride, valid);
-                load_int8_chunk(v_smem + slot, v_codes, v_scales, cache_row, head_column + chunk * 8, kv_stride, valid);
-            } else {
-                const std::int64_t offset = cache_row * kv_stride + chunk * 8;
-                ptx::cp_async_zfill_16<true>(k_smem + slot, k_base + offset, valid);
-                ptx::cp_async_zfill_16<true>(v_smem + slot, v_base + offset, valid);
+        if constexpr (VqKv) {
+            constexpr int RowsPerWarp = Bc / Config::RowWarps;
+            for (int i = 0; i < RowsPerWarp; ++i) {
+                const int row = warp * RowsPerWarp + i;
+                const int key = first_key + row;
+                const bool valid = key < keys;
+                const int swz_off = kv_swizzle_chunk(row, lane >> 1) * 8 + (lane & 1) * 4;
+                auto* k_dst = k_smem + (buffer * Bc + row) * 128 + swz_off;
+                auto* v_dst = v_smem + (buffer * Bc + row) * 128 + swz_off;
+                if (!valid) {
+                    *reinterpret_cast<uint2*>(k_dst) = make_uint2(0, 0);
+                    *reinterpret_cast<uint2*>(v_dst) = make_uint2(0, 0);
+                    continue;
+                }
+                const auto cache_row = key_row(args, key);
+                const auto sc_base = cache_row * vq_scale_cols + static_cast<std::int64_t>(key_head) * 2;
+                if (args.vq_mode == 2) {
+                    const auto code_off = cache_row * (args.key_heads * 32) + static_cast<std::int64_t>(key_head) * 32 + lane;
+                    const float ks = vq_f16_scales
+                                         ? __half2float(__ldg(static_cast<const __half*>(k_sc_raw) + sc_base + (lane >= 16)))
+                                         : __ldg(static_cast<const float*>(k_sc_raw) + sc_base + (lane >= 16));
+                    const float vs = vq_f16_scales
+                                         ? __half2float(__ldg(static_cast<const __half*>(v_sc_raw) + sc_base + (lane >= 16)))
+                                         : __ldg(static_cast<const float*>(v_sc_raw) + sc_base + (lane >= 16));
+                    const float4 kc = vq_lut[__ldg(k_u8 + code_off)];
+                    const float4 vc = vq_lut[__ldg(v_u8 + code_off)];
+                    *reinterpret_cast<__nv_bfloat162*>(k_dst) = __floats2bfloat162_rn(kc.x * ks, kc.y * ks);
+                    *reinterpret_cast<__nv_bfloat162*>(k_dst + 2) = __floats2bfloat162_rn(kc.z * ks, kc.w * ks);
+                    *reinterpret_cast<__nv_bfloat162*>(v_dst) = __floats2bfloat162_rn(vc.x * vs, vc.y * vs);
+                    *reinterpret_cast<__nv_bfloat162*>(v_dst + 2) = __floats2bfloat162_rn(vc.z * vs, vc.w * vs);
+                } else {
+                    // Coalesced warp load: lanes 0..10 read K codes (44B), lanes 16..26 read V codes (44B).
+                    const auto code_base = cache_row * (args.key_heads * 44) + static_cast<std::int64_t>(key_head) * 44;
+                    std::uint32_t word = 0;
+                    if (lane < 11) {
+                        word = __ldg(reinterpret_cast<const std::uint32_t*>(k_u8 + code_base) + lane);
+                    } else if (lane >= 16 && lane < 27) {
+                        word = __ldg(reinterpret_cast<const std::uint32_t*>(v_u8 + code_base) + (lane - 16));
+                    }
+                    float ks0, ks1, vs0, vs1;
+                    if (vq_f16_scales) {
+                        const __half2 kh = __ldg(reinterpret_cast<const __half2*>(static_cast<const __half*>(k_sc_raw) + sc_base));
+                        const __half2 vh = __ldg(reinterpret_cast<const __half2*>(static_cast<const __half*>(v_sc_raw) + sc_base));
+                        const float2 kf = __half22float2(kh);
+                        const float2 vf = __half22float2(vh);
+                        ks0 = kf.x; ks1 = kf.y; vs0 = vf.x; vs1 = vf.y;
+                    } else {
+                        const float2 kf = __ldg(reinterpret_cast<const float2*>(static_cast<const float*>(k_sc_raw) + sc_base));
+                        const float2 vf = __ldg(reinterpret_cast<const float2*>(static_cast<const float*>(v_sc_raw) + sc_base));
+                        ks0 = kf.x; ks1 = kf.y; vs0 = vf.x; vs1 = vf.y;
+                    }
+                    decode_vq3_from_words(k_dst, word, 0, ks0, ks1);
+                    decode_vq3_from_words(v_dst, word, 16, vs0, vs1);
+                }
+            }
+        } else {
+            for (int v = tid; v < Bc * KChunks; v += Threads) {
+                const int row = v / KChunks;
+                const int chunk = v % KChunks;
+                const int key = first_key + row;
+                const bool valid = key < keys;
+                const auto cache_row = valid ? key_row(args, key) : 0;
+                const int slot = (buffer * Bc + row) * HeadDim + kv_swizzle_chunk(row, chunk) * 8;
+                if (int8) {
+                    load_int8_chunk(k_smem + slot, k_codes, k_scales, cache_row, head_column + chunk * 8, kv_stride, valid);
+                    load_int8_chunk(v_smem + slot, v_codes, v_scales, cache_row, head_column + chunk * 8, kv_stride, valid);
+                } else {
+                    const std::int64_t offset = cache_row * kv_stride + chunk * 8;
+                    ptx::cp_async_zfill_16<true>(k_smem + slot, k_base + offset, valid);
+                    ptx::cp_async_zfill_16<true>(v_smem + slot, v_base + offset, valid);
+                }
             }
         }
     };
@@ -814,37 +972,74 @@ __global__ void __launch_bounds__(FaConfig<HeadDim>::Threads)
         __syncthreads();
     }
 
+    if constexpr (VqKv) {
+        // Store normalized rotated O rows into dead k_smem (32 KB = 64 x 128 float), apply inverse H_128, gate & store.
+        auto* o_tmp = reinterpret_cast<float*>(k_smem);
 #pragma unroll
-    for (int half = 0; half < 2; ++half) {
-        row_sum[half] += __shfl_xor_sync(0xffffffff, row_sum[half], 1);
-        row_sum[half] += __shfl_xor_sync(0xffffffff, row_sum[half], 2);
-        if (!row_valid[half]) continue;
-        const int r = row_warp * 16 + group + half * 8;
-        const float inverse = row_sum[half] > 0.F ? 1.F / row_sum[half] : 0.F;
-        const std::int64_t out_off =
-            (static_cast<std::int64_t>(batch) * args.queries + base_q + r / g_pack) * q_row_stride +
-            static_cast<std::int64_t>(base_h + r % g_pack) * HeadDim + d_start;
-        auto* out = o_ptr + out_off;
-        const IO* g_row = HasRelative ? gate_ptr + out_off : nullptr;
+        for (int half = 0; half < 2; ++half) {
+            row_sum[half] += __shfl_xor_sync(0xffffffff, row_sum[half], 1);
+            row_sum[half] += __shfl_xor_sync(0xffffffff, row_sum[half], 2);
+            const int r = row_warp * 16 + group + half * 8;
+            const float inverse = (row_valid[half] && row_sum[half] > 0.F) ? 1.F / row_sum[half] : 0.F;
 #pragma unroll
-        for (int d = 0; d < OTiles; ++d) {
-            float x = o_acc[d][half * 2] * inverse;
-            float y = o_acc[d][half * 2 + 1] * inverse;
-            if constexpr (FloatIO) {
-                if constexpr (HasRelative) {
-                    const float2 gv = *reinterpret_cast<const float2*>(g_row + d * 8 + tid4 * 2);
-                    x /= 1.F + expf(-gv.x);
-                    y /= 1.F + expf(-gv.y);
+            for (int d = 0; d < OTiles; ++d) {
+                o_tmp[r * 128 + d * 8 + tid4 * 2] = o_acc[d][half * 2] * inverse;
+                o_tmp[r * 128 + d * 8 + tid4 * 2 + 1] = o_acc[d][half * 2 + 1] * inverse;
+            }
+        }
+        __syncwarp();
+        for (int i = 0; i < 16; ++i) {
+            const int r = row_warp * 16 + i;
+            const int q_idx = base_q + r / g_pack;
+            if (q_idx >= args.queries || r / g_pack >= q_per_cta) continue;
+            const int h_idx = base_h + r % g_pack;
+            float ov[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) ov[j] = o_tmp[r * 128 + lane * 4 + j];
+            flash_hadamard128(ov, lane);
+            const std::int64_t out_off =
+                (static_cast<std::int64_t>(batch) * args.queries + q_idx) * q_row_stride +
+                static_cast<std::int64_t>(h_idx) * 128 + lane * 4;
+            const float2 g0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gate_ptr + out_off));
+            const float2 g1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gate_ptr + out_off + 2));
+            *reinterpret_cast<__nv_bfloat162*>(o_ptr + out_off) =
+                __floats2bfloat162_rn(ov[0] / (1.F + expf(-g0.x)), ov[1] / (1.F + expf(-g0.y)));
+            *reinterpret_cast<__nv_bfloat162*>(o_ptr + out_off + 2) =
+                __floats2bfloat162_rn(ov[2] / (1.F + expf(-g1.x)), ov[3] / (1.F + expf(-g1.y)));
+        }
+    } else {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            row_sum[half] += __shfl_xor_sync(0xffffffff, row_sum[half], 1);
+            row_sum[half] += __shfl_xor_sync(0xffffffff, row_sum[half], 2);
+            if (!row_valid[half]) continue;
+            const int r = row_warp * 16 + group + half * 8;
+            const float inverse = row_sum[half] > 0.F ? 1.F / row_sum[half] : 0.F;
+            const std::int64_t out_off =
+                (static_cast<std::int64_t>(batch) * args.queries + base_q + r / g_pack) * q_row_stride +
+                static_cast<std::int64_t>(base_h + r % g_pack) * HeadDim + d_start;
+            auto* out = o_ptr + out_off;
+            const IO* g_row = HasRelative ? gate_ptr + out_off : nullptr;
+#pragma unroll
+            for (int d = 0; d < OTiles; ++d) {
+                float x = o_acc[d][half * 2] * inverse;
+                float y = o_acc[d][half * 2 + 1] * inverse;
+                if constexpr (FloatIO) {
+                    if constexpr (HasRelative) {
+                        const float2 gv = *reinterpret_cast<const float2*>(g_row + d * 8 + tid4 * 2);
+                        x /= 1.F + expf(-gv.x);
+                        y /= 1.F + expf(-gv.y);
+                    }
+                    *reinterpret_cast<float2*>(out + d * 8 + tid4 * 2) = make_float2(x, y);
+                } else {
+                    if constexpr (HasRelative) {
+                        const float2 gv =
+                            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(g_row + d * 8 + tid4 * 2));
+                        x /= 1.F + expf(-gv.x);
+                        y /= 1.F + expf(-gv.y);
+                    }
+                    *reinterpret_cast<__nv_bfloat162*>(out + d * 8 + tid4 * 2) = __floats2bfloat162_rn(x, y);
                 }
-                *reinterpret_cast<float2*>(out + d * 8 + tid4 * 2) = make_float2(x, y);
-            } else {
-                if constexpr (HasRelative) {
-                    const float2 gv =
-                        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(g_row + d * 8 + tid4 * 2));
-                    x /= 1.F + expf(-gv.x);
-                    y /= 1.F + expf(-gv.y);
-                }
-                *reinterpret_cast<__nv_bfloat162*>(out + d * 8 + tid4 * 2) = __floats2bfloat162_rn(x, y);
             }
         }
     }
@@ -860,15 +1055,27 @@ auto run_fa2(const FlashAttentionArgs& args, std::int64_t m_s0, std::int64_t m_s
     const auto q_tiles = (args.queries + q_per_cta - 1) / q_per_cta;
     const auto blocks = static_cast<unsigned int>(args.batches * args.key_heads * head_groups * q_tiles);
     const bool float_io = args.query.type == static_cast<int>(Type::F32);
-    auto* kernel = float_io ? flash_attention_fa2<HeadDim, true, HasRelative>
-                            : flash_attention_fa2<HeadDim, false, HasRelative>;
-    constexpr int smem = static_cast<int>(Config::Smem);
+    if constexpr (HeadDim == 128 && HasRelative) {
+        if (!float_io && args.vq_mode >= 2) {
+            const std::size_t total_smem = Config::Smem + 256 * sizeof(float4);
+            const auto status =
+                allow_shared_memory<flash_attention_fa2<128, false, true, true>>(static_cast<int>(total_smem), stream);
+            if (status != cudaSuccess) return false;
+            flash_attention_fa2<128, false, true, true><<<blocks, Config::Threads, total_smem, stream>>>(
+                args, g_pack, q_per_cta, head_groups, static_cast<int>(q_tiles), m_s0, m_s2);
+            return true;
+        }
+    }
+    auto* kernel = float_io ? flash_attention_fa2<HeadDim, true, HasRelative, false>
+                            : flash_attention_fa2<HeadDim, false, HasRelative, false>;
+    const std::size_t total_smem = Config::Smem;
+    const int smem = static_cast<int>(total_smem);
     const auto status =
-        float_io ? allow_shared_memory<flash_attention_fa2<HeadDim, true, HasRelative>>(smem, stream)
-                 : allow_shared_memory<flash_attention_fa2<HeadDim, false, HasRelative>>(smem, stream);
+        float_io ? allow_shared_memory<flash_attention_fa2<HeadDim, true, HasRelative, false>>(smem, stream)
+                 : allow_shared_memory<flash_attention_fa2<HeadDim, false, HasRelative, false>>(smem, stream);
     if (status != cudaSuccess) return false;
-    kernel<<<blocks, Config::Threads, Config::Smem, stream>>>(args, g_pack, q_per_cta, head_groups,
-                                                              static_cast<int>(q_tiles), m_s0, m_s2);
+    kernel<<<blocks, Config::Threads, total_smem, stream>>>(args, g_pack, q_per_cta, head_groups,
+                                                            static_cast<int>(q_tiles), m_s0, m_s2);
     return true;
 }
 
@@ -878,6 +1085,7 @@ auto run_bf16(const FlashAttentionArgs& args, const std::int64_t (&mask_strides)
     const auto& [m_s0, m_s1, m_s2, m_s3] = mask_strides;
     if (args.has_relative) {
         if (use_fa2 && run_fa2<HeadDim, true>(args, m_s0, m_s2, stream)) return true;
+        if (args.vq_mode >= 2) return false;
         const int g_total = static_cast<int>(args.heads / args.key_heads);
         const int g_pack = (g_total <= kBr && (kBr % g_total == 0 || g_total <= 4)) ? g_total : 1;
         const int q_per_cta = kBr / g_pack;
@@ -922,6 +1130,12 @@ auto flash_attention_bf16(const FlashAttentionArgs& args, cudaStream_t stream) -
         return false;
     if (args.key.type == static_cast<int>(Type::I8) &&
         (args.batches != 1 || !args.has_relative || args.value.type != static_cast<int>(Type::I8) ||
+         (!args.key_scales.data && !args.key_scales.binding) ||
+         (!args.value_scales.data && !args.value_scales.binding)))
+        return false;
+    if (args.key.type == static_cast<int>(Type::U8) &&
+        (args.batches != 1 || !args.has_relative || args.head_dim != 128 || args.query.type != static_cast<int>(Type::BF16) ||
+         args.value.type != static_cast<int>(Type::U8) || args.vq_mode < 2 || !args.vq_codebook ||
          (!args.key_scales.data && !args.key_scales.binding) ||
          (!args.value_scales.data && !args.value_scales.binding)))
         return false;

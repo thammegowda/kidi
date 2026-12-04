@@ -282,6 +282,7 @@ public:
         float log_alpha = 0, log_floor = 0;
         bool ring_mode = false;
         std::int64_t cache_rows = 0;
+        std::int32_t kv_mode = 0; // Batched U64 CUDA caches: 0 = BF16/INT8, 2 = VQ4D (F16), 3 = VQ3D (F16).
     };
     /// RMS-normalizes each [tokens, width] source and mixes them per token with softmax weights from the
     /// [queries, width] pseudo-queries; returns FP32 [queries, tokens, width].
@@ -312,7 +313,7 @@ public:
     /// On CUDA, U64 [tokens] `cache`/`scales` tables write each token into its own request's cache.
     enum class CacheNorm : std::uint8_t { NONE, L2_CLIP, RMS_NORM };
     auto quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input, const Tensor& positions,
-                         CacheNorm norm = CacheNorm::NONE, float norm_param = 0.F) -> void;
+                         CacheNorm norm = CacheNorm::NONE, float norm_param = 0.F, std::int32_t kv_mode = 0) -> void;
     /// Scatters BF16 key and value updates [1, tokens, width] into per-request CUDA caches `key_ptrs` and `value_ptrs`
     /// (U64 [tokens] tables of `capacity`-row caches) at rows `indices` (I32 [tokens]).
     auto scatter_kv_batched_(const Tensor& key_ptrs, const Tensor& value_ptrs, const Tensor& key_updates,

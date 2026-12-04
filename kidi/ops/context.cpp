@@ -1691,16 +1691,18 @@ auto Context::relative_attention(const Tensor& query, const Tensor& key, const T
     const bool batched = key.dtype() == tensor::DType::U64;
     if (batched && (device().kind != tensor::DeviceKind::CUDA || shape.cache_rows <= 0))
         throw Failure({ErrorCode::UNSUPPORTED, "batched relative attention requires CUDA and cache_rows"});
-    const std::array<std::int64_t, 9> attributes{shape.heads,
-                                                 shape.key_heads,
-                                                 shape.start,
-                                                 shape.window,
-                                                 shape.extent,
-                                                 std::bit_cast<std::int32_t>(shape.log_alpha),
-                                                 std::bit_cast<std::int32_t>(shape.log_floor),
-                                                 ring_mode ? 1 : 0,
-                                                 shape.cache_rows};
-    const auto attr_span = std::span<const std::int64_t>(attributes).first(batched ? 9 : ring_mode ? 8 : 7);
+    const std::array<std::int64_t, 10> attributes{shape.heads,
+                                                  shape.key_heads,
+                                                  shape.start,
+                                                  shape.window,
+                                                  shape.extent,
+                                                  std::bit_cast<std::int32_t>(shape.log_alpha),
+                                                  std::bit_cast<std::int32_t>(shape.log_floor),
+                                                  ring_mode ? 1 : 0,
+                                                  shape.cache_rows,
+                                                  shape.kv_mode};
+    const auto attr_span =
+        std::span<const std::int64_t>(attributes).first(batched ? (shape.kv_mode ? 10 : 9) : ring_mode ? 8 : 7);
     if (key_scales.defined() || value_scales.defined()) {
         if (!positions.defined() || !key_scales.defined() || !value_scales.defined())
             throw Failure({ErrorCode::INVALID_ARGUMENT,
@@ -1715,9 +1717,12 @@ auto Context::relative_attention(const Tensor& query, const Tensor& key, const T
                       {&query, &key, &value, &relative, &sink, &gate});
 }
 auto Context::quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input, const Tensor& positions,
-                              CacheNorm norm, float norm_param) -> void {
-    if (norm != CacheNorm::NONE && device().kind != tensor::DeviceKind::A_GPU)
-        throw Failure({ErrorCode::UNSUPPORTED, "fused INT8 cache normalization is only supported on Metal"});
+                              CacheNorm norm, float norm_param, std::int32_t kv_mode) -> void {
+    const bool cuda_vq_norm = device().kind == tensor::DeviceKind::CUDA &&
+                              (cache.dtype() == tensor::DType::U8 ||
+                               (cache.dtype() == tensor::DType::U64 && kv_mode >= 2));
+    if (norm != CacheNorm::NONE && device().kind != tensor::DeviceKind::A_GPU && !cuda_vq_norm)
+        throw Failure({ErrorCode::UNSUPPORTED, "fused cache normalization is only supported on Metal or CUDA VQ"});
     if (device().kind == tensor::DeviceKind::A_GPU || device().kind == tensor::DeviceKind::CUDA) {
         // U64 cache/scales are per-request pointer tables (batched CUDA decode), validated by the CUDA runtime.
         const bool batched = device().kind == tensor::DeviceKind::CUDA && cache.dtype() == tensor::DType::U64;
@@ -1741,18 +1746,16 @@ auto Context::quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input
                                                                : cache.size(2) / scales.size(1) == 32)));
         if (!input.dimensions() || input.size(0) == 0 || (!batched && (!valid_cols || !valid_scales)))
             throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid GPU quantized cache update"});
-        if (device().kind == tensor::DeviceKind::A_GPU && norm != CacheNorm::NONE) {
-            auto flat = require(input.reshape(
-                {static_cast<std::int64_t>(input.size(0)), static_cast<std::int64_t>(input.numel() / input.size(0))}));
-            const std::array<std::int64_t, 3> attributes{static_cast<std::int64_t>(norm),
-                                                         static_cast<std::int64_t>(input.size(2)),
-                                                         std::bit_cast<std::int32_t>(norm_param)};
-            impl_->run({Operation::QUANTIZE_CACHE, attributes, tensor::DType::F32},
-                       {&flat, &positions, &cache, &scales});
-            return;
-        }
         auto flat = require(input.reshape(
             {static_cast<std::int64_t>(input.size(0)), static_cast<std::int64_t>(input.numel() / input.size(0))}));
+        if (norm != CacheNorm::NONE || kv_mode != 0) {
+            const std::int64_t head_dim = input.dimensions() == 3 ? static_cast<std::int64_t>(input.size(2)) : 128;
+            const std::array<std::int64_t, 4> attributes{static_cast<std::int64_t>(norm), head_dim,
+                                                         std::bit_cast<std::int32_t>(norm_param), kv_mode};
+            const auto attr_span = std::span<const std::int64_t>(attributes).first(kv_mode ? 4 : 3);
+            impl_->run({Operation::QUANTIZE_CACHE, attr_span, tensor::DType::F32}, {&flat, &positions, &cache, &scales});
+            return;
+        }
         impl_->run({Operation::QUANTIZE_CACHE, {}, tensor::DType::F32}, {&flat, &positions, &cache, &scales});
         return;
     }

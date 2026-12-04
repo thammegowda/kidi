@@ -442,7 +442,7 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
             // scale tables, all with attributes[8] rows.
             const bool batched = key.type == Type::U64;
             fail((count != 6 && count != 7 && count != 9) ||
-                     (batched ? descriptor.attribute_count != 9
+                     (batched ? (descriptor.attribute_count != 9 && descriptor.attribute_count != 10)
                               : descriptor.attribute_count != 7 && descriptor.attribute_count != 8) ||
                      heads <= 0 || key_heads <= 0 || heads % key_heads || input.rank != 2 || input.shape[1] % heads,
                  "relative attention heads");
@@ -1343,14 +1343,19 @@ struct Program::Impl {
                 accumulators.reset(allocate(descriptor.output.elements() * sizeof(int), device));
             }
         } else if (operation == Op::RELATIVE_ATTENTION) {
-            if (descriptor.inputs[1].type == Type::U8) vq_codebook = vq_device_codebook(device);
+            const bool batched_vq = descriptor.inputs[1].type == Type::U64 && descriptor.attribute_count >= 10 &&
+                                    descriptor.attributes[9] >= 2;
+            if (descriptor.inputs[1].type == Type::U8 || batched_vq) vq_codebook = vq_device_codebook(device);
             if (const auto bytes = relative_attention_workspace_bytes(descriptor)) {
                 if (descriptor.projection_cache)
                     shared_workspace = descriptor.projection_cache->workspace(device, bytes);
                 else
                     scratch.reset(allocate(bytes, device));
             }
-        } else if (operation == Op::QUANTIZE_CACHE && descriptor.inputs[2].type == Type::U8) {
+        } else if (operation == Op::QUANTIZE_CACHE &&
+                   (descriptor.inputs[2].type == Type::U8 ||
+                    (descriptor.inputs[2].type == Type::U64 && descriptor.attribute_count >= 4 &&
+                     descriptor.attributes[3] >= 2))) {
             vq_codebook = vq_device_codebook(device);
         } else if (operation == Op::EXPERT_LINEAR && vq_format(descriptor.attributes[3])) {
             vq_codebook = vq_device_codebook(device);

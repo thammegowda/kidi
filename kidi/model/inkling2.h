@@ -26,6 +26,7 @@ struct Inkling2Visit {
     /// Batched CUDA decode: when positive, every tensor above is a U64 [batch] table of per-request device pointers
     /// and each request's KV caches have this many rows.
     std::int64_t table_rows = 0;
+    std::int32_t table_kv_mode = 0; // 0 = BF16/INT8, 2 = VQ4D (F16 scales), 3 = VQ3D (F16 scales).
 };
 
 struct Inkling2State : LanguageModelState {

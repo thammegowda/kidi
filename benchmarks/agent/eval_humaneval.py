@@ -126,8 +126,7 @@ def run_config(
     max_tokens: int,
     max_active: int,
 ) -> EvalResult:
-    # VQ KV decode kernels currently run in single-request mode on CUDA.
-    effective_active = 1 if kv in ("vq3d", "vq4d") else max_active
+    effective_active = max_active
     model_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", model.strip("@/"))
     out_path = CACHE_DIR / f"out_{model_slug}_{precision}_{kv}_{len(items)}.jsonl"
     env = os.environ.copy()
