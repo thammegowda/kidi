@@ -14,9 +14,17 @@
 namespace kidi::agent {
 
 struct ModelChoice {
-    std::string id;       // e.g. "@thinkingmachines/Inkling-2-Mini" or local path
-    std::string group;    // e.g. "cached", "inkling2", "gemma4"
+    std::string id;          // e.g. "@thinkingmachines/Inkling-2-Mini" or local path
+    std::string group;       // e.g. "inkling2", "gemma4", "qwen3_5", "cached"
     bool cached = false;
+    std::string name;        // friendly display name (optional; falls back to id)
+    std::string description;
+    std::vector<std::string> precisions;
+    std::vector<std::string> kv_cache_precisions;
+    std::string default_precision;
+    std::string default_kv_cache_precision;
+    bool supports_mtp = false;
+    bool supports_vision = false;
 };
 
 struct RuntimeSettings {
@@ -78,6 +86,12 @@ auto reset_setting(AgentSettings& target, const AgentSettings& defaults, std::st
 
 /// Maps a permission mode (`none`, `read-only`, `ask`, `workspace-write`, `full-access`) to `Permissions`.
 auto permissions_for_mode(std::string_view mode) -> Result<Permissions>;
+
+/// Serializes all fields of `settings` into a JSON object (for Web UI RPCs and diagnostics).
+auto settings_to_json(const AgentSettings& settings) -> Json;
+
+/// Valid choice lists for constrained settings fields (precision, kv_cache_precision, permissions, reasoning_effort, backend).
+auto settings_choices_json() -> Json;
 
 /// Formats a human-readable summary of `current` vs `defaults` (marking overridden entries with `*`).
 auto format_settings(const AgentSettings& current, const AgentSettings& defaults,

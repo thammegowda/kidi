@@ -16,11 +16,49 @@
     <div class="brand"><img src="icons/kidi-logo.png" alt=""><span>Kidi</span></div>
     <div class="workspace" id="workspace-name"></div>
     <div class="spacer"></div>
-    <span class="badge" id="mode-badge" title="Permission mode"></span>
+    <div class="popover-anchor">
+      <button class="pill small" id="model-btn" title="Switch model or reload inference server">
+        <span class="pill-dot" id="model-pending-dot" hidden></span>
+        <span id="model-btn-name">Model</span>
+        <span class="pill-sub" id="model-btn-meta"></span>
+        <span class="caret">▾</span>
+      </button>
+      <div class="popover model-popover" id="model-popover" hidden>
+        <div class="popover-head">
+          <input type="text" id="model-search" placeholder="Filter models or type @owner/model or path…" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="popover-list" id="model-list"></div>
+        <div class="popover-precisions" id="model-precisions">
+          <label class="popover-field">
+            <span>Weights</span>
+            <select id="quick-precision"></select>
+          </label>
+          <label class="popover-field">
+            <span>KV cache</span>
+            <select id="quick-kv"></select>
+          </label>
+        </div>
+        <div class="popover-foot">
+          <button type="button" class="ghost small" id="model-reload" title="Restart managed inference server">Reload server</button>
+          <div class="spacer"></div>
+          <button type="button" class="ghost small" id="model-more-settings">All settings…</button>
+        </div>
+      </div>
+    </div>
+    <div class="popover-anchor">
+      <button class="badge clickable" id="mode-badge" title="Switch permission mode or manage tool approvals"></button>
+      <div class="popover mode-popover" id="mode-popover" hidden>
+        <div class="popover-section-title">Permission mode</div>
+        <div id="mode-list"></div>
+        <div class="popover-divider"></div>
+        <div class="popover-section-title">Session-approved tools</div>
+        <div class="grants-wrap" id="popover-grants"></div>
+      </div>
+    </div>
     <button class="ghost small" id="layout-toggle"></button>
     <button class="ghost small" id="theme"></button>
     <button class="ghost small" id="toggle-terminal" title="Toggle terminal (Ctrl+`)">Terminal</button>
-    <button class="ghost small" id="open-settings" title="Settings">Settings</button>
+    <button class="ghost small" id="open-settings" title="Settings (Ctrl+,)">Settings<span class="pill-dot" id="settings-modified-dot" hidden></span></button>
   </header>
 
   <main class="layout" id="layout">
@@ -28,6 +66,7 @@
       <nav class="sidebar-tabs" role="tablist">
         <button role="tab" data-panel="files" class="active">Files</button>
         <button role="tab" data-panel="changes">Changes <span class="count" id="changes-count"></span></button>
+        <button role="tab" data-panel="jobs">Jobs <span class="count" id="jobs-count"></span></button>
       </nav>
       <section class="panel active" data-panel="files">
         <div class="panel-actions">
@@ -41,6 +80,12 @@
           <button class="ghost small" id="refresh-changes" title="Refresh">Refresh</button>
         </div>
         <div id="changes-list"></div>
+      </section>
+      <section class="panel" data-panel="jobs">
+        <div class="panel-actions">
+          <button class="ghost small" id="refresh-jobs" title="Refresh">Refresh</button>
+        </div>
+        <div id="jobs-list"></div>
       </section>
     </aside>
     <div class="splitter" data-resize="--sidebar" data-edge="left" data-min="160"></div>
@@ -73,9 +118,15 @@
         <button class="ghost small" id="toggle-history" title="Saved conversations of this workspace">History</button>
         <button class="ghost small" id="new-chat" title="Start a new conversation">New</button>
       </div>
-      <div class="history-panel" id="history-panel" hidden><div id="sessions-list"></div></div>
+      <div class="history-panel" id="history-panel" hidden>
+        <div class="history-search">
+          <input type="text" id="sessions-filter" placeholder="Search conversations…" autocomplete="off" spellcheck="false">
+        </div>
+        <div id="sessions-list"></div>
+      </div>
       <div class="messages" id="messages"></div>
       <form class="composer" id="composer">
+        <div class="slash-menu" id="slash-menu" hidden></div>
         <div class="composer-box">
           <div class="attachments" id="attachments" hidden></div>
           <textarea id="prompt" rows="2" placeholder="Ask Kidi… (/ for commands)" autocomplete="off"></textarea>
@@ -84,7 +135,28 @@
               title="Attach images (paste or drop also work; needs a vision model such as Gemma 4)">+</button>
             <button type="button" class="icon dictate" id="dictate" title="Dictate" hidden></button>
             <input type="file" id="attach-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
-            <span class="hint" id="composer-hint" title="Enter sends · Shift+Enter adds a line">⏎ send · ⇧⏎ newline</span>
+            <label class="inline-control" title="Reasoning effort (instant, auto-saved)">
+              <span>Effort</span>
+              <select id="quick-effort">
+                <option value="">default</option>
+                <option value="none">none</option>
+                <option value="minimal">minimal</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+              </select>
+            </label>
+            <label class="inline-control" title="Sampling temperature (instant, auto-saved)">
+              <span>Temp</span>
+              <select id="quick-temp">
+                <option value="0">0.0</option>
+                <option value="0.2">0.2</option>
+                <option value="0.6">0.6</option>
+                <option value="0.8">0.8</option>
+                <option value="1">1.0</option>
+              </select>
+            </label>
             <div class="spacer"></div>
             <button type="button" class="icon stop" id="stop" title="Stop (cancel the current turn)" hidden>■</button>
             <button type="submit" class="icon send" id="send" title="Send (Enter)">↑</button>
@@ -96,7 +168,11 @@
 
   <footer class="statusbar">
     <span id="status-model"></span>
-    <span id="status-context"></span>
+    <span class="context-meter" id="status-context-wrap" hidden>
+      <span class="context-bar"><span class="context-fill" id="status-context-fill"></span></span>
+      <span id="status-context"></span>
+      <button type="button" class="status-action" id="status-compact" title="Compact conversation context (/compact)">Compact</button>
+    </span>
     <span id="status-speed"></span>
     <div class="spacer"></div>
     <span id="status-phase"></span>
@@ -104,15 +180,143 @@
   <div class="banner" id="banner" hidden></div>
   <dialog class="settings" id="settings">
     <form method="dialog" id="settings-form">
-      <h2>Settings</h2>
-      <label for="system-prompt">System prompt</label>
-      <p class="hint">Applies to this conversation and new ones until the server stops; agent.yaml is unchanged.</p>
-      <textarea id="system-prompt" rows="16" spellcheck="false"></textarea>
+      <div class="settings-header">
+        <div>
+          <h2>Agent Settings</h2>
+          <div class="hint" id="settings-path-hint"></div>
+        </div>
+        <button type="button" class="ghost small" id="settings-close-x" title="Close">✕</button>
+      </div>
+      <nav class="settings-tabs" role="tablist">
+        <button type="button" role="tab" data-stab="runtime" class="active">Model &amp; Runtime</button>
+        <button type="button" role="tab" data-stab="generation">Generation &amp; Permissions</button>
+        <button type="button" role="tab" data-stab="tools">Tools &amp; MCP</button>
+        <button type="button" role="tab" data-stab="prompt">System Prompt</button>
+      </nav>
+
+      <div class="settings-body">
+        <section class="stab-panel active" data-stab="runtime">
+          <div class="settings-note" id="runtime-mode-note"></div>
+          <div class="field-grid">
+            <div class="field full">
+              <label for="set-model">Model</label>
+              <div class="combo-row">
+                <select id="set-model-select"></select>
+                <input type="text" id="set-model" placeholder="default (Gemma 4 E2B), @owner/model, or local path" spellcheck="false">
+              </div>
+              <p class="hint">Pick a cached/known model or enter any Hugging Face repo (<code>@owner/model</code>) or directory.</p>
+            </div>
+            <div class="field">
+              <label for="set-backend">Backend / Device</label>
+              <input type="text" id="set-backend" list="backend-list" placeholder="auto, cuda, cuda:0, mps, ynnpack…" spellcheck="false">
+              <datalist id="backend-list">
+                <option value="auto"></option>
+                <option value="cuda"></option>
+                <option value="cuda:0"></option>
+                <option value="mps"></option>
+                <option value="vulkan"></option>
+                <option value="ynnpack"></option>
+                <option value="npu"></option>
+              </datalist>
+            </div>
+            <div class="field">
+              <label for="set-precision">Weight precision</label>
+              <select id="set-precision"></select>
+            </div>
+            <div class="field">
+              <label for="set-kv">KV cache precision</label>
+              <select id="set-kv"></select>
+            </div>
+            <div class="field">
+              <label for="set-context">Context size (tokens)</label>
+              <input type="number" id="set-context" min="0" step="1024" placeholder="0 = auto-fit">
+              <p class="hint"><code>0</code> fits automatically to available device memory.</p>
+            </div>
+            <div class="field">
+              <label for="set-threads">CPU threads</label>
+              <input type="number" id="set-threads" min="0" max="1024" step="1" placeholder="0 = auto">
+            </div>
+            <div class="field">
+              <label for="set-draft-tokens">Draft tokens</label>
+              <input type="number" id="set-draft-tokens" min="0" max="16" step="1" placeholder="0 = default">
+            </div>
+            <div class="field full">
+              <label>Speculative decoding</label>
+              <div class="radio-row">
+                <label class="radio-chip"><input type="radio" name="spec-mode" value="off"> Off</label>
+                <label class="radio-chip"><input type="radio" name="spec-mode" value="mtp"> MTP (multi-token prediction)</label>
+                <label class="radio-chip"><input type="radio" name="spec-mode" value="prompt-lookup"> Prompt lookup</label>
+              </div>
+            </div>
+          </div>
+          <div class="runtime-bar">
+            <span class="hint" id="runtime-pending-hint"></span>
+            <div class="spacer"></div>
+            <button type="button" class="ghost small" id="settings-reload-server">Reload server now</button>
+          </div>
+        </section>
+
+        <section class="stab-panel" data-stab="generation">
+          <div class="settings-note">Changes in this tab apply immediately with no server restart and persist automatically.</div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="set-effort">Reasoning effort</label>
+              <select id="set-effort"></select>
+            </div>
+            <div class="field">
+              <label for="set-max-tokens">Max tokens per reply</label>
+              <input type="number" id="set-max-tokens" min="1" max="131072" step="256">
+            </div>
+            <div class="field full">
+              <label for="set-temp">Temperature (<span id="set-temp-value">0.6</span>)</label>
+              <div class="slider-row">
+                <input type="range" id="set-temp-range" min="0" max="2" step="0.05">
+                <input type="number" id="set-temp" min="0" max="2" step="0.05">
+              </div>
+              <p class="hint"><code>0</code> is greedy deterministic decoding.</p>
+            </div>
+            <div class="field full">
+              <label for="set-permissions">Permission mode</label>
+              <select id="set-permissions"></select>
+              <p class="hint" id="set-permissions-desc"></p>
+            </div>
+            <div class="field full">
+              <label>Session-approved tools</label>
+              <div class="grants-wrap" id="settings-grants"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="stab-panel" data-stab="tools">
+          <div class="settings-note">Toggle MCP servers live without editing <code>agent.yaml</code>.</div>
+          <h3 class="subhead">MCP servers</h3>
+          <div class="mcp-list" id="mcp-list"></div>
+          <div class="tools-head">
+            <h3 class="subhead">Active tools (<span id="tools-count">0</span>)</h3>
+            <input type="text" id="tools-filter" placeholder="Filter tools…" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="tools-list" id="tools-list"></div>
+        </section>
+
+        <section class="stab-panel" data-stab="prompt">
+          <div class="prompt-head">
+            <label for="system-prompt">System prompt</label>
+            <span class="hint" id="prompt-chars"></span>
+          </div>
+          <p class="hint">Applies immediately to this conversation and new ones; saved in your user settings cache (<code>agent.yaml</code> is untouched).</p>
+          <textarea id="system-prompt" rows="15" spellcheck="false"></textarea>
+          <div class="prompt-actions">
+            <button type="button" class="ghost small" id="settings-default-prompt">Restore default prompt</button>
+          </div>
+        </section>
+      </div>
+
       <div class="settings-actions">
-        <button type="button" class="ghost small" id="settings-default">Restore default</button>
+        <button type="button" class="ghost small" id="settings-reset-all">Restore all defaults</button>
         <div class="spacer"></div>
         <button value="cancel" class="ghost small" formnovalidate>Cancel</button>
-        <button value="save" class="primary small" id="settings-save">Save</button>
+        <button type="submit" value="save" class="small" id="settings-save">Save</button>
+        <button type="button" class="primary small" id="settings-save-reload" hidden>Save &amp; Reload</button>
       </div>
     </form>
   </dialog>

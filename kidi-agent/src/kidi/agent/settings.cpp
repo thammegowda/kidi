@@ -449,6 +449,48 @@ auto reset_setting(AgentSettings& target, const AgentSettings& defaults, std::st
     return {};
 }
 
+auto settings_to_json(const AgentSettings& settings) -> Json {
+    Json mcp = Json::object();
+    for (const auto& [name, enabled] : settings.mcp_enabled) mcp[name] = enabled;
+    return Json{
+        {"model", settings.runtime.model},
+        {"backend", settings.runtime.backend},
+        {"precision", settings.runtime.precision},
+        {"kv_cache_precision", settings.runtime.kv_cache_precision},
+        {"context_size", settings.runtime.context_size},
+        {"threads", settings.runtime.threads},
+        {"mtp", settings.runtime.mtp},
+        {"prompt_lookup", settings.runtime.prompt_lookup},
+        {"draft_tokens", settings.runtime.draft_tokens},
+        {"permissions", settings.permissions},
+        {"reasoning_effort", settings.reasoning_effort},
+        {"temperature", settings.temperature},
+        {"max_tokens", settings.max_tokens},
+        {"system_prompt", settings.system_prompt},
+        {"mcp_enabled", std::move(mcp)},
+    };
+}
+
+auto settings_choices_json() -> Json {
+    Json precisions = Json::array({"auto"});
+    for (const auto name : core::enum_names<core::InferencePrecision>()) {
+        if (name != "qat-fp32") precisions.push_back(std::string(name));
+    }
+    Json kv_precisions = Json::array();
+    for (const auto name : core::enum_names<core::KVCachePrecision>()) kv_precisions.push_back(std::string(name));
+    Json permissions = Json::array();
+    for (const auto mode : PERMISSION_MODES) permissions.push_back(std::string(mode));
+    Json efforts = Json::array({""});
+    for (const auto effort : REASONING_EFFORTS) efforts.push_back(std::string(effort));
+    return Json{
+        {"precision", std::move(precisions)},
+        {"kv_cache_precision", std::move(kv_precisions)},
+        {"permissions", std::move(permissions)},
+        {"reasoning_effort", std::move(efforts)},
+        {"backend", Json::array({"auto", "cuda", "mps", "vulkan", "ynnpack", "npu"})},
+    };
+}
+
 auto format_settings(const AgentSettings& current, const AgentSettings& defaults,
                      const std::filesystem::path& path) -> std::string {
     std::ostringstream out;

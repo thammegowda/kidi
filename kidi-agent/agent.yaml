@@ -56,6 +56,60 @@ speech:
     reference_text: Nice to meet you. # synthesized once so that every reply uses the same voice
     voice: {gender: female, age: young adult, pitch: moderate}
 
+# Curated catalog of agentic-capable models and the weight / KV-cache precisions each supports.
+# Drives the Web UI model & precision dropdowns and `/model`; users can still enter any custom `@owner/model` or path.
+models:
+  - id: "@thinkingmachines/Inkling-2-Mini"
+    name: Inkling-2 Mini
+    family: inkling2
+    description: 15B-total / 3.5B-active MoE agentic coding model (VQ3D compact weights & KV cache, MTP)
+    precisions: [auto, vq3d-compact, checkpoint, q8, bf16]
+    kv_cache_precisions: [auto, vq3d, vq4d, int8, bf16]
+    default_precision: vq3d-compact
+    default_kv_cache_precision: vq3d
+    supports_mtp: true
+    supports_vision: false
+
+  - id: "@google/gemma-4-E2B-it-qat-mobile-transformers"
+    name: Gemma 4 E2B (QAT Mobile)
+    family: gemma4
+    description: Default compact multimodal agentic model with native QAT weights
+    precisions: [auto, checkpoint, q4, q8, bf16]
+    kv_cache_precisions: [auto, int8, bf16]
+    supports_vision: true
+
+  - id: "@google/gemma-4-E4B-it-qat-mobile-transformers"
+    name: Gemma 4 E4B (QAT Mobile)
+    family: gemma4
+    description: Larger multimodal Gemma 4 with native QAT weights
+    precisions: [auto, checkpoint, q4, q8, bf16]
+    kv_cache_precisions: [auto, int8, bf16]
+    supports_vision: true
+
+  - id: "@google/gemma-4-E2B-it"
+    name: Gemma 4 E2B (BF16)
+    family: gemma4
+    description: Full-precision Gemma 4 E2B multimodal model
+    precisions: [auto, checkpoint, q8, q4, bf16]
+    kv_cache_precisions: [auto, int8, bf16]
+    supports_vision: true
+
+  - id: "@Qwen/Qwen3.5-2B"
+    name: Qwen 3.5 2B
+    family: qwen3_5
+    description: Fast 2B multimodal thinking & tool-calling model
+    precisions: [auto, checkpoint, q8, q4, bf16]
+    kv_cache_precisions: [auto, int8, bf16]
+    supports_vision: true
+
+  - id: "@Qwen/Qwen3.5-4B"
+    name: Qwen 3.5 4B
+    family: qwen3_5
+    description: Capable 4B multimodal thinking & tool-calling model
+    precisions: [auto, checkpoint, q8, q4, bf16]
+    kv_cache_precisions: [auto, int8, bf16]
+    supports_vision: true
+
 # MCP servers, by name: remote Streamable HTTP (`url`) or local stdio (`command`). `include` picks the tools the
 # agent may use: `include: [tool, ...]` (recommended) or `include: all`. Without `include`, a server only backs
 # built-in tools such as web_search. Included tools appear as <name>_<tool> and ask for approval; remote HTTP

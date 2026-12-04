@@ -287,6 +287,25 @@ TEST(AgentSettings, SparsePersistenceAndValidation) {
     EXPECT_EQ(current, defaults);
     ASSERT_TRUE(save_user_settings(current, defaults, path));
     EXPECT_FALSE(std::filesystem::exists(path)) << "resetting all overrides cleans up settings file";
+
+    const auto full_json = settings_to_json(defaults);
+    AgentSettings round_tripped = defaults;
+    ASSERT_TRUE(apply_settings_patch(round_tripped, full_json, defaults));
+    EXPECT_EQ(round_tripped, defaults);
+
+    const auto choices = settings_choices_json();
+    EXPECT_TRUE(choices.contains("precision") && choices["precision"].is_array());
+    EXPECT_TRUE(choices.contains("kv_cache_precision") && choices["kv_cache_precision"].is_array());
+    EXPECT_TRUE(choices.contains("permissions") && choices["permissions"].is_array());
+    EXPECT_TRUE(choices.contains("reasoning_effort") && choices["reasoning_effort"].is_array());
+
+    ASSERT_FALSE(shipped->models.empty());
+    const auto inkling =
+        std::ranges::find(shipped->models, "@thinkingmachines/Inkling-2-Mini", &ModelProfile::id);
+    ASSERT_NE(inkling, shipped->models.end());
+    EXPECT_TRUE(std::ranges::contains(inkling->precisions, "vq3d-compact"));
+    EXPECT_TRUE(std::ranges::contains(inkling->kv_cache_precisions, "vq3d"));
+    EXPECT_TRUE(inkling->supports_mtp);
 }
 
 TEST(AgentConfig, MissingFileIsAnError) {

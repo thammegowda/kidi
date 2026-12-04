@@ -28,6 +28,19 @@ struct McpServerConfig {
     std::vector<std::string> command; // local stdio MCP argv (mutually exclusive with url)
 };
 
+struct ModelProfile {
+    std::string id;          // e.g. "@thinkingmachines/Inkling-2-Mini"
+    std::string name;        // display name, defaults to id
+    std::string family;      // e.g. "inkling2", "gemma4", "qwen3_5"
+    std::string description;
+    std::vector<std::string> precisions;
+    std::vector<std::string> kv_cache_precisions;
+    std::string default_precision;
+    std::string default_kv_cache_precision;
+    bool supports_mtp = false;
+    bool supports_vision = false;
+};
+
 struct AgentConfig {
     std::string system_prompt;
     std::string tools_prompt; // appended to the system prompt when tools are offered
@@ -41,6 +54,7 @@ struct AgentConfig {
     // Sent as the request's reasoning_effort when nonempty; summaries always use "none".
     std::string reasoning_effort;
     SpeechConfig speech;
+    std::vector<ModelProfile> models;
     std::map<std::string, McpServerConfig, std::less<>> mcp_servers;
     std::vector<ToolRegistration> tools;
 };

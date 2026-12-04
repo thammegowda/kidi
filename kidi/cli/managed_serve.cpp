@@ -175,8 +175,18 @@ auto list_available_models() -> std::vector<agent::ModelChoice> {
                 const auto repo_name = repo.path().filename().string();
                 if (repo_name.empty() || repo_name.front() == '.') continue;
                 if (!fs::exists(repo.path() / "config.json", ec)) continue;
+                // Only include chat/agentic checkpoints (skip ASR/TTS/translation caches like Whisper or OmniVoice).
+                std::string family;
+                if (auto cfg = checkpoint::load_config(repo.path()); cfg) {
+                    const auto task = (*cfg)["task"] ? (*cfg)["task"].as<std::string>("") : std::string{};
+                    if (task != "chat") continue;
+                    family = (*cfg)["model"] && (*cfg)["model"]["type"] ? (*cfg)["model"]["type"].as<std::string>("")
+                                                                        : std::string{};
+                } else {
+                    continue;
+                }
                 const auto id = "@" + owner_name + "/" + repo_name;
-                if (seen.insert(id).second) models.push_back({id, "cached", true});
+                if (seen.insert(id).second) models.push_back({.id = id, .group = family.empty() ? "cached" : family, .cached = true});
             }
         }
     }

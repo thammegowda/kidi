@@ -118,14 +118,40 @@ auto written_path(const liteapp::workspace::Workspace& workspace, const Json& ar
     return *path;
 }
 
+auto capability_name(Capability cap) -> std::string_view {
+    switch (cap) {
+    case Capability::READ: return "read";
+    case Capability::WRITE: return "write";
+    case Capability::EXECUTE: return "execute";
+    case Capability::NETWORK: return "network";
+    }
+    return "unknown";
+}
+
+auto access_name(Access access) -> std::string_view {
+    switch (access) {
+    case Access::ALLOW: return "allow";
+    case Access::ASK: return "ask";
+    case Access::DENY: return "deny";
+    }
+    return "deny";
+}
+
 class WebAgent {
 public:
-    WebAgent(SessionOptions options, Speech speech, liteapp::workspace::Workspace workspace)
+    WebAgent(SessionOptions options, Speech speech, liteapp::workspace::Workspace workspace, WebController controller)
         : options_(std::move(options)), default_system_prompt_(options_.system_prompt), speech_(std::move(speech)),
+          controller_(std::move(controller)),
           files_(std::move(workspace),
                  {.files_written = [this](const std::vector<std::string>& paths) {
                      events_.publish("files_changed", {{"paths", paths}, {"source", "editor"}}, false);
                  }}) {
+        if (!controller_.apply_settings) {
+            controller_.defaults.permissions = options_.mode.empty() ? "ask" : options_.mode;
+            controller_.defaults.system_prompt = default_system_prompt_;
+            controller_.active = controller_.defaults;
+            controller_.persisted = controller_.defaults;
+        }
         session_ = make_session();
         history_ = history_json(session_->history());
     }
@@ -224,28 +250,50 @@ public:
             if (!idle) return std::unexpected(idle.error());
             return JsonValue{{"mode", session_->mode()}, {"grants", session_->grants()}};
         });
+        router.register_method("permissions.set", [this](ServiceContext& context) -> liteapp::Result<JsonValue> {
+            const auto mode = context.payload().value("mode", std::string{});
+            if (mode.empty()) return failure("invalid", "mode is required");
+            return update_settings_patch(JsonValue{{"permissions", mode}}, false);
+        });
         router.register_method("permissions.reset", [this](ServiceContext&) -> liteapp::Result<JsonValue> {
             auto idle = idle_session();
             if (!idle) return std::unexpected(idle.error());
             session_->revoke_grants();
+            broadcast_settings(true);
             return JsonValue{{"mode", session_->mode()}, {"grants", JsonValue::array()}};
         });
         router.register_method("settings.get", [this](ServiceContext&) -> liteapp::Result<JsonValue> {
-            auto idle = idle_session();
-            if (!idle) return std::unexpected(idle.error());
-            return JsonValue{{"system_prompt", options_.system_prompt},
-                             {"default_system_prompt", default_system_prompt_}};
+            return settings_payload();
         });
-        // Applies to the current conversation and to new ones until the server stops; agent.yaml is unchanged.
         router.register_method("settings.update", [this](ServiceContext& context) -> liteapp::Result<JsonValue> {
-            auto text = context.payload().value("system_prompt", std::string{});
-            if (text.size() > MAX_SYSTEM_PROMPT_BYTES) return failure("invalid", "system prompt is too long");
-            if (text.find_first_not_of(" \t\r\n") == std::string::npos) text = default_system_prompt_;
-            auto idle = idle_session();
-            if (!idle) return std::unexpected(idle.error());
-            options_.system_prompt = text;
-            session_->set_system_prompt(std::move(text));
-            return JsonValue{{"system_prompt", options_.system_prompt}};
+            const auto& payload = context.payload();
+            const bool apply_now = payload.value("apply_now", false);
+            if (payload.contains("key") && payload["key"].is_string()) {
+                return update_settings_key(payload["key"].get<std::string>(), payload.value("value", std::string{}),
+                                           apply_now);
+            }
+            JsonValue patch = payload.contains("patch") && payload["patch"].is_object() ? payload["patch"] : payload;
+            patch.erase("apply_now");
+            return update_settings_patch(patch, apply_now);
+        });
+        router.register_method("settings.reset", [this](ServiceContext& context) -> liteapp::Result<JsonValue> {
+            const auto key = context.payload().value("key", std::string{});
+            const bool apply_now = context.payload().value("apply_now", false);
+            return reset_settings(key, apply_now);
+        });
+        router.register_method("server.reload", [this](ServiceContext&) -> liteapp::Result<JsonValue> {
+            return reload_server();
+        });
+        router.register_method("jobs.list", [this](ServiceContext&) -> liteapp::Result<JsonValue> {
+            return list_jobs();
+        });
+        router.register_method("jobs.stop", [this](ServiceContext& context) -> liteapp::Result<JsonValue> {
+            const auto id = context.payload().value("id", std::int64_t{0});
+            if (id <= 0) return failure("invalid", "positive job id required");
+            return stop_job(id);
+        });
+        router.register_method("tools.list", [this](ServiceContext&) -> liteapp::Result<JsonValue> {
+            return list_tools();
         });
         router.register_method("speech.transcribe", [this](ServiceContext& context) -> liteapp::Result<JsonValue> {
             return transcribe(context);
@@ -270,6 +318,23 @@ public:
                 baselines_.clear();
             }
             return JsonValue{{"messages", history_json(session_->history())}};
+        });
+        router.register_method("sessions.delete", [this](ServiceContext& context) -> liteapp::Result<JsonValue> {
+            auto idle = idle_session();
+            if (!idle) return std::unexpected(idle.error());
+            const auto id = context.payload().value("id", std::string{});
+            if (id.empty() || id.find('/') != std::string::npos || id.find('\\') != std::string::npos ||
+                id.starts_with('.') || !id.ends_with(".jsonl"))
+                return failure("invalid", "invalid conversation id");
+            auto directory = sessions_directory(options_.workspace);
+            if (!directory) return failure(directory.error());
+            const auto target = *directory / id;
+            if (const auto current = session_->transcript_path(); current && *current == target)
+                return failure("invalid", "cannot delete the active conversation; start a new one first");
+            std::error_code ec;
+            if (!std::filesystem::remove(target, ec))
+                return failure("io", ec ? ec.message() : "conversation not found");
+            return JsonValue{{"deleted", id}};
         });
         router.register_method("changes.list", [this](ServiceContext&) { return changes(); });
         router.register_method("changes.diff", [this](ServiceContext& context) -> liteapp::Result<JsonValue> {
@@ -417,6 +482,7 @@ private:
                                                              : *decision == Approval::DENY ? "deny"
                                                                                            : "allow"}});
         if (!decision) return std::unexpected(Error{ErrorCode::RUNTIME, "approval cancelled"});
+        if (*decision == Approval::SESSION) broadcast("grants_changed", {{"tool", spec.name}});
         return *decision;
     }
 
@@ -550,12 +616,23 @@ private:
         turn_thread_ = std::jthread([this, work = std::move(work)] {
             auto result = work();
             result["status"] = status_json(session_->status());
+            bool cleared_pending = false;
+            {
+                const std::lock_guard slock(settings_mutex_);
+                if (runtime_pending_ && result.value("ok", false)) {
+                    runtime_pending_ = false;
+                    cleared_pending = true;
+                }
+            }
             const std::lock_guard lock(state_mutex_);
             busy_ = false;
             turn_running_ = false;
             history_ = history_json(session_->history());
             broadcast("done", result);
             events_.end_recording();
+            if (cleared_pending) {
+                if (auto payload = settings_payload(true); payload) broadcast("settings_changed", *payload);
+            }
         });
         return JsonValue{{"started", true}};
     }
@@ -617,6 +694,274 @@ private:
         events_.publish(type, payload, type != "files_changed");
     }
 
+    auto settings_summary() -> JsonValue {
+        const std::lock_guard lock(settings_mutex_);
+        return JsonValue{
+            {"active", settings_to_json(controller_.active)},
+            {"overrides", diff_settings(controller_.active, controller_.defaults)},
+            {"managed", controller_.managed},
+            {"save_enabled", controller_.save_enabled},
+            {"runtime_pending", runtime_pending_},
+        };
+    }
+
+    auto settings_payload(bool holding_claim = false) -> liteapp::Result<JsonValue> {
+        JsonValue models = JsonValue::array();
+        if (controller_.list_models) {
+            for (const auto& choice : controller_.list_models()) {
+                models.push_back({{"id", choice.id},
+                                  {"name", choice.name.empty() ? choice.id : choice.name},
+                                  {"group", choice.group},
+                                  {"description", choice.description},
+                                  {"cached", choice.cached},
+                                  {"precisions", choice.precisions},
+                                  {"kv_cache_precisions", choice.kv_cache_precisions},
+                                  {"default_precision", choice.default_precision},
+                                  {"default_kv_cache_precision", choice.default_kv_cache_precision},
+                                  {"supports_mtp", choice.supports_mtp},
+                                  {"supports_vision", choice.supports_vision}});
+            }
+        }
+        std::vector<std::string> grants;
+        if (holding_claim) {
+            if (session_) {
+                for (const auto& name : session_->grants()) grants.push_back(name);
+            }
+        } else {
+            const std::lock_guard lock(state_mutex_);
+            if (!busy_ && session_) {
+                for (const auto& name : session_->grants()) grants.push_back(name);
+            }
+        }
+        const std::lock_guard lock(settings_mutex_);
+        JsonValue mcp = JsonValue::array();
+        for (const auto& server : controller_.mcp_servers) {
+            const auto found = controller_.active.mcp_enabled.find(server.name);
+            const bool enabled = found != controller_.active.mcp_enabled.end() ? found->second : server.default_enabled;
+            mcp.push_back({{"name", server.name},
+                           {"transport", server.transport},
+                           {"target", server.target},
+                           {"enabled", enabled},
+                           {"default_enabled", server.default_enabled}});
+        }
+        return JsonValue{
+            {"active", settings_to_json(controller_.active)},
+            {"defaults", settings_to_json(controller_.defaults)},
+            {"overrides", diff_settings(controller_.active, controller_.defaults)},
+            {"system_prompt", controller_.active.system_prompt},
+            {"default_system_prompt", controller_.defaults.system_prompt},
+            {"managed", controller_.managed},
+            {"save_enabled", controller_.save_enabled},
+            {"settings_path", controller_.settings_path.string()},
+            {"runtime_pending", runtime_pending_},
+            {"models", std::move(models)},
+            {"mcp_servers", std::move(mcp)},
+            {"choices", settings_choices_json()},
+            {"grants", std::move(grants)},
+            {"formatted",
+             format_settings(controller_.active, controller_.defaults,
+                             controller_.save_enabled ? controller_.settings_path : std::filesystem::path{})},
+        };
+    }
+
+    auto broadcast_settings(bool holding_claim = false) -> void {
+        if (auto payload = settings_payload(holding_claim); payload) {
+            broadcast("settings_changed", *payload);
+        }
+    }
+
+    auto commit_settings(const AgentSettings& next, const AgentSettings& next_persisted, bool runtime_changed,
+                         bool apply_now) -> liteapp::Result<JsonValue> {
+        auto idle = idle_session();
+        if (!idle) return std::unexpected(idle.error());
+        const bool connect_now = apply_now && controller_.managed && runtime_changed;
+        if (connect_now) broadcast("busy", {{"phase", "Loading model…"}, {"tool", false}});
+        if (controller_.apply_settings) {
+            if (auto applied = controller_.apply_settings(*session_, options_, next, runtime_changed, connect_now);
+                !applied) {
+                if (connect_now) broadcast("idle", {{"failed", true}});
+                return failure(applied.error());
+            }
+        } else {
+            auto text = next.system_prompt;
+            if (text.find_first_not_of(" \t\r\n") == std::string::npos) text = default_system_prompt_;
+            options_.system_prompt = text;
+            session_->set_system_prompt(std::move(text));
+        }
+        std::string save_warning;
+        {
+            const std::lock_guard lock(settings_mutex_);
+            controller_.active = next;
+            controller_.persisted = next_persisted;
+            if (connect_now)
+                runtime_pending_ = false;
+            else if (runtime_changed && controller_.managed)
+                runtime_pending_ = true;
+            if (controller_.save_enabled && !controller_.settings_path.empty()) {
+                if (auto saved =
+                        save_user_settings(controller_.persisted, controller_.defaults, controller_.settings_path);
+                    !saved) {
+                    save_warning = saved.error().message;
+                }
+            }
+        }
+        if (connect_now) broadcast("idle", {{"failed", false}});
+        auto st = status_json(session_->status());
+        st["phase"] = "Ready";
+        {
+            const std::lock_guard lock(state_mutex_);
+            last_status_ = st;
+        }
+        broadcast("status", st);
+        auto payload = settings_payload(true);
+        if (!payload) return std::unexpected(payload.error());
+        broadcast("settings_changed", *payload);
+        (*payload)["runtime_changed"] = runtime_changed;
+        (*payload)["reloaded"] = connect_now;
+        (*payload)["status"] = std::move(st);
+        if (!save_warning.empty()) (*payload)["warning"] = std::move(save_warning);
+        return payload;
+    }
+
+    auto update_settings_patch(const JsonValue& patch, bool apply_now) -> liteapp::Result<JsonValue> {
+        AgentSettings next, next_persisted;
+        bool runtime_changed = false;
+        {
+            const std::lock_guard lock(settings_mutex_);
+            next = controller_.active;
+            next_persisted = controller_.persisted;
+            if (auto r = apply_settings_patch(next, patch, controller_.defaults); !r) return failure(r.error());
+            if (auto r = apply_settings_patch(next_persisted, patch, controller_.defaults); !r)
+                return failure(r.error());
+            runtime_changed = next.runtime != controller_.active.runtime;
+        }
+        return commit_settings(next, next_persisted, runtime_changed, apply_now);
+    }
+
+    auto update_settings_key(const std::string& key, const std::string& value, bool apply_now)
+        -> liteapp::Result<JsonValue> {
+        AgentSettings next, next_persisted;
+        bool runtime_changed = false;
+        {
+            const std::lock_guard lock(settings_mutex_);
+            next = controller_.active;
+            next_persisted = controller_.persisted;
+            if (auto r = set_setting(next, controller_.defaults, key, value, &runtime_changed); !r)
+                return failure(r.error());
+            (void)set_setting(next_persisted, controller_.defaults, key, value);
+        }
+        return commit_settings(next, next_persisted, runtime_changed, apply_now);
+    }
+
+    auto reset_settings(const std::string& key, bool apply_now) -> liteapp::Result<JsonValue> {
+        AgentSettings next, next_persisted;
+        bool runtime_changed = false;
+        {
+            const std::lock_guard lock(settings_mutex_);
+            next = controller_.active;
+            next_persisted = controller_.persisted;
+            if (auto r = reset_setting(next, controller_.defaults, key, &runtime_changed); !r)
+                return failure(r.error());
+            (void)reset_setting(next_persisted, controller_.defaults, key);
+        }
+        return commit_settings(next, next_persisted, runtime_changed, apply_now);
+    }
+
+    auto reload_server() -> liteapp::Result<JsonValue> {
+        if (!controller_.reload_server)
+            return failure("unsupported", "connected to an external server; reload requires managed mode");
+        auto idle = idle_session();
+        if (!idle) return std::unexpected(idle.error());
+        broadcast("busy", {{"phase", "Reloading server…"}, {"tool", false}});
+        auto reloaded = controller_.reload_server(*session_);
+        if (!reloaded) {
+            broadcast("idle", {{"failed", true}});
+            return failure(reloaded.error());
+        }
+        {
+            const std::lock_guard lock(settings_mutex_);
+            runtime_pending_ = false;
+        }
+        broadcast("idle", {{"failed", false}});
+        auto st = status_json(session_->status());
+        st["phase"] = "Ready";
+        {
+            const std::lock_guard lock(state_mutex_);
+            last_status_ = st;
+        }
+        broadcast("status", st);
+        broadcast_settings(true);
+        return JsonValue{{"ok", true}, {"status", std::move(st)}};
+    }
+
+    auto list_jobs() -> liteapp::Result<JsonValue> {
+        std::shared_ptr<liteapp::process::Jobs> session_jobs;
+        {
+            const std::lock_guard lock(state_mutex_);
+            if (session_) session_jobs = session_->jobs();
+        }
+        JsonValue out = JsonValue::array();
+        if (session_jobs) {
+            auto listed = session_jobs->list();
+            if (!listed) return std::unexpected(listed.error());
+            for (const auto& job : *listed) {
+                std::string cmd;
+                if (job.arguments.size() == 3 && job.arguments[0] == "/bin/sh") {
+                    cmd = job.arguments[2];
+                } else {
+                    for (std::size_t i = 0; i < job.arguments.size(); ++i) {
+                        if (i) cmd += ' ';
+                        cmd += job.arguments[i];
+                    }
+                }
+                out.push_back({{"id", job.id},
+                               {"command", std::move(cmd)},
+                               {"running", !job.exit_code.has_value()},
+                               {"exit_code", job.exit_code ? JsonValue(*job.exit_code) : JsonValue(nullptr)}});
+            }
+        }
+        return JsonValue{{"jobs", std::move(out)}};
+    }
+
+    auto stop_job(std::int64_t id) -> liteapp::Result<JsonValue> {
+        std::shared_ptr<liteapp::process::Jobs> session_jobs;
+        {
+            const std::lock_guard lock(state_mutex_);
+            if (session_) session_jobs = session_->jobs();
+        }
+        if (!session_jobs) return failure("invalid", "no jobs running");
+        auto stopped = session_jobs->stop(id);
+        if (!stopped) return std::unexpected(stopped.error());
+        return JsonValue{{"stopped", id}};
+    }
+
+    auto list_tools() -> liteapp::Result<JsonValue> {
+        auto idle = idle_session();
+        if (!idle) return std::unexpected(idle.error());
+        const auto& grants = session_->grants();
+        auto perms = permissions_for_mode(session_->mode());
+        const auto effective_perms = perms ? *perms : options_.run.permissions;
+        std::vector<Tool> fallback_tools;
+        const std::vector<Tool>* active_tools = &session_->tools();
+        if (active_tools->empty() && options_.make_tools) {
+            if (auto built = options_.make_tools(); built) {
+                fallback_tools = std::move(built->tools);
+                active_tools = &fallback_tools;
+            }
+        }
+        JsonValue items = JsonValue::array();
+        for (const auto& tool : *active_tools) {
+            const auto access = effective_perms.access(tool.capability);
+            const bool granted = grants.contains(tool.spec.name);
+            items.push_back({{"name", tool.spec.name},
+                             {"description", clip(tool.spec.description, 240)},
+                             {"capability", std::string(capability_name(tool.capability))},
+                             {"access", granted && access == Access::ASK ? "granted" : std::string(access_name(access))},
+                             {"granted", granted}});
+        }
+        return JsonValue{{"mode", session_->mode()}, {"grants", grants}, {"tools", std::move(items)}};
+    }
+
     auto info() -> liteapp::Result<JsonValue> {
         std::error_code error;
         const auto workspace = std::filesystem::canonical(options_.workspace, error);
@@ -624,6 +969,7 @@ private:
                          {"name", (error ? options_.workspace : workspace).filename().string()},
                          {"mode", options_.mode},
                          {"git", files_.git().has_value()},
+                         {"settings", settings_summary()},
                          {"speech", {{"transcribe", static_cast<bool>(speech_.transcribe)},
                                      {"speak", static_cast<bool>(speech_.speak)}}}};
         {
@@ -632,6 +978,12 @@ private:
             result["status"] = busy_ ? last_status_ : status_json(session_->status());
             const auto path = busy_ ? std::nullopt : session_->transcript_path();
             result["conversation"] = path ? JsonValue(path->filename().string()) : JsonValue(nullptr);
+            if (!busy_ && session_) {
+                result["grants"] = session_->grants();
+                result["mode"] = session_->mode();
+            } else {
+                result["grants"] = JsonValue::array();
+            }
         }
         const std::lock_guard lock(approval_mutex_);
         result["approval"] = pending_ ? pending_->payload : JsonValue(nullptr);
@@ -714,6 +1066,9 @@ private:
     SessionOptions options_;
     const std::string default_system_prompt_;
     const Speech speech_;
+    std::mutex settings_mutex_;
+    WebController controller_;
+    bool runtime_pending_ = false;
     std::mutex speech_mutex_;
     std::shared_ptr<std::atomic<bool>> speech_stop_;
     std::jthread speech_thread_;
@@ -753,8 +1108,8 @@ auto serve_asset_sources(liteapp::HttpServer& server, const std::filesystem::pat
 
 } // namespace
 
-auto web_agent(SessionOptions options, Speech speech, std::int32_t port, const std::filesystem::path& assets_directory)
-    -> int {
+auto web_agent(SessionOptions options, Speech speech, std::int32_t port, const std::filesystem::path& assets_directory,
+               WebController controller) -> int {
     auto workspace = liteapp::workspace::Workspace::open(
         options.workspace, {.limits = {.max_file_bytes = MAX_FILE_BYTES,
                                        .max_directory_entries = 20000,
@@ -791,7 +1146,7 @@ auto web_agent(SessionOptions options, Speech speech, std::int32_t port, const s
     auto workspace_path = std::filesystem::canonical(options.workspace, canonical_error);
     if (canonical_error) workspace_path = options.workspace;
     options.announce_transcript = false; // History lists saved conversations
-    WebAgent agent(std::move(options), std::move(speech), std::move(*workspace));
+    WebAgent agent(std::move(options), std::move(speech), std::move(*workspace), std::move(controller));
     liteapp::ServiceRouter router({.max_active_requests = 64});
     agent.register_methods(router);
     // Sign-ins return here, ahead of the UI's catch-all file route.

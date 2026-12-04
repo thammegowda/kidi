@@ -244,6 +244,36 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
         return 1;
     }
 
+    const auto merge_models = [config_models = config->models, list_fn = runtime.list_models]() {
+        const auto discovered = list_fn ? list_fn() : std::vector<ModelChoice>{};
+        std::vector<ModelChoice> out;
+        std::set<std::string> seen;
+        for (const auto& profile : config_models) {
+            const auto found = std::ranges::find(discovered, profile.id, &ModelChoice::id);
+            ModelChoice choice{
+                .id = profile.id,
+                .group = profile.family.empty() ? (found != discovered.end() ? found->group : std::string("chat"))
+                                                : profile.family,
+                .cached = found != discovered.end() && found->cached,
+                .name = profile.name,
+                .description = profile.description,
+                .precisions = profile.precisions,
+                .kv_cache_precisions = profile.kv_cache_precisions,
+                .default_precision = profile.default_precision,
+                .default_kv_cache_precision = profile.default_kv_cache_precision,
+                .supports_mtp = profile.supports_mtp,
+                .supports_vision = profile.supports_vision,
+            };
+            seen.insert(choice.id);
+            out.push_back(std::move(choice));
+        }
+        for (const auto& entry : discovered) {
+            if (seen.insert(entry.id).second) out.push_back(entry);
+        }
+        return out;
+    };
+    runtime.list_models = merge_models;
+
     auto runtime_state = std::make_shared<RuntimeSettings>(active.runtime);
     auto pending_restart = std::make_shared<bool>(arguments.contains("restart") && arguments.get<bool>("restart"));
     ProviderFactory provider_factory =
@@ -278,9 +308,79 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
             std::cerr << "kidi-agent: --web and --prompt cannot be combined\n";
             return 1;
         }
+        ui::WebController controller{
+            .managed = managed,
+            .save_enabled = save_enabled,
+            .settings_path = settings_path,
+            .defaults = defaults,
+            .persisted = persisted,
+            .active = active,
+        };
+        for (const auto& [name, server] : config->mcp_servers) {
+            std::string target;
+            if (!server.url.empty()) {
+                target = server.url;
+            } else {
+                for (std::size_t i = 0; i < server.command.size(); ++i) {
+                    if (i) target += ' ';
+                    target += server.command[i];
+                }
+            }
+            controller.mcp_servers.push_back({
+                .name = name,
+                .transport = server.url.empty() ? "stdio" : "http",
+                .target = std::move(target),
+                .default_enabled = server.enabled,
+            });
+        }
+        controller.list_models = runtime.list_models;
+        controller.apply_settings = [&, runtime_state](AgentSession& live_session, SessionOptions& opts,
+                                                       const AgentSettings& next, bool reload_provider,
+                                                       bool connect_now) -> Result<void> {
+            auto next_perms = permissions_for_mode(next.permissions);
+            if (!next_perms) return std::unexpected(next_perms.error());
+            auto next_bundle = build_tools(next, *next_perms);
+            if (!next_bundle) return std::unexpected(next_bundle.error());
+            const auto next_chat = build_chat(next);
+            const auto prev_runtime = *runtime_state;
+            *runtime_state = next.runtime;
+            if (auto updated = live_session.update_chat(next_chat, reload_provider); !updated) {
+                *runtime_state = prev_runtime;
+                return updated;
+            }
+            if (connect_now) {
+                if (auto connected = live_session.connect(); !connected) {
+                    *runtime_state = prev_runtime;
+                    (void)live_session.update_chat(opts.chat, true);
+                    return connected;
+                }
+            }
+            live_session.update_permissions(next.permissions, *next_perms);
+            live_session.update_tools(next_bundle->make_tools, next_bundle->discover_tools);
+            live_session.set_system_prompt(next_bundle->system_prompt);
+            opts.chat = next_chat;
+            opts.mode = next.permissions;
+            opts.run.permissions = *next_perms;
+            opts.allow_subagents = next.permissions != "none";
+            opts.make_tools = std::move(next_bundle->make_tools);
+            opts.discover_tools = std::move(next_bundle->discover_tools);
+            opts.system_prompt = std::move(next_bundle->system_prompt);
+            return {};
+        };
+        controller.reload_server = [managed, pending_restart](AgentSession& live_session) -> Result<void> {
+            if (!managed)
+                return std::unexpected(
+                    Error{ErrorCode::UNSUPPORTED, "connected to an external server; reload requires managed mode"});
+            *pending_restart = true;
+            if (auto connected = live_session.connect(); !connected) {
+                *pending_restart = false;
+                return connected;
+            }
+            return {};
+        };
         auto speech = create_speech ? create_speech(config->speech) : Speech{};
         return ui::web_agent(std::move(session_options), std::move(speech), arguments.get<std::int32_t>("port"),
-                         arguments.get<std::filesystem::path>("web_assets"));
+                             arguments.get<std::filesystem::path>("web_assets"), std::move(controller));
     }
 #else
     static_cast<void>(create_speech);
