@@ -595,20 +595,24 @@ auto Inkling2Impl::load_prepared_vq_checkpoint(const checkpoint::Weights& weight
         if (weights.contains("kidi.q4.embed.values")) {
             auto vals = require(weights.tensor("kidi.q4.embed.values"));
             auto scs = require(weights.tensor("kidi.q4.embed.scales"));
-            auto owned_vals = require(Tensor::empty({static_cast<std::int64_t>(vals.size(0)),
-                                                     static_cast<std::int64_t>(vals.size(1))},
-                                                    DType::U8, tensor::Device::cpu()));
-            auto owned_scs = require(Tensor::empty({static_cast<std::int64_t>(scs.size(0)),
-                                                    static_cast<std::int64_t>(scs.size(1))},
-                                                   scs.dtype(), tensor::Device::cpu()));
-            std::memcpy(require(owned_vals.host_bytes()).data(), require(std::as_const(vals).host_bytes()).data(),
-                        vals.nbytes());
-            std::memcpy(require(owned_scs.host_bytes()).data(), require(std::as_const(scs).host_bytes()).data(),
-                        scs.nbytes());
             const auto group = static_cast<std::int32_t>((vals.size(1) * 2) / scs.size(1));
+            if (device().kind == tensor::DeviceKind::CUDA) {
+                staged_embed_q4 = {require(vals.to(device())), require(scs.to(device())), {}, 4, group};
+            } else {
+                auto owned_vals = require(Tensor::empty({static_cast<std::int64_t>(vals.size(0)),
+                                                         static_cast<std::int64_t>(vals.size(1))},
+                                                        DType::U8, tensor::Device::cpu()));
+                auto owned_scs = require(Tensor::empty({static_cast<std::int64_t>(scs.size(0)),
+                                                        static_cast<std::int64_t>(scs.size(1))},
+                                                       scs.dtype(), tensor::Device::cpu()));
+                std::memcpy(require(owned_vals.host_bytes()).data(), require(std::as_const(vals).host_bytes()).data(),
+                            vals.nbytes());
+                std::memcpy(require(owned_scs.host_bytes()).data(), require(std::as_const(scs).host_bytes()).data(),
+                            scs.nbytes());
+                staged_embed_q4 = {std::move(owned_vals), std::move(owned_scs), {}, 4, group};
+            }
             vals.release_pages(false);
             scs.release_pages(false);
-            staged_embed_q4 = {std::move(owned_vals), std::move(owned_scs), {}, 4, group};
         }
         // Copy expert banks to preserve decode bandwidth when routes change between tokens.
         const auto load_expert = [&](const std::string& name) {
@@ -1062,7 +1066,12 @@ auto Inkling2Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQua
                 if (tensor.dimensions() != 2 || tensor.dtype() != DType::BF16) continue;
                 if (name == "embed.weight") {
                     auto host_t = tensor.is_host_accessible() ? tensor : require(tensor.to(tensor::Device::cpu()));
-                    staged_embed_q4 = pack_q4_mse(host_t, 32);
+                    auto p = pack_q4_mse(host_t, 32);
+                    if (device().kind == tensor::DeviceKind::CUDA)
+                        staged_embed_q4 = {
+                            require(p.values.to(device())), require(p.scales.to(device())), {}, 4, p.group_size};
+                    else
+                        staged_embed_q4 = std::move(p);
                 } else if (q4_dense_projection(name)) {
                     auto host_t = tensor.is_host_accessible() ? tensor : require(tensor.to(tensor::Device::cpu()));
                     auto p = pack_q4_mse(host_t, 32);
@@ -1123,7 +1132,7 @@ auto Inkling2Impl::trim_workspaces() -> void {
 }
 auto Inkling2Impl::accelerator() const -> std::string_view { return context_->accelerator(); }
 auto Inkling2Impl::supports_device_tokens() const -> bool {
-    if (embed_q4_.values.defined()) return false;
+    if (embed_q4_.values.defined() && embed_q4_.values.is_host_accessible()) return false;
     const auto& profile = device().profile();
     return profile.embedding && profile.supports(tensor::TokenSelection::CHAINED_DEVICE);
 }
@@ -1743,6 +1752,10 @@ auto Inkling2Impl::visit(std::int32_t layer, Stream stream, Inkling2Visit& cache
 auto Inkling2Impl::embed(const Tensor& ids) -> Tensor {
     auto& context = *context_;
     if (embed_q4_.values.defined()) {
+        if (!embed_q4_.values.is_host_accessible()) {
+            const auto embedded = context.embedding(ids, embed_q4_.values, embed_q4_.scales, hidden_, 4, 1.F);
+            return require(embedded.reshape({static_cast<std::int64_t>(ids.size(0)), hidden_}));
+        }
         const auto host_ids = ids.is_host_accessible() ? ids : require(ids.to(tensor::Device::cpu()));
         const auto indices = require(host_ids.data<std::int32_t>());
         const auto T = static_cast<std::int64_t>(indices.size());
@@ -1894,7 +1907,8 @@ auto Inkling2Impl::run_forward(const Tensor& ids, const Tensor& positions, const
     // Native decode (T == 1) and power-of-two CUDA prefill chunks run inside captured CUDA graphs across positions.
     // Image slices depend on the request and position, so they cannot use a cached text-only CUDA graph. CPU steps
     // stay eager: short convolution, relative attention and cache updates run on the host outside captured operators.
-    if ((T == 1 || replay_prefill) && !draft_head_ && !embed_q4_.values.defined() &&
+    if ((T == 1 || replay_prefill) && !draft_head_ &&
+        (!embed_q4_.values.defined() || !embed_q4_.values.is_host_accessible()) &&
         device().kind != tensor::DeviceKind::CPU && !stacked_experts_.empty() && context.replay_enabled() &&
         !needs_image_step(state, static_cast<std::size_t>(T), hidden_, device())) {
         // Ring caches add the local write slot as a step input, after ids, positions, conv_slot (and tail_slots for
@@ -2129,8 +2143,9 @@ auto Inkling2Impl::select_batch_tokens(std::span<const std::int32_t> tokens,
                                        std::span<LanguageModelState* const> base_states) -> Result<Tensor> {
     if (tokens.empty() || tokens.size() != base_states.size())
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "batch token count must match states"});
-    if (tokens.size() == 1 || device().kind != tensor::DeviceKind::CUDA || stacked_experts_.empty() ||
-        embed_q4_.values.defined() || weight("embed.weight").device() != device())
+    const bool device_embed = embed_q4_.values.defined() ? (embed_q4_.values.device() == device())
+                                                         : (weight("embed.weight").device() == device());
+    if (tokens.size() == 1 || device().kind != tensor::DeviceKind::CUDA || stacked_experts_.empty() || !device_embed)
         return CausalLanguageModel::select_batch_tokens(tokens, base_states);
     try {
         std::vector<Inkling2State*> states;
@@ -2257,7 +2272,9 @@ auto Inkling2Impl::forward_device_token(const Tensor& token, LanguageModelState&
             to_stage.push_back(lpos);
         }
         const auto staged = context.stage_inputs(to_stage);
-        if (embed_q4_.values.defined() || weight("embed.weight").device() != device()) context.synchronize();
+        const bool device_embed = embed_q4_.values.defined() ? (embed_q4_.values.device() == device())
+                                                             : (weight("embed.weight").device() == device());
+        if (!device_embed) context.synchronize();
         const auto output_mode = supports_device_tokens() ? ops::TokenOutput::DEVICE : ops::TokenOutput::HOST;
         auto selected = run_forward(token, staged[0], ring_local ? staged[2] : Tensor{}, staged[1], {}, state, 1, false,
                                     output_mode, nullptr);

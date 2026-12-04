@@ -536,12 +536,22 @@ struct TileLoads {
 
 template <int FORMAT>
 __device__ void load_weight_tile(TileLoads<FORMAT>& loads, const unsigned char* values, const unsigned char* scales,
-                                 int shift, std::int64_t row0, int width, int k0) {
+                                 int shift, std::int64_t row0, std::int64_t total_rows, int width, int k0) {
     const int t = threadIdx.x;
     if constexpr (FORMAT == 0) {
         const auto index = (row0 + (t >> 1)) * width + k0 + (t & 1) * 32;
         loads.weights[0] = __ldg(reinterpret_cast<const uint4*>(values + index / 2));
         loads.scales[0] = __ldg(reinterpret_cast<const unsigned short*>(scales + (index >> 4)));
+    } else if constexpr (FORMAT == 2) {
+        const auto row = row0 + (t >> 1);
+        if (row < total_rows) {
+            const auto index = row * width + k0 + (t & 1) * 32;
+            loads.weights[0] = __ldg(reinterpret_cast<const uint4*>(values + index / 2));
+            loads.scales[0] = __ldg(reinterpret_cast<const unsigned short*>(scales) + (index >> shift));
+        } else {
+            loads.weights[0] = make_uint4(0, 0, 0, 0);
+            loads.scales[0] = 0;
+        }
     } else {
 #pragma unroll
         for (int chunk = 0; chunk < 2; ++chunk) {
@@ -570,6 +580,22 @@ __device__ void store_weight_tile(TileShared& shared, const TileLoads<FORMAT>& l
                 const auto value = __half22float2(nibble_pair<0>(words[word], i));
                 decoded[word * 8 + i] = __float2bfloat16(value.x * scale[word / 2]);
                 decoded[word * 8 + 4 + i] = __float2bfloat16(value.y * scale[word / 2]);
+            }
+        auto* target = reinterpret_cast<uint4*>(&shared.b[t >> 1][(t & 1) * 32]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) target[i] = reinterpret_cast<const uint4*>(decoded)[i];
+    } else if constexpr (FORMAT == 2) {
+        const unsigned short raw_scale = static_cast<unsigned short>(loads.scales[0]);
+        const float scale = __half2float(*reinterpret_cast<const __half*>(&raw_scale)) * global;
+        const unsigned words[4] = {loads.weights[0].x, loads.weights[0].y, loads.weights[0].z, loads.weights[0].w};
+        __align__(16) __nv_bfloat16 decoded[32];
+#pragma unroll
+        for (int word = 0; word < 4; ++word)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const auto value = __half22float2(nibble_pair<2>(words[word], i));
+                decoded[word * 8 + i] = __float2bfloat16((value.x - 1032.F) * scale);
+                decoded[word * 8 + 4 + i] = __float2bfloat16((value.y - 1032.F) * scale);
             }
         auto* target = reinterpret_cast<uint4*>(&shared.b[t >> 1][(t & 1) * 32]);
 #pragma unroll
@@ -629,6 +655,7 @@ __device__ void block_scaled_tile(const Launch& plan, TileShared& shared, const 
                                   float* partial) {
     using namespace nvcuda;
     const int width = static_cast<int>(plan.inputs[0].shape[plan.inputs[0].rank - 1]);
+    const auto rows = plan.inputs[1].shape[plan.inputs[1].rank - 2];
     const int shift = static_cast<int>(plan.attributes[6]);
     const auto* input = static_cast<const __nv_bfloat16*>(address(plan.inputs[0]));
     const int warp = threadIdx.x / 32;
@@ -637,7 +664,7 @@ __device__ void block_scaled_tile(const Launch& plan, TileShared& shared, const 
     for (auto& accumulator : accumulators) wmma::fill_fragment(accumulator, 0.F);
     TileLoads<FORMAT> weights;
     uint4 activations[4];
-    load_weight_tile(weights, values, scales, shift, row0, width, 0);
+    load_weight_tile(weights, values, scales, shift, row0, rows, width, 0);
     load_activation_tile(activations, shared, input, width, 0);
     for (int k0 = 0; k0 < width; k0 += TILE) {
         __syncthreads();
@@ -645,7 +672,7 @@ __device__ void block_scaled_tile(const Launch& plan, TileShared& shared, const 
         store_activation_tile(shared, activations);
         __syncthreads();
         if (k0 + TILE < width) {
-            load_weight_tile(weights, values, scales, shift, row0, width, k0 + TILE);
+            load_weight_tile(weights, values, scales, shift, row0, rows, width, k0 + TILE);
             load_activation_tile(activations, shared, input, width, k0 + TILE);
         }
 #pragma unroll
@@ -664,21 +691,23 @@ __device__ void block_scaled_tile(const Launch& plan, TileShared& shared, const 
     for (int n = 0; n < TILE / 16; ++n)
         wmma::store_matrix_sync(&shared.c[warp * 16][n * 16], accumulators[n], TILE + 4, wmma::mem_row_major);
     __syncthreads();
-    const auto rows = plan.inputs[1].shape[plan.inputs[1].rank - 2];
     if constexpr (GATED) {
         for (int index = threadIdx.x; index < count * TILE / 2; index += TILE_THREADS) {
             const int m = index / (TILE / 2), j = index % (TILE / 2);
-            write(plan.output, static_cast<std::int64_t>(shared.target[m]) * (rows / 2) + row0 / 2 + j,
-                  block_scaled_gate(plan, shared.c[m][2 * j], shared.c[m][2 * j + 1], shared.routing[m]));
+            if (row0 + 2 * j + 1 < rows)
+                write(plan.output, static_cast<std::int64_t>(shared.target[m]) * (rows / 2) + row0 / 2 + j,
+                      block_scaled_gate(plan, shared.c[m][2 * j], shared.c[m][2 * j + 1], shared.routing[m]));
         }
     } else {
         for (int index = threadIdx.x; index < count * TILE; index += TILE_THREADS) {
             const int m = index / TILE, j = index % TILE;
-            const auto at = static_cast<std::int64_t>(shared.target[m]) * rows + row0 + j;
-            if (partial)
-                partial[at] = shared.c[m][j];
-            else
-                write(plan.output, at, shared.c[m][j]);
+            if (row0 + j < rows) {
+                const auto at = static_cast<std::int64_t>(shared.target[m]) * rows + row0 + j;
+                if (partial)
+                    partial[at] = shared.c[m][j];
+                else
+                    write(plan.output, at, shared.c[m][j]);
+            }
         }
     }
     __syncthreads();
@@ -2730,13 +2759,24 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
     switch (operation) {
         case Op::BLOCK_SCALED_LINEAR: {
             const auto tokens = plan.elements / plan.output.shape[plan.output.rank - 1];
-            if (const auto format = tokens >= GROUPED_EXPERT_TOKENS ? tile_format(plan) : -1; format >= 0) {
+            const auto& values = plan.inputs[1];
+            const auto width = plan.inputs[0].shape[plan.inputs[0].rank - 1];
+            const bool int4_f16_tiled = tokens >= GROUPED_EXPERT_TOKENS && !plan.attributes[0] &&
+                                        plan.attributes[3] == 2 &&
+                                        plan.inputs[2].type == static_cast<int>(Type::F16) && plan.attributes[6] >= 5 &&
+                                        width % kernel::TILE == 0 && plan.inputs[0].type == static_cast<int>(Type::BF16) &&
+                                        aligned(plan.inputs[0]) && aligned(values);
+            if (int4_f16_tiled) {
+                kernel::block_scaled_tile_gemm<false, 2>
+                    <<<dim3(blocks(values.shape[0], kernel::TILE), blocks(tokens, kernel::TILE)), kernel::TILE_THREADS,
+                       0, stream>>>(plan);
+            } else if (const auto format = tokens >= GROUPED_EXPERT_TOKENS ? tile_format(plan) : -1; format >= 0) {
                 launch_tiled<DenseTiles>(plan, format,
-                                         dim3(static_cast<unsigned>(plan.inputs[1].shape[0] / kernel::TILE),
+                                         dim3(static_cast<unsigned>(values.shape[0] / kernel::TILE),
                                               blocks(tokens, kernel::TILE)),
                                          stream);
             } else if (plan.inputs[0].type == static_cast<int>(Type::BF16) && tokens >= 32) {
-                const dim3 grid(blocks(plan.inputs[1].shape[0], 16), blocks(tokens, 16));
+                const dim3 grid(blocks(values.shape[0], 16), blocks(tokens, 16));
                 kernel::block_scaled_gemm<<<grid, 32, 0, stream>>>(plan);
             } else if (chunked_gemv(plan))
                 launch_block_gemv<false>(plan, stream);

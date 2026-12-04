@@ -17,6 +17,7 @@ belong under `.cache/`.
 
 | Area | Purpose |
 |---|---|
+| [Agent](agent/README.md) | Fast HumanEval pass@1 and end-to-end `kidi agent` SWE-bench Verified harnesses |
 | [CPU](cpu/) | Stable native reference fixtures |
 | [Gemma 4](gemma4/) | Whole-model runtime and quality probes |
 | [Metal](metal/) | Operator lowering and packed-kernel measurements |
