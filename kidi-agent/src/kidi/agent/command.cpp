@@ -275,6 +275,7 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
     runtime.list_models = merge_models;
 
     auto runtime_state = std::make_shared<RuntimeSettings>(active.runtime);
+    auto live_settings = std::make_shared<AgentSettings>(active);
     auto pending_restart = std::make_shared<bool>(arguments.contains("restart") && arguments.get<bool>("restart"));
     ProviderFactory provider_factory =
         managed ? ProviderFactory([runtime_state, pending_restart,
@@ -334,13 +335,24 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
             });
         }
         controller.list_models = runtime.list_models;
-        controller.apply_settings = [&, runtime_state](AgentSession& live_session, SessionOptions& opts,
-                                                       const AgentSettings& next, bool reload_provider,
-                                                       bool connect_now) -> Result<void> {
-            auto next_perms = permissions_for_mode(next.permissions);
-            if (!next_perms) return std::unexpected(next_perms.error());
-            auto next_bundle = build_tools(next, *next_perms);
-            if (!next_bundle) return std::unexpected(next_bundle.error());
+        controller.apply_settings = [&, runtime_state, live_settings](AgentSession& live_session, SessionOptions& opts,
+                                                                      const AgentSettings& next,
+                                                                      bool reload_provider,
+                                                                      bool connect_now) -> Result<void> {
+            const auto& previous = *live_settings;
+            const bool tools_changed =
+                next.permissions != previous.permissions || next.mcp_enabled != previous.mcp_enabled;
+            const bool prompt_changed = next.system_prompt != previous.system_prompt;
+            ToolBundle next_bundle;
+            auto next_permissions = opts.run.permissions;
+            if (tools_changed || prompt_changed) {
+                auto permissions = permissions_for_mode(next.permissions);
+                if (!permissions) return std::unexpected(permissions.error());
+                next_permissions = *permissions;
+                auto built = build_tools(next, next_permissions);
+                if (!built) return std::unexpected(built.error());
+                next_bundle = std::move(*built);
+            }
             const auto next_chat = build_chat(next);
             const auto prev_runtime = *runtime_state;
             *runtime_state = next.runtime;
@@ -355,16 +367,21 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                     return connected;
                 }
             }
-            live_session.update_permissions(next.permissions, *next_perms);
-            live_session.update_tools(next_bundle->make_tools, next_bundle->discover_tools);
-            live_session.set_system_prompt(next_bundle->system_prompt);
+            if (tools_changed) {
+                live_session.update_permissions(next.permissions, next_permissions);
+                live_session.update_tools(next_bundle.make_tools, next_bundle.discover_tools);
+            }
+            if (tools_changed || prompt_changed) live_session.set_system_prompt(next_bundle.system_prompt);
             opts.chat = next_chat;
             opts.mode = next.permissions;
-            opts.run.permissions = *next_perms;
+            opts.run.permissions = next_permissions;
             opts.allow_subagents = next.permissions != "none";
-            opts.make_tools = std::move(next_bundle->make_tools);
-            opts.discover_tools = std::move(next_bundle->discover_tools);
-            opts.system_prompt = std::move(next_bundle->system_prompt);
+            if (tools_changed) {
+                opts.make_tools = std::move(next_bundle.make_tools);
+                opts.discover_tools = std::move(next_bundle.discover_tools);
+            }
+            if (tools_changed || prompt_changed) opts.system_prompt = std::move(next_bundle.system_prompt);
+            *live_settings = next;
             return {};
         };
         controller.reload_server = [managed, pending_restart](AgentSession& live_session) -> Result<void> {
@@ -561,18 +578,24 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
             }
             const auto apply_live = [&](const AgentSettings& next, bool reload_provider,
                                         bool connect_now) -> Result<void> {
-                const bool tools_changed = next.permissions != active.permissions ||
-                                           next.mcp_enabled != active.mcp_enabled ||
-                                           next.system_prompt != active.system_prompt;
-                if (tools_changed) {
+                const bool tools_changed =
+                    next.permissions != active.permissions || next.mcp_enabled != active.mcp_enabled;
+                const bool prompt_changed = next.system_prompt != active.system_prompt;
+                ToolBundle next_bundle;
+                Permissions next_permissions;
+                if (tools_changed || prompt_changed) {
                     auto next_perms = permissions_for_mode(next.permissions);
                     if (!next_perms) return std::unexpected(next_perms.error());
-                    auto next_bundle = build_tools(next, *next_perms);
-                    if (!next_bundle) return std::unexpected(next_bundle.error());
-                    session->update_permissions(next.permissions, *next_perms);
-                    session->update_tools(std::move(next_bundle->make_tools), std::move(next_bundle->discover_tools));
-                    session->set_system_prompt(std::move(next_bundle->system_prompt));
+                    next_permissions = *next_perms;
+                    auto built = build_tools(next, *next_perms);
+                    if (!built) return std::unexpected(built.error());
+                    next_bundle = std::move(*built);
                 }
+                if (tools_changed) {
+                    session->update_permissions(next.permissions, next_permissions);
+                    session->update_tools(std::move(next_bundle.make_tools), std::move(next_bundle.discover_tools));
+                }
+                if (tools_changed || prompt_changed) session->set_system_prompt(std::move(next_bundle.system_prompt));
                 const auto prev_runtime = *runtime_state;
                 *runtime_state = next.runtime;
                 if (auto updated = session->update_chat(build_chat(next), reload_provider); !updated) {

@@ -9,6 +9,7 @@ const PERMISSION_INFO = [
   ['workspace-write', 'Edit workspace files freely; ask before shell and network'],
   ['full-access', 'Allow all workspace edits, shell commands, and network'],
 ];
+const DEFAULT_MODEL_ID = '@google/gemma-4-E2B-it-qat-mobile-transformers';
 
 const dialog = document.getElementById('settings');
 const form = document.getElementById('settings-form');
@@ -82,7 +83,7 @@ function shortModel(id) {
 
 function findModelProfile(id) {
   const models = currentState?.models ?? [];
-  if (!id) return models[0] ?? null;
+  if (!id) return models.find(m => m.id === DEFAULT_MODEL_ID) ?? null;
   return models.find(m => m.id === id) ?? null;
 }
 
