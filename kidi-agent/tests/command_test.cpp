@@ -4,6 +4,9 @@
 #include "kidi/agent/session.h"
 #include "kidi/agent/ui/terminal.h"
 #include "kidi/agent/transcript.h"
+#if defined(KIDI_AGENT_WEB)
+#include "kidi/agent/ui/web.h"
+#endif
 
 #include <gtest/gtest.h>
 
@@ -917,6 +920,182 @@ TEST(CodeTerminalText, Utf8AndControls) {
     EXPECT_EQ(terminal_text("\xc0\xaf\xed\xa0\x80\xff"), "\\xc0\\xaf\\xed\\xa0\\x80\\xff");
     EXPECT_EQ(terminal_text("\xc2\x9b\xe2\x80\xae"), "\\xc2\\x9b\\xe2\\x80\\xae");
 }
+
+#if defined(KIDI_AGENT_WEB)
+TEST(AgentWebService, SettingsPermissionsToolsJobsAndSessionsRpc) {
+    const auto temp = std::filesystem::temp_directory_path() /
+                      ("kidi-agent-web-test-" + std::to_string(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    std::filesystem::create_directories(temp / "workspace");
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+        }
+    } cleanup{temp};
+
+    const auto config = default_agent_config();
+    ASSERT_TRUE(config) << config.error().message;
+    const auto defaults = default_agent_settings(*config, 4);
+    const auto settings_path = temp / "cache" / "settings.json";
+    auto perms = permissions_for_mode("ask");
+    ASSERT_TRUE(perms);
+
+    const auto make_tools_fn = [ws = temp / "workspace", cfg = *config]() -> Result<SessionTools> {
+        return tools::open_workspace_tools(ws, cfg);
+    };
+
+    int reload_count = 0;
+    ui::WebController controller{
+        .managed = true,
+        .save_enabled = true,
+        .settings_path = settings_path,
+        .defaults = defaults,
+        .persisted = defaults,
+        .active = defaults,
+        .mcp_servers = {{.name = "playwright",
+                         .transport = "stdio",
+                         .target = "npx @playwright/mcp",
+                         .default_enabled = false}},
+        .apply_settings =
+            [make_tools_fn](AgentSession& live_session, SessionOptions& opts, const AgentSettings& next,
+                            bool reload_provider, bool) -> Result<void> {
+            auto next_perms = permissions_for_mode(next.permissions);
+            if (!next_perms) return std::unexpected(next_perms.error());
+            auto next_chat = opts.chat;
+            next_chat.model = next.runtime.model;
+            next_chat.temperature = next.temperature;
+            next_chat.max_tokens = next.max_tokens;
+            next_chat.reasoning_effort = next.reasoning_effort;
+            if (auto updated = live_session.update_chat(next_chat, reload_provider); !updated) return updated;
+            live_session.update_permissions(next.permissions, *next_perms);
+            live_session.update_tools(make_tools_fn, {});
+            live_session.set_system_prompt(next.system_prompt);
+            opts.chat = next_chat;
+            opts.mode = next.permissions;
+            opts.run.permissions = *next_perms;
+            return {};
+        },
+        .reload_server =
+            [&](AgentSession&) -> Result<void> {
+            ++reload_count;
+            return {};
+        },
+        .list_models =
+            [models = config->models]() {
+            std::vector<ModelChoice> out;
+            for (const auto& m : models) {
+                out.push_back({.id = m.id,
+                               .group = m.family,
+                               .cached = m.id == "@thinkingmachines/Inkling-2-Mini",
+                               .name = m.name,
+                               .description = m.description,
+                               .precisions = m.precisions,
+                               .kv_cache_precisions = m.kv_cache_precisions,
+                               .default_precision = m.default_precision,
+                               .default_kv_cache_precision = m.default_kv_cache_precision,
+                               .supports_mtp = m.supports_mtp,
+                               .supports_vision = m.supports_vision});
+            }
+            return out;
+        },
+    };
+
+    SessionOptions options{.chat = {.model = "test-model"},
+                           .run = {.permissions = *perms},
+                           .make_tools = make_tools_fn,
+                           .system_prompt = defaults.system_prompt,
+                           .workspace = temp / "workspace",
+                           .mode = "ask",
+                           .save = false,
+                           .create_provider = test_provider};
+
+    auto service = ui::create_web_service(std::move(options), {}, std::move(controller));
+    ASSERT_TRUE(service) << service.error().message;
+    ASSERT_TRUE(service->subscribe());
+    const auto initial_events = service->take_events();
+    ASSERT_FALSE(initial_events.empty());
+    EXPECT_EQ(initial_events.front().first, "sync");
+
+    const auto info = service->call("app.info");
+    ASSERT_TRUE(info) << info.error().message;
+    EXPECT_EQ((*info)["mode"], "ask");
+    EXPECT_EQ((*info)["settings"]["managed"], true);
+
+    const auto got = service->call("settings.get");
+    ASSERT_TRUE(got) << got.error().message;
+    ASSERT_TRUE((*got)["models"].is_array() && !(*got)["models"].empty());
+    EXPECT_EQ((*got)["active"]["permissions"], "ask");
+    EXPECT_EQ((*got)["mcp_servers"][0]["name"], "playwright");
+    EXPECT_EQ((*got)["mcp_servers"][0]["enabled"], false);
+
+    // Hot update persists sparse overrides and emits settings_changed without marking runtime pending.
+    const auto updated = service->call(
+        "settings.update",
+        {{"patch",
+          {{"reasoning_effort", "low"},
+           {"temperature", 0.25},
+           {"permissions", "workspace-write"},
+           {"mcp_enabled", {{"playwright", true}}}}},
+         {"apply_now", false}});
+    ASSERT_TRUE(updated) << updated.error().message;
+    EXPECT_EQ((*updated)["active"]["reasoning_effort"], "low");
+    EXPECT_EQ((*updated)["active"]["permissions"], "workspace-write");
+    EXPECT_EQ((*updated)["active"]["mcp_enabled"]["playwright"], true);
+    EXPECT_EQ((*updated)["runtime_changed"], false);
+    EXPECT_TRUE(std::filesystem::exists(settings_path));
+    const auto events = service->take_events();
+    EXPECT_TRUE(std::ranges::any_of(events, [](const auto& ev) { return ev.first == "settings_changed"; }));
+
+    // tools.list reflects live permission mode changes (workspace-write -> write_file=allow, run_command=ask).
+    auto tools = service->call("tools.list");
+    ASSERT_TRUE(tools) << tools.error().message;
+    const auto access_of = [&](const nlohmann::json& list, std::string_view name) -> std::string {
+        for (const auto& item : list["tools"])
+            if (item["name"] == name) return item["access"].get<std::string>();
+        return {};
+    };
+    EXPECT_EQ(access_of(*tools, "write_file"), "allow");
+    EXPECT_EQ(access_of(*tools, "run_command"), "ask");
+
+    ASSERT_TRUE(service->call("permissions.set", {{"mode", "read-only"}}));
+    tools = service->call("tools.list");
+    ASSERT_TRUE(tools);
+    EXPECT_EQ(access_of(*tools, "write_file"), "deny");
+    EXPECT_EQ(access_of(*tools, "read_file"), "allow");
+
+    // Invalid updates fail cleanly without mutating active settings.
+    EXPECT_FALSE(service->call("settings.update", {{"patch", {{"temperature", 9.9}}}}));
+    const auto still_valid = service->call("settings.get");
+    ASSERT_TRUE(still_valid);
+    EXPECT_NEAR((*still_valid)["active"]["temperature"].get<double>(), 0.25, 1e-4);
+
+    // Runtime change sets runtime_pending until server.reload runs.
+    const auto rt = service->call("settings.update",
+                                  {{"patch", {{"kv_cache_precision", "vq3d"}}}, {"apply_now", false}});
+    ASSERT_TRUE(rt) << rt.error().message;
+    EXPECT_EQ((*rt)["runtime_changed"], true);
+    EXPECT_EQ((*rt)["runtime_pending"], true);
+    ASSERT_TRUE(service->call("server.reload"));
+    EXPECT_EQ(reload_count, 1);
+
+    // jobs.list, sessions.list, and sessions.delete path-traversal rejection.
+    const auto jobs = service->call("jobs.list");
+    ASSERT_TRUE(jobs) << jobs.error().message;
+    EXPECT_TRUE((*jobs)["jobs"].is_array());
+    ASSERT_TRUE(service->call("sessions.list"));
+    EXPECT_FALSE(service->call("sessions.delete", {{"id", "../escape.jsonl"}}));
+
+    // Full settings.reset restores defaults and removes sparse settings.json.
+    const auto reset = service->call("settings.reset", {{"key", ""}, {"apply_now", false}});
+    ASSERT_TRUE(reset) << reset.error().message;
+    EXPECT_EQ((*reset)["active"]["permissions"], "ask");
+    EXPECT_EQ((*reset)["active"]["kv_cache_precision"], "auto");
+    EXPECT_FALSE(std::filesystem::exists(settings_path));
+}
+#endif
 
 } // namespace
 } // namespace kidi::agent

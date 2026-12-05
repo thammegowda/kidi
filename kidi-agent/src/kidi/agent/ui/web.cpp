@@ -1166,4 +1166,103 @@ auto web_agent(SessionOptions options, Speech speech, std::int32_t port, const s
     return 0;
 }
 
+struct WebService::Impl {
+    std::unique_ptr<WebAgent> agent;
+    liteapp::ServiceRouter router{{.max_active_requests = 64}};
+    std::unique_ptr<liteapp::ServiceSession> session;
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::map<std::string, Result<nlohmann::json>> responses;
+    std::vector<std::pair<std::string, nlohmann::json>> events;
+    std::uint64_t next_id = 0;
+
+    ~Impl() {
+        if (session) session->close();
+        if (agent) agent->shutdown();
+        session.reset();
+    }
+};
+
+WebService::WebService() = default;
+WebService::~WebService() = default;
+WebService::WebService(WebService&&) noexcept = default;
+auto WebService::operator=(WebService&&) noexcept -> WebService& = default;
+
+auto WebService::call(std::string_view method, nlohmann::json payload) -> Result<nlohmann::json> {
+    if (!impl_ || !impl_->session) return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "web service closed"});
+    const auto id = std::to_string(++impl_->next_id);
+    const nlohmann::json envelope{
+        {"version", 1}, {"kind", "request"}, {"id", id}, {"method", std::string(method)}, {"payload", std::move(payload)}};
+    if (!impl_->session->receive_text(envelope.dump()))
+        return std::unexpected(Error{ErrorCode::RUNTIME, "web service rejected request"});
+    std::unique_lock lock(impl_->mutex);
+    const bool ok = impl_->ready.wait_for(lock, std::chrono::seconds(10), [&] { return impl_->responses.contains(id); });
+    if (!ok) return std::unexpected(Error{ErrorCode::RUNTIME, "timed out waiting for web RPC: " + std::string(method)});
+    auto result = std::move(impl_->responses.at(id));
+    impl_->responses.erase(id);
+    return result;
+}
+
+auto WebService::subscribe() -> Result<void> {
+    if (!impl_ || !impl_->session) return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "web service closed"});
+    const nlohmann::json envelope{{"version", 1},
+                                  {"kind", "request"},
+                                  {"id", "sub"},
+                                  {"method", "events.subscribe"},
+                                  {"payload", nlohmann::json::object()}};
+    if (!impl_->session->receive_text(envelope.dump()))
+        return std::unexpected(Error{ErrorCode::RUNTIME, "web service rejected events.subscribe"});
+    std::unique_lock lock(impl_->mutex);
+    const bool ok = impl_->ready.wait_for(lock, std::chrono::seconds(5), [&] {
+        return std::ranges::any_of(impl_->events, [](const auto& ev) { return ev.first == "sync"; });
+    });
+    if (!ok) return std::unexpected(Error{ErrorCode::RUNTIME, "timed out waiting for sync event"});
+    return {};
+}
+
+auto WebService::take_events() -> std::vector<std::pair<std::string, nlohmann::json>> {
+    if (!impl_) return {};
+    const std::lock_guard lock(impl_->mutex);
+    return std::exchange(impl_->events, {});
+}
+
+auto create_web_service(SessionOptions options, Speech speech, WebController controller) -> Result<WebService> {
+    auto workspace = liteapp::workspace::Workspace::open(
+        options.workspace, {.limits = {.max_file_bytes = MAX_FILE_BYTES,
+                                       .max_directory_entries = 20000,
+                                       .max_command_output = 2 * MAX_FILE_BYTES,
+                                       .command_timeout = std::chrono::seconds(20)},
+                            .temporary_prefix = ".kidi-agent-"});
+    if (!workspace) return std::unexpected(Error{ErrorCode::IO, workspace.error().message});
+    options.announce_transcript = false;
+    auto impl = std::make_unique<WebService::Impl>();
+    impl->agent = std::make_unique<WebAgent>(std::move(options), std::move(speech), std::move(*workspace),
+                                             std::move(controller));
+    impl->agent->register_methods(impl->router);
+    auto* state = impl.get();
+    impl->session = impl->router.open({.send_text = [state](std::string_view raw) {
+        const auto msg = nlohmann::json::parse(raw, nullptr, false);
+        if (!msg.is_object() || msg.value("kind", "") != "event") return true;
+        const auto id = msg.value("id", std::string{});
+        const auto type = msg.value("type", std::string{});
+        const auto payload = msg.contains("payload") ? msg["payload"] : nlohmann::json::object();
+        const std::lock_guard lock(state->mutex);
+        if (id == "sub") {
+            state->events.emplace_back(type, payload);
+        } else if (type == "completed") {
+            state->responses.emplace(id, payload);
+        } else if (type == "error") {
+            state->responses.emplace(
+                id, std::unexpected(Error{ErrorCode::RUNTIME, payload.value("message", std::string("rpc error"))}));
+        } else if (type == "cancelled") {
+            state->responses.emplace(id, std::unexpected(Error{ErrorCode::RUNTIME, "cancelled"}));
+        }
+        state->ready.notify_all();
+        return true;
+    }});
+    WebService service;
+    service.impl_ = std::move(impl);
+    return service;
+}
+
 } // namespace kidi::agent::ui

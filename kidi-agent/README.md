@@ -68,13 +68,26 @@ and `TERM=dumb` use plain line input; `-p` runs one task. `--color auto|always|n
 | Command | Action |
 | --- | --- |
 | `/help` | List commands |
-| `/reset` | Clear the conversation (keeps session approvals) |
+| `/settings` | Show active settings and saved overrides (`~/.cache/kidi/agent/settings.json`) |
+| `/model [MODEL]` | List/pick a model or switch live |
+| `/set KEY VALUE` | Change and save a setting (e.g. `precision`, `kv-cache`, `effort`, `temp`, `mcp.playwright`) |
+| `/reload` | Apply pending runtime settings or restart the managed background server |
+| `/reset-settings [KEY]` | Restore one setting or all settings to defaults |
+| `/permissions [MODE\|reset]` | Show mode/approvals, switch permission mode live, or revoke session approvals |
 | `/context` | Show exact prompt and context token counts |
 | `/compact` | Summarize older history |
-| `/permissions` | Show the permission mode and session approvals; `/permissions reset` revokes the approvals |
+| `/jobs`, `/job-stop ID` | List or stop background shell jobs |
+| `/reset` | Clear the conversation (keeps session approvals) |
 | `/exit` | Quit |
 
-Ctrl-C clears the input or cancels the current turn, including running commands; Ctrl-D exits at an empty prompt.
+Ctrl-C clears the input or cancels the current turn, including running commands; Ctrl-B backgrounds a running command;
+Ctrl-D exits at an empty prompt. Tab completes slash commands.
+
+User setting overrides made via `/model`, `/set`, `/permissions`, or the Web UI are saved atomically as sparse JSON
+under `$XDG_CACHE_HOME/kidi/agent/settings.json` (default `~/.cache/kidi/agent/settings.json`); `agent.yaml` is
+unchanged, and explicit CLI flags override persisted settings for that invocation only (`--no-save` disables saving).
+A streaming repetition circuit breaker monitors reasoning, replies, and tool arguments and aborts runaway loops early
+with a single automatic recovery retry.
 
 Sessions are saved as private JSONL transcripts under `$XDG_CACHE_HOME/kidi/agent/chats/<workspace-key>/` (default
 `~/.cache`), including tool calls and results. They are local but not encrypted; `--no-save` disables them and also stops the MCP tool-list cache from being written.
@@ -89,11 +102,19 @@ server (`POST /v1/chat/context`). Summaries are lossy, so put permanent rules in
 the port; over SSH, forward it and open the link yourself):
 
 - **Chat view** centers the conversation; **Code view** adds a file tree, a CodeMirror editor with tabs, diffs of
-  the agent's edits (Changes) and a terminal. Saved conversations are under **History**.
+  the agent's edits (**Changes**), a **Jobs** panel for background commands, and an integrated terminal. Saved
+  conversations are searchable and removable under **History**.
+- **Topbar popovers** let you switch models from the curated catalog in `agent.yaml` (plus cached local models or any
+  `@owner/model` / path), pick per-model weight and KV-cache precisions, reload the managed server, switch permission
+  modes live, and revoke session-approved tools.
+- **Composer controls & slash palette** provide instant reasoning-effort and temperature pickers plus `/` command
+  autocomplete matching the terminal shell.
+- **Settings modal (`Ctrl+,`)** edits runtime options, generation parameters, permissions, live MCP server toggles
+  (such as Playwright), active tool access inspection, and the system prompt—persisted to `agent/settings.json` while
+  leaving `agent.yaml` untouched.
 - Approvals appear inline with a diff for file writes (Allow / Always this session / Deny).
-- **Settings** edits the system prompt for this server's conversations; `agent.yaml` is unchanged.
-- Images can be attached, pasted or dropped into the composer for vision models (Gemma 4 E2B QAT); other models
-  refuse them before they enter the conversation.
+- Images can be attached, pasted or dropped into the composer for vision models (such as Gemma 4, Inkling-2 Mini, and
+  Qwen 3.5); text-only models refuse them before they enter the conversation.
 - The microphone button dictates into the composer (Whisper small), and the speaker button on a reply reads it
   aloud (OmniVoice). Both models download and load on first use, on the device `--backend` selects.
 - Dark, light or system theme.
@@ -247,13 +268,15 @@ mcp_servers:
   long results are cut at 32 KB. The first use asks you to connect the server (a browser sign-in, renewed
   automatically).
 
-Local servers run as a program instead (`command:` instead of `url:`). Playwright browser debugging is opt-in: uncomment
-the `playwright` entry in [`agent.yaml`](agent.yaml) (needs Node.js), or add it to your own `--config`:
+Local servers run as a program instead (`command:` instead of `url:`). Playwright browser debugging is declared in
+[`agent.yaml`](agent.yaml) with `enabled: false` (needs Node.js); enable it live with `/set mcp.playwright on` or the
+Web UI Settings modal, or configure your own in `--config`:
 
 ```yaml
 mcp_servers:
   playwright:
     name: Playwright
+    enabled: false
     command: [npx, -y, "@playwright/mcp@0.0.86", --headless, --isolated]   # pin the version
     include: [browser_navigate, browser_snapshot, browser_take_screenshot, browser_click, browser_type, browser_console_messages]
 ```

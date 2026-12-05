@@ -50,10 +50,9 @@ Host (CLI agent_command / WebAgent)
 | `Jobs` | `AgentSession` | Destructor kills and reaps every process group and unlinks logs |
 | `StdioMcp` | `AgentSession` | Started on first tool call; process group killed when the session ends |
 
-**Current bug this fixes.** Tools are built once in [`command.cpp`](./src/kidi/agent/command.cpp) and copied into
-every web `make_session()` in [`web.cpp`](./src/kidi/agent/ui/web.cpp). All web conversations therefore share one
-`Jobs`, and when `chat.new` destroys the old session its `Tool::close` calls `stop_all()` on jobs the new session is
-using. Replace the hooks with plain ownership:
+**Session ownership design.** Tools are built lazily per session in `AgentSession::prepare()` via
+`SessionOptions::make_tools` (instead of sharing one `Jobs` instance across web sessions), so each conversation owns
+its own `Jobs` and stdio MCP processes:
 
 ```cpp
 struct SessionTools {
@@ -159,9 +158,10 @@ Rules in `run_turn` (see [`agent.cpp`](./src/kidi/agent/agent.cpp)):
     that can also reach the network. They are approved like `run_command`.
   - **Pin package versions.** `npx -y pkg@latest` runs whatever was published that day.
   - Servers come only from the trusted `--config` or the embedded `agent.yaml`, never from the workspace.
-  - **Opt-in.** The embedded `agent.yaml` ships the Playwright entry commented out. Configured stdio servers are
-    trusted, so on a cache miss discovery starts one without approval just to list its tools. Enabling Playwright by
-    default would make every conversation (and every test) launch `npx` and download a package.
+  - **Opt-in.** The embedded `agent.yaml` ships the Playwright entry with `enabled: false`. Configured stdio servers
+    are trusted, so on a cache miss discovery starts one without approval just to list its tools. Keeping Playwright
+    disabled by default avoids launching `npx` in every conversation and test; users can enable it live via
+    `/set mcp.playwright on` or the Web UI Settings modal.
   - Page snapshots and console text are untrusted page data, as with `web_fetch`. Playwright's `--allowed-origins`
     is not a security boundary, so the harness does not present it as one.
 - **Isolation:** pass `--isolated`. Playwright's persistent profile allows only one browser per profile, so parallel

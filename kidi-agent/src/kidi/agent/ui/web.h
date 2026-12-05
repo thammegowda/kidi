@@ -7,7 +7,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace kidi::agent::ui {
@@ -39,5 +42,25 @@ struct WebController {
 // A non-empty assets_directory serves the UI live from disk instead of the embedded copy.
 auto web_agent(SessionOptions options, Speech speech, std::int32_t port,
                const std::filesystem::path& assets_directory = {}, WebController controller = {}) -> int;
+
+// In-process Web UI RPC service handle for testing all WebAgent methods without opening a socket.
+class WebService {
+public:
+    WebService();
+    ~WebService();
+    WebService(WebService&&) noexcept;
+    auto operator=(WebService&&) noexcept -> WebService&;
+
+    auto call(std::string_view method, nlohmann::json payload = nlohmann::json::object()) -> Result<nlohmann::json>;
+    auto subscribe() -> Result<void>;
+    auto take_events() -> std::vector<std::pair<std::string, nlohmann::json>>;
+
+private:
+    friend auto create_web_service(SessionOptions, Speech, WebController) -> Result<WebService>;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+auto create_web_service(SessionOptions options, Speech speech = {}, WebController controller = {}) -> Result<WebService>;
 
 } // namespace kidi::agent::ui

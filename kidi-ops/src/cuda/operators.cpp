@@ -615,23 +615,35 @@ private:
         }
         if (changed) {
             CudaUpload* upload = nullptr;
-            for (const auto& candidate : resources_->bindings) {
+            const auto count = resources_->bindings.size();
+            for (std::size_t offset = 0; offset < count; ++offset) {
+                const auto idx = (next_binding_ + offset) % count;
+                auto& candidate = resources_->bindings[idx];
                 const auto status = cudaEventQuery(candidate->ready);
                 if (status == cudaErrorNotReady) continue;
                 check_cuda(status);
                 upload = candidate.get();
+                next_binding_ = (idx + 1) % count;
                 break;
             }
             if (!upload) {
-                if (resources_->bindings.size() == 64)
-                    throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "CUDA binding update queue is full"});
-                auto created = std::make_shared<CudaUpload>();
-                created->device = device_.index;
-                created->capacity = direct_slots_.size() * sizeof(void*);
-                check_cuda(cudaHostAlloc(&created->data, created->capacity, cudaHostAllocDefault));
-                check_cuda(cudaEventCreateWithFlags(&created->ready, cudaEventDisableTiming));
-                upload = created.get();
-                resources_->bindings.push_back(std::move(created));
+                if (count < 64) {
+                    auto created = std::make_shared<CudaUpload>();
+                    created->device = device_.index;
+                    created->capacity = direct_slots_.size() * sizeof(void*);
+                    check_cuda(cudaHostAlloc(&created->data, created->capacity, cudaHostAllocDefault));
+                    check_cuda(cudaEventCreateWithFlags(&created->ready, cudaEventDisableTiming));
+                    upload = created.get();
+                    resources_->bindings.push_back(std::move(created));
+                    next_binding_ = 0;
+                } else {
+                    // All 64 pinned upload slots are still in flight (e.g. concurrent serving alternating graph
+                    // bindings); wait for the oldest recorded copy to finish instead of failing the request.
+                    auto& oldest = resources_->bindings[next_binding_];
+                    check_cuda(cudaEventSynchronize(oldest->ready));
+                    upload = oldest.get();
+                    next_binding_ = (next_binding_ + 1) % count;
+                }
             }
             for (std::size_t index = 0; index < direct_slots_.size(); ++index)
                 latest_bindings_[index] = require(buffer_view(inputs[direct_slots_[index]])).data;
@@ -902,6 +914,7 @@ private:
     Tensor binding_table_;
     std::string key_;
     bool profiled_ = false;
+    std::size_t next_binding_ = 0;
     std::unique_ptr<CudaGraphResources> resources_;
 };
 

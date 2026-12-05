@@ -39,8 +39,8 @@ Gemma requires Hugging Face access approval and login; download failures stop se
 `make test-all` and `make test-all-cuda` prepare their test tools automatically.
 Repeated setup reuses downloaded files; the RTG regression acquires its own pinned fixture.
 
-C/C++ dependencies are pinned submodules under `third_party/`.
-[ynnpack-dev](https://github.com/thammegowda/ynnpack-dev) owns nested Slinky,
+C/C++ dependencies are pinned submodules under `kidi-libs/`.
+[ynnpack-dev](kidi-libs/ynnpack-dev) owns nested Slinky,
 cpuinfo, GoogleTest, and Google Benchmark dependencies. Initialize recursively;
 do not edit vendored dependencies as part of unrelated application changes.
 
