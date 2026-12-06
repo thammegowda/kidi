@@ -96,7 +96,8 @@ async function start() {
   }
   on('status', status => {
     showStatus(status);
-    if (status.phase === 'Ready' || status.phase === 'Stopped') showPhase(status.phase, false);
+    if (status.phase === 'Ready' || status.phase === 'Stopped' || status.phase === 'Server stopped')
+      showPhase(status.phase, false);
   });
   on('busy', ({phase: text}) => showPhase(text, true));
   on('user', ({text}) => { if (document.getElementById('chat-title').textContent === 'New conversation') setTitle(text); });

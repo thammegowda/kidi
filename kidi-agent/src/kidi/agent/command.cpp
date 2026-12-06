@@ -335,6 +335,13 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
             });
         }
         controller.list_models = runtime.list_models;
+        controller.server_status = runtime.server_status;
+        if (runtime.stop_server)
+            controller.stop_server = [stop = runtime.stop_server, build_chat,
+                                      live_settings](AgentSession& live_session) -> Result<void> {
+                if (auto stopped = stop(); !stopped) return stopped;
+                return live_session.update_chat(build_chat(*live_settings), true);
+            };
         controller.apply_settings = [&, runtime_state, live_settings](AgentSession& live_session, SessionOptions& opts,
                                                                       const AgentSettings& next,
                                                                       bool reload_provider,
@@ -450,6 +457,17 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
         if (event.kind == EventKind::REPETITION_RETRY)
             terminal.write("[agent] " + terminal_text(event.detail) + "; retrying...\n", TerminalTone::WARNING);
     };
+    std::mutex status_mutex;
+    std::string session_status, server_summary;
+    const auto format_server = [](const Json& status) {
+        std::ostringstream text;
+        text << "server " << status.value("state", std::string("unknown"));
+        if (status.value("state", std::string{}) == "running")
+            text << " PID " << status["pid"] << " | RAM " << std::fixed << std::setprecision(2)
+                 << status["ram_bytes"].get<double>() / (1024 * 1024 * 1024) << " GiB | CPU " << std::setprecision(0)
+                 << status["cpu_percent"].get<double>() << '%';
+        return text.str();
+    };
     // Fixed-width fields first so live updates do not shift the bar; the changing phase goes last.
     const auto show_status = [&](const SessionStatus& status, std::string_view phase) {
         std::ostringstream text;
@@ -471,7 +489,9 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
         else
             text << std::setw(6) << status.speed->tokens_per_second << " tok/s req";
         text << " | " << phase;
-        terminal.status(text.str());
+        const std::lock_guard lock(status_mutex);
+        session_status = text.str();
+        terminal.status(session_status + (server_summary.empty() ? "" : " | " + server_summary));
     };
     if (interactive) view.status = show_status;
     if (interactive)
@@ -540,6 +560,20 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
         return 0;
     };
     if (!interactive) return run(prompt);
+    std::jthread server_poll;
+    if (terminal.interactive() && runtime.server_status)
+        server_poll = std::jthread([&](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                auto status = runtime.server_status();
+                {
+                    const std::lock_guard lock(status_mutex);
+                    server_summary = status ? format_server(*status) : "server status error: " + status.error().message;
+                    terminal.status(session_status + " | " + server_summary);
+                }
+                for (int i = 0; i < 20 && !stop.stop_requested(); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        });
     const auto interactive_loop = [&]() -> int {
         terminal.write("Kidi Agent (native; " + session->mode() +
                            "). /help for commands. Ctrl-C cancels; Ctrl-D exits.\n",
@@ -561,8 +595,10 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                     "/reset                Clear conversation (keep session approvals)\n"
                     "/settings             Show active settings and saved overrides\n"
                     "/model [MODEL]        List/pick a model or switch live\n"
-                    "/set KEY VALUE        Change and save a setting (e.g. precision, kv-cache, effort, temp, mcp.playwright)\n"
+                    "/set KEY VALUE        Change and save a setting (e.g. precision, kv-cache, effort, temp, "
+                    "mcp.playwright)\n"
                     "/reload               Apply pending runtime settings or restart background server\n"
+                    "/server-stop          Stop shared inference server (affects other sessions)\n"
                     "/reset-settings [KEY] Restore one setting or all settings to defaults\n"
                     "/permissions [MODE|reset]\n"
                     "                      Show mode/approvals, reset approvals, or switch permission mode\n"
@@ -621,6 +657,21 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
             if (line == "/settings") {
                 terminal.write(format_settings(active, defaults, save_enabled ? settings_path : std::filesystem::path{}),
                                TerminalTone::CONTEXT);
+                continue;
+            }
+            if (line == "/server-stop") {
+                if (!runtime.stop_server) {
+                    terminal.write("External server: stopping it is not supported.\n", TerminalTone::WARNING);
+                    continue;
+                }
+                terminal.write("This stops inference for all sessions using this server.\n", TerminalTone::WARNING);
+                if (auto stopped = runtime.stop_server(); !stopped)
+                    terminal.write("Stop failed: " + stopped.error().message + "\n", TerminalTone::ERROR);
+                else {
+                    (void)session->update_chat(build_chat(active), true);
+                    terminal.write("Server stopped. Restart requires confirmation.\n", TerminalTone::SESSION);
+                    show_status(session->status(), "Server stopped");
+                }
                 continue;
             }
             if (line == "/reload") {
@@ -817,6 +868,25 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                 continue;
             }
             if (line.empty()) continue;
+            if (runtime.server_status) {
+                const auto status = runtime.server_status();
+                if (!status) {
+                    terminal.write(status.error().message + "\n", TerminalTone::ERROR);
+                    continue;
+                }
+                const auto state = status->value("state", std::string{});
+                if (state == "stopped" || state == "unresponsive") {
+                    auto answer = terminal.read("Inference server is unavailable. Restart it? [y/N] ", false);
+                    if (!answer) return 1;
+                    if (answer->state != InputState::LINE || (answer->text != "y" && answer->text != "yes")) continue;
+                    *pending_restart = true;
+                    if (auto connected = session->connect(); !connected) {
+                        *pending_restart = false;
+                        terminal.write("Restart failed: " + connected.error().message + "\n", TerminalTone::ERROR);
+                        continue;
+                    }
+                }
+            }
             // A failed turn keeps the session; only an unavailable model or transcript ends it.
             if (run(std::move(line)) && session->failed()) return 1;
             if (input_closed) break;

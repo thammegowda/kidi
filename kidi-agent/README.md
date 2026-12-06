@@ -50,6 +50,12 @@ visibility, context size, threads and prompt-lookup settings, so a rebuilt binar
 `CUDA_VISIBLE_DEVICES` starts a fresh server. `--restart` replaces the matching server, for example after an inference
 failure; other sessions using it lose their connection.
 
+The terminal status bar and Web UI show whether inference is running, its resident RAM and CPU usage
+(100% CPU is one core; RAM does not include separate GPU VRAM). The Web UI status hover shows the PID, URL and log path.
+Use `/server-stop` or **Stop server** in the Web UI model menu to stop the shared server without exiting the
+client. This disconnects other sessions using it. The next message asks before restarting; declining leaves
+the server stopped. `/reload` or **Reload server** explicitly starts it again.
+
 The server sizes its context from free device memory (three quarters of it after weights load, up to the model's
 limit; `--context-size` overrides) and keeps the last request's KV state, so each turn prefills only what was
 appended. Contexts under 32K tokens print a warning because long tasks compact often. `kidi --log-level debug agent`
@@ -72,6 +78,7 @@ and `TERM=dumb` use plain line input; `-p` runs one task. `--color auto|always|n
 | `/model [MODEL]` | List/pick a model or switch live |
 | `/set KEY VALUE` | Change and save a setting (e.g. `precision`, `kv-cache`, `effort`, `temp`, `mcp.playwright`) |
 | `/reload` | Apply pending runtime settings or restart the managed background server |
+| `/server-stop` | Stop the shared inference server |
 | `/reset-settings [KEY]` | Restore one setting or all settings to defaults |
 | `/permissions [MODE\|reset]` | Show mode/approvals, switch permission mode live, or revoke session approvals |
 | `/context` | Show exact prompt and context token counts |

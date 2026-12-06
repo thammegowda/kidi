@@ -31,6 +31,8 @@ const modelPrecisionsBar = document.getElementById('model-precisions');
 const quickPrecision = document.getElementById('quick-precision');
 const quickKv = document.getElementById('quick-kv');
 const modelReloadBtn = document.getElementById('model-reload');
+const serverStatus = document.getElementById('server-status');
+const serverStop = document.getElementById('server-stop');
 
 const modeBadge = document.getElementById('mode-badge');
 const modePopover = document.getElementById('mode-popover');
@@ -66,6 +68,55 @@ const promptChars = document.getElementById('prompt-chars');
 
 let currentState = null;
 let loadedTools = [];
+let pollingServer = false;
+
+export async function refreshServer() {
+  try {
+    const status = await call('server.status');
+    const running = status.state === 'running';
+    serverStop.disabled = !['running', 'unresponsive'].includes(status.state);
+    serverStatus.textContent = running
+      ? `Server: running | RAM ${(status.ram_bytes / 1024 ** 3).toFixed(2)} GiB | CPU ${status.cpu_percent.toFixed(0)}%`
+      : `Server: ${status.state.replaceAll('_', ' ')}`;
+    serverStatus.title = [status.pid ? `PID ${status.pid}` : '', status.device ?? '',
+      status.url ?? '', status.log ? `Log: ${status.log}` : '',
+      'CPU: 100% = one CPU core. RAM: resident process memory, not separate GPU VRAM.'].filter(Boolean).join('\n');
+    return status;
+  } catch (error) {
+    serverStatus.textContent = 'Server: status unavailable';
+    serverStatus.title = error.message;
+    throw error;
+  }
+}
+
+export async function ensureServer() {
+  const status = await refreshServer();
+  if (status.state !== 'stopped' && status.state !== 'unresponsive') return true;
+  if (!window.confirm('The inference server is unavailable. Restart it before sending this message?')) return false;
+  await call('server.reload');
+  await refreshServer();
+  return true;
+}
+
+export async function stopServer() {
+  if (!window.confirm('Stop the shared inference server? Other sessions using it will lose their connection.')) return;
+  await call('server.stop');
+  await refreshServer();
+  notice('Inference server stopped. Restart requires confirmation.', 'session');
+}
+
+serverStop.addEventListener('click', () => stopServer().catch(error => notice(`Stop failed: ${error.message}`, 'error')));
+setInterval(async () => {
+  if (pollingServer || document.hidden || !currentState) return;
+  pollingServer = true;
+  try {
+    await refreshServer();
+  } catch {
+    // The indicator displays the error; avoid repeated transcript notices while disconnected.
+  } finally {
+    pollingServer = false;
+  }
+}, 2000);
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -482,6 +533,7 @@ export function syncSettings(state) {
     currentState = {...(currentState ?? {}), ...state};
   }
   updateTopbarAndComposer(currentState);
+  refreshServer().catch(error => notice(error.message, 'error'));
   if (!modelPopover.hidden) renderModelPopover();
   if (!modePopover.hidden) renderModePopover();
   if (dialog.open) populateDialog(currentState);

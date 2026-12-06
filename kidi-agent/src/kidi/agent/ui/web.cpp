@@ -265,6 +265,27 @@ public:
         router.register_method("server.reload", [this](ServiceContext&) -> liteapp::Result<JsonValue> {
             return reload_server();
         });
+        router.register_method("server.status", [this](ServiceContext&) -> liteapp::Result<JsonValue> {
+            if (!controller_.server_status) return JsonValue{{"state", "external"}};
+            auto status = controller_.server_status();
+            if (!status) return failure(status.error());
+            return *status;
+        });
+        router.register_method("server.stop", [this](ServiceContext&) -> liteapp::Result<JsonValue> {
+            if (!controller_.stop_server) return failure("unsupported", "cannot stop an external inference server");
+            auto idle = idle_session();
+            if (!idle) return std::unexpected(idle.error());
+            broadcast("busy", {{"phase", "Stopping server..."}, {"tool", false}});
+            if (auto stopped = controller_.stop_server(*session_); !stopped) {
+                broadcast("idle", {{"failed", true}});
+                return failure(stopped.error());
+            }
+            broadcast("idle", {{"failed", false}});
+            auto status = status_json(session_->status());
+            status["phase"] = "Server stopped";
+            broadcast("status", status);
+            return JsonValue{{"ok", true}};
+        });
         router.register_method("jobs.list", [this](ServiceContext&) -> liteapp::Result<JsonValue> {
             return list_jobs();
         });

@@ -36,6 +36,8 @@ struct WebController {
         apply_settings;
     std::function<Result<void>(AgentSession&)> reload_server;
     std::function<std::vector<ModelChoice>()> list_models;
+    std::function<Result<Json>()> server_status;
+    std::function<Result<void>(AgentSession&)> stop_server;
 };
 
 // Serves the agent's web UI on a loopback port until interrupted. Returns the process exit status.

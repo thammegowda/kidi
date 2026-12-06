@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <system_error>
 #include <thread>
@@ -27,10 +28,13 @@
 #include <vector>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <sys/sysctl.h>
 #endif
 
 namespace kidi::cli {
@@ -306,10 +310,55 @@ auto managed_process(pid_t pid, const fs::path& dir) -> bool {
         if (argument == expected) return true;
     return false;
 #else
-    (void)dir;
-    return kill(pid, 0) == 0;
+    int mib[] = {CTL_KERN, KERN_PROCARGS2, pid};
+    std::array<char, 65536> bytes{};
+    std::size_t size = bytes.size();
+    if (sysctl(mib, 3, bytes.data(), &size, nullptr, 0) < 0 || size <= sizeof(int)) return false;
+    const auto expected = "--managed-dir=" + dir.string();
+    std::string_view args(bytes.data() + sizeof(int), size - sizeof(int));
+    while (!args.empty()) {
+        const auto end = args.find('\0');
+        if (end == std::string_view::npos) break;
+        if (args.substr(0, end) == expected) return true;
+        args.remove_prefix(end + 1);
+    }
+    return false;
 #endif
 }
+
+struct ManagedServer {
+    std::mutex mutex;
+    fs::path directory;
+    bool starting = false;
+
+    auto status() -> Result<agent::Json> {
+        const std::lock_guard lock(mutex);
+        if (starting) return agent::Json{{"state", "starting"}};
+        if (directory.empty()) return agent::Json{{"state", "not_started"}};
+        const auto endpoint = read_endpoint(directory / STATE_NAME);
+        agent::Json result{{"state", "stopped"}, {"log", (directory / "serve.log").string()}};
+        if (!endpoint) return result;
+        result["pid"] = endpoint->pid;
+        result["url"] = "http://127.0.0.1:" + std::to_string(endpoint->port);
+        httplib::Client http("127.0.0.1", endpoint->port);
+        http.set_connection_timeout(500ms);
+        http.set_max_timeout(1s);
+        http.set_payload_max_length(4096);
+        const auto response = http.Get("/kidi-agent/status");
+        if (!response) {
+            result["state"] = managed_process(endpoint->pid, directory) ? "unresponsive" : "stopped";
+            return result;
+        }
+        const auto data = agent::Json::parse(response->body, nullptr, false);
+        if (response->status != 200 || !data.is_object() || !data.contains("pid") || !data["pid"].is_number_integer() ||
+            data["pid"] != endpoint->pid || !data.contains("ram_bytes") || !data["ram_bytes"].is_number_unsigned() ||
+            !data.contains("cpu_percent") || !data["cpu_percent"].is_number())
+            return std::unexpected(Error{ErrorCode::IO, "invalid managed server status response"});
+        result.update(data);
+        result["state"] = "running";
+        return result;
+    }
+};
 
 auto stop_server(const fs::path& dir) -> Result<void> {
     const auto endpoint = read_endpoint(dir / STATE_NAME);
@@ -421,7 +470,17 @@ auto ensure_server(const std::vector<std::string>& launch, const fs::path& dir, 
 
 auto managed_provider(agent::chat::ChatClientOptions options, const agent::RuntimeSettings& runtime,
                       const std::string& log_level, bool restart, bool cli_temperature_positive,
-                      const Launcher& launcher) -> Result<agent::Provider> {
+                      const Launcher& launcher, const std::shared_ptr<ManagedServer>& server)
+    -> Result<agent::Provider> {
+    {
+        const std::lock_guard lock(server->mutex);
+        if (!restart && !server->directory.empty()) {
+            const auto endpoint = read_endpoint(server->directory / STATE_NAME);
+            if (!endpoint || !accessible(*endpoint))
+                return std::unexpected(
+                    Error{ErrorCode::RUNTIME, "server stopped or unavailable; confirm restart with /reload"});
+        }
+    }
     const auto lookup = runtime.prompt_lookup;
     const auto mtp = runtime.mtp;
     if (lookup && mtp)
@@ -470,7 +529,16 @@ auto managed_provider(agent::chat::ChatClientOptions options, const agent::Runti
         std::this_thread::sleep_for(POLL_INTERVAL);
     }
     if (futimens(lease->file.native_handle(), nullptr) < 0) fail_io("cannot record managed server session start");
+    {
+        const std::lock_guard lock(server->mutex);
+        server->starting = true;
+    }
     auto endpoint = ensure_server(launch, dir, options.model, cache, runtime, log_level, restart);
+    {
+        const std::lock_guard lock(server->mutex);
+        server->starting = false;
+        if (endpoint) server->directory = dir;
+    }
     if (!endpoint) return std::unexpected(endpoint.error());
     options.base_url = "http://127.0.0.1:" + std::to_string(endpoint->port) + "/v1";
 
@@ -524,13 +592,27 @@ auto configure_managed_serve_parser(ArgumentParser& parser) -> void {
 auto managed_agent_command(const Namespace& arguments, const Launcher& launcher) -> int {
     const auto log_level = arguments.get<std::string>("log_level");
     const bool cli_temp_pos = arguments.is_provided("temperature") && arguments.get<double>("temperature") > 0;
+    auto server = std::make_shared<ManagedServer>();
     agent::ManagedRuntime managed{
         .create_provider =
-            [log_level, cli_temp_pos, &launcher](agent::chat::ChatClientOptions options,
-                                                 const agent::RuntimeSettings& runtime, bool restart) {
-                return managed_provider(std::move(options), runtime, log_level, restart, cli_temp_pos, launcher);
+            [log_level, cli_temp_pos, &launcher, server](agent::chat::ChatClientOptions options,
+                                                         const agent::RuntimeSettings& runtime, bool restart) {
+                return managed_provider(std::move(options), runtime, log_level, restart, cli_temp_pos, launcher,
+                                        server);
             },
         .list_models = list_available_models,
+        .server_status = [server] { return server->status(); },
+        .stop_server = [server]() -> Result<void> {
+            const std::lock_guard lock(server->mutex);
+            if (server->directory.empty()) return {};
+            auto startup = open_lock(server->directory / "server.lock", true);
+            if (!try_lock(startup, core::LockFile::Mode::EXCLUSIVE))
+                return std::unexpected(
+                    Error{ErrorCode::RUNTIME, "server is starting or restarting; try again shortly"});
+            if (auto stopped = stop_server(server->directory); !stopped) return stopped;
+            fs::remove(server->directory / STATE_NAME);
+            return {};
+        },
     };
     return agent::agent_command(
         arguments, {},
@@ -586,6 +668,49 @@ auto serve_managed(inference::Generator& generator, tensor::Device device, Serve
                                .defaults = options.generation,
                                .vision = generator.vision_supported() && !generator.speculative()});
     http->get("/kidi-agent/ready", [pid](const auto&) { return liteapp::Response::text(std::to_string(pid)); });
+    std::mutex stats_mutex;
+    const auto started = Clock::now();
+    auto sampled = started;
+    double previous_cpu = 0, cpu_percent = 0;
+    bool have_cpu_sample = false;
+    http->get("/kidi-agent/status", [&](const auto&) {
+        const std::lock_guard lock(stats_mutex);
+        struct rusage usage{};
+        if (getrusage(RUSAGE_SELF, &usage) < 0) return liteapp::Response::text("cannot read server CPU usage", 500);
+        const auto cpu =
+            usage.ru_utime.tv_sec + usage.ru_stime.tv_sec + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6;
+        const auto now = Clock::now();
+        const auto elapsed = std::chrono::duration<double>(now - sampled).count();
+        if (!have_cpu_sample || elapsed >= 0.1) {
+            cpu_percent = have_cpu_sample ? 100 * (cpu - previous_cpu) / elapsed : 0;
+            previous_cpu = cpu;
+            sampled = now;
+            have_cpu_sample = true;
+        }
+        std::uint64_t ram = 0;
+#ifdef __APPLE__
+        mach_task_basic_info_data_t info{};
+        mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+        if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) !=
+            KERN_SUCCESS)
+            return liteapp::Response::text("cannot read server RAM usage", 500);
+        ram = info.resident_size;
+#else
+        std::ifstream memory("/proc/self/statm");
+        std::uint64_t total_pages = 0, resident_pages = 0;
+        const auto page_size = sysconf(_SC_PAGESIZE);
+        if (!(memory >> total_pages >> resident_pages) || page_size <= 0)
+            return liteapp::Response::text("cannot read server RAM usage", 500);
+        ram = resident_pages * static_cast<std::uint64_t>(page_size);
+#endif
+        return liteapp::Response::json(agent::Json{
+            {"pid", pid},
+            {"ram_bytes", ram},
+            {"cpu_percent", cpu_percent},
+            {"uptime_seconds", std::chrono::duration<double>(now - started).count()},
+            {"device",
+             tensor::to_string(device)}}.dump());
+    });
     const auto port = http->bind();
     if (!port) {
         log::error("cannot bind managed server: {}", port.error().message);

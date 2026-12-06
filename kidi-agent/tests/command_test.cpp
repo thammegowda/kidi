@@ -948,6 +948,8 @@ TEST(AgentWebService, SettingsPermissionsToolsJobsAndSessionsRpc) {
     };
 
     int reload_count = 0;
+    bool server_stopped = false;
+    bool stop_fails = false;
     ui::WebController controller{
         .managed = true,
         .save_enabled = true,
@@ -981,25 +983,35 @@ TEST(AgentWebService, SettingsPermissionsToolsJobsAndSessionsRpc) {
         .reload_server =
             [&](AgentSession&) -> Result<void> {
             ++reload_count;
+            server_stopped = false;
             return {};
         },
         .list_models =
             [models = config->models]() {
-            std::vector<ModelChoice> out;
-            for (const auto& m : models) {
-                out.push_back({.id = m.id,
-                               .group = m.family,
-                               .cached = m.id == "@thinkingmachines/Inkling-2-Mini",
-                               .name = m.name,
-                               .description = m.description,
-                               .precisions = m.precisions,
-                               .kv_cache_precisions = m.kv_cache_precisions,
-                               .default_precision = m.default_precision,
-                               .default_kv_cache_precision = m.default_kv_cache_precision,
-                               .supports_mtp = m.supports_mtp,
-                               .supports_vision = m.supports_vision});
-            }
-            return out;
+                std::vector<ModelChoice> out;
+                for (const auto& m : models) {
+                    out.push_back({.id = m.id,
+                                   .group = m.family,
+                                   .cached = m.id == "@thinkingmachines/Inkling-2-Mini",
+                                   .name = m.name,
+                                   .description = m.description,
+                                   .precisions = m.precisions,
+                                   .kv_cache_precisions = m.kv_cache_precisions,
+                                   .default_precision = m.default_precision,
+                                   .default_kv_cache_precision = m.default_kv_cache_precision,
+                                   .supports_mtp = m.supports_mtp,
+                                   .supports_vision = m.supports_vision});
+                }
+                return out;
+            },
+        .server_status = [&]() -> Result<Json> {
+            if (server_stopped) return Json{{"state", "stopped"}};
+            return Json{{"state", "running"}, {"pid", 123}, {"ram_bytes", 1048576}, {"cpu_percent", 25.0}};
+        },
+        .stop_server = [&](AgentSession&) -> Result<void> {
+            if (stop_fails) return failure(ErrorCode::RUNTIME, "cannot stop server");
+            server_stopped = true;
+            return {};
         },
     };
 
@@ -1080,6 +1092,20 @@ TEST(AgentWebService, SettingsPermissionsToolsJobsAndSessionsRpc) {
     EXPECT_EQ((*rt)["runtime_pending"], true);
     ASSERT_TRUE(service->call("server.reload"));
     EXPECT_EQ(reload_count, 1);
+    const auto running_server = service->call("server.status");
+    ASSERT_TRUE(running_server);
+    EXPECT_EQ((*running_server)["state"], "running");
+    EXPECT_EQ((*running_server)["ram_bytes"], 1048576);
+    stop_fails = true;
+    EXPECT_FALSE(service->call("server.stop"));
+    EXPECT_FALSE(server_stopped);
+    stop_fails = false;
+    ASSERT_TRUE(service->call("server.stop"));
+    const auto stopped_server = service->call("server.status");
+    ASSERT_TRUE(stopped_server);
+    EXPECT_EQ((*stopped_server)["state"], "stopped");
+    ASSERT_TRUE(service->call("server.reload"));
+    EXPECT_FALSE(server_stopped);
 
     // jobs.list, sessions.list, and sessions.delete path-traversal rejection.
     const auto jobs = service->call("jobs.list");

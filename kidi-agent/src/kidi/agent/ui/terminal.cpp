@@ -453,7 +453,7 @@ struct Terminal::Impl {
                     static constexpr std::string_view COMMANDS[] = {
                         "/help",          "/exit",        "/reset",          "/model",        "/settings",
                         "/set ",          "/reload",      "/reset-settings", "/permissions",  "/permissions reset",
-                        "/context",       "/compact",     "/jobs",           "/job-stop "};
+                        "/context",       "/compact",     "/jobs",           "/job-stop ",    "/server-stop"};
                     const auto match =
                         std::ranges::find_if(COMMANDS, [&](auto command) { return command.starts_with(input); });
                     if (match != std::end(COMMANDS)) {

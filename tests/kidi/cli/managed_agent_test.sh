@@ -117,6 +117,21 @@ read_state
 test "$pid" != "$previous_pid"
 for ((i = 0; i < 50; ++i)); do kill -0 "$previous_pid" 2>/dev/null || break; sleep .1; done
 ! kill -0 "$previous_pid" 2>/dev/null
+
+# Status reports actual process resources; stop keeps the client alive and restart asks before spawning.
+previous_pid=$pid
+"$curl" -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:$port/kidi-agent/status" > "$root/status.json"
+grep -q "\"pid\":$pid" "$root/status.json"
+grep -q '"ram_bytes":[1-9][0-9]*' "$root/status.json"
+grep -q '"cpu_percent":' "$root/status.json"
+printf 'hello\n/server-stop\nhello\nn\nhello\ny\n/exit\n' |
+    "$kidi" agent --model "$model" --backend ynnpack --workspace "$root" --timeout-ms 5000 \
+        --max-tokens 8 --temperature 0 > "$root/server-control.out" 2> "$root/server-control.log"
+test "$(grep -c '^lambda$' "$root/server-control.out")" -eq 2
+grep -q 'Server stopped. Restart requires confirmation.' "$root/server-control.log"
+grep -q 'Restart it? \[y/N\]' "$root/server-control.log"
+read_state
+test "$pid" != "$previous_pid"
 # Optional wall-clock verification of the full production idle timeout.
 if [[ ${KIDI_TEST_REAL_IDLE:-0} == 1 ]]; then
     started=$SECONDS

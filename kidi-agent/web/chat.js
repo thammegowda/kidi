@@ -395,6 +395,8 @@ const SLASH_COMMANDS = [
   {cmd: '/settings', insert: '/settings', desc: 'Open Settings dialog (or /settings show to print)'},
   {cmd: '/set', insert: '/set ', desc: 'Change and save a setting (/set effort high, /set mcp.playwright on)'},
   {cmd: '/reload', insert: '/reload', desc: 'Reload managed background inference server'},
+  {cmd: '/server', insert: '/server', desc: 'Show inference server status and resource usage'},
+  {cmd: '/server-stop', insert: '/server-stop', desc: 'Stop shared inference server'},
   {cmd: '/reset-settings', insert: '/reset-settings', desc: 'Restore one setting or all settings to defaults'},
   {cmd: '/permissions', insert: '/permissions ', desc: 'Show/switch permission mode or /permissions reset'},
   {cmd: '/tools', insert: '/tools', desc: 'List active tools and their access levels'},
@@ -489,6 +491,15 @@ async function command(text) {
       await call('server.reload');
       return notice('Background inference server reloaded.', 'session');
     }
+    if (name === '/server') {
+      const {refreshServer} = await import('./settings.js');
+      const status = await refreshServer();
+      return notice(JSON.stringify(status, null, 2), 'context');
+    }
+    if (name === '/server-stop') {
+      const {stopServer} = await import('./settings.js');
+      return await stopServer();
+    }
     if (name === '/reset-settings') {
       const key = rest[0] ?? '';
       const res = await call('settings.reset', {key, apply_now: false});
@@ -558,6 +569,18 @@ async function send() {
     return command(text);
   }
   if (!text.trim()) text = 'Describe this image.';
+  setBusy(true);
+  try {
+    const {ensureServer} = await import('./settings.js');
+    if (!await ensureServer()) {
+      setBusy(false);
+      return;
+    }
+  } catch (error) {
+    setBusy(false);
+    notice(error.message, 'error');
+    return;
+  }
   prompt.value = '';
   resize();
   const images = takeImages();
