@@ -58,6 +58,7 @@ auto image_magic_mime(std::string_view bytes) -> std::optional<std::string_view>
 // The JSON tool handlers; files and commands go through the shared liteapp workspace.
 struct Tools {
     Workspace workspace;
+    Workspace edit_workspace; // same root; edit_file rewrites whole files, so its size limit is larger
     std::shared_ptr<liteapp::process::Jobs> jobs;
 
     auto job_json(const liteapp::process::JobStatus& job, std::string_view output, std::uint64_t next_offset) const
@@ -135,6 +136,24 @@ struct Tools {
         auto written = workspace.write(*path, *content, std::nullopt, stop);
         if (!written) return from_liteapp(written.error());
         return ToolOutput{Json{{"written_bytes", content->size()}}.dump()};
+    }
+
+    auto edit(const Json& args, std::stop_token stop) const -> Result<ToolOutput> {
+        auto path = string_argument(args, "path");
+        auto old_text = string_argument(args, "old_text");
+        auto new_text = string_argument(args, "new_text");
+        if (!path) return std::unexpected(path.error());
+        if (!old_text) return std::unexpected(old_text.error());
+        if (!new_text) return std::unexpected(new_text.error());
+        if (old_text->empty()) return invalid("old_text must be nonempty");
+        if (stop.stop_requested()) return cancelled();
+        auto file = edit_workspace.read(*path);
+        if (!file) return from_liteapp(file.error());
+        auto updated = replace_unique(file->content, *old_text, *new_text, *path);
+        if (!updated) return std::unexpected(updated.error());
+        auto written = edit_workspace.write(*path, *updated, file->modified_ns, stop);
+        if (!written) return from_liteapp(written.error());
+        return ToolOutput{Json{{"written_bytes", updated->size()}}.dump()};
     }
 
     auto make_directory(const Json& args, std::stop_token stop) const -> Result<ToolOutput> {
@@ -240,14 +259,35 @@ auto open_workspace_tools(const std::filesystem::path& root, WorkspaceOptions op
     return open_workspace_tools(root, *config, options);
 }
 
+auto replace_unique(std::string_view content, std::string_view old_text, std::string_view new_text,
+                    std::string_view path) -> Result<std::string> {
+    if (old_text.empty()) return invalid("old_text must be nonempty");
+    const auto pos = content.find(old_text);
+    const auto suffix = path.empty() ? std::string{} : " in " + std::string(path);
+    if (pos == std::string_view::npos) return invalid("old_text not found" + suffix);
+    if (content.find(old_text, pos + 1) != std::string_view::npos)
+        return invalid("old_text matches multiple locations" + suffix + "; include more context");
+    std::string updated;
+    updated.reserve(content.size() - old_text.size() + new_text.size());
+    updated.append(content, 0, pos);
+    updated.append(new_text);
+    updated.append(content, pos + old_text.size(), std::string_view::npos);
+    return updated;
+}
+
 auto open_workspace_tools(const std::filesystem::path& root, const AgentConfig& config, WorkspaceOptions options,
                           net::McpServers servers) -> Result<SessionTools> {
-    auto workspace = Workspace::open(root, {.limits = {.max_file_bytes = options.max_file_bytes,
-                                                       .max_directory_entries = options.max_directory_entries,
-                                                       .max_command_output = options.max_command_output,
-                                                       .command_timeout = options.command_timeout},
-                                            .temporary_prefix = TEMPORARY_PREFIX});
+    const auto open_root = [&](std::size_t max_file_bytes) {
+        return Workspace::open(root, {.limits = {.max_file_bytes = max_file_bytes,
+                                                 .max_directory_entries = options.max_directory_entries,
+                                                 .max_command_output = options.max_command_output,
+                                                 .command_timeout = options.command_timeout},
+                                      .temporary_prefix = TEMPORARY_PREFIX});
+    };
+    auto workspace = open_root(options.max_file_bytes);
     if (!workspace) return from_liteapp(workspace.error());
+    auto edit_workspace = open_root(std::max(options.max_file_bytes, options.max_edit_file_bytes));
+    if (!edit_workspace) return from_liteapp(edit_workspace.error());
     std::shared_ptr<liteapp::process::Jobs> jobs;
     if (std::ranges::any_of(config.tools, [](const ToolRegistration& tool) {
             return tool.handler == "run_command" || tool.handler == "job_output" || tool.handler == "job_stop";
@@ -256,7 +296,7 @@ auto open_workspace_tools(const std::filesystem::path& root, const AgentConfig& 
         if (!opened) return from_liteapp(opened.error());
         jobs = std::shared_ptr<liteapp::process::Jobs>(std::move(*opened));
     }
-    auto tools = std::make_shared<const Tools>(Tools{std::move(*workspace), jobs});
+    auto tools = std::make_shared<const Tools>(Tools{std::move(*workspace), std::move(*edit_workspace), jobs});
     const std::vector<Tool> fixed{
         {{.name = "read_file"},
          Capability::READ,
@@ -267,6 +307,9 @@ auto open_workspace_tools(const std::filesystem::path& root, const AgentConfig& 
         {{.name = "write_file"},
          Capability::WRITE,
          [tools](const Json& args, std::stop_token stop) { return tools->write(args, stop); }},
+        {{.name = "edit_file"},
+         Capability::WRITE,
+         [tools](const Json& args, std::stop_token stop) { return tools->edit(args, stop); }},
         {{.name = "make_directory"},
          Capability::WRITE,
          [tools](const Json& args, std::stop_token stop) { return tools->make_directory(args, stop); }},

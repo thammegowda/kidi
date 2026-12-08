@@ -1,6 +1,7 @@
 #include "kidi/agent/ui/web.h"
 #include "kidi/agent/net/http.h"
 #include "kidi/agent/net/sign_in.h"
+#include "kidi/agent/tools/workspace.h"
 
 #include "kidi/agent_web_assets.h"
 
@@ -107,12 +108,14 @@ auto message_images(const JsonValue& payload) -> liteapp::Result<std::vector<std
     return images;
 }
 
-// The "path" a file-writing tool call targets, when its arguments look like one.
+// The "path" a file-writing or file-editing tool call targets, when its arguments look like one.
 auto written_path(const liteapp::workspace::Workspace& workspace, const Json& arguments)
     -> std::optional<std::string> {
-    if (!arguments.is_object() || !arguments.contains("path") || !arguments["path"].is_string() ||
-        !arguments.contains("content") || !arguments["content"].is_string())
-        return std::nullopt;
+    if (!arguments.is_object() || !arguments.contains("path") || !arguments["path"].is_string()) return std::nullopt;
+    const bool is_write = arguments.contains("content") && arguments["content"].is_string();
+    const bool is_edit = arguments.contains("old_text") && arguments["old_text"].is_string() &&
+                         arguments.contains("new_text") && arguments["new_text"].is_string();
+    if (!is_write && !is_edit) return std::nullopt;
     auto path = workspace.normalize(arguments["path"].get<std::string>(), false);
     if (!path) return std::nullopt;
     return *path;
@@ -467,10 +470,19 @@ private:
                           {"unsandboxed", unsandboxed}};
         if (const auto path = written_path(workspace(), call.arguments)) {
             auto current = workspace().read(*path);
-            payload["diff"] = {{"path", *path},
-                               {"old", current ? current->content : std::string{}},
-                               {"exists", current.has_value()},
-                               {"new", call.arguments["content"].get<std::string>()}};
+            const auto old_content = current ? current->content : std::string{};
+            if (call.arguments.contains("content") && call.arguments["content"].is_string()) {
+                payload["diff"] = {{"path", *path},
+                                   {"old", old_content},
+                                   {"exists", current.has_value()},
+                                   {"new", call.arguments["content"].get<std::string>()}};
+            } else if (current) {
+                const auto& old_text = call.arguments["old_text"].get_ref<const std::string&>();
+                const auto& new_text = call.arguments["new_text"].get_ref<const std::string&>();
+                if (auto next = tools::replace_unique(old_content, old_text, new_text, *path)) {
+                    payload["diff"] = {{"path", *path}, {"old", old_content}, {"exists", true}, {"new", *next}};
+                }
+            }
         }
         const auto id = payload["id"].get<std::string>();
         std::unique_lock lock(approval_mutex_);

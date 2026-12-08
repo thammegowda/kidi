@@ -3,8 +3,10 @@
 #include <gtest/gtest.h>
 #include <liteapp/process/jobs.h>
 
+#include <algorithm>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <thread>
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -69,6 +71,35 @@ TEST_F(AgentWorkspace, CreateReadList) {
     const auto list = invoke("list_files", {{"path", "src"}});
     ASSERT_TRUE(list);
     EXPECT_EQ(Json::parse(*list), Json::array({"main.cpp"}));
+}
+
+TEST_F(AgentWorkspace, EditFileReplacesUniqueMatchOnly) {
+    ASSERT_TRUE(invoke("write_file", {{"path", "app.txt"}, {"content", "alpha\nbeta\nalpha\naaa\n"}}));
+    ASSERT_TRUE(invoke("edit_file", {{"path", "app.txt"}, {"old_text", "beta"}, {"new_text", "BETA"}}));
+    const auto updated = invoke("read_file", {{"path", "app.txt"}});
+    ASSERT_TRUE(updated);
+    EXPECT_EQ(*updated, "alpha\nBETA\nalpha\naaa\n");
+    EXPECT_FALSE(invoke("edit_file", {{"path", "app.txt"}, {"old_text", "alpha"}, {"new_text", "ALPHA"}}));
+    EXPECT_FALSE(invoke("edit_file", {{"path", "app.txt"}, {"old_text", "aa"}, {"new_text", "AA"}}));
+    EXPECT_FALSE(invoke("edit_file", {{"path", "app.txt"}, {"old_text", "missing"}, {"new_text", "x"}}));
+    EXPECT_FALSE(invoke("edit_file", {{"path", "app.txt"}, {"old_text", ""}, {"new_text", "x"}}));
+}
+
+TEST_F(AgentWorkspace, EditFileHandlesFilesBeyondWriteLimit) {
+    // The fixture caps write_file and read pages at 1024 bytes; edit_file uses its larger limit.
+    const std::string large = std::string(2000, 'x') + "\nneedle\n";
+    std::ofstream(root_ / "workspace" / "large.txt") << large;
+    ASSERT_TRUE(invoke("edit_file", {{"path", "large.txt"}, {"old_text", "needle"}, {"new_text", "NEEDLE"}}));
+    std::ifstream in(root_ / "workspace" / "large.txt");
+    const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_EQ(content, std::string(2000, 'x') + "\nNEEDLE\n");
+    EXPECT_FALSE(invoke("write_file", {{"path", "large.txt"}, {"content", large}}));
+
+    auto bounded = open_workspace_tools(root_ / "workspace", {.max_file_bytes = 1024, .max_edit_file_bytes = 1500});
+    ASSERT_TRUE(bounded) << bounded.error().message;
+    const auto edit = std::ranges::find(bounded->tools, "edit_file", [](const Tool& tool) { return tool.spec.name; });
+    ASSERT_NE(edit, bounded->tools.end());
+    EXPECT_FALSE(edit->invoke({{"path", "large.txt"}, {"old_text", "NEEDLE"}, {"new_text", "needle"}}, {}));
 }
 
 TEST_F(AgentWorkspace, RunCommand) {
