@@ -233,15 +233,44 @@ public:
         if (!stderr_fd) stderr_fd = liteapp::posix::FileDescriptor(::open("/dev/null", O_WRONLY | O_CLOEXEC));
         if (!stderr_fd) return failure(ErrorCode::IO, service + ": open stderr: " + std::strerror(errno));
 
+        std::filesystem::path temp_dir;
+        auto cleanup_temp = [&] {
+            if (!stderr_path.empty()) ::unlink(stderr_path.c_str());
+            if (!temp_dir.empty()) std::filesystem::remove_all(temp_dir, ec);
+        };
+        std::vector<std::string> resolved = command;
+        constexpr std::string_view TEMP_TOKEN = "{temp_dir}";
+        const bool needs_temp = std::ranges::any_of(
+            resolved, [&](const std::string& arg) { return arg.find(TEMP_TOKEN) != std::string::npos; });
+        if (needs_temp) {
+            const auto temp = std::filesystem::temp_directory_path(ec);
+            if (ec) {
+                cleanup_temp();
+                return failure(ErrorCode::IO, service + ": locate temp dir: " + ec.message());
+            }
+            auto pattern = (temp / "kidi-mcp-out-XXXXXX").string();
+            if (!::mkdtemp(pattern.data())) {
+                cleanup_temp();
+                return failure(ErrorCode::IO, service + ": create temp dir: " + std::strerror(errno));
+            }
+            temp_dir = pattern;
+            for (auto& arg : resolved) {
+                for (std::size_t pos = 0; (pos = arg.find(TEMP_TOKEN, pos)) != std::string::npos;) {
+                    arg.replace(pos, TEMP_TOKEN.size(), temp_dir.string());
+                    pos += temp_dir.string().size();
+                }
+            }
+        }
+
         std::vector<char*> argv;
-        argv.reserve(command.size() + 1);
-        for (const auto& arg : command) argv.push_back(const_cast<char*>(arg.c_str()));
+        argv.reserve(resolved.size() + 1);
+        for (auto& arg : resolved) argv.push_back(arg.data());
         argv.push_back(nullptr);
         const std::string cwd_str = cwd.empty() ? std::string{} : cwd.string();
 
         const auto pid = ::fork();
         if (pid < 0) {
-            if (!stderr_path.empty()) ::unlink(stderr_path.c_str());
+            cleanup_temp();
             return failure(ErrorCode::IO, service + ": fork failed: " + std::strerror(errno));
         }
         if (pid == 0) {
@@ -262,6 +291,7 @@ public:
         proc->stdin_ = std::move(stdin_parent);
         proc->stdout_ = std::move(stdout_parent);
         proc->stderr_path_ = std::move(stderr_path);
+        proc->temp_dir_ = std::move(temp_dir);
         return proc;
     }
 
@@ -288,6 +318,10 @@ public:
             pid_ = -1;
         }
         if (!stderr_path_.empty()) ::unlink(stderr_path_.c_str());
+        if (!temp_dir_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(temp_dir_, ec);
+        }
     }
 
     auto send(const Json& message) -> Result<void> override {
@@ -359,6 +393,7 @@ private:
     liteapp::posix::FileDescriptor stdin_;
     liteapp::posix::FileDescriptor stdout_;
     std::filesystem::path stderr_path_;
+    std::filesystem::path temp_dir_;
     std::string buffer_;
 };
 

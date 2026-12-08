@@ -285,12 +285,14 @@ mcp_servers:
   playwright:
     name: Playwright
     enabled: false
-    command: [npx, -y, "@playwright/mcp@0.0.86", --headless, --isolated]   # pin the version
-    include: [browser_navigate, browser_snapshot, browser_take_screenshot, browser_click, browser_type, browser_console_messages]
+    command: [npx, -y, "@playwright/mcp@0.0.86", --headless, --isolated, --browser, chromium, --output-dir, "{temp_dir}"]
+    include: [browser_navigate, browser_snapshot, browser_take_screenshot, browser_click, browser_type, browser_resize, browser_console_messages]
 ```
 
-Each conversation starts its own server process, which stops when the conversation ends. Its tools run local programs,
-so they ask for approval like `run_command`. Listing the tools when the cache is stale starts the server briefly.
+Each conversation starts its own server process, which stops when the conversation ends. Any `{temp_dir}` placeholder
+in `command` expands to a private temporary directory created for that session and removed when the server stops. Its
+tools run local programs, so they ask for approval like `run_command`. Listing the tools when the cache is stale starts
+the server briefly.
 
 ## Standalone client
 
