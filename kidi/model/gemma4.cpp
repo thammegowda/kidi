@@ -615,6 +615,7 @@ auto Gemma4Impl::rewind(LanguageModelState& state, std::size_t position) -> Resu
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Gemma 4 cache rewind"});
         impl_->context.synchronize();
         gemma_state->position = position;
+        std::erase_if(gemma_state->images, [&](const EmbeddingSpan& span) { return span.position >= position; });
         if (position == 0) {
             gemma_state->prefilling = true;
             gemma_state->profile_started = false;

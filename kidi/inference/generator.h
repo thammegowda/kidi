@@ -84,6 +84,20 @@ struct GeneratorMemory {
     std::size_t image_bytes = 0; // reusable image embeddings
 };
 
+/// Identifies one multimodal image span inside a tokenized prompt for prefix-cache matching.
+struct ImageSpanKey {
+    std::size_t position = 0;
+    std::size_t length = 0;
+    std::shared_ptr<const std::string> encoded;
+    std::int32_t tokens = 0;
+    std::size_t max_pixels = 0;
+};
+
+/// Longest reusable prefix length where both token IDs and any overlapping image spans match identically.
+auto common_prefix_tokens(std::span<const std::int32_t> cached, std::span<const std::int32_t> request,
+                          std::span<const ImageSpanKey> cached_images, std::span<const ImageSpanKey> request_images)
+    -> std::size_t;
+
 /// Creates a tensor that config.json lists under `external_tensors`: checkpoint data the embedder keeps outside
 /// linear memory, such as browser-held lookup tables.
 using ExternalTensorSource = std::function<Result<tensor::Tensor>(std::string_view name, tensor::DType dtype,
@@ -177,7 +191,7 @@ private:
     std::size_t draft_tokens_ = 0;
     std::shared_ptr<model::VisionModel> vision_;
     struct CachedImage {
-        std::string encoded;
+        std::shared_ptr<const std::string> encoded;
         tensor::Tensor embeddings;
         std::array<std::int32_t, 3> grid;
         std::int32_t tokens;
@@ -186,7 +200,6 @@ private:
     std::vector<CachedImage> images_;
     struct ImageBatch {
         std::vector<CachedImage> images;
-        std::string key;
     };
     auto check_image_request(const GenerationOptions& options) const -> void;
     // Encodes one image (or reuses its cached embeddings) and returns its soft-token count.
@@ -201,7 +214,7 @@ private:
         std::unique_ptr<model::LanguageModelState> state;
         std::size_t bytes = 0, chunk_size = 0;
         bool crop_local_attention = true;
-        std::string image_key;
+        std::vector<ImageSpanKey> image_tags;
     };
     std::optional<PrefixEntry> prefix_;
     std::vector<PrefixEntry> serving_prefixes_;
@@ -227,7 +240,7 @@ private:
         std::chrono::steady_clock::time_point enqueued;
         std::string streamed_text;
         std::vector<model::EmbeddingSpan> images;
-        std::string image_key;
+        std::vector<ImageSpanKey> image_tags;
         std::optional<DeviceDecode> decode;
         bool completion_emitted = false;
         tensor::Tensor draft_hidden;

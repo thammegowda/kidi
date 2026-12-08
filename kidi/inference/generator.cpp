@@ -1026,17 +1026,51 @@ auto Generator::check_image_request(const GenerationOptions& options) const -> v
                                                              std::to_string(image::MAX_RESIZED_PIXELS) + " pixels"});
 }
 
+auto common_prefix_tokens(std::span<const std::int32_t> cached, std::span<const std::int32_t> request,
+                          std::span<const ImageSpanKey> cached_images, std::span<const ImageSpanKey> request_images)
+    -> std::size_t {
+    const auto limit = std::min(cached.size(), request.size());
+    std::size_t common = 0;
+    while (common < limit && cached[common] == request[common]) ++common;
+    const auto same_image = [](const ImageSpanKey& a, const ImageSpanKey& b) {
+        return a.position == b.position && a.length == b.length && a.tokens == b.tokens &&
+               a.max_pixels == b.max_pixels && a.encoded && b.encoded &&
+               (a.encoded == b.encoded || *a.encoded == *b.encoded);
+    };
+    std::size_t i = 0;
+    while (i < cached_images.size() && i < request_images.size()) {
+        const auto& a = cached_images[i];
+        const auto& b = request_images[i];
+        if (a.position >= common && b.position >= common) break;
+        if (!same_image(a, b)) {
+            common = std::min({common, a.position, b.position});
+            break;
+        }
+        // Never reuse a prefix that cuts through the middle of an image span.
+        if (a.position + a.length > common) {
+            common = a.position;
+            break;
+        }
+        ++i;
+    }
+    if (i < cached_images.size() && cached_images[i].position < common) common = cached_images[i].position;
+    if (i < request_images.size() && request_images[i].position < common) common = request_images[i].position;
+    return common;
+}
+
 auto Generator::add_image(std::string encoded, const GenerationOptions& options, ImageBatch& batch) -> std::size_t {
     std::size_t total_bytes = 0;
-    for (const auto& image : batch.images) total_bytes += image.encoded.size();
+    for (const auto& image : batch.images) total_bytes += image.encoded->size();
     check_image_limits(encoded, batch.images.size(), total_bytes);
     auto cached = std::ranges::find_if(images_, [&](const CachedImage& image) {
-        return image.encoded == encoded && image.tokens == options.image_tokens &&
+        return *image.encoded == encoded && image.tokens == options.image_tokens &&
                image.max_pixels == options.image_max_pixels;
     });
+    std::shared_ptr<const std::string> stored;
     tensor::Tensor embeddings;
     std::array<std::int32_t, 3> grid{};
     if (cached != images_.end()) {
+        stored = cached->encoded;
         embeddings = cached->embeddings;
         grid = cached->grid;
     } else {
@@ -1059,17 +1093,17 @@ auto Generator::add_image(std::string encoded, const GenerationOptions& options,
         if (options.on_image_progress) options.on_image_progress("Encoding images");
         const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size());
         auto span = vision_->encode_image(bytes, {options.image_tokens, options.image_max_pixels});
-        if (vision_->device().profile().host) vision_->release_workspaces();
+        if (vision_->device().profile().host || vision_->device().kind == tensor::DeviceKind::A_GPU)
+            vision_->release_workspaces();
         auto encoded_span = require(std::move(span));
         embeddings = require(encoded_span.embeddings.to(model_->device()));
         grid = encoded_span.grid;
+        stored = std::make_shared<const std::string>(std::move(encoded));
         if (options.on_image_progress) options.on_image_progress("Image encoded");
     }
     const auto count = embeddings.size(1);
-    batch.key += std::to_string(options.image_tokens) + ":" + std::to_string(options.image_max_pixels) + ":" +
-                 std::to_string(encoded.size()) + ":" + encoded;
     batch.images.push_back(
-        {std::move(encoded), std::move(embeddings), grid, options.image_tokens, options.image_max_pixels});
+        {std::move(stored), std::move(embeddings), grid, options.image_tokens, options.image_max_pixels});
     return count;
 }
 
@@ -1097,6 +1131,7 @@ auto Generator::expand_image_tokens(const std::string& prompt, std::span<const s
 auto Generator::enqueue_with_images(const std::string& prompt, GenerationOptions options, ImageBatch batch)
     -> std::uint64_t {
     std::vector<model::EmbeddingSpan> positions;
+    std::vector<ImageSpanKey> tags;
     if (!batch.images.empty()) {
         const auto ids = require(tokenizer_.encode(prompt));
         const auto image_token = tokenizer_.token_id(model::find_vision(config_)->placeholder);
@@ -1109,13 +1144,15 @@ auto Generator::enqueue_with_images(const std::string& prompt, GenerationOptions
             }
             if (image_index >= batch.images.size())
                 throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "extra image placeholders"});
-            const auto& embeddings = batch.images[image_index++].embeddings;
+            const auto& image = batch.images[image_index++];
+            const auto& embeddings = image.embeddings;
             const auto count = embeddings.size(1);
             if (count > ids.size() - position ||
                 !std::ranges::all_of(std::span(ids).subspan(position, count),
                                      [&](auto token) { return token == *image_token; }))
                 throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "image token count mismatch"});
-            positions.push_back({position, embeddings, batch.images[image_index - 1].grid});
+            positions.push_back({position, embeddings, image.grid});
+            tags.push_back({position, count, image.encoded, image.tokens, image.max_pixels});
             position += count;
         }
         if (image_index != batch.images.size())
@@ -1124,8 +1161,10 @@ auto Generator::enqueue_with_images(const std::string& prompt, GenerationOptions
     options.raw_prompt = true;
     const auto id = require(enqueue(prompt, options));
     waiting_.back().images = std::move(positions);
-    waiting_.back().image_key = std::move(batch.key);
+    waiting_.back().image_tags = std::move(tags);
     images_ = std::move(batch.images);
+    // On unified-memory Apple GPUs, drop the vision tower once this turn's images are encoded into compact embeddings.
+    if (vision_ && vision_->device().kind == tensor::DeviceKind::A_GPU) vision_.reset();
     return id;
 }
 
@@ -1304,11 +1343,19 @@ auto Generator::retain_serving_prefix(QueuedGeneration& request) -> void {
         retained_bytes -= serving_prefixes_.front().bytes;
         serving_prefixes_.erase(serving_prefixes_.begin());
     }
+    auto image_tags = std::move(request.image_tags);
+    for (const auto& tag : image_tags) {
+        if (tag.position < tokens.size() && tag.position + tag.length > tokens.size()) {
+            tokens.resize(tag.position);
+            break;
+        }
+    }
+    std::erase_if(image_tags, [&](const ImageSpanKey& tag) { return tag.position >= tokens.size(); });
     request.stats.prefix_cache_bytes = bytes / request.capacity * position;
     request.stats.prefix_reserved_bytes = bytes;
     const auto chunk = std::min(request.options.prefill_chunk_size, serving_->prefill_tokens_per_step);
     serving_prefixes_.push_back(PrefixEntry{std::move(tokens), std::move(request.state), bytes, chunk,
-                                            !request.options.full_attention_cache, std::move(request.image_key)});
+                                            !request.options.full_attention_cache, std::move(image_tags)});
     request.state.reset();
 }
 
@@ -1400,16 +1447,16 @@ auto Generator::step() -> Result<GenerationStep> {
                     return std::pair{fits, serving_->compact_cache && retained < request.capacity};
                 };
                 std::size_t best_index = SIZE_MAX, best_common = 0;
+                const auto request_prefix = std::span(request.prompt).first(request.prompt.size() - 1);
                 for (std::size_t idx = 0; idx < serving_prefixes_.size(); ++idx) {
                     const auto& entry = serving_prefixes_[idx];
                     const auto [fits, can_grow] = capacity_match(entry);
-                    if (request.options.prefix_cache_bytes < entry.bytes || request.image_key != entry.image_key ||
-                        !(fits || can_grow) || chunk != entry.chunk_size ||
+                    if (request.options.prefix_cache_bytes < entry.bytes || !(fits || can_grow) ||
+                        chunk != entry.chunk_size ||
                         entry.crop_local_attention != !request.options.full_attention_cache)
                         continue;
-                    const auto limit = std::min(entry.tokens.size(), request.prompt.size() - 1);
-                    std::size_t common = 0;
-                    while (common < limit && entry.tokens[common] == request.prompt[common]) ++common;
+                    auto common =
+                        common_prefix_tokens(entry.tokens, request_prefix, entry.image_tags, request.image_tags);
                     common = model_->rewind_floor(*entry.state, common);
                     if (common > 0 && (best_index == SIZE_MAX || common >= best_common)) {
                         best_index = idx;
