@@ -79,10 +79,19 @@ auto operation_name(Operation operation) -> std::string_view {
 
 auto OutputPool::acquire(std::span<const std::int64_t> shape, tensor::DType dtype, tensor::Device device)
     -> tensor::Tensor {
-    for (const auto& buffer : buffers_)
-        if (buffer.owns_unique_storage() && buffer.dtype() == dtype && buffer.device() == device &&
-            std::ranges::equal(buffer.shape(), shape))
-            return buffer;
+    std::size_t elements = 1;
+    for (const auto extent : shape) elements *= static_cast<std::size_t>(extent);
+    const auto needed_bytes = elements * tensor::element_size(dtype);
+    // Cap reuse ratio so a huge free buffer (e.g. full-vocab logits) is not hijacked by a tiny scalar/norm tensor.
+    const auto max_bytes = std::max<std::size_t>(needed_bytes * 4, 4096);
+    const tensor::Tensor* best = nullptr;
+    for (const auto& buffer : buffers_) {
+        if (!buffer.owns_unique_storage() || buffer.device() != device) continue;
+        const auto capacity = buffer.nbytes();
+        if (capacity < needed_bytes || capacity > max_bytes) continue;
+        if (!best || capacity < best->nbytes()) best = &buffer;
+    }
+    if (best) return ops::require(best->view_as(shape, dtype));
     auto output = ops::require(arena_ ? arena_->allocate(shape, dtype)
                                       : tensor::Tensor::empty({shape.begin(), shape.end()}, dtype, device));
     ++allocations_.count;

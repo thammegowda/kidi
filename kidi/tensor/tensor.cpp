@@ -327,6 +327,28 @@ auto Tensor::select(std::int64_t axis, std::int64_t index) const -> Result<Tenso
     return Tensor(backend_, storage_, dtype_, std::move(shape), std::move(strides), offset);
 }
 
+auto Tensor::view_as(std::span<const std::int64_t> shape, DType dtype) const -> Result<Tensor> {
+    if (!defined()) {
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "cannot view an undefined tensor"});
+    }
+    if (!is_contiguous()) {
+        return std::unexpected(Error{ErrorCode::UNSUPPORTED, "view_as requires a contiguous tensor"});
+    }
+    auto bytes = checked_nbytes(shape, dtype);
+    if (!bytes) return std::unexpected(std::move(bytes.error()));
+    if (*bytes > nbytes()) {
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "view_as exceeds tensor byte capacity"});
+    }
+    const auto byte_offset = static_cast<std::size_t>(storage_offset_) * element_size(dtype_);
+    const auto width = element_size(dtype);
+    if (byte_offset % width != 0) {
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "view_as storage offset is misaligned"});
+    }
+    auto strides = contiguous_strides(shape);
+    return Tensor(backend_, storage_, dtype, detail::Dimensions(shape), std::move(strides),
+                  static_cast<std::int64_t>(byte_offset / width));
+}
+
 auto Tensor::empty(std::vector<std::int64_t> shape, DType dtype, Device device) -> Result<Tensor> {
     auto bytes = checked_nbytes(shape, dtype);
     if (!bytes) return std::unexpected(std::move(bytes.error()));

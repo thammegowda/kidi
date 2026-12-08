@@ -44,9 +44,9 @@ struct Stream {
     std::vector<const void*> retained_storages;
     OutputPool outputs;
     AllocationStats output_allocations;
-    std::vector<Tensor> packed_inputs;
-    std::vector<Tensor> packed_intermediates;
-    std::vector<Tensor> half_inputs;
+    Tensor packed_input_buf;
+    Tensor packed_intermediate_buf;
+    Tensor half_input_buf;
     const void* packed_input_source = nullptr;
     std::size_t packed_input_source_offset = 0;
     std::size_t packed_input_nbytes = 0;
@@ -107,58 +107,45 @@ struct Stream {
         pending.push_back(tensor);
         peak_pending = std::max(peak_pending, pending.size());
     }
-    auto packed_input(const Tensor& input, float scale) -> std::pair<Tensor, bool> {
-        const auto shape = input.shape();
-        const auto found = std::ranges::find_if(
-            packed_inputs, [&](const Tensor& tensor) { return std::ranges::equal(tensor.shape(), shape); });
-        Tensor output;
-        if (found != packed_inputs.end()) {
-            output = *found;
-        } else {
-            packed_inputs.push_back(
-                require(Tensor::empty({shape.begin(), shape.end()}, DType::I8, tensor::Device::apple_gpu())));
-            pool_storages.push_back(packed_inputs.back().storage_identity());
-            output = packed_inputs.back();
+    auto scratch(Tensor& slot, std::span<const std::int64_t> shape, DType dtype) -> std::pair<Tensor, bool> {
+        std::size_t elements = 1;
+        for (const auto extent : shape) elements *= static_cast<std::size_t>(extent);
+        const auto needed = elements * tensor::element_size(dtype);
+        if (slot.defined() && slot.nbytes() >= needed) return {require(slot.view_as(shape, dtype)), false};
+        if (slot.defined()) {
+            std::erase(pool_storages, slot.storage_identity());
+            pending.push_back(slot);
         }
+        slot = require(Tensor::empty({shape.begin(), shape.end()}, dtype, tensor::Device::apple_gpu()));
+        pool_storages.push_back(slot.storage_identity());
+        return {slot, true};
+    }
+    auto packed_input(const Tensor& input, float scale) -> std::pair<Tensor, bool> {
+        auto [output, reallocated] = scratch(packed_input_buf, input.shape(), DType::I8);
         const auto* id = input.storage_identity();
         const auto off = byte_offset(input);
-        const bool reusable =
-            packed_input_source == id && packed_input_source_offset == off && packed_input_scale == scale;
+        const auto nbytes = input.nbytes();
+        const bool reusable = !reallocated && packed_input_source == id && packed_input_source_offset == off &&
+                              packed_input_nbytes == nbytes && packed_input_scale == scale;
         packed_input_source = id;
         packed_input_source_offset = off;
-        packed_input_nbytes = input.nbytes();
+        packed_input_nbytes = nbytes;
         packed_input_scale = scale;
         return {std::move(output), reusable};
     }
     auto packed_intermediate(std::span<const std::int64_t> shape) -> Tensor {
-        const auto found = std::ranges::find_if(
-            packed_intermediates, [&](const Tensor& tensor) { return std::ranges::equal(tensor.shape(), shape); });
-        if (found != packed_intermediates.end()) return *found;
-        packed_intermediates.push_back(
-            require(Tensor::empty({shape.begin(), shape.end()}, DType::I8, tensor::Device::apple_gpu())));
-        pool_storages.push_back(packed_intermediates.back().storage_identity());
-        return packed_intermediates.back();
+        return scratch(packed_intermediate_buf, shape, DType::I8).first;
     }
     auto half_input(const Tensor& input) -> std::pair<Tensor, bool> {
-        const auto shape = input.shape();
-        const auto found = std::ranges::find_if(
-            half_inputs, [&](const Tensor& tensor) { return std::ranges::equal(tensor.shape(), shape); });
-        Tensor output;
-        if (found != half_inputs.end()) {
-            output = *found;
-        } else {
-            half_inputs.push_back(
-                require(Tensor::empty({shape.begin(), shape.end()}, DType::F16, tensor::Device::apple_gpu())));
-            pool_storages.push_back(half_inputs.back().storage_identity());
-            output = half_inputs.back();
-        }
+        auto [output, reallocated] = scratch(half_input_buf, input.shape(), DType::F16);
         const auto* id = input.storage_identity();
         const auto off = byte_offset(input);
-        const bool reusable =
-            half_input_source == id && half_input_source_offset == off && half_input_numel == input.numel();
+        const auto nbytes = input.nbytes();
+        const bool reusable = !reallocated && half_input_source == id && half_input_source_offset == off &&
+                              half_input_nbytes == nbytes && half_input_numel == input.numel();
         half_input_source = id;
         half_input_source_offset = off;
-        half_input_nbytes = input.nbytes();
+        half_input_nbytes = nbytes;
         half_input_numel = input.numel();
         return {std::move(output), reusable};
     }
@@ -446,9 +433,9 @@ class MetalBackend final : public OperatorBackend {
 public:
     auto synchronize() -> void override { stream_.synchronize(); }
     auto release_cached_buffers() -> void override {
-        stream_.packed_inputs.clear();
-        stream_.packed_intermediates.clear();
-        stream_.half_inputs.clear();
+        stream_.packed_input_buf = {};
+        stream_.packed_intermediate_buf = {};
+        stream_.half_input_buf = {};
         stream_.outputs = OutputPool{};
         stream_.pool_storages.clear();
         stream_.retained_storages.clear();

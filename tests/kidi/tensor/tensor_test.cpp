@@ -372,4 +372,16 @@ TEST(TensorTest, RowGather) {
     EXPECT_EQ((std::bit_cast<std::array<float, 3>>(host_row)[0]), 4) << "host row gather returned the wrong row";
 }
 
+TEST(TensorTest, ViewAs) {
+    auto base = Tensor::empty({512, 64}, DType::F32);
+    ASSERT_TRUE(base.has_value());
+    const std::array<std::int64_t, 2> smaller{300, 64};
+    auto view = base->view_as(smaller, DType::F32);
+    ASSERT_TRUE(view.has_value()) << view.error().message;
+    EXPECT_EQ(view->storage_identity(), base->storage_identity());
+    EXPECT_EQ(view->nbytes(), 300 * 64 * sizeof(float));
+    const std::array<std::int64_t, 2> too_large{513, 64};
+    EXPECT_FALSE(base->view_as(too_large, DType::F32).has_value());
+}
+
 } // namespace
