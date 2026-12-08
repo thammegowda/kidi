@@ -276,18 +276,23 @@ mcp_servers:
   long results are cut at 32 KB. The first use asks you to connect the server (a browser sign-in, renewed
   automatically).
 
-Local servers run as a program instead (`command:` instead of `url:`). Playwright browser debugging is declared in
-[`agent.yaml`](agent.yaml) with `enabled: false` (needs Node.js); enable it live with `/set mcp.playwright on` or the
-Web UI Settings modal, or configure your own in `--config`:
+Local servers run as a program instead (`command:` instead of `url:`). Playwright browser testing is declared in
+[`agent.yaml`](agent.yaml) and on by default. It opens a visible Chromium window with an isolated profile, separate
+from your usual browser. It needs Node.js (`npx`) and Playwright's Chromium (`npx playwright install chromium`).
+Turn it off with `/set mcp.playwright off` or the Web UI Settings modal, or configure your own in `--config`:
 
 ```yaml
 mcp_servers:
   playwright:
     name: Playwright
-    enabled: false
-    command: [npx, -y, "@playwright/mcp@0.0.86", --headless, --isolated, --browser, chromium, --output-dir, "{temp_dir}"]
-    include: [browser_navigate, browser_snapshot, browser_take_screenshot, browser_click, browser_type, browser_resize, browser_console_messages]
+    enabled: true
+    # Add --headless to command to run without a visible window.
+    command: [npx, -y, "@playwright/mcp@0.0.86", --isolated, --browser, chromium, --output-dir, "{temp_dir}"]
+    include: [browser_navigate, browser_snapshot, browser_take_screenshot, browser_click, browser_type, browser_press_key, browser_resize, browser_console_messages]
 ```
+
+For a machine without a display, copy [`agent.yaml`](agent.yaml), add `--headless` to the Playwright command, and
+pass the copy with `--config PATH`.
 
 Each conversation starts its own server process, which stops when the conversation ends. Any `{temp_dir}` placeholder
 in `command` expands to a private temporary directory created for that session and removed when the server stops. Its

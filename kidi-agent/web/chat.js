@@ -393,7 +393,7 @@ export function clear() {
 const SLASH_COMMANDS = [
   {cmd: '/model', insert: '/model ', desc: 'Open model picker or switch live (/model @owner/model)'},
   {cmd: '/settings', insert: '/settings', desc: 'Open Settings dialog (or /settings show to print)'},
-  {cmd: '/set', insert: '/set ', desc: 'Change and save a setting (/set effort high, /set mcp.playwright on)'},
+  {cmd: '/set', insert: '/set ', desc: 'Change and save a setting (/set effort high, /set mcp.playwright off)'},
   {cmd: '/reload', insert: '/reload', desc: 'Reload managed background inference server'},
   {cmd: '/server', insert: '/server', desc: 'Show inference server status and resource usage'},
   {cmd: '/server-stop', insert: '/server-stop', desc: 'Stop shared inference server'},

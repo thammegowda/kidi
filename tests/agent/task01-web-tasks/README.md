@@ -1,38 +1,37 @@
-# Agent E2E Task 01: Web Tasks ("Pocket Tasks")
+# Pocket Tasks
 
-End-to-end regression test for `kidi agent` + local multimodal inference + Playwright MCP.
-Starts from an empty workspace and verifies that the agent autonomously builds a dependency-free
-Node.js + HTML/CSS/JS task-board web app, writes and runs unit tests (`npm test`), verifies it in
-a real headless browser via Playwright MCP, and stops its background server cleanly.
+Ask Kidi to build a small task-board web app, write tests, and try it in a real browser.
 
-## Prerequisites
+## Run
 
-- Built `kidi` binary (`build-release/kidi` by default)
-- Node.js + npm on `PATH`
-- Cached Playwright Chromium + `@playwright/mcp` (or `PLAYWRIGHT_PATH` pointing to Playwright's `index.mjs` for independent verification)
-
-## Usage
+From the repository root:
 
 ```bash
-# Run with default Inkling-2-Mini pi-adapted VQ3DC on Metal/auto
-python3 tests/agent/task01-web-tasks/run.py
-
-# Watch live in tmux
-tmux new-session -d -s task01 "python3 tests/agent/task01-web-tasks/run.py"
-tmux attach -t task01
-
-# Custom binary, model, backend, or output directory
-python3 tests/agent/task01-web-tasks/run.py \
-  --kidi ./build-release/kidi \
+kidi agent --workspace tests/agent/task01-web-tasks \
   --model @thammegowda/Inkling-2-Mini-pi-adapted-vq3dc \
-  --backend auto \
-  --work-dir /tmp/task01-run
+  --kv-cache-precision vq3d \
+  --permissions full-access \
+  -p "Read prompt.txt and implement it."
 ```
 
-## Independent verification
+- `--model`: any local directory or `@owner/model`; drop it to use the default model.
+- `--kv-cache-precision`: KV cache format (e.g. `vq3d` saves memory); drop it for the model's default.
+- `--permissions full-access`: one-shot runs (`-p`) cannot ask for approval, so they need it to write files and
+  run commands. Only use it on a workspace you are happy to let Kidi change.
+- Drop `-p ...` and `--permissions` to chat interactively and approve each step instead.
 
-After `kidi agent` exits (and its managed inference server is stopped), `run.py` independently:
-1. Confirms the workspace contains no `.playwright-mcp/` scratch artifacts.
-2. Runs `npm test` inside the generated app.
-3. Starts `PORT=0 npm start`, captures the bound localhost URL, and runs [verify.mjs](./verify.mjs) (14 functional, persistence, XSS, console-error, and 390px mobile layout checks).
-4. Writes a full summary (wall time, peak RAM, turn stats, check results) to `<work-dir>/results.json`.
+Kidi creates the app in this directory, runs its tests, checks it with Playwright, and reports what passed.
+
+The example needs Node.js and npm. Browser testing opens a visible Chromium window with an isolated profile; see
+[browser setup](../../../kidi-agent/README.md#mcp-servers) for prerequisites. If previously disabled,
+enable it with `/set mcp.playwright on`.
+
+To try the generated app yourself:
+
+```bash
+cd tests/agent/task01-web-tasks
+npm test
+npm start
+```
+
+Open the localhost URL printed by the server.

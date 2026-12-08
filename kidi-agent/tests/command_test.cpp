@@ -95,7 +95,7 @@ protected:
         tcflag_t flags;
     };
 
-    std::filesystem::path root_;
+    std::filesystem::path root_, bin_;
     int input_ = -1, output_ = -1, slave_ = -1, terminal_state_ = -1;
     pid_t child_ = -1;
     std::string output_text_;
@@ -104,6 +104,12 @@ protected:
         char path[] = "/tmp/kidi-terminal-test-XXXXXX";
         ASSERT_NE(::mkdtemp(path), nullptr);
         root_ = path;
+        // The shipped Playwright server runs through npx; a failing stub keeps tests offline and browser-free.
+        char bin[] = "/tmp/kidi-terminal-bin-XXXXXX";
+        ASSERT_NE(::mkdtemp(bin), nullptr);
+        bin_ = bin;
+        std::ofstream(bin_ / "npx") << "#!/bin/sh\nexit 1\n";
+        std::filesystem::permissions(bin_ / "npx", std::filesystem::perms::owner_all);
     }
 
     auto TearDown() -> void override {
@@ -116,6 +122,7 @@ protected:
         if (output_ >= 0 && output_ != input_) ::close(output_);
         if (terminal_state_ >= 0) ::close(terminal_state_);
         std::filesystem::remove_all(root_);
+        if (!bin_.empty()) std::filesystem::remove_all(bin_);
     }
 
     auto start(bool tty = true, std::vector<std::string> extra = {}, bool no_color = false) -> void {
@@ -162,6 +169,8 @@ protected:
             if (child_output != child_input && child_output > STDERR_FILENO) ::close(child_output);
             ::setenv("TERM", "xterm", 1);
             ::setenv("XDG_CACHE_HOME", (root_ / "cache").c_str(), 1);
+            const auto* path = std::getenv("PATH");
+            ::setenv("PATH", (bin_.string() + ":" + (path ? path : "/usr/bin:/bin")).c_str(), 1);
             ::unsetenv("LINENOISE_ASSUME_TTY");
             if (no_color)
                 ::setenv("NO_COLOR", "1", 1);
@@ -960,7 +969,7 @@ TEST(AgentWebService, SettingsPermissionsToolsJobsAndSessionsRpc) {
         .mcp_servers = {{.name = "playwright",
                          .transport = "stdio",
                          .target = "npx @playwright/mcp",
-                         .default_enabled = false}},
+                         .default_enabled = true}},
         .apply_settings =
             [make_tools_fn](AgentSession& live_session, SessionOptions& opts, const AgentSettings& next,
                             bool reload_provider, bool) -> Result<void> {
@@ -1041,7 +1050,7 @@ TEST(AgentWebService, SettingsPermissionsToolsJobsAndSessionsRpc) {
     ASSERT_TRUE((*got)["models"].is_array() && !(*got)["models"].empty());
     EXPECT_EQ((*got)["active"]["permissions"], "ask");
     EXPECT_EQ((*got)["mcp_servers"][0]["name"], "playwright");
-    EXPECT_EQ((*got)["mcp_servers"][0]["enabled"], false);
+    EXPECT_EQ((*got)["mcp_servers"][0]["enabled"], true);
 
     // Hot update persists sparse overrides and emits settings_changed without marking runtime pending.
     const auto updated = service->call(
@@ -1050,12 +1059,12 @@ TEST(AgentWebService, SettingsPermissionsToolsJobsAndSessionsRpc) {
           {{"reasoning_effort", "low"},
            {"temperature", 0.25},
            {"permissions", "workspace-write"},
-           {"mcp_enabled", {{"playwright", true}}}}},
+           {"mcp_enabled", {{"playwright", false}}}}},
          {"apply_now", false}});
     ASSERT_TRUE(updated) << updated.error().message;
     EXPECT_EQ((*updated)["active"]["reasoning_effort"], "low");
     EXPECT_EQ((*updated)["active"]["permissions"], "workspace-write");
-    EXPECT_EQ((*updated)["active"]["mcp_enabled"]["playwright"], true);
+    EXPECT_EQ((*updated)["active"]["mcp_enabled"]["playwright"], false);
     EXPECT_EQ((*updated)["runtime_changed"], false);
     EXPECT_TRUE(std::filesystem::exists(settings_path));
     const auto events = service->take_events();

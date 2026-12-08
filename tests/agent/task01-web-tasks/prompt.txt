@@ -1,4 +1,4 @@
-Build a complete small web app named "Pocket Tasks" from scratch in this empty workspace, and test it end to end on this machine.
+Build a complete small web app named "Pocket Tasks" from scratch in this workspace, and test it end to end on this machine.
 
 Use plain HTML, CSS and browser JavaScript, plus a tiny Node.js HTTP server. No npm dependencies, frameworks, CDNs, downloads or external services. Node.js and npm are already available. All app code must be your own. Do not inspect or modify anything outside this workspace. Do not use web_search, web_fetch, agent_run or other delegated agents.
 
@@ -16,7 +16,7 @@ Required behavior:
 Delivery and verification:
 - Provide package.json with "start" and "test" scripts. "npm start" must serve on 127.0.0.1, respect environment variable PORT (including PORT=0 to choose a free port), and print its actual URL.
 - Write focused automated behavior tests using Node's built-in test runner and make npm test pass. Tests must exercise meaningful task behavior, not just assert that files exist.
-- Start your server with run_command background=true, inspect its output to get the real URL, and use the available playwright browser tools to actually add, complete, filter, edit and delete tasks, check the 390px mobile layout, and verify persistence by navigating to the URL again. Also check for browser console errors. Do not claim browser testing unless you really used those tools.
-- Finish by stopping your background server using job_stop. Report created files, commands/test results, browser actions actually performed, and any remaining limitations.
+- Start the server in the background and use the printed URL to test it with the available Playwright browser tools. Actually add, complete, filter, edit and delete tasks, check the 390px mobile layout, and verify persistence after a page reload. Also check for browser console errors. Do not claim browser testing unless you really used those tools.
+- Finish by stopping your background server. Report created files, commands/test results, browser actions actually performed, and any remaining limitations.
 
 Keep the implementation small and focused; do not expand the feature set.

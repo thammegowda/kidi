@@ -131,13 +131,13 @@ mcp_servers:
   tinyfish:
     name: TinyFish
     url: https://agent.tinyfish.ai/mcp # free within a daily allowance
-  # Opt-in browser debugging: enable via `/set mcp.playwright on` or the Settings dialog.
-  # Each conversation starts its own headless browser through npx (needs Node.js; downloads the pinned package once).
+  # Browser testing for web apps; turn off with `/set mcp.playwright off` or the Settings dialog.
+  # Chromium opens visibly with an isolated profile (needs Node.js). Add --headless to hide the window.
   playwright:
     name: Playwright
-    enabled: false
-    command: [npx, -y, "@playwright/mcp@0.0.86", --headless, --isolated, --browser, chromium, --output-dir, "{temp_dir}"]
-    include: [browser_navigate, browser_snapshot, browser_take_screenshot, browser_click, browser_type, browser_resize, browser_console_messages]
+    enabled: true
+    command: [npx, -y, "@playwright/mcp@0.0.86", --isolated, --browser, chromium, --output-dir, "{temp_dir}"]
+    include: [browser_navigate, browser_snapshot, browser_take_screenshot, browser_click, browser_type, browser_press_key, browser_resize, browser_console_messages]
 
 # This list is the exposed registry. Remove entries to disable tools.
 # handler selects a compiled implementation; it cannot change that handler's capability. An entry's optional

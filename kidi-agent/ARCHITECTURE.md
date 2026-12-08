@@ -158,16 +158,18 @@ Rules in `run_turn` (see [`agent.cpp`](./src/kidi/agent/agent.cpp)):
     that can also reach the network. They are approved like `run_command`.
   - **Pin package versions.** `npx -y pkg@latest` runs whatever was published that day.
   - Servers come only from the trusted `--config` or the embedded `agent.yaml`, never from the workspace.
-  - **Opt-in.** The embedded `agent.yaml` ships the Playwright entry with `enabled: false`. Configured stdio servers
-    are trusted, so on a cache miss discovery starts one without approval just to list its tools. Keeping Playwright
-    disabled by default avoids launching `npx` in every conversation and test; users can enable it live via
-    `/set mcp.playwright on` or the Web UI Settings modal.
+  - **On by default.** The embedded `agent.yaml` ships the Playwright entry enabled, so `kidi agent --workspace DIR`
+    can test the web apps it builds with no setup. Configured stdio servers are trusted, so on a tool-list cache miss
+    (at most every 12 hours) discovery starts the pinned package without approval just to list its tools; its tools
+    still ask for approval like `run_command`. Without Node.js discovery reports that the tools could not be loaded
+    and the conversation continues. Users can turn it off via `/set mcp.playwright off` or the Web UI Settings modal;
+    terminal tests put a failing `npx` stub first on `PATH` so they never start a browser.
   - Page snapshots and console text are untrusted page data, as with `web_fetch`. Playwright's `--allowed-origins`
     is not a security boundary, so the harness does not present it as one.
-- **Isolation:** pass `--isolated`. Playwright's persistent profile allows only one browser per profile, so parallel
-  sessions would conflict.
-- **Lazy start:** discovery reuses the 12-hour tool-list cache keyed by the command line. The process starts on the
-  first tool call, not when a conversation starts.
+- **Browser and isolation:** Chromium is visible by default; add `--headless` for machines without a display.
+  `--isolated` gives each session a separate in-memory profile rather than using the user's browser profile.
+- **Lazy start:** discovery reuses the 12-hour tool-list cache keyed by the command line. On a cache miss the server
+  starts to list its tools; otherwise it starts on the first tool call. The browser opens when a tool needs it.
 - **Images:** `call_tool` keeps `type: "image"` blocks as `ToolOutput::images`
   (`data:<mimeType>;base64,<data>`), subject to the image rules above.
 
@@ -175,7 +177,7 @@ Rules in `run_turn` (see [`agent.cpp`](./src/kidi/agent/agent.cpp)):
 mcp_servers:
   playwright:
     name: Playwright
-    command: [npx, -y, "@playwright/mcp@<pinned-version>", --headless, --isolated]
+    command: [npx, -y, "@playwright/mcp@<pinned-version>", --isolated]
     include: [browser_navigate, browser_snapshot, browser_take_screenshot, browser_click, browser_type,
               browser_console_messages]
 ```
