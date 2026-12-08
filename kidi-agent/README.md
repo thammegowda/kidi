@@ -50,8 +50,8 @@ visibility, context size, threads and prompt-lookup settings, so a rebuilt binar
 `CUDA_VISIBLE_DEVICES` starts a fresh server. `--restart` replaces the matching server, for example after an inference
 failure; other sessions using it lose their connection.
 
-The terminal status bar and Web UI show whether inference is running, its resident RAM and CPU usage
-(100% CPU is one core; RAM does not include separate GPU VRAM). The Web UI status hover shows the PID, URL and log path.
+The terminal status bar and Web UI show whether inference is running, its RAM footprint and CPU usage
+(100% CPU is one core; RAM reports physical footprint including Metal on macOS, or RSS excluding discrete GPU VRAM on Linux). The Web UI status hover shows the PID, URL and log path.
 Use `/server-stop` or **Stop server** in the Web UI model menu to stop the shared server without exiting the
 client. This disconnects other sessions using it. The next message asks before restarting; declining leaves
 the server stopped. `/reload` or **Reload server** explicitly starts it again.

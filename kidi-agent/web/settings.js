@@ -80,7 +80,7 @@ export async function refreshServer() {
       : `Server: ${status.state.replaceAll('_', ' ')}`;
     serverStatus.title = [status.pid ? `PID ${status.pid}` : '', status.device ?? '',
       status.url ?? '', status.log ? `Log: ${status.log}` : '',
-      'CPU: 100% = one CPU core. RAM: resident process memory, not separate GPU VRAM.'].filter(Boolean).join('\n');
+      'CPU: 100% = one CPU core. RAM: physical memory footprint on macOS (includes Metal), or RSS on Linux (excludes discrete VRAM).'].filter(Boolean).join('\n');
     return status;
   } catch (error) {
     serverStatus.textContent = 'Server: status unavailable';

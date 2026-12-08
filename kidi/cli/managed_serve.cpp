@@ -689,12 +689,11 @@ auto serve_managed(inference::Generator& generator, tensor::Device device, Serve
         }
         std::uint64_t ram = 0;
 #ifdef __APPLE__
-        mach_task_basic_info_data_t info{};
-        mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
-        if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) !=
-            KERN_SUCCESS)
+        task_vm_info_data_t info{};
+        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS)
             return liteapp::Response::text("cannot read server RAM usage", 500);
-        ram = info.resident_size;
+        ram = info.phys_footprint;
 #else
         std::ifstream memory("/proc/self/statm");
         std::uint64_t total_pages = 0, resident_pages = 0;
