@@ -14,6 +14,8 @@ kidi agent --workspace tests/agent/task02-flight-sim \
 
 Edit `--model` and `--kv-cache-precision` to try other models; see [task01](../task01-web-tasks/README.md#run) for what
 each flag does. Drop `-p ...` and `--permissions` to chat interactively and approve each step.
+For less upfront planning, add `--reasoning-effort low`. Kidi's default instructions ask it to build a working
+skeleton first, then add features in small edits while keeping the result in one HTML file.
 
 No other setup is needed: Playwright browser tools are on by default, so the agent can serve the HTML file
 (`python3 -m http.server`), open it, press keys and take screenshots. It needs Node.js and Playwright's Chromium

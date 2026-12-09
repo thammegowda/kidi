@@ -53,6 +53,19 @@ auto test_provider(chat::ChatClientOptions options) -> Result<Provider> {
             return Message{.role = Role::ASSISTANT, .content = "first piece and last piece",
                            .reasoning_content = "Inspecting.\n"};
         }
+        if (text == "progress") {
+            if (options.on_progress) {
+                options.on_progress("Thinking", 128);
+                options.on_progress("Generating tool call", 1024);
+                options.on_progress("Generating tool call", 2048);
+            }
+            return Message{.role = Role::ASSISTANT, .content = "done"};
+        }
+        if (text == "progress-wait") {
+            if (options.on_progress) options.on_progress("Generating tool call", 2048);
+            while (!stop.stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return std::unexpected(Error{ErrorCode::RUNTIME, "cancelled"});
+        }
         if (text == "wait") {
             std::cerr << "provider waiting\n" << std::flush;
             while (!stop.stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -99,6 +112,7 @@ protected:
     int input_ = -1, output_ = -1, slave_ = -1, terminal_state_ = -1;
     pid_t child_ = -1;
     std::string output_text_;
+    ManagedRuntime runtime_;
 
     auto SetUp() -> void override {
         char path[] = "/tmp/kidi-terminal-test-XXXXXX";
@@ -181,7 +195,7 @@ protected:
             std::vector<std::string> args{"--workspace", root_.string()};
             args.insert(args.end(), extra.begin(), extra.end());
             const std::vector<std::string_view> views(args.begin(), args.end());
-            const auto status = agent_command(parser.parse_args(views), test_provider);
+            const auto status = agent_command(parser.parse_args(views), test_provider, {}, runtime_);
             std::cout.flush();
             std::cerr.flush();
             if (tty) {
@@ -412,6 +426,21 @@ TEST_F(AgentTerminal, ApprovalPasteAndInvalidInput) {
     ASSERT_TRUE(wait_approval(output_text_.find("Choose y, a or n", from)));
     send("n");
     ASSERT_TRUE(wait_task("approval denied: write_file", from));
+    send("/exit\r");
+    finish();
+}
+
+TEST_F(AgentTerminal, KeepsLiveProgressVisibleBeforeServerStatus) {
+    runtime_.server_status = []() -> Result<Json> {
+        return Json{{"state", "running"}, {"pid", 123}, {"ram_bytes", 1073741824}, {"cpu_percent", 25.0}};
+    };
+    start();
+    const auto from = output_text_.size();
+    send("progress-wait\r");
+    // At 80 columns the metrics and server details are cut, but the live byte count must stay visible.
+    ASSERT_TRUE(wait_for("Generating tool call (2048 bytes generated)", from));
+    send("\003");
+    ASSERT_TRUE(wait_for("cancelled", from));
     send("/exit\r");
     finish();
 }
@@ -747,6 +776,23 @@ TEST_F(AgentSessionTest, ListsAndResumesTranscripts) {
     ASSERT_TRUE(sessions);
     ASSERT_EQ(sessions->size(), 1) << "a resumed conversation appends to its own transcript";
     EXPECT_EQ(sessions->front().messages, 8);
+}
+
+TEST_F(AgentSessionTest, ShowsLiveGenerationProgressWithoutStreamingText) {
+    std::vector<std::string> phases;
+    AgentSession session({.chat = {.model = "test"},
+                          .system_prompt = "system",
+                          .workspace = root,
+                          .save = false,
+                          .create_provider = test_provider},
+                         {.busy = [&](std::string_view phase, bool tool) {
+                             EXPECT_FALSE(tool);
+                             phases.emplace_back(phase);
+                         }});
+    ASSERT_TRUE(session.run("progress"));
+    EXPECT_NE(std::ranges::find(phases, "Thinking (128 bytes generated)"), phases.end());
+    EXPECT_NE(std::ranges::find(phases, "Generating tool call (1024 bytes generated)"), phases.end());
+    EXPECT_NE(std::ranges::find(phases, "Generating tool call (2048 bytes generated)"), phases.end());
 }
 
 TEST_F(AgentSessionTest, SendsResumesAndRefusesImages) {

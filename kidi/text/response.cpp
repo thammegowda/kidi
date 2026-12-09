@@ -317,6 +317,7 @@ auto parse_message_blocks(std::string_view text, bool complete) -> AssistantResp
             (block == Block::HEADER ? header : body) += marker;
         }
     }
+    response.pending_tool_call = block == Block::TOOL && !complete;
     if (block != Block::TOOL || complete) finish();
     return response;
 }
@@ -401,6 +402,7 @@ auto parse_response(std::string_view text, bool complete) -> AssistantResponse {
                                        : text.find("</function>", open_end + 1);
                 if (open_end == std::string_view::npos || close == std::string_view::npos) {
                     if (!complete) {
+                        response.pending_tool_call = true;
                         position = found_at;
                         break;
                     }
@@ -424,6 +426,7 @@ auto parse_response(std::string_view text, bool complete) -> AssistantResponse {
         if (!complete && position == found_at) break;
     }
     if (block == Block::TOOL) {
+        response.pending_tool_call = !complete;
         if (complete) finish_tool();
     }
     return response;
@@ -463,6 +466,7 @@ auto AssistantResponseStream::advance(std::string_view text, bool complete) -> R
     if (complete) {
         emitted_ = std::move(parsed);
     } else {
+        emitted_.pending_tool_call = parsed.pending_tool_call;
         if (parsed.reasoning.size() > emitted_.reasoning.size()) emitted_.reasoning = std::move(parsed.reasoning);
         if (parsed.content.size() > emitted_.content.size()) emitted_.content = std::move(parsed.content);
         if (parsed.tool_calls.size() > emitted_.tool_calls.size()) emitted_.tool_calls = std::move(parsed.tool_calls);

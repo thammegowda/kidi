@@ -1,6 +1,7 @@
 #include "kidi/model/inkling2.h"
 #include "kidi/model/registry.h"
 #include "kidi/ops/context.h"
+#include "metal/quantized_linear.h"
 #include "runtime/backend.h"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <bit>
 #include <cmath>
 #include <random>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -817,6 +819,33 @@ TEST_F(FusedMetalTest, Int8GroupedQueryAttentionMatchesCpu) {
     }
 }
 
+TEST(PackedLinearKernelTest, SelectsGemvBelowEightRowsAndTilesOtherwise) {
+    const auto kernel = [](std::uint32_t rows, std::uint32_t columns, DType input, std::int32_t bits, bool mpp) {
+        const metal::PackedLinearShape shape{.rows = rows,
+                                             .columns = columns,
+                                             .width = 2304,
+                                             .input = input,
+                                             .output = input == DType::BF16 ? DType::BF16 : DType::F32,
+                                             .bits = bits,
+                                             .group_size = bits == 8 ? 2304 : 32,
+                                             .scale_f16 = bits == 4,
+                                             .vector_projection = false};
+        return std::string(metal::packed_linear_kernel(shape, mpp));
+    };
+    // Small-T Q4 decode/verify stays on the 2-column GEMV; 64x64 MPP tiles only pay off from 8 rows.
+    EXPECT_EQ(kernel(1, 4096, DType::BF16, 4, true), "packed_gemv_q4_2col_bf16");
+    EXPECT_EQ(kernel(3, 4096, DType::BF16, 4, true), "packed_gemv_q4_2col_bf16");
+    EXPECT_EQ(kernel(8, 4096, DType::BF16, 4, true), "packed_gemm_mpp_bf16");
+    EXPECT_EQ(kernel(8, 4096, DType::BF16, 4, false), "packed_gemm_bf16");
+    // Very wide projections (unembed) tile from 2 rows.
+    EXPECT_EQ(kernel(2, 201024, DType::BF16, 4, true), "packed_gemm_mpp_bf16");
+    // F16 and INT8 activations have no GEMV kernel, so they tile from their 4-row minimum.
+    EXPECT_EQ(kernel(4, 4096, DType::F16, 8, true), "packed_gemm_mpp_f16i8");
+    EXPECT_EQ(kernel(4, 4096, DType::F16, 8, false), "");
+    EXPECT_EQ(kernel(4, 4096, DType::I8, 8, false), "packed_gemm_i8w8");
+    EXPECT_EQ(kernel(1, 4096, DType::F32, 8, true), "packed_gemv_i8_2col");
+}
+
 TEST_F(FusedMetalTest, PackedInt8TwoColumnGemvMatchesCpu) {
     // Covers both the width==64 half-simdgroup path and the width>=128 2-col path with an odd column tail.
     for (const auto [width, cols] : {std::pair<std::int64_t, std::int64_t>{64, 131}, {256, 257}}) {
@@ -1155,5 +1184,194 @@ TEST_F(FusedMetalTest, SpeculativeVerifyKernelsMatchCpu) {
     auto dst_c = require(Tensor::zeros({3, 30}, DType::F32, Device::cpu()));
     cpu.copy_slice_(dst_c, cpu.add(src_c, src_c), 1, 6);
     expect_close(dst_g, dst_c, 1e-5F);
+}
+
+// VQ3D & VQ4D fused L2_CLIP/RMS_NORM quantize_cache_ + Metal 4 MPP prefill (T=37) vs split-KV decode (T=1).
+TEST_F(FusedMetalTest, VqCacheMppPrefillMatchesFusedNormsAndSplitDecode) {
+    constexpr std::int64_t HEADS = 6, KV_HEADS = 2, DIM = 128, EXTENT = 16, CAP = 64, PREFILL_T = 37;
+    const auto [k_raw_c, k_raw_g] = pair({CAP, KV_HEADS, DIM}, 2.5F);
+    const auto [v_raw_c, v_raw_g] = pair({CAP, KV_HEADS, DIM}, 1.5F);
+    const auto [q_c, q_g] = pair({PREFILL_T, HEADS * DIM}, 0.3F);
+    const auto [rel_c, rel_g] = pair({PREFILL_T, HEADS, EXTENT}, 0.2F);
+    const auto [sink_c, sink_g] = pair({PREFILL_T, HEADS}, 0.2F);
+    const auto [gate_c, gate_g] = pair({PREFILL_T, HEADS * DIM}, 0.3F);
+    std::vector<std::int32_t> all_pos(static_cast<std::size_t>(CAP));
+    std::iota(all_pos.begin(), all_pos.end(), 0);
+    const auto all_pos_g =
+        require(Tensor::from_host({CAP}, std::span<const std::int32_t>(all_pos), Device::apple_gpu()));
+    std::vector<std::int32_t> q_pos(static_cast<std::size_t>(PREFILL_T));
+    std::iota(q_pos.begin(), q_pos.end(), 20);
+    const auto q_pos_g =
+        require(Tensor::from_host({PREFILL_T}, std::span<const std::int32_t>(q_pos), Device::apple_gpu()));
+    const std::vector<float> ones(DIM, 1.F);
+    const auto ones_g = require(Tensor::from_host({DIM}, std::span<const float>(ones), Device::apple_gpu()));
+
+    for (const std::int64_t code_per_head : {44, 32}) {
+        // Fused L2_CLIP/RMS_NORM quantize_cache_ must match unfused l2_clip/rms_norm + quantize_cache_.
+        auto k_fused = require(Tensor::zeros({1, CAP, KV_HEADS * code_per_head}, DType::U8, Device::apple_gpu()));
+        auto ks_fused = require(Tensor::zeros({CAP, KV_HEADS * 2}, DType::F16, Device::apple_gpu()));
+        auto v_fused = require(Tensor::zeros({1, CAP, KV_HEADS * code_per_head}, DType::U8, Device::apple_gpu()));
+        auto vs_fused = require(Tensor::zeros({CAP, KV_HEADS * 2}, DType::F16, Device::apple_gpu()));
+        gpu.quantize_cache_(k_fused, ks_fused, gpu.cast(k_raw_g, DType::BF16), all_pos_g,
+                            ops::Context::CacheNorm::L2_CLIP, 10.F);
+        gpu.quantize_cache_(v_fused, vs_fused, gpu.cast(v_raw_g, DType::BF16), all_pos_g,
+                            ops::Context::CacheNorm::RMS_NORM, 1e-6F);
+
+        auto k_unfused = require(Tensor::zeros({1, CAP, KV_HEADS * code_per_head}, DType::U8, Device::apple_gpu()));
+        auto ks_unfused = require(Tensor::zeros({CAP, KV_HEADS * 2}, DType::F16, Device::apple_gpu()));
+        auto v_unfused = require(Tensor::zeros({1, CAP, KV_HEADS * code_per_head}, DType::U8, Device::apple_gpu()));
+        auto vs_unfused = require(Tensor::zeros({CAP, KV_HEADS * 2}, DType::F16, Device::apple_gpu()));
+        const auto k_clipped = gpu.l2_clip(gpu.cast(k_raw_g, DType::BF16), {}, 10.F);
+        const auto v_normed = gpu.rms_norm(gpu.cast(v_raw_g, DType::BF16), ones_g, 1e-6F);
+        gpu.quantize_cache_(k_unfused, ks_unfused, k_clipped, all_pos_g);
+        gpu.quantize_cache_(v_unfused, vs_unfused, v_normed, all_pos_g);
+
+        const ops::Context::RelativeAttention shape{HEADS, KV_HEADS, 0, 24, EXTENT, 0.1F, 32.F};
+        const auto k_2d = require(k_fused.reshape({CAP, KV_HEADS * code_per_head}));
+        const auto v_2d = require(v_fused.reshape({CAP, KV_HEADS * code_per_head}));
+        const auto k_2d_u = require(k_unfused.reshape({CAP, KV_HEADS * code_per_head}));
+        const auto v_2d_u = require(v_unfused.reshape({CAP, KV_HEADS * code_per_head}));
+        const auto q_bf = gpu.cast(q_g, DType::BF16);
+        const auto rel_bf = gpu.cast(rel_g, DType::BF16);
+        const auto sink_bf = gpu.cast(sink_g, DType::BF16);
+        const auto gate_bf = gpu.cast(gate_g, DType::BF16);
+        const auto prefill_fused =
+            gpu.relative_attention(q_bf, k_2d, v_2d, rel_bf, sink_bf, gate_bf, shape, q_pos_g, ks_fused, vs_fused);
+        const auto prefill_unfused = gpu.relative_attention(q_bf, k_2d_u, v_2d_u, rel_bf, sink_bf, gate_bf, shape,
+                                                            q_pos_g, ks_unfused, vs_unfused);
+        expect_close(prefill_fused, prefill_unfused, 3e-2F);
+
+        // Compare individual tokens from T=37 MPP prefill against T=1 zero-barrier split-KV decode.
+        for (const std::int64_t idx : {0, 15, 36}) {
+            const auto pos1 = require(Tensor::from_host(
+                {1}, std::span<const std::int32_t>({q_pos[static_cast<std::size_t>(idx)]}), Device::apple_gpu()));
+            const auto dec_out = gpu.relative_attention(gpu.slice(q_bf, 0, idx, 1), k_2d, v_2d,
+                                                        gpu.slice(rel_bf, 0, idx, 1), gpu.slice(sink_bf, 0, idx, 1),
+                                                        gpu.slice(gate_bf, 0, idx, 1), shape, pos1, ks_fused, vs_fused);
+            expect_close(gpu.slice(prefill_fused, 0, idx, 1), dec_out, 3e-2F);
+        }
+    }
+}
+
+// BF16-activation F16-scale Q4 packed_linear: T=1 (2-col 128-bit GEMV) and T=37 (Metal 4 MPP GEMM).
+TEST_F(FusedMetalTest, Q4PackedLinearBf16ActivationsF16ScalesMatchReference) {
+    for (const auto [rows, width, cols] : std::array<std::array<std::int64_t, 3>, 2>{{{1, 128, 300}, {37, 96, 70}}}) {
+        const auto w_f32 = host({cols, width}, random_values(static_cast<std::size_t>(cols * width), random, 0.4F));
+        const auto packed = require(ops::pack_weight(w_f32, 4, 32));
+        const auto s_f16_gpu = gpu.cast(require(packed.scales.to(Device::apple_gpu())), DType::F16);
+        const auto s_f32_gpu = gpu.cast(s_f16_gpu, DType::F32);
+        const auto [x_c, x_g] = pair({rows, width}, 0.5F);
+        const auto x_bf_g = gpu.cast(x_g, DType::BF16);
+        const auto x_ref_gpu = gpu.cast(x_bf_g, DType::F32);
+        const auto y_g = gpu.packed_linear(x_bf_g, require(packed.values.to(Device::apple_gpu())), s_f16_gpu, 4, 32);
+        gpu.synchronize();
+        const auto s_f32_ref = require(s_f32_gpu.to(Device::cpu()));
+        const auto x_ref_host = require(x_ref_gpu.to(Device::cpu()));
+        const auto x_d = require(x_ref_host.data<float>());
+        const auto w_b = require(packed.values.data<std::uint8_t>());
+        const auto s_d = require(s_f32_ref.data<float>());
+        std::vector<float> expected(static_cast<std::size_t>(rows * cols), 0.F);
+        const auto groups = static_cast<std::size_t>(width / 32);
+        for (std::int64_t r = 0; r < rows; ++r)
+            for (std::int64_t c = 0; c < cols; ++c) {
+                double acc = 0.0;
+                for (std::int64_t k = 0; k < width; ++k) {
+                    const auto byte = w_b[static_cast<std::size_t>(c * (width / 2) + k / 2)];
+                    const int raw = (byte >> ((k & 1) * 4)) & 0x0F;
+                    const int q = (raw ^ 8) - 8;
+                    acc += static_cast<double>(x_d[static_cast<std::size_t>(r * width + k)]) *
+                           (static_cast<double>(q) *
+                            static_cast<double>(
+                                s_d[static_cast<std::size_t>(c) * groups + static_cast<std::size_t>(k / 32)]));
+                }
+                expected[static_cast<std::size_t>(r * cols + c)] = static_cast<float>(acc);
+            }
+        expect_close(y_g, host({rows, cols}, expected), 5e-2F);
+    }
+}
+
+// Native Metal BF16 linear (GEMV width=16/64/256/19 and MPP GEMM T=24) with direct BF16 output.
+TEST_F(FusedMetalTest, NativeBf16LinearMatchesCpu) {
+    for (const auto [rows, width, cols] : std::array<std::array<std::int64_t, 3>, 5>{
+             {{1, 16, 70}, {1, 64, 130}, {1, 256, 64}, {1, 19, 33}, {24, 16, 130}}}) {
+        const auto [x_c, x_g] = pair({rows, width}, 0.4F);
+        const auto [w_c, w_g] = pair({cols, width}, 0.4F);
+        const auto x_bf_g = gpu.cast(x_g, DType::BF16);
+        const auto w_bf_g = gpu.cast(w_g, DType::BF16);
+        const auto y_bf_g = gpu.linear(x_bf_g, w_bf_g, {}, true, DType::BF16);
+        EXPECT_EQ(y_bf_g.dtype(), DType::BF16);
+        const auto y_ref = cpu.linear(cpu.cast(x_c, DType::BF16), cpu.cast(w_c, DType::BF16), {}, true);
+        expect_close(y_bf_g, y_ref, 5e-2F);
+    }
+}
+
+// GPU top-k / top-p / temperature sampling matches a CPU reference across F32 & BF16, multiple rows, and NaN/Inf.
+TEST_F(FusedMetalTest, SampleTokenMatchesCpuReference) {
+    constexpr std::int64_t SAMPLE_ROWS = 3, SAMPLE_VOCAB = 4500;
+    auto sample_vals = random_values(SAMPLE_ROWS * SAMPLE_VOCAB, random, 4.F);
+    sample_vals[17] = std::numeric_limits<float>::quiet_NaN();
+    sample_vals[SAMPLE_VOCAB + 3000] = std::numeric_limits<float>::infinity();
+    const auto logits_f32_c = host({SAMPLE_ROWS, SAMPLE_VOCAB}, sample_vals);
+    const auto logits_f32_g = require(logits_f32_c.to(Device::apple_gpu()));
+    const auto logits_bf16_g = gpu.cast(logits_f32_g, DType::BF16);
+    const std::vector<float> draws{0.0F, 0.37F, 0.91F};
+    const auto uniform_g =
+        require(Tensor::from_host({SAMPLE_ROWS}, std::span<const float>(draws), Device::apple_gpu()));
+    for (const auto& scase :
+         std::array<ops::Context::Sampling, 3>{{{0.6F, 1, 1.0F}, {0.6F, 20, 0.95F}, {1.2F, 64, 0.5F}}}) {
+        const auto out_g = gpu.sample_token(logits_f32_g, uniform_g, scase);
+        gpu.synchronize();
+        const auto got = require(std::as_const(out_g).data<std::int32_t>());
+        ASSERT_EQ(got.size(), static_cast<std::size_t>(SAMPLE_ROWS));
+        for (std::int64_t r = 0; r < SAMPLE_ROWS; ++r) {
+            const auto row = std::span(sample_vals).subspan(static_cast<std::size_t>(r * SAMPLE_VOCAB), SAMPLE_VOCAB);
+            float best = -std::numeric_limits<float>::infinity();
+            for (const float v : row)
+                if (std::isfinite(v)) best = std::max(best, v);
+            std::vector<std::pair<float, std::int32_t>> cands;
+            for (std::int32_t v = 0; v < SAMPLE_VOCAB; ++v)
+                if (std::isfinite(row[static_cast<std::size_t>(v)]))
+                    cands.emplace_back(row[static_cast<std::size_t>(v)], v);
+            std::ranges::sort(cands, [](const auto& a, const auto& b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            });
+            if (static_cast<std::int32_t>(cands.size()) > scase.top_k)
+                cands.resize(static_cast<std::size_t>(scase.top_k));
+            std::vector<std::pair<std::int32_t, double>> weights;
+            double total = 0.0;
+            for (const auto& [val, tok] : cands) {
+                const double sc = (static_cast<double>(val) - best) / scase.temperature;
+                if (sc <= -30.0) break;
+                const double w = std::exp(sc);
+                weights.emplace_back(tok, w);
+                total += w;
+            }
+            if (scase.top_p < 1.0F) {
+                double kept = 0.0;
+                std::size_t count = 0;
+                while (count < weights.size() && (count == 0 || kept < scase.top_p * total))
+                    kept += weights[count++].second;
+                weights.resize(count);
+                total = kept;
+            }
+            double draw = static_cast<double>(draws[static_cast<std::size_t>(r)]) * total;
+            std::int32_t expected = weights.back().first;
+            for (const auto& [tok, w] : weights) {
+                if ((draw -= w) < 0.0) {
+                    expected = tok;
+                    break;
+                }
+            }
+            EXPECT_EQ(got[static_cast<std::size_t>(r)], expected)
+                << "row=" << r << " top_k=" << scase.top_k << " top_p=" << scase.top_p;
+        }
+        const auto out_bf = gpu.sample_token(logits_bf16_g, uniform_g, scase);
+        gpu.synchronize();
+        const auto got_bf = require(std::as_const(out_bf).data<std::int32_t>());
+        for (std::size_t r = 0; r < got_bf.size(); ++r) {
+            EXPECT_GE(got_bf[r], 0);
+            EXPECT_LT(got_bf[r], SAMPLE_VOCAB);
+        }
+    }
 }
 } // namespace

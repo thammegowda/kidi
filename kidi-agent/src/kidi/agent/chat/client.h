@@ -19,6 +19,8 @@ struct ChatClientOptions {
     std::chrono::milliseconds timeout{120000};
     // Called with decoded text deltas on the request thread; true denotes reasoning, not answer text.
     std::function<void(std::string_view, bool)> on_delta;
+    // Kidi's live generation phase and cumulative raw output bytes, including incomplete tool calls.
+    std::function<void(std::string_view, std::size_t)> on_progress;
 };
 
 // Kidi server's Chat Completions protocol over plain HTTP. No redirects or retries.

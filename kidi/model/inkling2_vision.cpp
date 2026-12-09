@@ -1,4 +1,5 @@
 #include "kidi/model/inkling2_vision.h"
+#include "kidi/checkpoint/ggml/dequantize.h"
 #include "kidi/layers/linear.h"
 #include "kidi/layers/transformer.h"
 
@@ -16,20 +17,9 @@ using tensor::DType;
 using tensor::Tensor;
 
 namespace {
+using checkpoint::ggml::detail::fp16_to_fp32;
 constexpr std::string_view VISION_PREFIX = "model.visual.";
 constexpr std::string_view Q4_VISION_PREFIX = "kidi.q4.vision.";
-
-auto fp16_to_fp32(std::uint16_t h) noexcept -> float {
-    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000U) << 16;
-    const std::uint32_t exp = (h >> 10) & 0x1FU;
-    const std::uint32_t mant = h & 0x3FFU;
-    if (exp == 0) {
-        if (mant == 0) return std::bit_cast<float>(sign);
-        return std::ldexp(static_cast<float>(mant), -24) * (sign ? -1.F : 1.F);
-    }
-    if (exp == 31) return std::bit_cast<float>(sign | 0x7F800000U | (mant << 13));
-    return std::bit_cast<float>(sign | ((exp + 112U) << 23) | (mant << 13));
-}
 
 auto unpack_q4_g32(const Tensor& values, const Tensor& scales) -> Tensor {
     if (values.dimensions() != 2 || scales.dimensions() != 2 || values.dtype() != DType::U8 ||

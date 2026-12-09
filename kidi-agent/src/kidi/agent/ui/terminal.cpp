@@ -202,7 +202,7 @@ struct Terminal::Impl {
     std::string captured;
     std::vector<std::string> history;
     std::size_t history_index = 0;
-    std::string status, activity;
+    std::string status, status_phase, status_detail, activity;
     std::chrono::steady_clock::time_point activity_started;
     bool activity_running = false, tool_activity = false;
     std::optional<std::string> pending_tool;
@@ -669,11 +669,8 @@ struct Terminal::Impl {
             result.cursor = true;
         }
 
-        std::string metrics = status.empty() ? "Ready" : status, phase;
-        if (const auto split = metrics.rfind(" | "); split != std::string::npos) {
-            phase = metrics.substr(split + 3);
-            metrics.resize(split);
-        }
+        const std::string metrics = status.empty() ? "Ready" : status;
+        auto phase = status_phase;
         if (activity_running) {
             static constexpr std::string_view SPINNER[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
             const auto tick = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -683,7 +680,13 @@ struct Terminal::Impl {
             phase = std::string(SPINNER[tick % 10]) + ' ' +
                     (request ? std::string("Awaiting approval") : activity) + ' ' + seconds_since(activity_started);
         }
-        auto bar = " " + metrics + (phase.empty() ? "" : " | " + phase);
+        // On narrow screens the live phase wins over metrics; server details only fill leftover space.
+        const auto shown_phase = phase.empty() ? std::string{} : " | " + phase;
+        static constexpr std::size_t MINIMUM_METRICS = 12;
+        auto bar = " " + metrics;
+        if (display_width(bar) + display_width(shown_phase) > usable && usable > MINIMUM_METRICS)
+            bar = fit_width(bar, std::max(MINIMUM_METRICS, usable - std::min(usable, display_width(shown_phase))));
+        bar += shown_phase + (status_detail.empty() ? "" : " | " + status_detail);
         bar = fit_width(bar, usable);
         bar += std::string(usable - display_width(bar), ' ');
         result.lines.push_back(color ? "\033[48;5;238m\033[97m" + bar + std::string(RESET) : bar);
@@ -959,17 +962,23 @@ auto Terminal::answer(std::string_view text) -> void {
     write("\n" + std::string(text), TerminalTone::ASSISTANT);
 }
 
-auto Terminal::status(std::string_view text) -> void {
+auto Terminal::status(std::string_view metrics, std::string_view phase, std::string_view detail) -> void {
     if (!impl_->running) return;
-    impl_->post([state = impl_.get(), text = terminal_text(text)] { state->status = text; });
+    impl_->post([state = impl_.get(), metrics = terminal_text(metrics), phase = terminal_text(phase),
+                 detail = terminal_text(detail)] {
+        state->status = metrics;
+        state->status_phase = phase;
+        state->status_detail = detail;
+    });
 }
 
 auto Terminal::activity(std::string_view text, bool tool) -> void {
     if (!impl_->running) return;
     impl_->post([state = impl_.get(), text = terminal_text(text), tool] {
+        if (!state->activity_running || tool || state->tool_activity)
+            state->activity_started = std::chrono::steady_clock::now();
         state->activity = text;
         state->activity_running = true;
-        state->activity_started = std::chrono::steady_clock::now();
         state->tool_activity = tool && state->pending_tool.has_value();
     });
 }

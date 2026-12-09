@@ -33,8 +33,10 @@ TEST(AgentProvider, ContextAndSummaryRequests) {
         {.model = "test-model",
          .temperature = 0.7F,
          .top_k = 20,
-         .on_delta = [](auto, auto) { ADD_FAILURE() << "summary/context text must not reach the UI"; }},
-        [&](const ChatClientOptions&, std::string payload, std::stop_token, std::string_view route) -> Result<std::string> {
+         .on_delta = [](auto, auto) { ADD_FAILURE() << "summary/context text must not reach the UI"; },
+         .on_progress = [](auto, auto) { ADD_FAILURE() << "summary progress must not reach the UI"; }},
+        [&](const ChatClientOptions& options, std::string payload, std::stop_token,
+            std::string_view route) -> Result<std::string> {
             const auto request = Json::parse(payload);
             // Summaries stream silently so server keep-alives cover long prefills.
             EXPECT_EQ(request["stream"], route == "/chat/completions");
@@ -56,6 +58,7 @@ TEST(AgentProvider, ContextAndSummaryRequests) {
                 return R"({"prompt_tokens":8000,"context_tokens":4096})";
             }
             ++completions;
+            EXPECT_FALSE(options.on_progress);
             EXPECT_EQ(route, "/chat/completions");
             EXPECT_EQ(request["max_tokens"], 200);
             EXPECT_FALSE(request.contains("tools"));
@@ -271,6 +274,61 @@ TEST_F(ChatClientTest, KeepAlivesExtendSlowPrefillPastTheIdleTimeout) {
     EXPECT_EQ(reply->content, "done");
 }
 
+TEST_F(ChatClientTest, ReportsProgressBeforeToolCallCompletes) {
+    std::atomic<bool> observed = false;
+    std::vector<std::pair<std::string, std::size_t>> progress;
+    server_.Post("/v1/chat/completions", [&](const auto&, auto& reply) {
+        reply.set_chunked_content_provider("text/event-stream", [&](std::size_t, httplib::DataSink& sink) {
+            for (const auto bytes : {1024, 2048}) {
+                const auto event =
+                    "data: " +
+                    Json{{"choices",
+                          Json::array({{{"index", 0}, {"delta", Json::object()}, {"finish_reason", nullptr}}})},
+                         {"kidi_progress", {{"phase", "Generating tool call"}, {"generated_bytes", bytes}}}}
+                        .dump() +
+                    "\n\n";
+                for (const auto byte : event)
+                    if (!sink.write(&byte, 1)) return false;
+            }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!observed && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            EXPECT_TRUE(observed) << "Progress must arrive before the full tool arguments";
+            const auto tail =
+                "data: " +
+                Json{{"choices",
+                      Json::array({{{"index", 0},
+                                    {"delta",
+                                     {{"tool_calls", Json::array({{{"index", 0},
+                                                                   {"id", "write"},
+                                                                   {"type", "function"},
+                                                                   {"function",
+                                                                    {{"name", "write_file"},
+                                                                     {"arguments", R"({"content":"done"})"}}}}})}}},
+                                    {"finish_reason", "tool_calls"}}})}}
+                    .dump() +
+                "\n\ndata: [DONE]\n\n";
+            if (!sink.write(tail.data(), tail.size())) return false;
+            sink.done();
+            return true;
+        });
+    });
+    start();
+    auto provider =
+        http_provider({.base_url = base_url_, .on_progress = [&](std::string_view phase, std::size_t bytes) {
+                           progress.emplace_back(phase, bytes);
+                           if (bytes == 2048) observed = true;
+                       }});
+    ASSERT_TRUE(provider);
+    auto reply = (*provider)({}, {}, {});
+    ASSERT_TRUE(reply) << reply.error().message;
+    EXPECT_EQ(progress, (std::vector<std::pair<std::string, std::size_t>>{{"Generating tool call", 1024},
+                                                                          {"Generating tool call", 2048}}));
+    ASSERT_EQ(reply->tool_calls.size(), 1);
+    EXPECT_EQ(reply->tool_calls.front().arguments["content"], "done");
+    EXPECT_TRUE(reply->content.empty());
+}
+
 TEST_F(ChatClientTest, RejectsBrokenStreamsAndCancelsDuringStreaming) {
     std::string wire;
     server_.Post("/v1/chat/completions", [&](const auto&, auto& reply) {
@@ -279,12 +337,12 @@ TEST_F(ChatClientTest, RejectsBrokenStreamsAndCancelsDuringStreaming) {
     start();
     auto provider = http_provider({.base_url = base_url_, .on_delta = [](auto, auto) {}});
     ASSERT_TRUE(provider);
-    for (const auto* broken : {
-             "data: not-json\n\n",
-             "data: {\"error\":{\"message\":\"failed\"}}\n\n",
-             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n",
-             "data: [DONE]\n\n",
-             "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":-1}]}}]}\n\n"}) {
+    for (const auto* broken :
+         {"data: not-json\n\n", "data: {\"error\":{\"message\":\"failed\"}}\n\n",
+          "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n", "data: [DONE]\n\n",
+          "data: {\"choices\":[],\"kidi_progress\":{\"phase\":\"Thinking\",\"generated_bytes\":-1}}\n\n",
+          "data: {\"choices\":[],\"kidi_progress\":{\"phase\":\"wrong\",\"generated_bytes\":1}}\n\n",
+          "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":-1}]}}]}\n\n"}) {
         wire = broken;
         const auto result = (*provider)({}, {}, {});
         EXPECT_FALSE(result) << wire;

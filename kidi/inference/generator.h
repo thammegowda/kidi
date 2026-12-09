@@ -15,13 +15,18 @@
 #include <optional>
 #include <random>
 
+namespace kidi::ops {
+class Context;
+}
+
 namespace kidi::inference {
 struct GenerationOptions {
     std::size_t maximum_new_tokens = 0, context_size = 0, prefill_chunk_size = 128;
     std::size_t prefix_cache_bytes = 0, maximum_prompt_tokens = 0;
     bool raw_prompt = false, ignore_eos = false, full_attention_cache = false;
     bool stream_text = false;
-    // temperature 0 selects greedily on the fastest path; > 0 samples on the host from the last-row logits.
+    // temperature 0 selects greedily on the fastest path; > 0 samples from the last-row logits (on the GPU for Metal
+    // top_k 1..64, otherwise on the host).
     float temperature = 0, top_p = 1;
     std::size_t top_k = 0;
     std::optional<std::uint64_t> seed = std::nullopt;
@@ -248,6 +253,28 @@ private:
         std::mt19937_64 random{};
     };
     auto retain_serving_prefix(QueuedGeneration& request) -> void;
+    // step() phases: admit waiting requests, decode every running request once, then run one prefill chunk.
+    auto admit_waiting() -> void;
+    auto retire_completed() -> void;
+    auto accept_pending_tokens(GenerationStep& result) -> void;
+    auto complete(QueuedGeneration& request) -> TextGeneration;
+    auto emit_token(GenerationStep& result, QueuedGeneration& request, std::optional<std::int32_t> token,
+                    std::span<const std::int32_t> history, bool finished) -> void;
+    auto accept_token(GenerationStep& result, QueuedGeneration& request, std::int32_t token) -> void;
+    auto next_prefill() -> std::vector<QueuedGeneration>::iterator;
+    auto prefill_chunk_length(const QueuedGeneration& request) const -> std::size_t;
+    auto final_prefill_chunk(const QueuedGeneration& request) const -> bool;
+    auto decode_sampled(GenerationStep& result, QueuedGeneration& request) -> void;
+    auto decode_speculative(GenerationStep& result, QueuedGeneration& request) -> void;
+    auto uses_device_chained_decode() const -> bool;
+    auto decode_device_chained(GenerationStep& result, QueuedGeneration& request) -> void;
+    auto decode_batch(GenerationStep& result, std::span<const std::size_t> rows) -> void;
+    auto prefill_chunk(GenerationStep& result, QueuedGeneration& request) -> void;
+    auto fail_serving(Error error) -> Error;
+    auto sample_token_from_logits(const tensor::Tensor& logits, const GenerationOptions& options,
+                                  std::mt19937_64& random) -> std::int32_t;
+    std::unique_ptr<ops::Context> sampler_context_;
+    tensor::Tensor sampler_uniform_;
     /// Wraps a plain prompt as one user turn using the checkpoint chat template.
     auto user_prompt(std::string_view prompt) const -> std::string;
     auto acquire_state(std::size_t capacity) -> std::unique_ptr<model::LanguageModelState>;

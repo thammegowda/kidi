@@ -214,6 +214,17 @@ private:
     auto blend(std::int32_t layer, std::size_t stream_index, const tensor::Tensor& destination,
                const tensor::Tensor& message, const tensor::Tensor& norm) -> tensor::Tensor;
     auto moe(std::int32_t layer, const tensor::Tensor& input) -> tensor::Tensor;
+    // Top-k routing computed on the host: per-expert (token, weight) lists, flattened expert-major into tokens/scales.
+    struct HostRoutes {
+        std::vector<std::vector<std::pair<std::int32_t, float>>> by_expert;
+        std::vector<std::int32_t> tokens;
+        std::vector<float> scales;
+    };
+    auto route_on_host(std::int32_t layer, const tensor::Tensor& router_logits) -> HostRoutes;
+    // Fused CPU INT8 expert kernels; nullopt when a routed expert is not row-wise INT8.
+    auto moe_cpu_fused(std::int32_t layer, const tensor::Tensor& input, const HostRoutes& routes)
+        -> std::optional<tensor::Tensor>;
+    auto moe_per_expert(std::int32_t layer, const tensor::Tensor& input, const HostRoutes& routes) -> tensor::Tensor;
     auto bind_local_kv_packed(const std::map<std::string, tensor::Tensor, std::less<>>& weights,
                               std::map<std::string, ops::PackedWeight, std::less<>>& packed) const -> void;
     auto convolve(const tensor::Tensor& input, tensor::Tensor& state, const tensor::Tensor& weight,
@@ -252,6 +263,7 @@ private:
         tensor::Tensor values, scales, global;
         ops::BlockScaledFormat format = ops::BlockScaledFormat::NVFP4;
         std::int32_t group_size = 0;
+        auto block_scaled() const -> ops::BlockScaledWeight { return {format, values, scales, global, group_size}; }
     };
     std::vector<std::vector<std::array<ExpertWeight, 2>>> experts_weights_; // [layer][expert] = {w13, w2}
     // Native checkpoint storage stacked over experts ([layer] = {w13, w2}) for device-routed decode; empty otherwise.

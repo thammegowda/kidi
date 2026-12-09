@@ -36,7 +36,8 @@ public:
     auto tool(std::string_view name, const Json& arguments, bool full = false) -> void;
     auto thinking(std::string_view text) -> void;
     auto answer(std::string_view text) -> void;
-    auto status(std::string_view text) -> void;
+    /// Status bar: `metrics | phase | detail`; live activity replaces the phase so it stays visible.
+    auto status(std::string_view metrics, std::string_view phase, std::string_view detail = {}) -> void;
     auto activity(std::string_view text, bool tool = false) -> void;
     auto finish_activity(bool failed = false) -> void;
     auto stream(std::string_view text, bool thinking) -> void;

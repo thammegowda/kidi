@@ -96,7 +96,8 @@ enum class Operation {
     SIGMOID_MULTIPLY,
     CAUSAL_CONVOLUTION,
     GATED_DELTA_RULE,
-    MARKOV_DRAFT
+    MARKOV_DRAFT,
+    SAMPLE_TOKEN
 };
 struct BlockwiseQuantizationSpec {
     std::span<const float> scales;

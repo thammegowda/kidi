@@ -14,6 +14,8 @@ const contextWrap = document.getElementById('status-context-wrap');
 const contextFill = document.getElementById('status-context-fill');
 const contextText = document.getElementById('status-context');
 let phaseTimer = null;
+let phaseStarted = 0;
+let phaseTool = false;
 
 function showStatus(status) {
   if (!status) return;
@@ -35,16 +37,19 @@ function showStatus(status) {
       (speed.decode_only ? ` · prefill ${speed.prefill_seconds.toFixed(1)}s` : '');
 }
 
-function showPhase(text, running) {
+function showPhase(text, running, tool = false) {
+  const continuing = phaseTimer !== null && !tool && !phaseTool;
   clearInterval(phaseTimer);
   if (!running) {
+    phaseTimer = null;
     phase.textContent = text ?? '';
     phase.classList.remove('running');
     return;
   }
-  const started = performance.now();
+  if (!continuing) phaseStarted = performance.now();
+  phaseTool = tool;
   phase.classList.add('running');
-  const update = () => { phase.textContent = `${text} ${((performance.now() - started) / 1000).toFixed(1)}s`; };
+  const update = () => { phase.textContent = `${text} ${((performance.now() - phaseStarted) / 1000).toFixed(1)}s`; };
   update();
   phaseTimer = setInterval(update, 100);
 }
@@ -99,7 +104,7 @@ async function start() {
     if (status.phase === 'Ready' || status.phase === 'Stopped' || status.phase === 'Server stopped')
       showPhase(status.phase, false);
   });
-  on('busy', ({phase: text}) => showPhase(text, true));
+  on('busy', ({phase: text, tool}) => showPhase(text, true, tool));
   on('user', ({text}) => { if (document.getElementById('chat-title').textContent === 'New conversation') setTitle(text); });
   on('idle', () => showPhase('', false));
   on('done', result => {

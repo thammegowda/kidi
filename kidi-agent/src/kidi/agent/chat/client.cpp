@@ -160,6 +160,7 @@ auto completion_provider(ChatClientOptions options, CompletionTransport transpor
         auto config = options;
         config.max_tokens = max_tokens;
         config.on_delta = [](std::string_view, bool) {};
+        config.on_progress = {};
         return complete(config, messages, {}, stop, true);
     };
     const auto inspect = [options, transport](std::span<const Message> messages, std::span<const ToolSpec> tools,

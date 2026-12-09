@@ -6,6 +6,9 @@
 namespace kidi::metal {
 auto encode_greedy_token(CommandBatch& batch, const tensor::Tensor& input, tensor::Tensor& scratch,
                          tensor::Tensor& output) -> Result<void>;
+auto encode_sample_token(CommandBatch& batch, const tensor::Tensor& input, const tensor::Tensor& uniform,
+                         tensor::Tensor& scratch, tensor::Tensor& output, float temperature, std::uint32_t top_k,
+                         float top_p) -> Result<void>;
 auto encode_markov_draft(CommandBatch& batch, runtime::TensorInputs inputs, tensor::Tensor& state_latent,
                          tensor::Tensor& partials, tensor::Tensor& output, std::int64_t vocabulary) -> Result<void>;
 auto encode_quantize_int8(CommandBatch& batch, float scale, const tensor::Tensor& input, tensor::Tensor& output)

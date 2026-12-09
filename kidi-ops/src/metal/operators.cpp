@@ -172,8 +172,6 @@ struct Stream {
 };
 class MetalOperator final : public Operator {
 public:
-    enum class AudioMode { NONE, CONV1D, SNAKE_CONV1D, SNAKE_LINEAR, CONV_TRANSPOSE_FOLD, SNAKE };
-
     Stream& stream;
     std::optional<metal::Executable> executable;
     std::optional<metal::QuantizedLinear> quantized;
@@ -190,226 +188,293 @@ public:
     std::vector<std::int64_t> audio_intermediate_shape;
     DType dtype;
     std::size_t dynamic_count;
-    bool scatter = false;
-    bool greedy = false;
-    bool markov_draft = false;
+    // Which encoder run() uses. GRAPH runs the compiled MPSGraph `executable`; SCATTER also routes run_() to an
+    // in-place scatter.
+    enum class Kind {
+        GRAPH,
+        SCATTER,
+        GREEDY,
+        SAMPLE_TOKEN,
+        MARKOV_DRAFT,
+        QUANTIZE_INT8,
+        EAGER,
+        FUSED,
+        VQ_EXPERTS,
+        AUDIO,
+        QUANTIZED_LINEAR,
+        GATED_FEED_FORWARD,
+        PACKED_LINEAR,
+        BF16_LINEAR,
+    } kind = Kind::GRAPH;
     bool vector_projection = false;
-    bool eager = false;
-    bool quantize_int8 = false;
-    bool gated_feed_forward = false;
-    bool fused = false;
-    enum class VqMode { NONE, EXPERT_GATE, EXPERT_DOWN } vq = VqMode::NONE;
+    bool vq_gated = false;
     std::int32_t vq_dim = 0;
     float gate_cap = 0, up_cap = 0;
     std::vector<std::int64_t> attributes;
-    AudioMode audio_mode = AudioMode::NONE;
-    Operation operation;
+    const Operation operation;
     std::array<std::int32_t, 4> audio_attributes{};
     float epsilon = 0;
-    explicit MetalOperator(Stream& owner) : stream(owner) {}
+    MetalOperator(Stream& owner, Operation op) : stream(owner), operation(op) {}
     auto run(TensorInputs inputs) -> Tensor override {
         auto output = stream.acquire(shape, dtype);
-        if (greedy) {
-            const std::array temporary_shape{static_cast<std::int64_t>(output.numel()),
-                                             static_cast<std::int64_t>((inputs[0].size(-1) + 1023) / 1024),
-                                             std::int64_t{2}};
-            auto scratch = stream.acquire(temporary_shape, DType::F32);
-            require(metal::encode_greedy_token(stream.commands(), inputs[0], scratch, output));
-        } else if (markov_draft) {
-            const auto vocab = attributes[0];
-            const auto rank = static_cast<std::int64_t>(inputs[3].size(1));
-            const auto parts = (vocab + 127) / 128;
-            auto state_latent = stream.acquire(std::array{2 * rank}, DType::F32);
-            auto partials = stream.acquire(std::array{parts, std::int64_t{2}}, DType::F32);
-            require(metal::encode_markov_draft(stream.commands(), inputs, state_latent, partials, output, vocab));
-        } else if (quantize_int8) {
-            require(metal::encode_quantize_int8(stream.commands(), epsilon, inputs[0], output));
-        } else if (audio_mode == AudioMode::CONV1D || audio_mode == AudioMode::SNAKE_CONV1D) {
-            auto columns = stream.acquire(audio_intermediate_shape, DType::F32);
-            const auto* alpha = audio_mode == AudioMode::SNAKE_CONV1D ? &audio_constant : nullptr;
-            require(metal::encode_audio_unfold(stream.commands(), inputs[0], alpha, columns, audio_attributes[0],
-                                               audio_attributes[1], audio_attributes[2], audio_attributes[3]));
-            require(quantized->encode(stream.commands(), columns, output));
-        } else if (audio_mode == AudioMode::SNAKE_LINEAR) {
-            auto activated = stream.acquire(inputs[0].shape(), DType::F32);
-            require(metal::encode_snake(stream.commands(), inputs[0], audio_constant, activated));
-            require(quantized->encode(stream.commands(), activated, output));
-        } else if (audio_mode == AudioMode::CONV_TRANSPOSE_FOLD) {
-            require(metal::encode_conv_transpose_fold(stream.commands(), inputs[0], audio_constant, output,
-                                                      audio_attributes[0], audio_attributes[1], audio_attributes[2],
-                                                      audio_attributes[3]));
-        } else if (audio_mode == AudioMode::SNAKE) {
-            require(metal::encode_snake(stream.commands(), inputs[0], audio_constant, output));
-        } else if (eager)
-            require(metal::encode_eager(stream.commands(), operation, epsilon, inputs, output, attributes));
-        else if (fused) {
-            if (operation == Operation::QUANTIZE_CACHE) {
-                auto cache = inputs[2];
-                auto scales = inputs[3];
-                if (cache.dtype() == DType::U8)
-                    require(metal::encode_quantize_cache_vq(stream.commands(), inputs[0], inputs[1], cache, scales));
-                else
-                    require(metal::encode_quantize_cache_i8(stream.commands(), inputs[0], inputs[1], cache, scales,
-                                                            attributes));
-            } else {
-                Tensor scratch;
-                if (operation == Operation::RELATIVE_ATTENTION && inputs[0].size(0) >= 1 && inputs[0].size(0) <= 15 &&
-                    inputs[0].size(1) == attributes[0] * 128) {
-                    const std::array scratch_shape{static_cast<std::int64_t>(inputs[0].size(0)) * attributes[0] * 16 *
-                                                   130};
-                    scratch = stream.acquire(scratch_shape, DType::F32);
-                }
-                require(metal::encode_fused(stream.commands(), operation, attributes, epsilon, inputs, output,
-                                            scratch.defined() ? &scratch : nullptr));
+        auto& commands = stream.commands();
+        switch (kind) {
+            case Kind::GREEDY: {
+                const std::array scratch_shape{static_cast<std::int64_t>(output.numel()),
+                                               static_cast<std::int64_t>((inputs[0].size(-1) + 1023) / 1024),
+                                               std::int64_t{2}};
+                auto scratch = stream.acquire(scratch_shape, DType::F32);
+                require(metal::encode_greedy_token(commands, inputs[0], scratch, output));
+                break;
             }
-        } else if (vq != VqMode::NONE) {
-            const bool gated = vq == VqMode::EXPERT_GATE;
-            const bool tiled = inputs[1].dimensions() == 4;
-            const auto& routes = inputs[4];
-            const auto tokens = static_cast<std::size_t>(routes.size(0));
-            const auto top = static_cast<std::size_t>(routes.size(1));
-            const auto cols = static_cast<std::size_t>(inputs[0].size(-1));
-            const auto group = vq_dim == 3 ? std::size_t{48} : std::size_t{64};
-            const auto k_pad = ((cols + group - 1) / group) * group;
-            const auto in_rows = gated ? tokens : (tokens * top);
-            const std::array x_shape{static_cast<std::int64_t>(in_rows), static_cast<std::int64_t>(k_pad)};
-            Tensor route_scratch, pair_scratch, interleaved;
-            const auto rows = tiled ? inputs[1].size(1) * 64 : inputs[1].size(1);
-            bool use_mpp = false;
-            if (tiled) {
-                constexpr std::size_t MAX_PREFILL_HALVES = (64 << 20) / sizeof(std::uint16_t);
-                if (tokens >= 16 && metal::supports_mpp() && inputs[1].storage_offset() % 16 == 0 &&
-                    (gated || tokens * top <= MAX_PREFILL_HALVES / rows)) {
-                    const auto pairs = tokens * top;
-                    const auto experts = static_cast<std::size_t>(inputs[1].size(0));
-                    const auto route_words =
-                        (tokens <= 2048 && top <= 16 && experts && experts <= 256)
-                            ? static_cast<std::int64_t>(pairs + 1 + 3 * ((pairs + 31) / 32 + experts))
-                            : std::int64_t{0};
-                    if (route_words) {
-                        route_scratch = stream.acquire(std::array{route_words}, DType::I32);
-                        if (gated) {
-                            const std::array sorted_shape{static_cast<std::int64_t>(pairs),
-                                                          static_cast<std::int64_t>(k_pad)};
-                            interleaved = stream.acquire(sorted_shape, DType::F16);
-                        } else {
-                            const std::array projection_shape{static_cast<std::int64_t>(pairs),
-                                                              static_cast<std::int64_t>(rows)};
-                            pair_scratch = stream.acquire(projection_shape, DType::F16);
-                        }
-                        use_mpp = true;
-                    }
-                } else if (tokens >= 2 && tokens < 16 && inputs[1].storage_offset() % 16 == 0) {
-                    const auto pairs = tokens * top;
-                    const auto experts = static_cast<std::size_t>(inputs[1].size(0));
-                    if (top <= 16 && experts && experts <= 256) {
-                        const auto route_words = static_cast<std::int64_t>(pairs + 1 + 3 * ((pairs + 3) / 4 + experts));
-                        route_scratch = stream.acquire(std::array{route_words}, DType::I32);
-                        if (!gated) {
-                            const std::array projection_shape{static_cast<std::int64_t>(pairs),
-                                                              static_cast<std::int64_t>(rows)};
-                            pair_scratch = stream.acquire(projection_shape, DType::F32);
-                        }
-                    }
-                }
-            } else {
-                if (k_pad >= 1024 && inputs[1].storage_offset() % 16 == 0) {
-                    const auto packed_width = k_pad / group * 64;
-                    constexpr std::size_t MAX_PREFILL_FLOATS = (64 << 20) / sizeof(float);
-                    if (in_rows <= MAX_PREFILL_FLOATS / packed_width && tokens * top <= MAX_PREFILL_FLOATS / rows) {
-                        const auto route_words = metal::vq_expert_route_words(tokens, top, inputs[1].size(0));
-                        if (route_words) {
-                            route_scratch = stream.acquire(std::array{route_words}, DType::I32);
-                            interleaved = stream.acquire(
-                                std::array{x_shape[0], static_cast<std::int64_t>(packed_width)}, DType::F32);
-                        }
-                    }
-                }
-                if (gated || interleaved.defined()) {
-                    const std::array projection_shape{static_cast<std::int64_t>(tokens * top),
-                                                      static_cast<std::int64_t>(rows)};
-                    pair_scratch = stream.acquire(projection_shape, DType::F32);
-                }
+            case Kind::SAMPLE_TOKEN:
+                run_sample_token(inputs, output);
+                break;
+            case Kind::MARKOV_DRAFT: {
+                const auto vocab = attributes[0];
+                const auto rank = static_cast<std::int64_t>(inputs[3].size(1));
+                auto state_latent = stream.acquire(std::array{2 * rank}, DType::F32);
+                auto partials = stream.acquire(std::array{(vocab + 127) / 128, std::int64_t{2}}, DType::F32);
+                require(metal::encode_markov_draft(commands, inputs, state_latent, partials, output, vocab));
+                break;
             }
-            auto x_rot = stream.acquire(x_shape, use_mpp ? DType::F16 : DType::F32);
-            require(metal::encode_vq_experts(stream.commands(), inputs[0], inputs[1], inputs[2], inputs[3], routes,
-                                             x_rot, interleaved, pair_scratch, route_scratch, output, vq_dim, gated,
-                                             gate_cap, up_cap));
-        } else if (quantized)
-            require(quantized->encode(stream.commands(), inputs[0], output));
-        else if (gated_feed_forward) {
-            auto [packed, reusable] = stream.packed_input(inputs[0], packed_input_scale);
-            if (!reusable)
-                require(metal::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0], packed));
-            auto hidden_shape = std::vector<std::int64_t>(inputs[0].shape().begin(), inputs[0].shape().end());
-            hidden_shape.back() = ffn_gate_up_weight.size(0) / 2;
-            auto hidden = stream.packed_intermediate(hidden_shape);
-            require(metal::encode_packed_gate_up(stream.commands(), packed, ffn_gate_up_weight, ffn_gate_up_scales,
-                                                 hidden, packed_input_scale, ffn_gate_up_output_scale,
-                                                 ffn_down_input_scale));
-            require(metal::encode_packed_linear(stream.commands(), hidden, ffn_down_weight, ffn_down_scales, output,
-                                                packed_bits, static_cast<std::int32_t>(hidden.size(-1)),
-                                                ffn_down_input_scale, ffn_down_output_scale, false));
-        } else if (packed_bits) {
-            const auto rows = inputs[0].numel() / inputs[0].size(-1);
-            const bool integer_w8 = !prefill_executable && !vector_projection && rows >= 4 && packed_bits == 8 &&
-                                    packed_group == inputs[0].size(-1) && packed_input_scale > 0;
-            const bool mpp_f16_i8 = !prefill_executable && !vector_projection && rows >= 4 && packed_bits == 8 &&
-                                    packed_group == inputs[0].size(-1) && packed_input_scale == 0.F &&
-                                    inputs[0].dtype() == DType::F32 && metal::supports_mpp();
-            Tensor calibrated_input;
-            if (integer_w8) {
-                auto [packed, reusable] = stream.packed_input(inputs[0], packed_input_scale);
-                calibrated_input = std::move(packed);
-                if (!reusable)
-                    require(metal::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0],
-                                                        calibrated_input));
-            } else if (mpp_f16_i8) {
-                auto [half, reusable] = stream.half_input(inputs[0]);
-                calibrated_input = std::move(half);
-                if (!reusable)
-                    require(metal::encode_eager(stream.commands(), Operation::CAST, 0.F, inputs.first(1),
-                                                calibrated_input));
-            } else if (packed_input_scale > 0) {
-                calibrated_input = stream.acquire(inputs[0].shape(), prefill_executable ? DType::F16 : DType::F32);
-                require(metal::encode_eager(stream.commands(), Operation::STATIC_ROUND, packed_input_scale,
-                                            inputs.first(1), calibrated_input));
+            case Kind::QUANTIZE_INT8:
+                require(metal::encode_quantize_int8(commands, epsilon, inputs[0], output));
+                break;
+            case Kind::EAGER:
+                require(metal::encode_eager(commands, operation, epsilon, inputs, output, attributes));
+                break;
+            case Kind::FUSED:
+                run_fused(inputs, output);
+                break;
+            case Kind::VQ_EXPERTS:
+                run_vq_experts(inputs, output);
+                break;
+            case Kind::AUDIO:
+                run_audio(inputs, output);
+                break;
+            case Kind::QUANTIZED_LINEAR:
+                require(quantized->encode(commands, inputs[0], output));
+                break;
+            case Kind::GATED_FEED_FORWARD:
+                run_gated_feed_forward(inputs, output);
+                break;
+            case Kind::PACKED_LINEAR:
+                run_packed_linear(inputs, output);
+                break;
+            case Kind::BF16_LINEAR:
+                require(metal::encode_bf16_linear(commands, inputs[0], inputs[1], output));
+                break;
+            case Kind::GRAPH:
+            case Kind::SCATTER: {
+                std::array outputs{output};
+                require(executable->encode(commands, inputs.first(dynamic_count), outputs));
+                break;
             }
-            if (prefill_executable) {
-                auto weight = prefill_weight;
-                if (!weight.defined()) {
-                    const std::array<std::int64_t, 2> matrix_shape{static_cast<std::int64_t>(packed_weight.size(0)),
-                                                                   static_cast<std::int64_t>(inputs[0].size(-1))};
-                    weight = stream.acquire(matrix_shape, DType::F16);
-                    require(metal::encode_expand_packed_weight(stream.commands(), packed_weight, packed_scales, weight,
-                                                               packed_bits, packed_group));
-                }
-                const std::array feeds{calibrated_input.defined() ? calibrated_input : inputs[0], weight};
-                auto projected = packed_output_scale > 0 ? stream.acquire(shape, DType::F32) : output;
-                std::array outputs{projected};
-                require(prefill_executable->encode(stream.commands(), feeds, outputs));
-                if (packed_output_scale > 0)
-                    require(metal::encode_eager(stream.commands(), Operation::STATIC_ROUND, packed_output_scale,
-                                                {&projected}, output));
-            } else {
-                require(metal::encode_packed_linear(
-                    stream.commands(), calibrated_input.defined() ? calibrated_input : inputs[0], packed_weight,
-                    packed_scales, output, packed_bits, packed_group, integer_w8 ? packed_input_scale : 0.F,
-                    packed_output_scale, vector_projection));
-            }
-        } else {
-            std::array outputs{output};
-            require(executable->encode(stream.commands(), inputs.first(dynamic_count), outputs));
         }
         for (std::size_t index = 0; index < dynamic_count; ++index) stream.retain(inputs[index]);
         stream.retain(output);
         return output;
     }
+    auto run_sample_token(TensorInputs inputs, Tensor& output) -> void {
+        const auto top_k = static_cast<std::uint32_t>(attributes[0]);
+        const auto top_p = std::bit_cast<float>(static_cast<std::int32_t>(attributes[1]));
+        const auto parts = static_cast<std::int64_t>((inputs[0].size(-1) + 2047) / 2048);
+        const std::array scratch_shape{static_cast<std::int64_t>(output.numel()),
+                                       parts * static_cast<std::int64_t>(top_k), std::int64_t{2}};
+        auto scratch = stream.acquire(scratch_shape, DType::F32);
+        require(metal::encode_sample_token(stream.commands(), inputs[0], inputs[1], scratch, output, epsilon, top_k,
+                                           top_p));
+    }
+    auto run_audio(TensorInputs inputs, Tensor& output) -> void {
+        auto& commands = stream.commands();
+        switch (operation) {
+            case Operation::CONV1D:
+            case Operation::SNAKE_CONV1D: {
+                auto columns = stream.acquire(audio_intermediate_shape, DType::F32);
+                const auto* alpha = operation == Operation::SNAKE_CONV1D ? &audio_constant : nullptr;
+                require(metal::encode_audio_unfold(commands, inputs[0], alpha, columns, audio_attributes[0],
+                                                   audio_attributes[1], audio_attributes[2], audio_attributes[3]));
+                require(quantized->encode(commands, columns, output));
+                break;
+            }
+            case Operation::SNAKE_QUANTIZED_LINEAR: {
+                auto activated = stream.acquire(inputs[0].shape(), DType::F32);
+                require(metal::encode_snake(commands, inputs[0], audio_constant, activated));
+                require(quantized->encode(commands, activated, output));
+                break;
+            }
+            case Operation::CONV_TRANSPOSE_FOLD:
+                require(metal::encode_conv_transpose_fold(commands, inputs[0], audio_constant, output,
+                                                          audio_attributes[0], audio_attributes[1], audio_attributes[2],
+                                                          audio_attributes[3]));
+                break;
+            case Operation::SNAKE:
+                require(metal::encode_snake(commands, inputs[0], audio_constant, output));
+                break;
+            default:
+                throw ops::Failure({ErrorCode::RUNTIME, "unsupported Metal audio operation"});
+        }
+    }
+    auto run_fused(TensorInputs inputs, Tensor& output) -> void {
+        auto& commands = stream.commands();
+        if (operation == Operation::QUANTIZE_CACHE) {
+            auto cache = inputs[2];
+            auto scales = inputs[3];
+            if (cache.dtype() == DType::U8)
+                require(metal::encode_quantize_cache_vq(commands, inputs[0], inputs[1], cache, scales, attributes));
+            else
+                require(metal::encode_quantize_cache_i8(commands, inputs[0], inputs[1], cache, scales, attributes));
+            return;
+        }
+        Tensor scratch;
+        const auto tokens = static_cast<std::int64_t>(inputs[0].size(0));
+        if (operation == Operation::RELATIVE_ATTENTION && tokens >= 1 && tokens <= 15 &&
+            inputs[0].size(1) == attributes[0] * 128) {
+            const std::array scratch_shape{tokens * attributes[0] * metal::REL_SPLIT_PARTS * metal::REL_SPLIT_STRIDE};
+            scratch = stream.acquire(scratch_shape, DType::F32);
+        }
+        require(metal::encode_fused(commands, operation, attributes, epsilon, inputs, output,
+                                    scratch.defined() ? &scratch : nullptr));
+    }
+    auto run_vq_experts(TensorInputs inputs, Tensor& output) -> void {
+        const bool gated = vq_gated;
+        const bool tiled = inputs[1].dimensions() == 4;
+        const auto& routes = inputs[4];
+        const auto tokens = static_cast<std::size_t>(routes.size(0));
+        const auto top = static_cast<std::size_t>(routes.size(1));
+        const auto cols = static_cast<std::size_t>(inputs[0].size(-1));
+        const auto group = vq_dim == 3 ? std::size_t{48} : std::size_t{64};
+        const auto k_pad = ((cols + group - 1) / group) * group;
+        const auto in_rows = gated ? tokens : (tokens * top);
+        const std::array x_shape{static_cast<std::int64_t>(in_rows), static_cast<std::int64_t>(k_pad)};
+        Tensor route_scratch, pair_scratch, interleaved;
+        const auto rows = tiled ? inputs[1].size(1) * 64 : inputs[1].size(1);
+        bool use_mpp = false;
+        if (tiled) {
+            constexpr std::size_t MAX_PREFILL_HALVES = (64 << 20) / sizeof(std::uint16_t);
+            if (tokens >= 16 && metal::supports_mpp() && inputs[1].storage_offset() % 16 == 0 &&
+                (gated || tokens * top <= MAX_PREFILL_HALVES / rows)) {
+                const auto pairs = tokens * top;
+                const auto experts = static_cast<std::size_t>(inputs[1].size(0));
+                const auto route_words = (tokens <= 2048 && top <= 16 && experts && experts <= 256)
+                                             ? static_cast<std::int64_t>(pairs + 1 + 3 * ((pairs + 31) / 32 + experts))
+                                             : std::int64_t{0};
+                if (route_words) {
+                    route_scratch = stream.acquire(std::array{route_words}, DType::I32);
+                    if (gated) {
+                        const std::array sorted_shape{static_cast<std::int64_t>(pairs),
+                                                      static_cast<std::int64_t>(k_pad)};
+                        interleaved = stream.acquire(sorted_shape, DType::F16);
+                    } else {
+                        const std::array projection_shape{static_cast<std::int64_t>(pairs),
+                                                          static_cast<std::int64_t>(rows)};
+                        pair_scratch = stream.acquire(projection_shape, DType::F16);
+                    }
+                    use_mpp = true;
+                }
+            } else if (tokens >= 2 && tokens < 16 && inputs[1].storage_offset() % 16 == 0) {
+                const auto pairs = tokens * top;
+                const auto experts = static_cast<std::size_t>(inputs[1].size(0));
+                if (top <= 16 && experts && experts <= 256) {
+                    const auto route_words = static_cast<std::int64_t>(pairs + 1 + 3 * ((pairs + 3) / 4 + experts));
+                    route_scratch = stream.acquire(std::array{route_words}, DType::I32);
+                    if (!gated) {
+                        const std::array projection_shape{static_cast<std::int64_t>(pairs),
+                                                          static_cast<std::int64_t>(rows)};
+                        pair_scratch = stream.acquire(projection_shape, DType::F32);
+                    }
+                }
+            }
+        } else {
+            if (k_pad >= 1024 && inputs[1].storage_offset() % 16 == 0) {
+                const auto packed_width = k_pad / group * 64;
+                constexpr std::size_t MAX_PREFILL_FLOATS = (64 << 20) / sizeof(float);
+                if (in_rows <= MAX_PREFILL_FLOATS / packed_width && tokens * top <= MAX_PREFILL_FLOATS / rows) {
+                    const auto route_words = metal::vq_expert_route_words(tokens, top, inputs[1].size(0));
+                    if (route_words) {
+                        route_scratch = stream.acquire(std::array{route_words}, DType::I32);
+                        interleaved =
+                            stream.acquire(std::array{x_shape[0], static_cast<std::int64_t>(packed_width)}, DType::F32);
+                    }
+                }
+            }
+            if (gated || interleaved.defined()) {
+                const std::array projection_shape{static_cast<std::int64_t>(tokens * top),
+                                                  static_cast<std::int64_t>(rows)};
+                pair_scratch = stream.acquire(projection_shape, DType::F32);
+            }
+        }
+        auto x_rot = stream.acquire(x_shape, use_mpp ? DType::F16 : DType::F32);
+        require(metal::encode_vq_experts(stream.commands(), inputs[0], inputs[1], inputs[2], inputs[3], routes, x_rot,
+                                         interleaved, pair_scratch, route_scratch, output, vq_dim, gated, gate_cap,
+                                         up_cap));
+    }
+    auto run_gated_feed_forward(TensorInputs inputs, Tensor& output) -> void {
+        auto [packed, reusable] = stream.packed_input(inputs[0], packed_input_scale);
+        if (!reusable) require(metal::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0], packed));
+        auto hidden_shape = std::vector<std::int64_t>(inputs[0].shape().begin(), inputs[0].shape().end());
+        hidden_shape.back() = ffn_gate_up_weight.size(0) / 2;
+        auto hidden = stream.packed_intermediate(hidden_shape);
+        require(metal::encode_packed_gate_up(stream.commands(), packed, ffn_gate_up_weight, ffn_gate_up_scales, hidden,
+                                             packed_input_scale, ffn_gate_up_output_scale, ffn_down_input_scale));
+        require(metal::encode_packed_linear(stream.commands(), hidden, ffn_down_weight, ffn_down_scales, output,
+                                            packed_bits, static_cast<std::int32_t>(hidden.size(-1)),
+                                            ffn_down_input_scale, ffn_down_output_scale, false));
+    }
+    auto run_packed_linear(TensorInputs inputs, Tensor& output) -> void {
+        const auto rows = inputs[0].numel() / inputs[0].size(-1);
+        const bool integer_w8 = !prefill_executable && !vector_projection && rows >= 4 && packed_bits == 8 &&
+                                packed_group == inputs[0].size(-1) && packed_input_scale > 0;
+        const bool mpp_f16_i8 = !prefill_executable && !vector_projection && rows >= 4 && packed_bits == 8 &&
+                                packed_group == inputs[0].size(-1) && packed_input_scale == 0.F &&
+                                inputs[0].dtype() == DType::F32 && metal::supports_mpp();
+        Tensor calibrated_input;
+        if (integer_w8) {
+            auto [packed, reusable] = stream.packed_input(inputs[0], packed_input_scale);
+            calibrated_input = std::move(packed);
+            if (!reusable)
+                require(
+                    metal::encode_quantize_int8(stream.commands(), packed_input_scale, inputs[0], calibrated_input));
+        } else if (mpp_f16_i8) {
+            auto [half, reusable] = stream.half_input(inputs[0]);
+            calibrated_input = std::move(half);
+            if (!reusable)
+                require(
+                    metal::encode_eager(stream.commands(), Operation::CAST, 0.F, inputs.first(1), calibrated_input));
+        } else if (packed_input_scale > 0) {
+            calibrated_input = stream.acquire(inputs[0].shape(), prefill_executable ? DType::F16 : DType::F32);
+            require(metal::encode_eager(stream.commands(), Operation::STATIC_ROUND, packed_input_scale, inputs.first(1),
+                                        calibrated_input));
+        }
+        if (prefill_executable) {
+            auto weight = prefill_weight;
+            if (!weight.defined()) {
+                const std::array<std::int64_t, 2> matrix_shape{static_cast<std::int64_t>(packed_weight.size(0)),
+                                                               static_cast<std::int64_t>(inputs[0].size(-1))};
+                weight = stream.acquire(matrix_shape, DType::F16);
+                require(metal::encode_expand_packed_weight(stream.commands(), packed_weight, packed_scales, weight,
+                                                           packed_bits, packed_group));
+            }
+            const std::array feeds{calibrated_input.defined() ? calibrated_input : inputs[0], weight};
+            auto projected = packed_output_scale > 0 ? stream.acquire(shape, DType::F32) : output;
+            std::array outputs{projected};
+            require(prefill_executable->encode(stream.commands(), feeds, outputs));
+            if (packed_output_scale > 0)
+                require(metal::encode_eager(stream.commands(), Operation::STATIC_ROUND, packed_output_scale,
+                                            {&projected}, output));
+        } else {
+            require(metal::encode_packed_linear(
+                stream.commands(), calibrated_input.defined() ? calibrated_input : inputs[0], packed_weight,
+                packed_scales, output, packed_bits, packed_group, integer_w8 ? packed_input_scale : 0.F,
+                packed_output_scale, vector_projection));
+        }
+    }
     auto run_(TensorInputs inputs, Tensor& destination) -> Tensor override {
         if (destination.dtype() != dtype || !std::ranges::equal(destination.shape(), shape))
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "in-place operation cannot change shape or dtype"});
         stream.invalidate_packed_input(destination);
-        if (scatter) {
+        if (kind == Kind::SCATTER) {
             require(stream.commands().scatter_(destination, inputs[1], inputs[2]));
             for (std::size_t index = 0; index < inputs.size(); ++index) stream.retain(inputs[index]);
             return destination;
@@ -530,9 +595,8 @@ public:
                             "invalid Metal fused operand dtype");
                 }
             }
-        auto result = std::make_unique<MetalOperator>(stream_);
+        auto result = std::make_unique<MetalOperator>(stream_, operation);
         result->dtype = spec.dtype;
-        result->operation = operation;
         result->epsilon = spec.epsilon;
         result->attributes.assign(spec.attributes.begin(), spec.attributes.end());
         result->dynamic_count = inputs.size();
@@ -575,7 +639,8 @@ public:
             }
             result->vq_dim = dim;
             if (gated) {
-                result->vq = MetalOperator::VqMode::EXPERT_GATE;
+                result->kind = MetalOperator::Kind::VQ_EXPERTS;
+                result->vq_gated = true;
                 result->gate_cap = std::bit_cast<float>(static_cast<std::int32_t>(spec.attributes[1]));
                 result->up_cap = std::bit_cast<float>(static_cast<std::int32_t>(spec.attributes[2]));
                 invalid(!std::isfinite(result->gate_cap) || !std::isfinite(result->up_cap) || result->gate_cap <= 0.F ||
@@ -584,12 +649,12 @@ public:
                 shape = {static_cast<std::int64_t>(routes.size(0)), static_cast<std::int64_t>(routes.size(1)),
                          static_cast<std::int64_t>(rows / 2)};
             } else {
-                result->vq = MetalOperator::VqMode::EXPERT_DOWN;
+                result->kind = MetalOperator::Kind::VQ_EXPERTS;
                 shape = {static_cast<std::int64_t>(input.size(0)), static_cast<std::int64_t>(rows)};
             }
             return result;
         }
-        result->fused = true;
+        result->kind = MetalOperator::Kind::FUSED;
         switch (operation) {
             case Operation::ROUTE_EXPERTS:
                 invalid(inputs.size() != 2 || input.dimensions() != 2 || inputs[1].dtype() != DType::F32 ||
@@ -635,24 +700,32 @@ public:
         return result;
     }
     auto prepare(const OperatorSpec& spec, TensorInputs inputs) -> std::unique_ptr<Operator> override {
-        auto result = std::make_unique<MetalOperator>(stream_);
-        result->scatter = spec.operation == Operation::SCATTER;
+        auto result = std::make_unique<MetalOperator>(stream_, spec.operation);
+        if (spec.operation == Operation::SCATTER) result->kind = MetalOperator::Kind::SCATTER;
         result->dtype = spec.dtype;
         if (spec.operation == Operation::GREEDY_TOKEN) {
-            result->greedy = true;
+            result->kind = MetalOperator::Kind::GREEDY;
             result->dynamic_count = 1;
             result->shape = {static_cast<std::int64_t>(inputs[0].numel() / inputs[0].size(-1))};
             return result;
         }
+        if (spec.operation == Operation::SAMPLE_TOKEN) {
+            result->kind = MetalOperator::Kind::SAMPLE_TOKEN;
+            result->epsilon = spec.epsilon;
+            result->attributes.assign(spec.attributes.begin(), spec.attributes.end());
+            result->dynamic_count = 2;
+            result->shape = {static_cast<std::int64_t>(inputs[0].numel() / inputs[0].size(-1))};
+            return result;
+        }
         if (spec.operation == Operation::MARKOV_DRAFT) {
-            result->markov_draft = true;
+            result->kind = MetalOperator::Kind::MARKOV_DRAFT;
             result->dynamic_count = inputs.size();
             result->attributes.assign(spec.attributes.begin(), spec.attributes.end());
             result->shape = {static_cast<std::int64_t>(inputs[0].size(0))};
             return result;
         }
         if (spec.operation == Operation::CAST && spec.dtype == DType::I8 && spec.epsilon > 0) {
-            result->quantize_int8 = true;
+            result->kind = MetalOperator::Kind::QUANTIZE_INT8;
             result->epsilon = spec.epsilon;
             result->dynamic_count = 1;
             result->shape.assign(inputs[0].shape().begin(), inputs[0].shape().end());
@@ -664,8 +737,7 @@ public:
              (inputs[0].dtype() == DType::F32 && spec.dtype == DType::BF16) ||
              (inputs[0].dtype() == DType::F16 && spec.dtype == DType::F32) ||
              (inputs[0].dtype() == DType::F32 && spec.dtype == DType::F16))) {
-            result->eager = true;
-            result->operation = spec.operation;
+            result->kind = MetalOperator::Kind::EAGER;
             result->dynamic_count = 1;
             result->shape.assign(inputs[0].shape().begin(), inputs[0].shape().end());
             return result;
@@ -686,8 +758,7 @@ public:
             spec.attributes[2] > 0 &&
             static_cast<std::uint64_t>(spec.attributes[1]) + static_cast<std::uint64_t>(spec.attributes[2]) <=
                 inputs[0].size(static_cast<std::size_t>(spec.attributes[0]))) {
-            result->eager = true;
-            result->operation = spec.operation;
+            result->kind = MetalOperator::Kind::EAGER;
             result->attributes.assign(spec.attributes.begin(), spec.attributes.end());
             result->dynamic_count = 1;
             result->shape.assign(inputs[0].shape().begin(), inputs[0].shape().end());
@@ -707,8 +778,7 @@ public:
                 total += static_cast<std::int64_t>(inputs[i].size(axis));
             }
             if (ok && total > 0) {
-                result->eager = true;
-                result->operation = spec.operation;
+                result->kind = MetalOperator::Kind::EAGER;
                 result->attributes.assign(spec.attributes.begin(), spec.attributes.end());
                 result->dynamic_count = inputs.size();
                 result->shape.assign(inputs[0].shape().begin(), inputs[0].shape().end());
@@ -734,8 +804,7 @@ public:
               spec.operation == Operation::SILU_GATE || spec.operation == Operation::TANH ||
               spec.operation == Operation::SIGMOID_MULTIPLY || spec.operation == Operation::STATIC_ROUND ||
               (spec.operation == Operation::GELU && spec.attributes[0]) || simple_binary))) {
-            result->eager = true;
-            result->operation = spec.operation;
+            result->kind = MetalOperator::Kind::EAGER;
             result->epsilon = spec.epsilon;
             result->attributes.assign(spec.attributes.begin(), spec.attributes.end());
             result->dynamic_count = inputs.size();
@@ -743,7 +812,7 @@ public:
             if (spec.operation == Operation::SILU_GATE) result->shape.back() /= 2;
             return result;
         }
-        if (result->scatter && ops::is_inplace) {
+        if (result->kind == MetalOperator::Kind::SCATTER && ops::is_inplace) {
             result->shape.assign(inputs[0].shape().begin(), inputs[0].shape().end());
             return result;
         }
@@ -761,7 +830,7 @@ public:
             if (kernel <= 0 || stride <= 0 || padding < 0 || dilation <= 0 || numerator < 0)
                 throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Metal Conv1d dimensions"});
             const auto output_length = numerator / stride + 1;
-            result->audio_mode = snake ? MetalOperator::AudioMode::SNAKE_CONV1D : MetalOperator::AudioMode::CONV1D;
+            result->kind = MetalOperator::Kind::AUDIO;
             result->audio_attributes = {static_cast<std::int32_t>(kernel), static_cast<std::int32_t>(stride),
                                         static_cast<std::int32_t>(padding), static_cast<std::int32_t>(dilation)};
             result->audio_intermediate_shape = {1, output_length,
@@ -783,7 +852,7 @@ public:
                 inputs[0].device() != tensor::Device::apple_gpu() || inputs[0].dtype() != DType::F32 ||
                 inputs[2].dtype() != DType::I8 || !spec.attributes[0])
                 throw ops::Failure({ErrorCode::UNSUPPORTED, "unsupported Metal Snake projection"});
-            result->audio_mode = MetalOperator::AudioMode::SNAKE_LINEAR;
+            result->kind = MetalOperator::Kind::AUDIO;
             result->audio_constant = require(inputs[1].to(tensor::Device::apple_gpu()));
             result->shape.assign(inputs[0].shape().begin(), inputs[0].shape().end());
             result->shape.back() = inputs[2].size(0);
@@ -806,7 +875,7 @@ public:
             if (kernel <= 0 || stride <= 0 || padding < 0 || output_padding < 0 || output_padding >= stride ||
                 dilation <= 0 || output_length <= 0 || inputs[0].size(2) % kernel)
                 throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Metal transposed convolution dimensions"});
-            result->audio_mode = MetalOperator::AudioMode::CONV_TRANSPOSE_FOLD;
+            result->kind = MetalOperator::Kind::AUDIO;
             result->audio_attributes = {static_cast<std::int32_t>(kernel), static_cast<std::int32_t>(stride),
                                         static_cast<std::int32_t>(padding), static_cast<std::int32_t>(dilation)};
             result->shape = {1, output_length, static_cast<std::int64_t>(inputs[0].size(2) / kernel)};
@@ -819,7 +888,7 @@ public:
             if (inputs.size() != 2 || inputs[0].device() != tensor::Device::apple_gpu() ||
                 inputs[0].dtype() != DType::F32 || inputs[0].dimensions() != 3)
                 throw ops::Failure({ErrorCode::UNSUPPORTED, "unsupported Metal Snake activation"});
-            result->audio_mode = MetalOperator::AudioMode::SNAKE;
+            result->kind = MetalOperator::Kind::AUDIO;
             result->audio_constant = require(inputs[1].to(tensor::Device::apple_gpu()));
             result->shape.assign(inputs[0].shape().begin(), inputs[0].shape().end());
             result->dtype = DType::F32;
@@ -832,6 +901,7 @@ public:
             const auto use_fp16 = rows >= 4 && spec.attributes[0] && bias &&
                                   std::ranges::all_of(*bias, [](float value) { return value == 0.F; });
             if (use_fp16) {
+                result->kind = MetalOperator::Kind::PACKED_LINEAR;
                 result->dynamic_count = 1;
                 result->packed_bits = 8;
                 result->packed_group = inputs[0].size(-1);
@@ -879,6 +949,7 @@ public:
                 result->prefill_executable = program->second;
                 return result;
             }
+            result->kind = MetalOperator::Kind::QUANTIZED_LINEAR;
             result->dynamic_count = 1;
             const auto weight = spec.attributes[0] ? input_major_weight(inputs[1]) : inputs[1];
             result->quantized = require(metal::QuantizedLinear::create(weight, inputs[2], inputs[3]));
@@ -888,7 +959,7 @@ public:
             return result;
         }
         if (spec.operation == Operation::GATED_FEED_FORWARD && inputs.size() == 5 && spec.attributes[0] == 8) {
-            result->gated_feed_forward = true;
+            result->kind = MetalOperator::Kind::GATED_FEED_FORWARD;
             result->packed_bits = spec.attributes[0];
             result->packed_input_scale = spec.epsilon;
             result->dynamic_count = 1;
@@ -904,6 +975,7 @@ public:
             return result;
         }
         if (spec.operation == Operation::PACKED_LINEAR) {
+            result->kind = MetalOperator::Kind::PACKED_LINEAR;
             result->vector_projection = spec.vector_projection;
             result->dynamic_count = 1;
             result->packed_bits = spec.attributes[0];
@@ -961,6 +1033,22 @@ public:
                 result->prefill_executable = program->second;
             }
             return result;
+        }
+        if (spec.operation == Operation::LINEAR && inputs.size() == 2 && spec.attributes.size() == 1 &&
+            spec.attributes[0] != 0 && inputs[0].device() == tensor::Device::apple_gpu() &&
+            inputs[1].device() == tensor::Device::apple_gpu() && inputs[0].is_contiguous() &&
+            inputs[1].is_contiguous() && inputs[0].dtype() == DType::BF16 && inputs[1].dtype() == DType::BF16 &&
+            (spec.dtype == DType::BF16 || spec.dtype == DType::F32) && inputs[0].dimensions() >= 2 &&
+            inputs[1].dimensions() == 2 && inputs[0].size(-1) == inputs[1].size(1) && inputs[0].numel() <= UINT32_MAX &&
+            inputs[1].numel() <= UINT32_MAX) {
+            const auto rows = inputs[0].numel() / inputs[0].size(-1);
+            if (rows <= UINT32_MAX / inputs[1].size(0) && (rows < 16 || metal::supports_mpp())) {
+                result->kind = MetalOperator::Kind::BF16_LINEAR;
+                result->dynamic_count = 2;
+                result->shape.assign(inputs[0].shape().begin(), inputs[0].shape().end());
+                result->shape.back() = inputs[1].size(0);
+                return result;
+            }
         }
         auto graph = require(metal::Graph::create());
         std::vector<metal::Value> operands, feeds;
@@ -1098,9 +1186,12 @@ public:
             case Operation::MATMUL:
             case Operation::LINEAR:
                 output = graph.matmul(operands[0], operands[1], false, spec.attributes[0]);
-                output = graph.cast(output, DType::F32);
-                if (spec.operation == Operation::LINEAR && operands.size() == 3)
+                if (spec.operation == Operation::LINEAR && operands.size() == 3) {
+                    output = graph.cast(output, DType::F32);
                     output = graph.add(output, operands[2]);
+                } else {
+                    output = graph.cast(output, spec.dtype);
+                }
                 break;
             case Operation::GELU: {
                 if (spec.attributes[0]) {

@@ -213,18 +213,18 @@ auto format_text_chat(const text::Tokenizer& tokenizer, const nlohmann::ordered_
 
 auto sampled(const GenerationOptions& options) -> bool { return options.temperature > 0; }
 
-// Temperature, top-k and top-p sampling over the last logits row. Tokens far below the best logit cannot be drawn
-// at any useful precision, so only the plausible candidates are sorted.
-auto sample_token(const model::LanguageModel& model, const tensor::Tensor& logits, const GenerationOptions& options,
-                  std::mt19937_64& random) -> std::int32_t {
-    ops::Context context(logits.device());
-    auto values = context.cast(logits, tensor::DType::F32);
-    context.synchronize();
-    const auto host = require(values.to(tensor::Device::cpu()));
-    const auto data = require(host.data<float>());
-    const auto vocabulary = static_cast<std::size_t>(model.vocabulary_size());
-    if (!vocabulary || data.size() < vocabulary || data.size() % vocabulary)
-        throw ops::Failure({ErrorCode::RUNTIME, "unexpected logits shape for sampling"});
+// Host temperature, top-k and top-p sampling over the last logits row, without per-token ops::Context allocations or
+// copies of unified memory.
+auto sample_token_host(const tensor::Tensor& logits, std::size_t vocabulary, const GenerationOptions& options,
+                       std::mt19937_64& random, std::unique_ptr<ops::Context>& context) -> std::int32_t {
+    tensor::Tensor values = logits;
+    if (values.dtype() != tensor::DType::F32) {
+        if (!context || context->device() != values.device()) context = std::make_unique<ops::Context>(values.device());
+        values = context->cast(values, tensor::DType::F32);
+        context->synchronize();
+    }
+    const auto host = values.is_host_accessible() ? values : require(values.to(tensor::Device::cpu()));
+    const auto data = require(std::as_const(host).data<float>());
     const auto row = std::span(data).last(vocabulary);
     float best = -std::numeric_limits<float>::infinity();
     for (const auto value : row)
@@ -239,8 +239,10 @@ auto sample_token(const model::LanguageModel& model, const tensor::Tensor& logit
         if (const auto scaled = (static_cast<double>(row[token]) - best) / options.temperature;
             std::isfinite(row[token]) && scaled > -30)
             candidates.push_back({static_cast<std::int32_t>(token), std::exp(scaled)});
-    std::ranges::sort(candidates, std::ranges::greater{}, &Candidate::weight);
-    if (options.top_k && candidates.size() > options.top_k) candidates.resize(options.top_k);
+    const auto keep = options.top_k ? std::min<std::size_t>(options.top_k, candidates.size()) : candidates.size();
+    std::ranges::partial_sort(candidates, candidates.begin() + static_cast<std::ptrdiff_t>(keep),
+                              std::ranges::greater{}, &Candidate::weight);
+    candidates.resize(keep);
     double total = 0;
     for (const auto& candidate : candidates) total += candidate.weight;
     if (options.top_p < 1) {
@@ -1316,6 +1318,33 @@ auto Generator::enqueue(std::string_view prompt, GenerationOptions options) -> R
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, error.what()});
     }
 }
+auto Generator::sample_token_from_logits(const tensor::Tensor& logits, const GenerationOptions& options,
+                                         std::mt19937_64& random) -> std::int32_t {
+    const auto vocabulary = static_cast<std::size_t>(model_->vocabulary_size());
+    if (!vocabulary || logits.numel() < vocabulary || logits.numel() % vocabulary)
+        throw ops::Failure({ErrorCode::RUNTIME, "unexpected logits shape for sampling"});
+    if (logits.device().kind == tensor::DeviceKind::A_GPU && options.top_k > 0 && options.top_k <= 64 &&
+        (logits.dtype() == tensor::DType::F32 || logits.dtype() == tensor::DType::BF16)) {
+        if (!sampler_context_ || sampler_context_->device() != logits.device()) {
+            sampler_context_ = std::make_unique<ops::Context>(logits.device());
+            sampler_uniform_ = require(tensor::Tensor::empty({1}, tensor::DType::F32, logits.device()));
+        }
+        const auto rows = static_cast<std::int64_t>(logits.numel() / vocabulary);
+        const auto flat = require(logits.reshape({rows, static_cast<std::int64_t>(vocabulary)}));
+        const auto last = rows == 1 ? flat : require(flat.narrow(0, rows - 1, 1));
+        require(sampler_uniform_.data<float>())[0] = std::uniform_real_distribution<float>(0.F, 1.F)(random);
+        const auto sampled_id = sampler_context_->sample_token(last, sampler_uniform_,
+                                                               {.temperature = options.temperature,
+                                                                .top_k = static_cast<std::int32_t>(options.top_k),
+                                                                .top_p = options.top_p});
+        sampler_context_->synchronize();
+        const auto token = require(std::as_const(sampled_id).data<std::int32_t>())[0];
+        if (token < 0) throw ops::Failure({ErrorCode::RUNTIME, "no finite logits to sample from"});
+        return token;
+    }
+    return sample_token_host(logits, vocabulary, options, random, sampler_context_);
+}
+
 auto Generator::retain_serving_prefix(QueuedGeneration& request) -> void {
     const auto max_entries = std::max<std::size_t>(1, serving_ ? serving_->maximum_active : 1);
     if (max_entries == 1) serving_prefixes_.clear();
@@ -1424,6 +1453,367 @@ auto Generator::cancel(std::uint64_t request_id) -> Result<void> {
     }
     return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "unknown serving request"});
 }
+auto Generator::admit_waiting() -> void {
+    while (!waiting_.empty() && running_.size() < serving_->maximum_active &&
+           waiting_.front().capacity <= serving_->cache_token_budget - reserved_cache_tokens_) {
+        auto& request = waiting_.front();
+        const auto chunk = std::min(request.options.prefill_chunk_size, serving_->prefill_tokens_per_step);
+        // A retained state fits as is, or (compact caches) can grow to the request's capacity.
+        const auto capacity_match = [&](const PrefixEntry& entry) {
+            const auto retained = entry.state->sequence_capacity();
+            const bool fits =
+                retained == request.capacity || (serving_->compact_cache && retained > request.capacity &&
+                                                 retained <= serving_->cache_token_budget - reserved_cache_tokens_);
+            return std::pair{fits, serving_->compact_cache && retained < request.capacity};
+        };
+        std::size_t best_index = SIZE_MAX, best_common = 0;
+        const auto request_prefix = std::span(request.prompt).first(request.prompt.size() - 1);
+        for (std::size_t idx = 0; idx < serving_prefixes_.size(); ++idx) {
+            const auto& entry = serving_prefixes_[idx];
+            const auto [fits, can_grow] = capacity_match(entry);
+            if (request.options.prefix_cache_bytes < entry.bytes || !(fits || can_grow) || chunk != entry.chunk_size ||
+                entry.crop_local_attention != !request.options.full_attention_cache)
+                continue;
+            auto common = common_prefix_tokens(entry.tokens, request_prefix, entry.image_tags, request.image_tags);
+            common = model_->rewind_floor(*entry.state, common);
+            if (common > 0 && (best_index == SIZE_MAX || common >= best_common)) {
+                best_index = idx;
+                best_common = common;
+            } else if (serving_->maximum_active == 1 && best_index == SIZE_MAX && fits) {
+                best_index = idx;
+                best_common = 0;
+            }
+        }
+        if (best_index != SIZE_MAX) {
+            auto& entry = serving_prefixes_[best_index];
+            const auto [fits, can_grow] = capacity_match(entry);
+            auto& cached = *entry.state;
+            auto common = best_common;
+            bool reuse = fits;
+            if (can_grow && common) {
+                auto grown = model_->grow_state(cached, request.capacity);
+                if (!grown && grown.error().code != ErrorCode::UNSUPPORTED) throw ops::Failure(grown.error());
+                reuse = grown.has_value();
+            }
+            if (reuse) {
+                auto rewound = model_->rewind(cached, common);
+                // Some recurrent states can reuse only the allocation, not the prefix.
+                if (!rewound && rewound.error().code == ErrorCode::UNSUPPORTED && common) {
+                    common = 0;
+                    rewound = model_->rewind(cached, 0);
+                }
+                if (rewound) {
+                    request.stats.reused_prompt_tokens = common;
+                    request.last_rewind_mark = common;
+                    request.capacity = cached.sequence_capacity();
+                    request.state = std::move(entry.state);
+                    serving_prefixes_.erase(serving_prefixes_.begin() + static_cast<std::ptrdiff_t>(best_index));
+                } else if (rewound.error().code != ErrorCode::UNSUPPORTED) {
+                    throw ops::Failure(rewound.error());
+                }
+            }
+        }
+        if (serving_->maximum_active == 1 && !request.state) serving_prefixes_.clear();
+        if (!request.state) request.state = acquire_state(request.capacity);
+        if (!request.images.empty()) require(request.state->attach_embeddings(request.images));
+        model_->configure_state(
+            *request.state, request.options.full_attention_cache,
+            !request.images.empty() || should_capture_prefill(model_->accelerator(), request.prompt.size()));
+        running_.push_back(std::move(request));
+        reserved_cache_tokens_ += running_.back().capacity;
+        waiting_.pop_front();
+    }
+}
+
+auto Generator::retire_completed() -> void {
+    std::erase_if(running_, [&](auto& request) {
+        if (!request.completion_emitted) return false;
+        recycle_state(request.state, !request.images.empty());
+        reserved_cache_tokens_ -= request.capacity;
+        return true;
+    });
+}
+
+auto Generator::complete(QueuedGeneration& request) -> TextGeneration {
+    bool retain_prefix = true;
+    if (request.decode && request.state) {
+        const auto rewound =
+            model_->rewind(*request.state, model_->rewind_floor(*request.state, request.decode->logical_position));
+        if (!rewound) {
+            if (rewound.error().code != ErrorCode::UNSUPPORTED) throw ops::Failure(rewound.error());
+            retain_prefix = false;
+        }
+    }
+    if (retain_prefix) retain_serving_prefix(request);
+    TextGeneration completed;
+    completed.generation = std::move(request.search).result();
+    completed.text = require(tokenizer_.decode(completed.generation.token_ids));
+    completed.stats = request.stats;
+    completed.stats.decode_tokens = completed.generation.decoder_steps - 1;
+    completed.stats.generation_ns = elapsed(request.enqueued);
+    request.completion_emitted = true;
+    return completed;
+}
+
+auto Generator::emit_token(GenerationStep& result, QueuedGeneration& request, std::optional<std::int32_t> token,
+                           std::span<const std::int32_t> history, bool finished) -> void {
+    if (request.search.result().decoder_steps == 1) request.stats.time_to_first_token_ns = elapsed(request.enqueued);
+    GenerationEvent event{request.id, {}, {}};
+    event.token = token;
+    if (request.options.stream_text)
+        event.text = require(tokenizer_.decode_delta(history, request.streamed_text, finished));
+    if (finished && (!request.decode || request.decode->pending.empty())) event.completed = complete(request);
+    result.events.push_back(std::move(event));
+}
+
+auto Generator::accept_token(GenerationStep& result, QueuedGeneration& request, std::int32_t token) -> void {
+    constexpr std::size_t DECODE_REWIND_INTERVAL = 512;
+    if (!request.decode && request.state && request.options.prefix_cache_bytes && model_->supports_sparse_rewind() &&
+        request.state->sequence_position() >= request.last_rewind_mark + DECODE_REWIND_INTERVAL) {
+        require(model_->mark_rewind_point(*request.state));
+        request.last_rewind_mark = request.state->sequence_position();
+    }
+    const auto previous = request.search.result().token_ids.size();
+    require(request.search.accept(TokenScores{{}, ScoreKind::LOGITS, token}));
+    emit_token(result, request,
+               request.search.result().token_ids.size() > previous ? std::optional<std::int32_t>(request.search.token())
+                                                                   : std::nullopt,
+               request.search.result().token_ids, request.search.finished());
+}
+
+auto Generator::accept_pending_tokens(GenerationStep& result) -> void {
+    // Deferred tokens selected by the previous call are complete once the caller has awaited the device.
+    for (auto& pending : std::exchange(pending_tokens_, {})) {
+        const auto request = std::ranges::find(running_, pending.id, &QueuedGeneration::id);
+        if (request == running_.end()) continue;
+        const auto token = require(std::as_const(pending.selected).data<std::int32_t>())[pending.index];
+        if (token < 0) throw ops::Failure({ErrorCode::RUNTIME, "Gemma 4 returned invalid token scores"});
+        (pending.prefill ? request->stats.prefill_ns : request->stats.decode_ns) += elapsed(pending.started);
+        accept_token(result, *request, token);
+    }
+}
+
+auto Generator::next_prefill() -> std::vector<QueuedGeneration>::iterator {
+    auto prefill = running_.end();
+    for (auto candidate = running_.begin(); candidate != running_.end(); ++candidate) {
+        if (candidate->search.result().decoder_steps) continue;
+        if (prefill == running_.end()) prefill = candidate;
+        if (candidate->id > prefill_after_) {
+            prefill = candidate;
+            break;
+        }
+    }
+    return prefill;
+}
+
+auto Generator::prefill_chunk_length(const QueuedGeneration& request) const -> std::size_t {
+    const auto remaining = request.prompt.size() - request.state->sequence_position();
+    const auto maximum =
+        prefill_bucket(model_, std::min(request.options.prefill_chunk_size, serving_->prefill_tokens_per_step));
+    if (!prefill_warmed_ || !uses_padded_prefill(model_)) return std::min(remaining, maximum);
+    if (remaining == 1) return remaining;
+    return std::min(remaining - 1, maximum);
+}
+
+auto Generator::final_prefill_chunk(const QueuedGeneration& request) const -> bool {
+    return request.state->sequence_position() + prefill_chunk_length(request) == request.prompt.size();
+}
+
+// Sampled requests take the plain host path: the batched and device-chained paths select greedily on the device.
+auto Generator::decode_sampled(GenerationStep& result, QueuedGeneration& request) -> void {
+    const auto started = Clock::now();
+    const auto prepared = model_->preparation_ns();
+    const std::array input{request.search.token()};
+    const auto logits = require(model_->forward(input, *request.state));
+    const auto token = sample_token_from_logits(logits, request.options, request.random);
+    const auto decode_ns = elapsed(started);
+    request.stats.decode_ns += decode_ns;
+    request.stats.preparation_ns += model_->preparation_ns() - prepared;
+    result.decode_ns += decode_ns;
+    accept_token(result, request, token);
+}
+
+auto Generator::decode_speculative(GenerationStep& result, QueuedGeneration& request) -> void {
+    const auto started = Clock::now();
+    const auto prepared = model_->preparation_ns() + drafter_->preparation_ns();
+    const auto previous = request.search.result().token_ids.size();
+    SpeculativeStats step_stats;
+    const auto step_result = require(drafter_->step(*model_, *request.state, request.draft_hidden, request.search,
+                                                    request.prompt, draft_tokens_, &step_stats));
+    request.stats.draft_ns += step_stats.draft_ns;
+    request.stats.verify_ns += step_stats.verify_ns;
+    request.stats.draft_tokens += step_stats.draft_tokens;
+    request.stats.accepted_draft_tokens += step_stats.accepted_draft_tokens;
+    request.stats.verification_steps += step_stats.verification_steps;
+    const auto decode_ns = elapsed(started);
+    request.stats.decode_ns += decode_ns;
+    request.stats.preparation_ns += model_->preparation_ns() + drafter_->preparation_ns() - prepared;
+    result.decode_ns += decode_ns;
+    const auto history = std::span(request.search.result().token_ids);
+    auto visible = previous;
+    for (std::size_t index = 0; index < step_result.tokens.size(); ++index) {
+        const auto chosen = step_result.tokens[index];
+        std::optional<std::int32_t> emitted;
+        if (visible < history.size() && history[visible] == chosen) {
+            emitted = chosen;
+            ++visible;
+        }
+        emit_token(result, request, emitted, history.first(visible),
+                   request.search.finished() && index + 1 == step_result.tokens.size());
+    }
+}
+
+auto Generator::uses_device_chained_decode() const -> bool {
+    return serving_->maximum_active == 1 && !serving_->deferred_tokens && serving_->decode_ahead_tokens > 1 &&
+           model_->supports_device_tokens();
+}
+
+// Keeps up to decode_ahead_tokens device-chained forwards in flight and accepts tokens as their readbacks land.
+auto Generator::decode_device_chained(GenerationStep& result, QueuedGeneration& request) -> void {
+    const auto started = Clock::now();
+    const auto prepared = model_->preparation_ns();
+    if (!request.decode) {
+        const std::array initial{request.search.token()};
+        request.decode.emplace();
+        request.decode->token =
+            require(tensor::Tensor::from_host({1}, std::span<const std::int32_t>(initial), model_->device()));
+        request.decode->submitted = request.search.result().decoder_steps;
+        request.decode->logical_position = request.state->sequence_position();
+        request.decode->started = started;
+    }
+    auto& decode = *request.decode;
+    const bool poll = started >= decode.next_poll;
+    if (poll) decode.next_poll = started + std::chrono::microseconds(50);
+    while (poll && !decode.pending.empty() && require(decode.pending.front().transfer->ready())) {
+        auto pending = std::move(decode.pending.front());
+        decode.pending.pop_front();
+        if (request.search.finished()) continue;
+        const auto bytes = require(pending.transfer->bytes());
+        if (bytes.size() != sizeof(std::int32_t))
+            throw ops::Failure({ErrorCode::RUNTIME, "invalid asynchronous token readback size"});
+        std::int32_t token = -1;
+        std::memcpy(&token, bytes.data(), sizeof(token));
+        if (token < 0) throw ops::Failure({ErrorCode::RUNTIME, "Gemma 4 returned invalid token scores"});
+        decode.logical_position = pending.position;
+        request.stats.decode_ns = elapsed(decode.started);
+        accept_token(result, request, token);
+    }
+    if (request.search.finished() && decode.pending.empty() && !request.completion_emitted) {
+        GenerationEvent event{request.id, {}, {}};
+        event.completed = complete(request);
+        result.events.push_back(std::move(event));
+    }
+    const auto maximum = request.options.maximum_new_tokens ? request.options.maximum_new_tokens
+                                                            : config_["decode"]["maximum_new_tokens"].as<std::size_t>();
+    while (!request.search.finished() && decode.pending.size() < serving_->decode_ahead_tokens &&
+           decode.submitted < maximum) {
+        decode.token = require(model_->forward_device_token(decode.token, *request.state));
+        decode.pending.push_back({require(decode.token.readback()), request.state->sequence_position()});
+        ++decode.submitted;
+        ++request.stats.decode_submitted_tokens;
+        request.stats.decode_queue_peak = std::max(request.stats.decode_queue_peak, decode.pending.size());
+    }
+    request.stats.preparation_ns += model_->preparation_ns() - prepared;
+    result.decode_ns += elapsed(started);
+}
+
+// One batched greedy decode for `rows`; with deferred tokens the selections are accepted on the next step().
+auto Generator::decode_batch(GenerationStep& result, std::span<const std::size_t> rows) -> void {
+    const auto count = rows.size();
+    std::array<std::int32_t, 16> tokens{};
+    std::array<model::LanguageModelState*, 16> states{};
+    for (std::size_t index = 0; index < count; ++index) {
+        tokens[index] = running_[rows[index]].search.token();
+        states[index] = running_[rows[index]].state.get();
+    }
+    const auto started = Clock::now();
+    const auto prepared = model_->preparation_ns();
+    if (serving_->deferred_tokens) {
+        const auto selected =
+            count == 1
+                ? require(model_->select_token(std::span(tokens).first(1), *states[0]))
+                : require(model_->select_batch_tokens(std::span(tokens).first(count), std::span(states).first(count)));
+        for (std::size_t index = 0; index < count; ++index)
+            pending_tokens_.push_back({running_[rows[index]].id, selected, index, started, false});
+        result.decode_ns = elapsed(started);
+        if (serving_->maximum_active == 1)
+            running_[rows[0]].stats.preparation_ns += model_->preparation_ns() - prepared;
+        return;
+    }
+    std::vector<std::int32_t> selected;
+    if (count == 1)
+        selected.push_back(require(model_->forward_token(std::span(tokens).first(1), *states[0])));
+    else
+        selected =
+            require(model_->forward_batch_tokens(std::span(tokens).first(count), std::span(states).first(count)));
+    result.decode_ns = elapsed(started);
+    for (std::size_t index = 0; index < count; ++index) running_[rows[index]].stats.decode_ns += result.decode_ns;
+    if (serving_->maximum_active == 1) running_[rows[0]].stats.preparation_ns += model_->preparation_ns() - prepared;
+    for (std::size_t index = 0; index < count; ++index) accept_token(result, running_[rows[index]], selected[index]);
+}
+
+auto Generator::prefill_chunk(GenerationStep& result, QueuedGeneration& request) -> void {
+    prefill_after_ = request.id;
+    const auto length = prefill_chunk_length(request);
+    const auto start_position = request.state->sequence_position();
+    auto input = std::span(request.prompt).subspan(start_position, length);
+    const bool final_chunk = start_position + length == request.prompt.size();
+    const auto started = Clock::now();
+    const auto prepared = model_->preparation_ns();
+    if (final_chunk && request.options.prefix_cache_bytes && model_->supports_sparse_rewind() &&
+        !uses_padded_prefill(model_) && !drafter_) {
+        // Keep a fallback checkpoint just before chat-template generation tags, which often shift on the next
+        // turn.
+        constexpr std::size_t REWIND_TAIL = 12;
+        if (length > REWIND_TAIL) {
+            require(model_->prefill(input.first(length - REWIND_TAIL), *request.state));
+            require(model_->mark_rewind_point(*request.state));
+            input = input.last(REWIND_TAIL);
+        } else if (start_position > 0) {
+            require(model_->mark_rewind_point(*request.state));
+        }
+    }
+    std::optional<std::int32_t> selected;
+    const bool deferred = final_chunk && serving_->deferred_tokens && !sampled(request.options);
+    if (final_chunk && sampled(request.options))
+        selected =
+            sample_token_from_logits(require(model_->forward(input, *request.state)), request.options, request.random);
+    else if (deferred)
+        pending_tokens_.push_back({request.id, require(model_->select_token(input, *request.state)), 0, started, true});
+    else if (final_chunk)
+        selected = require(model_->forward_token(input, *request.state,
+                                                 drafter_ && drafter_->drafter ? &request.draft_hidden : nullptr));
+    else if (uses_padded_prefill(model_)) {
+        const auto maximum =
+            prefill_bucket(model_, std::min(request.options.prefill_chunk_size, serving_->prefill_tokens_per_step));
+        const auto available = request.state->sequence_capacity() - start_position;
+        const auto execution_length = maximum <= available ? maximum : length;
+        std::vector<std::int32_t> padded(execution_length, options_.pad_id);
+        std::ranges::copy(input, padded.begin());
+        require(model_->prefill(padded, *request.state));
+        if (execution_length > length) require(model_->rewind(*request.state, start_position + length));
+    } else
+        require(model_->prefill(input, *request.state));
+    if (final_chunk && request.options.prefix_cache_bytes) {
+        require(model_->mark_rewind_point(*request.state));
+        request.last_rewind_mark = request.state->sequence_position();
+    }
+    result.prefill_ns = elapsed(started);
+    if (!deferred) request.stats.prefill_ns += result.prefill_ns;
+    request.stats.preparation_ns += model_->preparation_ns() - prepared;
+    if (selected) accept_token(result, request, *selected);
+}
+
+auto Generator::fail_serving(Error error) -> Error {
+    serving_failed_ = true;
+    serving_prefixes_.clear();
+    waiting_.clear();
+    running_.clear();
+    pending_tokens_.clear();
+    reserved_cache_tokens_ = 0;
+    return error;
+}
+
 auto Generator::step() -> Result<GenerationStep> {
     if (!serving_ || serving_failed_)
         return std::unexpected(
@@ -1433,390 +1823,46 @@ auto Generator::step() -> Result<GenerationStep> {
         GenerationStep result;
         result.events.reserve(serving_->maximum_active + 1);
         const auto preparation = model_->preparation_ns() + (drafter_ ? drafter_->preparation_ns() : 0);
-        const auto admit = [&] {
-            while (!waiting_.empty() && running_.size() < serving_->maximum_active &&
-                   waiting_.front().capacity <= serving_->cache_token_budget - reserved_cache_tokens_) {
-                auto& request = waiting_.front();
-                const auto chunk = std::min(request.options.prefill_chunk_size, serving_->prefill_tokens_per_step);
-                // A retained state fits as is, or (compact caches) can grow to the request's capacity.
-                const auto capacity_match = [&](const PrefixEntry& entry) {
-                    const auto retained = entry.state->sequence_capacity();
-                    const bool fits = retained == request.capacity ||
-                                      (serving_->compact_cache && retained > request.capacity &&
-                                       retained <= serving_->cache_token_budget - reserved_cache_tokens_);
-                    return std::pair{fits, serving_->compact_cache && retained < request.capacity};
-                };
-                std::size_t best_index = SIZE_MAX, best_common = 0;
-                const auto request_prefix = std::span(request.prompt).first(request.prompt.size() - 1);
-                for (std::size_t idx = 0; idx < serving_prefixes_.size(); ++idx) {
-                    const auto& entry = serving_prefixes_[idx];
-                    const auto [fits, can_grow] = capacity_match(entry);
-                    if (request.options.prefix_cache_bytes < entry.bytes || !(fits || can_grow) ||
-                        chunk != entry.chunk_size ||
-                        entry.crop_local_attention != !request.options.full_attention_cache)
-                        continue;
-                    auto common =
-                        common_prefix_tokens(entry.tokens, request_prefix, entry.image_tags, request.image_tags);
-                    common = model_->rewind_floor(*entry.state, common);
-                    if (common > 0 && (best_index == SIZE_MAX || common >= best_common)) {
-                        best_index = idx;
-                        best_common = common;
-                    } else if (serving_->maximum_active == 1 && best_index == SIZE_MAX && fits) {
-                        best_index = idx;
-                        best_common = 0;
-                    }
-                }
-                if (best_index != SIZE_MAX) {
-                    auto& entry = serving_prefixes_[best_index];
-                    const auto [fits, can_grow] = capacity_match(entry);
-                    auto& cached = *entry.state;
-                    auto common = best_common;
-                    bool reuse = fits;
-                    if (can_grow && common) {
-                        auto grown = model_->grow_state(cached, request.capacity);
-                        if (!grown && grown.error().code != ErrorCode::UNSUPPORTED) throw ops::Failure(grown.error());
-                        reuse = grown.has_value();
-                    }
-                    if (reuse) {
-                        auto rewound = model_->rewind(cached, common);
-                        // Some recurrent states can reuse only the allocation, not the prefix.
-                        if (!rewound && rewound.error().code == ErrorCode::UNSUPPORTED && common) {
-                            common = 0;
-                            rewound = model_->rewind(cached, 0);
-                        }
-                        if (rewound) {
-                            request.stats.reused_prompt_tokens = common;
-                            request.last_rewind_mark = common;
-                            request.capacity = cached.sequence_capacity();
-                            request.state = std::move(entry.state);
-                            serving_prefixes_.erase(serving_prefixes_.begin() +
-                                                    static_cast<std::ptrdiff_t>(best_index));
-                        } else if (rewound.error().code != ErrorCode::UNSUPPORTED) {
-                            throw ops::Failure(rewound.error());
-                        }
-                    }
-                }
-                if (serving_->maximum_active == 1 && !request.state) serving_prefixes_.clear();
-                if (!request.state) request.state = acquire_state(request.capacity);
-                if (!request.images.empty()) require(request.state->attach_embeddings(request.images));
-                model_->configure_state(
-                    *request.state, request.options.full_attention_cache,
-                    !request.images.empty() || should_capture_prefill(model_->accelerator(), request.prompt.size()));
-                running_.push_back(std::move(request));
-                reserved_cache_tokens_ += running_.back().capacity;
-                waiting_.pop_front();
-            }
-        };
-        const auto retire = [&] {
-            std::erase_if(running_, [&](auto& request) {
-                if (!request.completion_emitted) return false;
-                recycle_state(request.state, !request.images.empty());
-                reserved_cache_tokens_ -= request.capacity;
-                return true;
-            });
-        };
-        const auto complete = [&](QueuedGeneration& request) {
-            bool retain_prefix = true;
-            if (request.decode && request.state) {
-                const auto rewound = model_->rewind(
-                    *request.state, model_->rewind_floor(*request.state, request.decode->logical_position));
-                if (!rewound) {
-                    if (rewound.error().code != ErrorCode::UNSUPPORTED) throw ops::Failure(rewound.error());
-                    retain_prefix = false;
-                }
-            }
-            if (retain_prefix) retain_serving_prefix(request);
-            TextGeneration completed;
-            completed.generation = std::move(request.search).result();
-            completed.text = require(tokenizer_.decode(completed.generation.token_ids));
-            completed.stats = request.stats;
-            completed.stats.decode_tokens = completed.generation.decoder_steps - 1;
-            completed.stats.generation_ns = elapsed(request.enqueued);
-            request.completion_emitted = true;
-            return completed;
-        };
-        const auto emit_token = [&](QueuedGeneration& request, std::optional<std::int32_t> token,
-                                    std::span<const std::int32_t> history, bool finished) {
-            if (request.search.result().decoder_steps == 1)
-                request.stats.time_to_first_token_ns = elapsed(request.enqueued);
-            GenerationEvent event{request.id, {}, {}};
-            event.token = token;
-            if (request.options.stream_text)
-                event.text = require(tokenizer_.decode_delta(history, request.streamed_text, finished));
-            if (finished && (!request.decode || request.decode->pending.empty())) event.completed = complete(request);
-            result.events.push_back(std::move(event));
-        };
-        const auto accept_scores = [&](QueuedGeneration& request, TokenScores scores) {
-            const auto previous = request.search.result().token_ids.size();
-            require(request.search.accept(scores));
-            emit_token(request,
-                       request.search.result().token_ids.size() > previous
-                           ? std::optional<std::int32_t>(request.search.token())
-                           : std::nullopt,
-                       request.search.result().token_ids, request.search.finished());
-        };
-        const auto accept = [&](QueuedGeneration& request, std::int32_t token) {
-            constexpr std::size_t DECODE_REWIND_INTERVAL = 512;
-            if (!request.decode && request.state && request.options.prefix_cache_bytes &&
-                model_->supports_sparse_rewind() &&
-                request.state->sequence_position() >= request.last_rewind_mark + DECODE_REWIND_INTERVAL) {
-                require(model_->mark_rewind_point(*request.state));
-                request.last_rewind_mark = request.state->sequence_position();
-            }
-            accept_scores(request, TokenScores{{}, ScoreKind::LOGITS, token});
-        };
-        admit();
-        // Deferred tokens selected by the previous call are complete once the caller has awaited the device.
-        for (auto& pending : std::exchange(pending_tokens_, {})) {
-            const auto request = std::ranges::find(running_, pending.id, &QueuedGeneration::id);
-            if (request == running_.end()) continue;
-            const auto token = require(std::as_const(pending.selected).data<std::int32_t>())[pending.index];
-            if (token < 0) throw ops::Failure({ErrorCode::RUNTIME, "Gemma 4 returned invalid token scores"});
-            (pending.prefill ? request->stats.prefill_ns : request->stats.decode_ns) += elapsed(pending.started);
-            accept(*request, token);
-        }
-        retire();
-        admit();
-        const auto next_prefill = [&] {
-            auto prefill = running_.end();
-            for (auto candidate = running_.begin(); candidate != running_.end(); ++candidate) {
-                if (candidate->search.result().decoder_steps) continue;
-                if (prefill == running_.end()) prefill = candidate;
-                if (candidate->id > prefill_after_) {
-                    prefill = candidate;
-                    break;
-                }
-            }
-            return prefill;
-        };
-        const auto chunk_length = [&](const QueuedGeneration& request) {
-            const auto remaining = request.prompt.size() - request.state->sequence_position();
-            const auto maximum =
-                prefill_bucket(model_, std::min(request.options.prefill_chunk_size, serving_->prefill_tokens_per_step));
-            if (!prefill_warmed_ || !uses_padded_prefill(model_)) return std::min(remaining, maximum);
-            if (remaining == 1) return remaining;
-            return std::min(remaining - 1, maximum);
-        };
+        admit_waiting();
+        accept_pending_tokens(result);
+        retire_completed();
+        admit_waiting();
         // Captured steps reuse their output buffers, and deferred selections are read only on the next call, so a
         // deferred step submits one selection: a final prefill chunk takes the step and decoding resumes next call.
         const auto upcoming = next_prefill();
         const bool prefill_selects =
-            serving_->deferred_tokens && upcoming != running_.end() &&
-            upcoming->state->sequence_position() + chunk_length(*upcoming) == upcoming->prompt.size();
-        std::array<std::int32_t, 16> tokens{};
-        std::array<model::LanguageModelState*, 16> states{};
-        std::array<std::size_t, 16> rows{};
+            serving_->deferred_tokens && upcoming != running_.end() && final_prefill_chunk(*upcoming);
+        std::array<std::size_t, 16> batch{};
         std::size_t count = 0;
         for (std::size_t row = 0; row < running_.size() && !prefill_selects; ++row) {
             auto& request = running_[row];
             if (!request.search.result().decoder_steps || request.completion_emitted) continue;
-            // Sampled requests take the plain host path: the fast paths below select greedily on the device.
-            if (sampled(request.options)) {
-                const auto started = Clock::now();
-                const auto prepared = model_->preparation_ns();
-                const std::array input{request.search.token()};
-                const auto logits = require(model_->forward(input, *request.state));
-                const auto token = sample_token(*model_, logits, request.options, request.random);
-                const auto decode_ns = elapsed(started);
-                request.stats.decode_ns += decode_ns;
-                request.stats.preparation_ns += model_->preparation_ns() - prepared;
-                result.decode_ns += decode_ns;
-                accept(request, token);
-                continue;
-            }
-            if (drafter_) {
-                const auto started = Clock::now();
-                const auto prepared = model_->preparation_ns() + drafter_->preparation_ns();
-                const auto previous = request.search.result().token_ids.size();
-                SpeculativeStats step_stats;
-                const auto step_result =
-                    require(drafter_->step(*model_, *request.state, request.draft_hidden, request.search,
-                                           request.prompt, draft_tokens_, &step_stats));
-                request.stats.draft_ns += step_stats.draft_ns;
-                request.stats.verify_ns += step_stats.verify_ns;
-                request.stats.draft_tokens += step_stats.draft_tokens;
-                request.stats.accepted_draft_tokens += step_stats.accepted_draft_tokens;
-                request.stats.verification_steps += step_stats.verification_steps;
-                const auto decode_ns = elapsed(started);
-                request.stats.decode_ns += decode_ns;
-                request.stats.preparation_ns += model_->preparation_ns() + drafter_->preparation_ns() - prepared;
-                result.decode_ns += decode_ns;
-                const auto history = std::span(request.search.result().token_ids);
-                auto visible = previous;
-                for (std::size_t index = 0; index < step_result.tokens.size(); ++index) {
-                    const auto chosen = step_result.tokens[index];
-                    std::optional<std::int32_t> emitted;
-                    if (visible < history.size() && history[visible] == chosen) {
-                        emitted = chosen;
-                        ++visible;
-                    }
-                    emit_token(request, emitted, history.first(visible),
-                               request.search.finished() && index + 1 == step_result.tokens.size());
-                }
-                continue;
-            }
-            if (serving_->maximum_active == 1 && !serving_->deferred_tokens && serving_->decode_ahead_tokens > 1 &&
-                model_->supports_device_tokens()) {
-                const auto started = Clock::now();
-                const auto prepared = model_->preparation_ns();
-                if (!request.decode) {
-                    const std::array initial{request.search.token()};
-                    request.decode.emplace();
-                    request.decode->token = require(
-                        tensor::Tensor::from_host({1}, std::span<const std::int32_t>(initial), model_->device()));
-                    request.decode->submitted = request.search.result().decoder_steps;
-                    request.decode->logical_position = request.state->sequence_position();
-                    request.decode->started = started;
-                }
-                auto& decode = *request.decode;
-                const bool poll = started >= decode.next_poll;
-                if (poll) decode.next_poll = started + std::chrono::microseconds(50);
-                while (poll && !decode.pending.empty() && require(decode.pending.front().transfer->ready())) {
-                    auto pending = std::move(decode.pending.front());
-                    decode.pending.pop_front();
-                    if (request.search.finished()) continue;
-                    const auto bytes = require(pending.transfer->bytes());
-                    if (bytes.size() != sizeof(std::int32_t))
-                        throw ops::Failure({ErrorCode::RUNTIME, "invalid asynchronous token readback size"});
-                    std::int32_t token = -1;
-                    std::memcpy(&token, bytes.data(), sizeof(token));
-                    if (token < 0) throw ops::Failure({ErrorCode::RUNTIME, "Gemma 4 returned invalid token scores"});
-                    decode.logical_position = pending.position;
-                    request.stats.decode_ns = elapsed(decode.started);
-                    accept(request, token);
-                }
-                if (request.search.finished() && decode.pending.empty() && !request.completion_emitted) {
-                    GenerationEvent event{request.id, {}, {}};
-                    event.completed = complete(request);
-                    result.events.push_back(std::move(event));
-                }
-                const auto maximum = request.options.maximum_new_tokens
-                                         ? request.options.maximum_new_tokens
-                                         : config_["decode"]["maximum_new_tokens"].as<std::size_t>();
-                while (!request.search.finished() && decode.pending.size() < serving_->decode_ahead_tokens &&
-                       decode.submitted < maximum) {
-                    decode.token = require(model_->forward_device_token(decode.token, *request.state));
-                    decode.pending.push_back({require(decode.token.readback()), request.state->sequence_position()});
-                    ++decode.submitted;
-                    ++request.stats.decode_submitted_tokens;
-                    request.stats.decode_queue_peak = std::max(request.stats.decode_queue_peak, decode.pending.size());
-                }
-                request.stats.preparation_ns += model_->preparation_ns() - prepared;
-                result.decode_ns += elapsed(started);
-                continue;
-            }
-            tokens[count] = request.search.token();
-            states[count] = request.state.get();
-            rows[count++] = row;
-        }
-        if (count && serving_->deferred_tokens) {
-            const auto started = Clock::now();
-            const auto prepared = model_->preparation_ns();
-            const auto selected = count == 1 ? require(model_->select_token(std::span(tokens).first(1), *states[0]))
-                                             : require(model_->select_batch_tokens(std::span(tokens).first(count),
-                                                                                   std::span(states).first(count)));
-            for (std::size_t index = 0; index < count; ++index)
-                pending_tokens_.push_back({running_[rows[index]].id, selected, index, started, false});
-            result.decode_ns = elapsed(started);
-            if (serving_->maximum_active == 1)
-                running_[rows[0]].stats.preparation_ns += model_->preparation_ns() - prepared;
-        } else if (count) {
-            const auto started = Clock::now();
-            const auto prepared = model_->preparation_ns();
-            std::vector<std::int32_t> selected;
-            if (count == 1)
-                selected.push_back(require(model_->forward_token(std::span(tokens).first(1), *states[0])));
+            if (sampled(request.options))
+                decode_sampled(result, request);
+            else if (drafter_)
+                decode_speculative(result, request);
+            else if (uses_device_chained_decode())
+                decode_device_chained(result, request);
             else
-                selected = require(
-                    model_->forward_batch_tokens(std::span(tokens).first(count), std::span(states).first(count)));
-            result.decode_ns = elapsed(started);
-            for (std::size_t index = 0; index < count; ++index)
-                running_[rows[index]].stats.decode_ns += result.decode_ns;
-            if (serving_->maximum_active == 1)
-                running_[rows[0]].stats.preparation_ns += model_->preparation_ns() - prepared;
-            for (std::size_t index = 0; index < count; ++index) accept(running_[rows[index]], selected[index]);
+                batch[count++] = row;
         }
-        retire();
-        admit();
+        if (count) decode_batch(result, std::span(batch).first(count));
+        retire_completed();
+        admit_waiting();
         const auto prefill = next_prefill();
         const bool second_selection =
-            serving_->deferred_tokens && count && prefill != running_.end() &&
-            prefill->state->sequence_position() + chunk_length(*prefill) == prefill->prompt.size();
-        if (prefill != running_.end() && !second_selection) {
-            auto& request = *prefill;
-            prefill_after_ = request.id;
-            const auto length = chunk_length(request);
-            const auto start_position = request.state->sequence_position();
-            auto input = std::span(request.prompt).subspan(start_position, length);
-            const bool final_chunk = start_position + length == request.prompt.size();
-            const auto started = Clock::now();
-            const auto prepared = model_->preparation_ns();
-            if (final_chunk && request.options.prefix_cache_bytes && model_->supports_sparse_rewind() &&
-                !uses_padded_prefill(model_) && !drafter_) {
-                // Keep a fallback checkpoint just before chat-template generation tags, which often shift on the next
-                // turn.
-                constexpr std::size_t REWIND_TAIL = 12;
-                if (length > REWIND_TAIL) {
-                    require(model_->prefill(input.first(length - REWIND_TAIL), *request.state));
-                    require(model_->mark_rewind_point(*request.state));
-                    input = input.last(REWIND_TAIL);
-                } else if (start_position > 0) {
-                    require(model_->mark_rewind_point(*request.state));
-                }
-            }
-            std::optional<std::int32_t> selected;
-            const bool deferred = final_chunk && serving_->deferred_tokens && !sampled(request.options);
-            if (final_chunk && sampled(request.options))
-                selected = sample_token(*model_, require(model_->forward(input, *request.state)), request.options,
-                                        request.random);
-            else if (deferred)
-                pending_tokens_.push_back(
-                    {request.id, require(model_->select_token(input, *request.state)), 0, started, true});
-            else if (final_chunk)
-                selected = require(model_->forward_token(
-                    input, *request.state, drafter_ && drafter_->drafter ? &request.draft_hidden : nullptr));
-            else if (uses_padded_prefill(model_)) {
-                const auto maximum = prefill_bucket(
-                    model_, std::min(request.options.prefill_chunk_size, serving_->prefill_tokens_per_step));
-                const auto available = request.state->sequence_capacity() - start_position;
-                const auto execution_length = maximum <= available ? maximum : length;
-                std::vector<std::int32_t> padded(execution_length, options_.pad_id);
-                std::ranges::copy(input, padded.begin());
-                require(model_->prefill(padded, *request.state));
-                if (execution_length > length) require(model_->rewind(*request.state, start_position + length));
-            } else
-                require(model_->prefill(input, *request.state));
-            if (final_chunk && request.options.prefix_cache_bytes) {
-                require(model_->mark_rewind_point(*request.state));
-                request.last_rewind_mark = request.state->sequence_position();
-            }
-            result.prefill_ns = elapsed(started);
-            if (!deferred) request.stats.prefill_ns += result.prefill_ns;
-            request.stats.preparation_ns += model_->preparation_ns() - prepared;
-            if (selected) accept(request, *selected);
-        }
-        retire();
+            serving_->deferred_tokens && count && prefill != running_.end() && final_prefill_chunk(*prefill);
+        if (prefill != running_.end() && !second_selection) prefill_chunk(result, *prefill);
+        retire_completed();
         result.active_requests = running_.size();
         result.waiting_requests = waiting_.size();
         result.reserved_cache_tokens = reserved_cache_tokens_;
         result.preparation_ns = model_->preparation_ns() + (drafter_ ? drafter_->preparation_ns() : 0) - preparation;
         return result;
     } catch (const ops::Failure& error) {
-        serving_failed_ = true;
-        serving_prefixes_.clear();
-        waiting_.clear();
-        running_.clear();
-        pending_tokens_.clear();
-        reserved_cache_tokens_ = 0;
-        return std::unexpected(error.error());
+        return std::unexpected(fail_serving(error.error()));
     } catch (const std::exception& error) {
-        serving_failed_ = true;
-        serving_prefixes_.clear();
-        waiting_.clear();
-        running_.clear();
-        pending_tokens_.clear();
-        reserved_cache_tokens_ = 0;
-        return std::unexpected(Error{ErrorCode::RUNTIME, error.what()});
+        return std::unexpected(fail_serving(Error{ErrorCode::RUNTIME, error.what()}));
     }
 }
 } // namespace kidi::inference

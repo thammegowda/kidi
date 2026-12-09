@@ -4,10 +4,37 @@ import {access, readdir, readFile} from 'node:fs/promises';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
+import {runInNewContext} from 'node:vm';
 import {load} from '../../kidi-ui/libs/js-yaml/js-yaml.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const WEB_DIR = path.join(ROOT, 'kidi-agent/web');
+
+test('generation progress updates preserve elapsed time and tool execution starts a new timer', async () => {
+  const source = await readFile(path.join(WEB_DIR, 'app.js'), 'utf8');
+  const phase = {textContent: '', classList: {add() {}, remove() {}}};
+  let now = 0;
+  const context = {
+    document: {getElementById: () => phase},
+    performance: {now: () => now},
+    setInterval: () => 1,
+    clearInterval() {},
+  };
+  runInNewContext(source.slice(source.indexOf('const phase ='), source.indexOf('function banner(')), context);
+  context.showPhase('Thinking', true);
+  now = 300000;
+  context.showPhase('Generating tool call (1024 bytes generated)', true);
+  assert.equal(phase.textContent, 'Generating tool call (1024 bytes generated) 300.0s');
+  now += 1000;
+  context.showPhase('Generating tool call (2048 bytes generated)', true);
+  assert.equal(phase.textContent, 'Generating tool call (2048 bytes generated) 301.0s');
+  context.showPhase('write_file', true, true);
+  assert.equal(phase.textContent, 'write_file 0.0s');
+  context.showPhase('', false);
+  now += 1000;
+  context.showPhase('Thinking', true);
+  assert.equal(phase.textContent, 'Thinking 0.0s');
+});
 
 async function readManifest() {
   const raw = await readFile(path.join(WEB_DIR, 'assets.txt'), 'utf8');

@@ -346,6 +346,19 @@ struct Context::Impl {
             invalid(!floating(input.dtype()) || input.dimensions() == 0 || !input.numel() ||
                         input.size(-1) > INT32_MAX || input.numel() > UINT32_MAX,
                     "greedy selection expects nonempty FP32 rows within indexing bounds");
+        if (spec.operation == Operation::SAMPLE_TOKEN) {
+            const float top_p =
+                spec.attributes.size() == 2 ? std::bit_cast<float>(static_cast<std::int32_t>(spec.attributes[1])) : 0.F;
+            invalid(
+                inputs.size() != 2 || !floating(input.dtype()) || input.dimensions() == 0 || !input.numel() ||
+                    input.size(-1) > INT32_MAX || input.numel() > UINT32_MAX ||
+                    inputs[1].dtype() != tensor::DType::F32 || inputs[1].numel() != input.numel() / input.size(-1) ||
+                    spec.attributes.size() != 2 || spec.attributes[0] <= 0 || spec.attributes[0] > 64 ||
+                    !std::isfinite(spec.epsilon) || spec.epsilon <= 0.F || !std::isfinite(top_p) || top_p <= 0.F ||
+                    top_p > 1.F,
+                "device token sampling expects logits, per-row uniform F32 draws, top_k in 1..64, top_p in (0, 1] and "
+                "temperature > 0");
+        }
         if (spec.operation == Operation::BLOCK_SCALED_LINEAR) {
             invalid(
                 spec.attributes.size() != 7 || inputs.size() < 3 || spec.attributes[3] < 0 || spec.attributes[3] > 2,
@@ -822,6 +835,11 @@ auto Context::greedy_token(const Tensor& logits, TokenOutput output) -> Tensor {
     const std::array<std::int64_t, 1> attributes{static_cast<std::int64_t>(output)};
     return impl_->run({Operation::GREEDY_TOKEN, attributes, tensor::DType::I32}, {&logits});
 }
+auto Context::sample_token(const Tensor& logits, const Tensor& uniform, const Sampling& sampling) -> Tensor {
+    const std::array<std::int64_t, 2> attributes{sampling.top_k, std::bit_cast<std::int32_t>(sampling.top_p)};
+    return impl_->run({Operation::SAMPLE_TOKEN, attributes, tensor::DType::I32, sampling.temperature},
+                      {&logits, &uniform});
+}
 auto Context::markov_draft(const Tensor& context_rows, const Tensor& base_logits, const Tensor& fold_bias,
                            const Tensor& fold_values, const Tensor& fold_scales, const Tensor& recurrent,
                            const Tensor& markov_table, const Tensor& anchor, std::int64_t vocabulary) -> Tensor {
@@ -973,7 +991,8 @@ auto Context::scaled_dot_product_attention(const Tensor& query, const Tensor& ke
         return impl_->run({Operation::ATTENTION, attributes, query.dtype()}, {&query, &key, &value, &mask});
     return impl_->run({Operation::ATTENTION, attributes, query.dtype()}, {&query, &key, &value});
 }
-auto Context::linear(const Tensor& input, const Tensor& weight, const Tensor& bias, bool transpose_weight) -> Tensor {
+auto Context::linear(const Tensor& input, const Tensor& weight, const Tensor& bias, bool transpose_weight,
+                     std::optional<tensor::DType> output_dtype) -> Tensor {
     if (transpose_weight && !bias.defined() && !impl_->packed_weights.empty()) {
         const auto found = impl_->packed_weights.find(weight.storage_identity());
         const bool single_row = input.dimensions() > 0 && input.numel() == input.size(-1);
@@ -1008,9 +1027,10 @@ auto Context::linear(const Tensor& input, const Tensor& weight, const Tensor& bi
     }
     const auto activation = weight.dtype() == tensor::DType::BF16 ? cast(input, tensor::DType::BF16) : input;
     const std::array<std::int64_t, 1> attributes{transpose_weight};
-    const auto dtype = impl_->activation_dtype == tensor::DType::BF16 && weight.dtype() == tensor::DType::BF16
-                           ? tensor::DType::BF16
-                           : tensor::DType::F32;
+    const auto default_dtype = impl_->activation_dtype == tensor::DType::BF16 && weight.dtype() == tensor::DType::BF16
+                                   ? tensor::DType::BF16
+                                   : tensor::DType::F32;
+    const auto dtype = output_dtype.value_or(default_dtype);
     if (!bias.defined()) return impl_->run({Operation::LINEAR, attributes, dtype}, {&activation, &weight});
     return impl_->run({Operation::LINEAR, attributes, dtype}, {&activation, &weight, &bias});
 }

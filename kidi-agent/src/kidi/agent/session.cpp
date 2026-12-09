@@ -396,6 +396,9 @@ struct AgentSession::Impl {
     }
 
     auto build_provider(chat::ChatClientOptions chat, bool show_busy) -> Result<Provider> {
+        chat.on_progress = [this](std::string_view phase, std::size_t bytes) {
+            busy(std::string(phase) + " (" + std::to_string(bytes) + " bytes generated)");
+        };
         if (view.stream)
             chat.on_delta = [this](std::string_view text, bool thinking) {
                 auto& seen = thinking ? streamed_reasoning : streamed_content;

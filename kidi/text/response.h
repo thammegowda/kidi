@@ -17,6 +17,7 @@ struct ToolCall {
 struct AssistantResponse {
     std::string reasoning, content;
     std::vector<ToolCall> tool_calls;
+    bool pending_tool_call = false;
 };
 
 struct ResponseDelta {

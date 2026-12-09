@@ -43,14 +43,17 @@ public:
     auto chunk(ChatJson delta, ChatJson finish_reason = nullptr) -> ChatJson {
         return chat_chunk(id_, model_, created_, std::move(delta), std::move(finish_reason));
     }
-    auto flush(const text::ResponseDelta& diff, const text::AssistantResponse& full) -> bool {
-        if (diff.empty()) return true;
+    auto flush(const text::ResponseDelta& diff, const text::AssistantResponse& full, ChatJson progress = nullptr)
+        -> bool {
+        if (diff.empty() && progress.is_null()) return true;
         ChatJson delta = ChatJson::object();
         if (!diff.reasoning.empty()) delta["reasoning_content"] = diff.reasoning;
         if (!diff.content.empty()) delta["content"] = diff.content;
         if (!diff.tool_calls.empty())
             delta["tool_calls"] = chat_tool_calls(full.tool_calls, diff.first_tool_call, "call_" + id_);
-        return send(chunk(std::move(delta)));
+        auto payload = chunk(std::move(delta));
+        if (!progress.is_null()) payload["kidi_progress"] = std::move(progress);
+        return send(payload);
     }
 
 private:
@@ -113,26 +116,49 @@ auto mount_chat_routes(liteapp::HttpServer& server, ChatEngine& engine, RouteOpt
                 text::AssistantResponseStream stream;
                 bool connected = true;
                 auto heartbeat = Clock::now();
-                auto result = engine.run({.enqueue = enqueue(request),
-                                          .cancelled =
-                                              [&] {
-                                                  const auto now = Clock::now();
-                                                  if (now - heartbeat >= std::chrono::seconds(1)) {
-                                                      heartbeat = now;
-                                                      connected = write(": keep-alive\n\n");
-                                                  }
-                                                  return !connected;
-                                              },
-                                          .on_text =
-                                              [&](std::string_view delta) {
-                                                  const auto diff = stream.append(delta);
-                                                  connected = out.flush(diff, stream.response());
-                                                  return connected;
-                                              },
-                                          .release_workspaces = false});
+                auto progress_at = Clock::now();
+                std::size_t generated_bytes = 0;
+                std::string phase;
+                auto result =
+                    engine.run({.enqueue = enqueue(request),
+                                .cancelled =
+                                    [&] {
+                                        const auto now = Clock::now();
+                                        if (now - heartbeat >= std::chrono::seconds(1)) {
+                                            heartbeat = now;
+                                            connected = write(": keep-alive\n\n");
+                                        }
+                                        return !connected;
+                                    },
+                                .on_text =
+                                    [&](std::string_view delta) {
+                                        generated_bytes += delta.size();
+                                        const auto diff = stream.append(delta);
+                                        const auto& full = stream.response();
+                                        auto next_phase = phase;
+                                        if (full.pending_tool_call || !diff.tool_calls.empty())
+                                            next_phase = "Generating tool call";
+                                        else if (!diff.content.empty())
+                                            next_phase = "Answering";
+                                        else if (!diff.reasoning.empty())
+                                            next_phase = "Thinking";
+                                        const auto now = Clock::now();
+                                        ChatJson progress = nullptr;
+                                        if (next_phase != phase || now - progress_at >= std::chrono::seconds(1)) {
+                                            phase = std::move(next_phase);
+                                            progress_at = now;
+                                            progress = {{"phase", phase.empty() ? "Generating" : phase},
+                                                        {"generated_bytes", generated_bytes}};
+                                        }
+                                        connected = out.flush(diff, full, std::move(progress));
+                                        return connected;
+                                    },
+                                .release_workspaces = false});
                 if (!connected) return false;
                 if (!result) return out.send(chat_error(result.error())) && write("data: [DONE]\n\n");
-                const auto tail_diff = stream.finish(result->text);
+                // Truncated output stays incomplete so an unfinished tool call is not streamed as raw content.
+                const auto tail_diff =
+                    result->generation.truncated ? stream.append({}) : stream.finish(result->text);
                 if (!out.flush(tail_diff, stream.response()) ||
                     !out.send(out.chunk(ChatJson::object(), chat_finish_reason(stream.response(), *result))))
                     return false;

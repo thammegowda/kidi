@@ -71,6 +71,11 @@ line editing, task history, multiline paste, and Alt-Enter or Ctrl-J for a new l
 and `TERM=dumb` use plain line input; `-p` runs one task. `--color auto|always|never` controls styling (`auto` respects
 `NO_COLOR`; without color, replies are printed as raw Markdown).
 
+During generation, the terminal and Web UI show the current phase and a live generated-byte count, including
+while the model is building a tool call such as a large `write_file`. Generating a tool call does not execute it;
+the complete call still goes through validation and permissions. The count measures output bytes, not tokens or
+percent complete.
+
 | Command | Action |
 | --- | --- |
 | `/help` | List commands |
@@ -251,6 +256,10 @@ the configured temperature, and compaction summaries are always greedy. `reasoni
 request (`--reasoning-effort` overrides it; summaries use `none`). Inkling-2 thinks at `high` when it is unset and can
 deliberate past the reply limit before acting, so the embedded config uses `medium`. `--max-tokens` (default 16384)
 limits one reply, including reasoning and tool arguments such as a whole file passed to `write_file`.
+
+The default tools prompt asks for a minimal working skeleton followed by small, testable edits, rather than one
+large application-sized write. This is model guidance, not a hard time limit. Use `--reasoning-effort low` to request
+less planning; lowering `--max-tokens` does not split work automatically and can truncate an unfinished tool call.
 
 ### MCP servers
 

@@ -135,4 +135,31 @@ TEST(ResponseTest, ResponseStreamDeltas) {
     EXPECT_EQ(trailing.response().content, "hello <");
 }
 
+TEST(ResponseTest, ReportsToolGenerationBeforeArgumentsAreComplete) {
+    for (const auto& opening :
+         {std::string("<|message_model|>write_file<|content_invoke_tool_json|>{\"args\":{\"content\":\""),
+          std::string("<tool_call>{\"name\":\"write_file\",\"arguments\":{\"content\":\""),
+          std::string("<tool_call><function=write_file><parameter=content>"),
+          std::string("<|tool_call>call:write_file{content:<|\"|>")}) {
+        kidi::text::AssistantResponseStream stream;
+        stream.append(opening);
+        EXPECT_TRUE(stream.response().pending_tool_call) << opening;
+        EXPECT_TRUE(stream.response().tool_calls.empty());
+        const auto diff = stream.append("still generating a large file");
+        EXPECT_TRUE(diff.empty()) << "Incomplete arguments must not become executable calls or answer text";
+        EXPECT_TRUE(stream.response().pending_tool_call);
+        EXPECT_TRUE(stream.append({}).empty()) << "A token-limit cut flushes without leaking partial arguments";
+        stream.finish(opening + "still generating a large file");
+        EXPECT_FALSE(stream.response().pending_tool_call);
+    }
+
+    kidi::text::AssistantResponseStream stream;
+    stream.append("<tool_call>{\"name\":\"write_file\",\"arguments\":{\"content\":\"done\"}}");
+    EXPECT_TRUE(stream.response().pending_tool_call);
+    stream.append("</tool_call>");
+    EXPECT_FALSE(stream.response().pending_tool_call);
+    ASSERT_EQ(stream.response().tool_calls.size(), 1);
+    EXPECT_EQ(stream.response().tool_calls.front().arguments["content"], "done");
+}
+
 } // namespace

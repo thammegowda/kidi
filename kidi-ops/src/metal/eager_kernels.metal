@@ -1,37 +1,12 @@
-#include <metal_stdlib>
-using namespace metal;
-template <typename T>
-struct Vec4 {
-    using type = float4;
-};
-template <>
-struct Vec4<bfloat> {
-    using type = bfloat4;
-};
-template <typename T>
-inline float4 load4(device const T* p) {
-    return float4(*reinterpret_cast<const device typename Vec4<T>::type*>(p));
-}
-template <typename T>
-inline void store4(device T* p, float4 v) {
-    *reinterpret_cast<device typename Vec4<T>::type*>(p) = typename Vec4<T>::type(v);
-}
-struct Geometry { uint count, width, other, heads, mode; float epsilon, gate_cap, up_cap; };
-struct Quantization { uint count; float scale; };
+// common.metal is prepended (load4/store4, constants).
 struct Candidate { float value; int token; };
-struct Selection { uint width, parts, final; };
-struct AudioGeometry {
-    uint count, input_length, input_channels, output_length, output_channels;
-    int kernel_size, stride, padding, dilation;
-    uint snake;
-};
 inline float snake_value(float value, float alpha) {
     if (abs(alpha) < 1e-9f) return value;
     float sine = precise::sin(alpha * value);
     return value + precise::divide(sine * sine, alpha + 1e-9f);
 }
 kernel void greedy_token(device const float* input [[buffer(0)]], device Candidate* candidates [[buffer(1)]],
-                         device int* output [[buffer(2)]], constant Selection& geometry [[buffer(3)]],
+                         device int* output [[buffer(2)]], constant GreedyGeometry& geometry [[buffer(3)]],
                          uint2 group [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]) {
     threadgroup float values[8];
@@ -68,20 +43,182 @@ kernel void greedy_token(device const float* input [[buffer(0)]], device Candida
         }
     }
 }
+
+// 256-thread (8-simdgroup) deterministic argmax reduction (largest value, smallest token index on ties).
+// Returns the winning candidate on lane 0 of simdgroup 0 (broadcast via `out_winner` when needed).
+inline Candidate tg_argmax_256(float best_v, int best_t, threadgroup float (&s_val)[8], threadgroup int (&s_tok)[8],
+                               uint lane, uint simd) {
+    const float wmax = simd_max(best_v);
+    const int wtok = simd_min(best_v == wmax ? best_t : INT_MAX);
+    if (lane == 0u) {
+        s_val[simd] = wmax;
+        s_tok[simd] = wtok;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u) {
+        const float v = lane < 8u ? s_val[lane] : -INFINITY;
+        const int t = lane < 8u ? s_tok[lane] : INT_MAX;
+        const float gmax = simd_max(v);
+        return Candidate{gmax, simd_min(v == gmax ? t : INT_MAX)};
+    }
+    return Candidate{-INFINITY, INT_MAX};
+}
+
+// Stage 1 of GPU top-k/top-p/temperature sampling: extracts each 2048-element chunk's top_k finite candidates.
+template <typename In>
+kernel void sample_top_k_part_impl(device const In* input [[buffer(0)]], device Candidate* candidates [[buffer(1)]],
+                                   constant SampleGeometry& geom [[buffer(2)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float s_val[8];
+    threadgroup int s_tok[8];
+    threadgroup int win_tok_shared;
+    const uint begin = group.x * 2048u;
+    const uint end = min(geom.width, begin + 2048u);
+    const ulong row_base = ulong(group.y) * geom.width;
+    float vals[8];
+    int toks[8];
+#pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        const uint col = begin + i * 256u + tid;
+        const float v = col < end ? float(input[row_base + col]) : -INFINITY;
+        const bool ok = col < end && isfinite(v);
+        vals[i] = ok ? v : -INFINITY;
+        toks[i] = ok ? int(col) : INT_MAX;
+    }
+    const ulong out_base = (ulong(group.y) * geom.parts + group.x) * geom.top_k;
+    for (uint r = 0u; r < geom.top_k; ++r) {
+        float best_v = -INFINITY;
+        int best_t = INT_MAX;
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            if (vals[i] > best_v || (vals[i] == best_v && toks[i] < best_t)) {
+                best_v = vals[i];
+                best_t = toks[i];
+            }
+        }
+        const Candidate win = tg_argmax_256(best_v, best_t, s_val, s_tok, lane, simd);
+        if (simd == 0u && lane == 0u) {
+            candidates[out_base + r] = win;
+            win_tok_shared = win.token;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int winner = win_tok_shared;
+        if (winner != INT_MAX) {
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                if (toks[i] == winner) {
+                    vals[i] = -INFINITY;
+                    toks[i] = INT_MAX;
+                }
+            }
+        }
+    }
+}
+template [[host_name("sample_top_k_part")]] kernel void sample_top_k_part_impl<float>(
+    device const float*, device Candidate*, constant SampleGeometry&, uint2, uint, uint, uint);
+template [[host_name("sample_top_k_part_bf16")]] kernel void sample_top_k_part_impl<bfloat>(
+    device const bfloat*, device Candidate*, constant SampleGeometry&, uint2, uint, uint, uint);
+
+// Stage 2 of GPU top-k/top-p/temperature sampling: merges per-chunk top_k candidates, applies temperature + top_p,
+// and draws one token per row using `uniform[row]` in [0, 1).
+kernel void sample_top_k_final(device const Candidate* candidates [[buffer(0)]],
+                               device const float* uniform [[buffer(1)]],
+                               device int* output [[buffer(2)]],
+                               constant SampleGeometry& geom [[buffer(3)]],
+                               uint row [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float s_val[8];
+    threadgroup int s_tok[8];
+    threadgroup float top_vals[64];
+    threadgroup int top_toks[64];
+    const uint total_cand = geom.parts * geom.top_k;
+    const ulong cand_base = ulong(row) * total_cand;
+    float prev_val = INFINITY;
+    int prev_tok = -1;
+    for (uint r = 0u; r < geom.top_k; ++r) {
+        float best_v = -INFINITY;
+        int best_t = INT_MAX;
+        for (uint i = tid; i < total_cand; i += 256u) {
+            const Candidate c = candidates[cand_base + i];
+            if (c.token == INT_MAX || !isfinite(c.value)) continue;
+            if (c.value < prev_val || (c.value == prev_val && c.token > prev_tok)) {
+                if (c.value > best_v || (c.value == best_v && c.token < best_t)) {
+                    best_v = c.value;
+                    best_t = c.token;
+                }
+            }
+        }
+        const Candidate win = tg_argmax_256(best_v, best_t, s_val, s_tok, lane, simd);
+        if (simd == 0u && lane == 0u) {
+            top_vals[r] = win.value;
+            top_toks[r] = win.token;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prev_val = top_vals[r];
+        prev_tok = top_toks[r];
+        if (prev_tok == INT_MAX) break;
+    }
+    if (tid == 0u) {
+        const float best = top_vals[0];
+        if (!isfinite(best) || top_toks[0] == INT_MAX) {
+            output[row] = -1;
+            return;
+        }
+        float weights[64];
+        float total = 0.0f;
+        uint count = 0u;
+        for (uint r = 0u; r < geom.top_k; ++r) {
+            if (!isfinite(top_vals[r]) || top_toks[r] == INT_MAX) break;
+            const float scaled = (top_vals[r] - best) / geom.temperature;
+            if (scaled <= -30.0f) break;
+            const float w = precise::exp(scaled);
+            weights[count] = w;
+            top_toks[count] = top_toks[r];
+            total += w;
+            ++count;
+        }
+        if (count == 0u || !(total > 0.0f)) {
+            output[row] = -1;
+            return;
+        }
+        if (geom.top_p < 1.0f) {
+            float kept = 0.0f;
+            uint kept_count = 0u;
+            while (kept_count < count && (kept_count == 0u || kept < geom.top_p * total)) kept += weights[kept_count++];
+            count = kept_count;
+            total = kept;
+        }
+        float draw = clamp(uniform[row], 0.0f, 0.99999994f) * total;
+        int chosen = top_toks[count - 1u];
+        for (uint r = 0u; r < count; ++r) {
+            draw -= weights[r];
+            if (draw < 0.0f) {
+                chosen = top_toks[r];
+                break;
+            }
+        }
+        output[row] = chosen;
+    }
+}
 kernel void round_to_half(device const float* input [[buffer(0)]], device half* output [[buffer(3)]],
-                          constant Geometry& geometry [[buffer(4)]], uint index [[thread_position_in_grid]]) {
+                          constant PointwiseGeometry& geometry [[buffer(4)]], uint index [[thread_position_in_grid]]) {
     if (index < geometry.count)
         output[index] = half(clamp(rint(input[index] / geometry.epsilon), -128.0f, 127.0f) * geometry.epsilon);
 }
 kernel void quantize_int8(device const float* input [[buffer(0)]], device char* output [[buffer(1)]],
-                          constant Quantization& geometry [[buffer(2)]], uint index [[thread_position_in_grid]]) {
+                          constant QuantizeGeometry& geometry [[buffer(2)]], uint index [[thread_position_in_grid]]) {
     if (index < geometry.count)
         output[index] = char(clamp(rint(input[index] / geometry.scale), -128.0f, 127.0f));
 }
 template <typename In, typename Out>
 kernel void rms_impl(device const In* input [[buffer(0)]], device const float* scale [[buffer(1)]],
                      device const float* residual [[buffer(2)]], device const float* output_scale [[buffer(5)]],
-                     device Out* output [[buffer(3)]], constant Geometry& geometry [[buffer(4)]],
+                     device Out* output [[buffer(3)]], constant PointwiseGeometry& geometry [[buffer(4)]],
                      uint row [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]]) {
     threadgroup float partial[8];
     if (geometry.mode == 0u && (geometry.width & 3u) == 0u && geometry.width <= 4096u) {
@@ -157,16 +294,16 @@ kernel void rms_impl(device const In* input [[buffer(0)]], device const float* s
 }
 template [[host_name("rms")]] kernel void rms_impl<float, float>(
     device const float*, device const float*, device const float*, device const float*, device float*,
-    constant Geometry&, uint, uint);
+    constant PointwiseGeometry&, uint, uint);
 template [[host_name("rms_bf16")]] kernel void rms_impl<bfloat, bfloat>(
     device const bfloat*, device const float*, device const float*, device const float*, device bfloat*,
-    constant Geometry&, uint, uint);
+    constant PointwiseGeometry&, uint, uint);
 template [[host_name("rms_f32_bf16")]] kernel void rms_impl<float, bfloat>(
     device const float*, device const float*, device const float*, device const float*, device bfloat*,
-    constant Geometry&, uint, uint);
+    constant PointwiseGeometry&, uint, uint);
 kernel void pointwise(device const float* input [[buffer(0)]], device const float* other [[buffer(1)]],
                       device const float* sine [[buffer(2)]], device float* output [[buffer(3)]],
-                      constant Geometry& geometry [[buffer(4)]], uint index [[thread_position_in_grid]]) {
+                      constant PointwiseGeometry& geometry [[buffer(4)]], uint index [[thread_position_in_grid]]) {
     if (index >= geometry.count) return;
     float value = input[index];
     if (geometry.mode == 0) output[index] = value + other[index % geometry.other];
@@ -249,7 +386,6 @@ kernel void conv_transpose_fold(device const float* projected [[buffer(0)]], dev
 }
 
 // Inkling-style fused operators. Supports F32 and BF16 activations (small parameter vectors stay F32).
-struct RouteGeometry { uint experts, top; float scale; };
 // One simdgroup per token: sigmoid scores, biased top-k (lower index wins ties), weights normalized over the
 // selected scores. Output [tokens, top, (expert, weight)]; at most 256 experts and 16 slots.
 template <typename In>
@@ -288,7 +424,6 @@ template [[host_name("route_experts")]] kernel void route_experts_impl<float>(
 template [[host_name("route_experts_bf16")]] kernel void route_experts_impl<bfloat>(
     device const bfloat*, device const float*, device float*, constant RouteGeometry&, uint, uint);
 
-struct MixGeometry { uint tokens, width, sources, queries; float epsilon; uint bf16_mask; };
 inline const device uchar* mix_source(uint index, device const uchar* s0, device const uchar* s1,
                                       device const uchar* s2, device const uchar* s3, device const uchar* s4,
                                       device const uchar* s5, device const uchar* s6) {
@@ -431,7 +566,6 @@ kernel void residual_mix(device const uchar* s0 [[buffer(0)]], device const ucha
     }
 }
 
-struct ConvolutionGeometry { uint count, channels, width, ring, groups, flags; float scale; };
 // Causal depthwise convolution with lag-0-first taps. Ring form reads earlier rows from `state [ring, channels]`
 // at slot-relative positions; the padded form (flag 8) reads the previous width - 1 rows from `input` itself.
 // Flags: 1 dynamic taps, 2 residual, 4 write the current input into the ring slot (one token only), 16 residual is BF16.
@@ -479,7 +613,6 @@ template [[host_name("short_convolution_bf16_f32")]] kernel void short_convoluti
     device const bfloat*, device bfloat*, device const float*, device const int*, device const bfloat*,
     device const uchar*, device float*, constant ConvolutionGeometry&, uint);
 
-struct ClipGeometry { uint rows, width, scales; float threshold; };
 // One simdgroup per row: optionally scale by `scale [S, width]` (row % S), then shrink rows whose L2 norm exceeds
 // the threshold.
 template <typename T>
@@ -521,11 +654,6 @@ template [[host_name("l2_clip")]] kernel void l2_clip_impl<float>(
 template [[host_name("l2_clip_bf16")]] kernel void l2_clip_impl<bfloat>(
     device const bfloat*, device const float*, device bfloat*, constant ClipGeometry&, uint2, uint, uint);
 
-struct RelativeAttentionGeometry {
-    uint heads, key_heads, start, window, extent, width, key_stride, capacity, has_positions;
-    float log_alpha, log_floor;
-    uint kv_dtype, scale_stride, scale_group, ring_mode;
-};
 
 inline float read_kv_val(device const uchar* buf, device const float* scales, uint slot, uint col, uint stride,
                          uint kv_dtype, uint scale_stride, uint scale_group) {
@@ -688,8 +816,6 @@ template [[host_name("relative_attention_bf16")]] kernel void relative_attention
     device const bfloat*, device const int*, device bfloat*, constant RelativeAttentionGeometry&, device const float*,
     device const float*, uint2, uint, uint2, uint, uint);
 
-constexpr constant uint REL_SPLIT_PARTS = 16u;
-constexpr constant uint REL_SPLIT_STRIDE = 130u; // 128 output accumulators + peak + total
 
 // GQA-fused split-KV decode attention for width == 128: each threadgroup owns one (partition, key_head)
 // and shares each loaded K/V cache row across all GQA query heads (up to 4) using vectorized loads.
@@ -733,8 +859,6 @@ kernel void relative_attention_d128_split_impl(device const Q* query [[buffer(0)
                           ? 1.0f + geometry.log_alpha *
                                        precise::log(max(1.0f, float(position + 1) / geometry.log_floor))
                           : 1.0f;
-    constexpr float LOG2E = 1.4426950408889634f;
-    constexpr float LN2 = 0.6931471805599453f;
     const float tau_log2e = tau * LOG2E;
     const float scale = precise::rsqrt(128.0f) * tau_log2e;
 
@@ -857,7 +981,6 @@ template [[host_name("relative_attention_d128_merge")]] kernel void relative_att
 template [[host_name("relative_attention_d128_merge_bf16")]] kernel void relative_attention_d128_merge_impl<bfloat>(
     device const float*, device const bfloat*, device const bfloat*, device bfloat*, uint, uint);
 
-struct SliceGeometry { uint count, outer, src_extent, dst_extent, start, inner; };
 template <typename T>
 kernel void slice_impl(device const T* input [[buffer(0)]], device T* output [[buffer(1)]],
                        constant SliceGeometry& geometry [[buffer(2)]], uint index [[thread_position_in_grid]]) {
@@ -872,7 +995,6 @@ template [[host_name("slice_f32")]] kernel void slice_impl<float>(device const f
 template [[host_name("slice_u16")]] kernel void slice_impl<ushort>(device const ushort*, device ushort*,
                                                                    constant SliceGeometry&, uint);
 
-struct ConcatGeometry { uint count, inputs, inner, out_extent; uint extents[4]; uint offsets[4]; };
 template <typename T>
 kernel void concat_impl(device const T* i0 [[buffer(0)]], device const T* i1 [[buffer(1)]],
                         device const T* i2 [[buffer(2)]], device const T* i3 [[buffer(3)]],
@@ -896,7 +1018,6 @@ template [[host_name("concat_u16")]] kernel void concat_impl<ushort>(device cons
                                                                      device const ushort*, device const ushort*,
                                                                      device ushort*, constant ConcatGeometry&, uint);
 
-struct CastGeometry { uint count, mode; };
 // mode 0: BF16->F32, 1: F32->BF16, 2: F16->F32, 3: F32->F16
 kernel void cast_values(device const uchar* input [[buffer(0)]], device uchar* output [[buffer(1)]],
                         constant CastGeometry& geometry [[buffer(2)]], uint index [[thread_position_in_grid]]) {
@@ -915,7 +1036,6 @@ kernel void cast_values(device const uchar* input [[buffer(0)]], device uchar* o
     }
 }
 
-struct BlendGeometry { uint width; float epsilon; };
 inline float threadgroup_sum(float value, threadgroup float* shared, uint lane, uint simd, uint threads) {
     value = simd_sum(value);
     if (lane == 0) shared[simd] = value;
@@ -1049,10 +1169,6 @@ template [[host_name("blend_epilogue_bf16")]] kernel void blend_epilogue_impl<bf
     device const float*, device const float*, device const bfloat*, device const float*, device bfloat*,
     constant BlendGeometry&, uint, uint, uint, uint, uint);
 
-struct QuantizeCacheGeometry {
-    uint tokens, width, groups, capacity, mode, head_width;
-    float param;
-};
 // Group dynamic symmetric INT8 KV cache writer:
 // mode 0: 1 simdgroup per (token, group), up to 32 columns/group.
 // mode 1/2: 1 threadgroup per (token, head) fusing L2_CLIP (1) or RMS_NORM (2) + group-32 INT8 quantization.
@@ -1122,7 +1238,6 @@ template [[host_name("quantize_cache_i8_bf16")]] kernel void quantize_cache_i8_i
     device const bfloat*, device const int*, device char*, device float*, constant QuantizeCacheGeometry&, uint2, uint,
     uint, uint);
 
-struct CausalConvolutionGeometry { uint count, channels, kernel_size; };
 // Depthwise causal convolution with SiLU over input [tokens, channels] and weight [channels, kernel]; rows before
 // token 0 come from `state` [kernel - 1, channels], oldest first.
 kernel void causal_convolution(device const float* input [[buffer(0)]], device const float* weight [[buffer(1)]],
@@ -1157,7 +1272,6 @@ kernel void causal_convolution_state(device const float* input [[buffer(0)]], de
     }
 }
 
-struct GatedDeltaGeometry { uint tokens, key_heads, value_heads, key_width, value_width; };
 // Gated DeltaNet recurrence (see cpu::gated_delta_rule). A threadgroup owns 32 value columns of one value head; each
 // simdgroup keeps 32 key rows of those state columns in registers across tokens and partial dot products over key
 // rows meet in threadgroup memory.
@@ -1231,10 +1345,6 @@ kernel void gated_delta_rule(device const float* mixed [[buffer(0)]], device con
             if (first + i < key_width) head_state[ulong(first + i) * value_width + column] = s[i];
 }
 
-struct AttentionI8Geometry {
-    uint tokens, heads, key_heads, key_start, extent, width, key_stride, scale_stride, scale_group;
-    float scale;
-};
 
 // Causal GQA over group-scaled I8 KV caches: 1 threadgroup (8 simdgroups) per (token, head), width <= 256.
 kernel void attention_i8(device const float* query [[buffer(0)]], device const char* key [[buffer(1)]],
@@ -1351,9 +1461,6 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
     }
 }
 
-struct MarkovDraftGeometry {
-    uint step, rank, vocab, padded_vocab, table_rows, parts;
-};
 
 // Recurrent DSpark Markov state/latent step: 1 threadgroup x rank threads (rank <= 512, multiple of 4).
 kernel void markov_rnn_step(device const float* context_rows [[buffer(0)]], device const float* recurrent [[buffer(1)]],

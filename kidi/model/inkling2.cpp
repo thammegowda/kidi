@@ -1,4 +1,5 @@
 #include "kidi/model/inkling2.h"
+#include "kidi/checkpoint/ggml/dequantize.h"
 #include "kidi/ops/cpu_kernels.h"
 #include "kidi/ops/quantization.h"
 #include "kidi/runtime/ynn/graph.h"
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <numeric>
+#include <span>
 
 namespace kidi::model {
 using ops::require;
@@ -15,6 +17,7 @@ using tensor::DType;
 using tensor::Tensor;
 
 namespace {
+using checkpoint::ggml::detail::fp16_to_fp32;
 constexpr std::string_view PREFIX = "model.llm.";
 constexpr std::string_view PACKED_PREFIX = "kidi.cpu.packed.";
 constexpr std::string_view Q4_PACKED_PREFIX = "kidi.q4.packed.";
@@ -29,19 +32,20 @@ constexpr std::size_t MAX_STEP_TOKENS = 512;
 constexpr std::size_t RING_SPARE_ROWS = 4096;
 static_assert(RING_SPARE_ROWS >= MAX_STEP_TOKENS);
 
-auto cpu_projection(std::string_view name) -> bool {
-    constexpr std::array<std::string_view, 9> SUFFIXES{
-        "qrg_sink.weight",        "wkv_dv.weight", "wk_taps.weight",     "wv_taps.weight", "wo_ud.weight",
-        "rel_logits_proj.proj_t", "down_weight",   "gain_forget_weight", "gate.weight"};
-    return name == "unembed.weight" ||
-           std::ranges::any_of(SUFFIXES, [&](std::string_view suffix) { return name.ends_with(suffix); });
+auto ends_with_any(std::string_view name, std::span<const std::string_view> suffixes) -> bool {
+    return std::ranges::any_of(suffixes, [&](std::string_view suffix) { return name.ends_with(suffix); });
 }
 
 auto q4_dense_projection(std::string_view name) -> bool {
     constexpr std::array<std::string_view, 5> SUFFIXES{"qrg_sink.weight", "wkv_dv.weight", "wk_taps.weight",
                                                        "wv_taps.weight", "wo_ud.weight"};
-    return name == "unembed.weight" ||
-           std::ranges::any_of(SUFFIXES, [&](std::string_view suffix) { return name.ends_with(suffix); });
+    return name == "unembed.weight" || ends_with_any(name, SUFFIXES);
+}
+
+auto cpu_projection(std::string_view name) -> bool {
+    constexpr std::array<std::string_view, 4> SUFFIXES{"rel_logits_proj.proj_t", "down_weight", "gain_forget_weight",
+                                                       "gate.weight"};
+    return q4_dense_projection(name) || ends_with_any(name, SUFFIXES);
 }
 
 auto fp32_to_fp16(float value) -> std::uint16_t {
@@ -63,18 +67,6 @@ auto fp32_to_fp16(float value) -> std::uint16_t {
         if (++exp >= 31) return static_cast<std::uint16_t>(sign | 0x7BFFU);
     }
     return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exp) << 10) | (mant >> 13));
-}
-
-auto fp16_to_fp32(std::uint16_t h) -> float {
-    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000U) << 16;
-    const std::uint32_t exp = (h >> 10) & 0x1FU;
-    const std::uint32_t mant = h & 0x3FFU;
-    if (exp == 0) {
-        if (mant == 0) return std::bit_cast<float>(sign);
-        return std::ldexp(static_cast<float>(mant), -24) * (sign ? -1.F : 1.F);
-    }
-    if (exp == 31) return std::bit_cast<float>(sign | 0x7F800000U | (mant << 13));
-    return std::bit_cast<float>(sign | ((exp + 112U) << 23) | (mant << 13));
 }
 
 /// Packs a host BF16/F32 matrix [rows, width] into symmetric INT4 (-7..+7) with MSE outlier clipping and F16 scales.
@@ -344,8 +336,11 @@ auto Inkling2Impl::project_bf16(const Tensor& input, const LinearBinding& bindin
         const auto y = context_->packed_linear(x, packed.values, packed.scales, packed.bits, packed.group_size);
         return activation_ == DType::F32 ? y : context_->cast(y, DType::BF16);
     }
-    const auto out = context_->linear(input, binding.dense, {}, true);
-    return activation_ == DType::F32 ? out : context_->cast(out, DType::BF16);
+    const bool direct_bf16 = device().kind == tensor::DeviceKind::A_GPU && activation_ == DType::BF16 &&
+                             binding.dense.dtype() == DType::BF16;
+    const auto out =
+        context_->linear(input, binding.dense, {}, true, direct_bf16 ? std::optional{DType::BF16} : std::nullopt);
+    return out.dtype() == activation_ ? out : context_->cast(out, activation_);
 }
 
 auto Inkling2Impl::bind_runtime_weights() -> void {
@@ -1531,7 +1526,8 @@ auto Inkling2Impl::attention(std::int32_t layer, const std::array<Tensor, 3>& in
         cache.key_scales.defined() &&
         ((cache.key.dtype() == DType::I8 && device().kind == tensor::DeviceKind::A_GPU && head_width_ <= 256 &&
           head_width_ % 32 == 0 && (kv / static_cast<std::int64_t>(cache.key_scales.size(1))) == 32) ||
-         (vq_kv && device().kind == tensor::DeviceKind::CUDA && head_width_ == 128));
+         (vq_kv && (device().kind == tensor::DeviceKind::CUDA || device().kind == tensor::DeviceKind::A_GPU) &&
+          head_width_ == 128));
     if (!fuse_kv_norm) {
         k = context.l2_clip(context.reshape(k, {T, key_heads_, head_width_}), {}, qk_clip_);
         v = context.rms_norm(context.reshape(v, {T, key_heads_, head_width_}), runtime_.ones_head, EPSILON);
@@ -1602,24 +1598,30 @@ auto Inkling2Impl::blend(std::int32_t layer, std::size_t stream_index, const Ten
 auto Inkling2Impl::moe(std::int32_t layer, const Tensor& input) -> Tensor {
     auto& context = *context_;
     const auto& lw = layer_weights_[static_cast<std::size_t>(layer)];
-    const auto T = static_cast<std::int64_t>(input.size(0));
-    const auto compact = [](const ExpertWeight& weight) {
-        return ops::BlockScaledWeight{weight.format, weight.values, weight.scales, weight.global, weight.group_size};
-    };
     const auto router_raw = project_bf16(input, lw.router_gate);
     // Routing stays on the GPU: no host sync, uploads or per-expert launches. Decode reads each routed expert's
     // rows once per token; larger batches group rows by expert inside the projections.
     if (!stacked_experts_.empty()) {
         const auto routes = context.route_experts(router_raw, lw.gate_bias_device, experts_per_token_, route_scale_);
         const auto& [gate_up, down] = stacked_experts_[static_cast<std::size_t>(layer)];
-        const auto activated = context.expert_silu(input, compact(gate_up), routes, gate_cap_, up_cap_);
-        return context.expert_linear(activated, compact(down), routes, activation_);
+        const auto activated = context.expert_silu(input, gate_up.block_scaled(), routes, gate_cap_, up_cap_);
+        return context.expert_linear(activated, down.block_scaled(), routes, activation_);
     }
-    const auto router = context.cast(router_raw, DType::F32);
+    const auto routes = route_on_host(layer, router_raw);
+    if (device().kind == tensor::DeviceKind::CPU)
+        if (auto fused = moe_cpu_fused(layer, input, routes)) return *std::move(fused);
+    return moe_per_expert(layer, input, routes);
+}
+
+auto Inkling2Impl::route_on_host(std::int32_t layer, const Tensor& router_logits) -> HostRoutes {
+    const auto& lw = layer_weights_[static_cast<std::size_t>(layer)];
+    const auto T = static_cast<std::int64_t>(router_logits.size(0));
+    const auto router = context_->cast(router_logits, DType::F32);
     const auto logits = require(router.to(tensor::Device::cpu()));
     const auto scores_data = require(logits.data<float>());
     const auto bias_data = require(lw.gate_bias_host.data<float>());
-    std::vector<std::vector<std::pair<std::int32_t, float>>> routes(static_cast<std::size_t>(experts_));
+    HostRoutes result;
+    result.by_expert.resize(static_cast<std::size_t>(experts_));
     std::vector<float> scores(static_cast<std::size_t>(experts_));
     std::vector<std::int32_t> order(static_cast<std::size_t>(experts_));
     for (std::int64_t t = 0; t < T; ++t) {
@@ -1630,71 +1632,75 @@ auto Inkling2Impl::moe(std::int32_t layer, const Tensor& input) -> Tensor {
         float total = 0;
         for (std::int32_t slot = 0; slot < experts_per_token_; ++slot) total += scores[order[slot]];
         for (std::int32_t slot = 0; slot < experts_per_token_; ++slot)
-            routes[order[slot]].emplace_back(static_cast<std::int32_t>(t),
-                                             scores[order[slot]] / (total + 1e-20F) * route_scale_);
+            result.by_expert[order[slot]].emplace_back(static_cast<std::int32_t>(t),
+                                                       scores[order[slot]] / (total + 1e-20F) * route_scale_);
     }
-    std::vector<std::int32_t> tokens;
-    std::vector<float> scales;
-    tokens.reserve(static_cast<std::size_t>(T * experts_per_token_));
-    scales.reserve(tokens.capacity());
-    for (const auto& route : routes)
+    result.tokens.reserve(static_cast<std::size_t>(T * experts_per_token_));
+    result.scales.reserve(result.tokens.capacity());
+    for (const auto& route : result.by_expert)
         for (const auto& [token, scale] : route) {
-            tokens.push_back(token);
-            scales.push_back(scale);
+            result.tokens.push_back(token);
+            result.scales.push_back(scale);
         }
+    return result;
+}
+
+auto Inkling2Impl::moe_cpu_fused(std::int32_t layer, const Tensor& input, const HostRoutes& routes)
+    -> std::optional<Tensor> {
     const auto& experts = experts_weights_[static_cast<std::size_t>(layer)];
+    const auto T = static_cast<std::int64_t>(input.size(0));
     const auto row_int8 = [](const ExpertWeight& weight) {
         return weight.values.dtype() == DType::U8 && weight.values.dimensions() == 2 && weight.values.is_contiguous() &&
                weight.values.is_host_accessible() && weight.scales.defined() && weight.scales.dtype() == DType::F32 &&
                weight.scales.numel() == weight.values.size(0) && !weight.global.defined();
     };
-    if (device().kind == tensor::DeviceKind::CPU) {
-        std::vector<ops::cpu::ExpertRows> chosen;
-        std::vector<ops::cpu::RoutedExpert> batches;
-        std::int64_t intermediate = 0;
-        std::size_t batch_offset = 0;
-        bool fused = true;
-        for (std::int32_t e = 0; e < experts_ && fused; ++e) {
-            if (routes[e].empty()) continue;
-            const auto& gate_up = experts[e][0];
-            const auto& down = experts[e][1];
-            fused = row_int8(gate_up) && row_int8(down) && gate_up.values.size(1) == hidden_ &&
-                    down.values.size(0) == hidden_ && gate_up.values.size(0) == 2 * down.values.size(1);
-            if (!fused) break;
-            intermediate = static_cast<std::int64_t>(down.values.size(1));
-            chosen.push_back({reinterpret_cast<const std::int8_t*>(require(gate_up.values.data<std::uint8_t>()).data()),
-                              require(gate_up.scales.data<float>()).data(),
-                              reinterpret_cast<const std::int8_t*>(require(down.values.data<std::uint8_t>()).data()),
-                              require(down.scales.data<float>()).data(), routes[e].front().second});
-            batches.push_back({chosen.back(), std::span(tokens).subspan(batch_offset, routes[e].size()),
-                               std::span(scales).subspan(batch_offset, routes[e].size())});
-            batch_offset += routes[e].size();
-        }
-        if (fused) {
-            const auto values = require(context.cast(input, DType::F32).to(tensor::Device::cpu()));
-            auto result = require(Tensor::empty({T, hidden_}, DType::F32, device()));
-            if (T == 1)
-                require(ops::cpu::expert_decode(require(values.data<float>()).data(), chosen, hidden_, intermediate,
-                                                gate_cap_, up_cap_, require(result.data<float>()).data()));
-            else {
-                require(ops::cpu::expert_prefill(require(values.data<float>()).data(), T, batches, hidden_,
-                                                 intermediate, gate_cap_, up_cap_,
-                                                 require(result.data<float>()).data()));
-            }
-            return context.cast(result, DType::BF16);
-        }
+    std::vector<ops::cpu::ExpertRows> chosen;
+    std::vector<ops::cpu::RoutedExpert> batches;
+    std::int64_t intermediate = 0;
+    std::size_t batch_offset = 0;
+    for (std::int32_t e = 0; e < experts_; ++e) {
+        const auto& route = routes.by_expert[e];
+        if (route.empty()) continue;
+        const auto& gate_up = experts[e][0];
+        const auto& down = experts[e][1];
+        if (!row_int8(gate_up) || !row_int8(down) || gate_up.values.size(1) != hidden_ ||
+            down.values.size(0) != hidden_ || gate_up.values.size(0) != 2 * down.values.size(1))
+            return std::nullopt;
+        intermediate = static_cast<std::int64_t>(down.values.size(1));
+        chosen.push_back({reinterpret_cast<const std::int8_t*>(require(gate_up.values.data<std::uint8_t>()).data()),
+                          require(gate_up.scales.data<float>()).data(),
+                          reinterpret_cast<const std::int8_t*>(require(down.values.data<std::uint8_t>()).data()),
+                          require(down.scales.data<float>()).data(), route.front().second});
+        batches.push_back({chosen.back(), std::span(routes.tokens).subspan(batch_offset, route.size()),
+                           std::span(routes.scales).subspan(batch_offset, route.size())});
+        batch_offset += route.size();
     }
-    const auto count = static_cast<std::int64_t>(scales.size());
-    const auto row_weights = require(Tensor::from_host({count}, std::span<const float>(scales), device()));
+    const auto values = require(context_->cast(input, DType::F32).to(tensor::Device::cpu()));
+    auto result = require(Tensor::empty({T, hidden_}, DType::F32, device()));
+    if (T == 1)
+        require(ops::cpu::expert_decode(require(values.data<float>()).data(), chosen, hidden_, intermediate, gate_cap_,
+                                        up_cap_, require(result.data<float>()).data()));
+    else
+        require(ops::cpu::expert_prefill(require(values.data<float>()).data(), T, batches, hidden_, intermediate,
+                                         gate_cap_, up_cap_, require(result.data<float>()).data()));
+    return context_->cast(result, DType::BF16);
+}
+
+auto Inkling2Impl::moe_per_expert(std::int32_t layer, const Tensor& input, const HostRoutes& routes) -> Tensor {
+    auto& context = *context_;
+    const auto& experts = experts_weights_[static_cast<std::size_t>(layer)];
+    const auto T = static_cast<std::int64_t>(input.size(0));
+    const auto count = static_cast<std::int64_t>(routes.scales.size());
+    const auto row_weights = require(Tensor::from_host({count}, std::span<const float>(routes.scales), device()));
     const auto indices =
-        T == 1 ? Tensor{} : require(Tensor::from_host({count}, std::span<const std::int32_t>(tokens), device()));
+        T == 1 ? Tensor{} : require(Tensor::from_host({count}, std::span<const std::int32_t>(routes.tokens), device()));
     auto output = T == 1 ? Tensor{} : require(Tensor::zeros({1, T, hidden_}, DType::F32, device()));
     const auto native = [](const ExpertWeight& weight) {
         return weight.values.dtype() == DType::E4M3 || weight.scales.dtype() == DType::E4M3 ||
                weight.scales.dtype() == DType::U8;
     };
     const auto project = [&](const Tensor& rows, const ExpertWeight& weight) {
-        if (native(weight)) return context.block_scaled_linear(rows, compact(weight));
+        if (native(weight)) return context.block_scaled_linear(rows, weight.block_scaled());
         if (!weight.scales.defined()) return context.linear(rows, weight.values, {}, true);
         const auto activation = device().kind == tensor::DeviceKind::CPU ? context.cast(rows, DType::F32) : rows;
         return context.cast(context.packed_linear(activation, weight.values, weight.scales, 8,
@@ -1703,16 +1709,16 @@ auto Inkling2Impl::moe(std::int32_t layer, const Tensor& input) -> Tensor {
     };
     std::int64_t offset = 0;
     for (std::int32_t e = 0; e < experts_; ++e) {
-        const auto& route = routes[e];
+        const auto& route = routes.by_expert[e];
         if (route.empty()) continue;
         const auto n = static_cast<std::int64_t>(route.size());
         const auto index = T == 1 ? Tensor{} : require(indices.narrow(0, offset, n));
         const auto rows = T == 1 ? input : context.gather(input, index, 0);
         const auto routing = require(row_weights.narrow(0, offset, n));
         const auto& gate_up = experts[e][0];
-        const auto activated = native(gate_up)
-                                   ? context.block_scaled_silu(rows, compact(gate_up), routing, gate_cap_, up_cap_)
-                                   : context.silu_gate(project(rows, gate_up), gate_cap_, up_cap_, routing);
+        const auto activated =
+            native(gate_up) ? context.block_scaled_silu(rows, gate_up.block_scaled(), routing, gate_cap_, up_cap_)
+                            : context.silu_gate(project(rows, gate_up), gate_cap_, up_cap_, routing);
         const auto projected = context.cast(project(activated, experts[e][1]), DType::F32);
         offset += n;
         if (T == 1) {

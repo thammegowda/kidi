@@ -1,7 +1,7 @@
 #include "metal/command_batch.h"
 #include "kidi/tensor/tensor.h"
 #include "metal/storage.h"
-#include "command_batch_metal_source.h"
+#include "metal/kernels.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -10,6 +10,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <string_view>
 #include <utility>
 #include <algorithm>
 #include <array>
@@ -22,37 +23,9 @@ auto command_queue() -> id<MTLCommandQueue> {
     static id<MTLCommandQueue> queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
     return queue;
 }
-auto command_batch_library() -> id<MTLLibrary> {
-    static id<MTLLibrary> library = [] {
-        auto device = command_queue().device;
-        NSError* error = nil;
-        return [device newLibraryWithSource:[NSString stringWithUTF8String:KIDI_COMMAND_BATCH_METAL_SOURCE]
-                                    options:nil
-                                      error:&error];
-    }();
-    return library;
-}
-auto scatter_pipeline() -> id<MTLComputePipelineState> {
-    static id<MTLComputePipelineState> pipeline = [] {
-        auto library = command_batch_library();
-        if (!library) return (id<MTLComputePipelineState>)nil;
-        NSError* error = nil;
-        return
-            [command_queue().device newComputePipelineStateWithFunction:[library newFunctionWithName:@"scatter_bytes"]
-                                                                  error:&error];
-    }();
-    return pipeline;
-}
-auto copy_slice_pipeline() -> id<MTLComputePipelineState> {
-    static id<MTLComputePipelineState> pipeline = [] {
-        auto library = command_batch_library();
-        if (!library) return (id<MTLComputePipelineState>)nil;
-        NSError* error = nil;
-        return [command_queue().device
-            newComputePipelineStateWithFunction:[library newFunctionWithName:@"copy_slice_bytes"]
-                                          error:&error];
-    }();
-    return pipeline;
+auto batch_pipeline(std::string_view name) -> id<MTLComputePipelineState> {
+    auto pipeline = kernel_pipeline(KernelLibrary::COMMAND_BATCH, name);
+    return pipeline ? *pipeline : nil;
 }
 } // namespace
 struct CommandBatch::Impl {
@@ -180,7 +153,7 @@ auto CommandBatch::copy_slice_(const tensor::Tensor& source, tensor::Tensor& des
         if (!from) return std::unexpected(std::move(from.error()));
     }
     if (impl_->compute != nil) {
-        if (auto pipeline = copy_slice_pipeline()) {
+        if (auto pipeline = batch_pipeline("copy_slice_bytes")) {
             const bool aligned16 = (source_bytes & 15) == 0 && (destination_bytes & 15) == 0 &&
                                    (offset_bytes & 15) == 0 && (from->offset_bytes & 15) == 0 &&
                                    (to->offset_bytes & 15) == 0;
@@ -235,7 +208,7 @@ auto CommandBatch::scatter_(tensor::Tensor& destination, const tensor::Tensor& u
     if (!source) return std::unexpected(std::move(source.error()));
     if (!slots) return std::unexpected(std::move(slots.error()));
     if (!updates.nbytes()) return {};
-    auto pipeline = scatter_pipeline();
+    auto pipeline = batch_pipeline("scatter_bytes");
     if (!pipeline) return std::unexpected(Error{ErrorCode::RUNTIME, "create Metal in-place scatter pipeline"});
     tensor::Tensor update_snapshot, index_snapshot;
     if (source->handle == target->handle && source->offset_bytes < target->offset_bytes + destination.nbytes() &&

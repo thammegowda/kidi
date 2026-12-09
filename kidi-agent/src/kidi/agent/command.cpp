@@ -458,7 +458,7 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
             terminal.write("[agent] " + terminal_text(event.detail) + "; retrying...\n", TerminalTone::WARNING);
     };
     std::mutex status_mutex;
-    std::string session_status, server_summary;
+    std::string session_status, session_phase, server_summary;
     const auto format_server = [](const Json& status) {
         std::ostringstream text;
         text << "server " << status.value("state", std::string("unknown"));
@@ -468,7 +468,7 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                  << status["cpu_percent"].get<double>() << '%';
         return text.str();
     };
-    // Fixed-width fields first so live updates do not shift the bar; the changing phase goes last.
+    // Fixed-width fields first; the phase precedes server details so live activity survives right-edge truncation.
     const auto show_status = [&](const SessionStatus& status, std::string_view phase) {
         std::ostringstream text;
         text << std::filesystem::path(status.model).filename().string() << " | ctx " << std::fixed
@@ -488,10 +488,10 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                  << status.speed->prefill_seconds << 's';
         else
             text << std::setw(6) << status.speed->tokens_per_second << " tok/s req";
-        text << " | " << phase;
         const std::lock_guard lock(status_mutex);
         session_status = text.str();
-        terminal.status(session_status + (server_summary.empty() ? "" : " | " + server_summary));
+        session_phase = phase;
+        terminal.status(session_status, session_phase, server_summary);
     };
     if (interactive) view.status = show_status;
     if (interactive)
@@ -568,7 +568,7 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                 {
                     const std::lock_guard lock(status_mutex);
                     server_summary = status ? format_server(*status) : "server status error: " + status.error().message;
-                    terminal.status(session_status + " | " + server_summary);
+                    terminal.status(session_status, session_phase, server_summary);
                 }
                 for (int i = 0; i < 20 && !stop.stop_requested(); ++i)
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));

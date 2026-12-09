@@ -37,6 +37,16 @@ public:
             return invalid("expected at most one choice");
         if (chunk.contains("usage") && !chunk["usage"].is_null()) usage = chunk["usage"];
         if (chunk.contains("kidi_stats")) stats = chunk["kidi_stats"];
+        if (chunk.contains("kidi_progress")) {
+            const auto& progress = chunk["kidi_progress"];
+            if (!progress.is_object() || !progress.contains("phase") || !progress["phase"].is_string() ||
+                !progress.contains("generated_bytes") || !progress["generated_bytes"].is_number_unsigned())
+                return invalid("invalid generation progress");
+            const auto& phase = progress["phase"].get_ref<const std::string&>();
+            if (phase != "Generating" && phase != "Thinking" && phase != "Answering" && phase != "Generating tool call")
+                return invalid("invalid generation phase");
+            if (options.on_progress) options.on_progress(phase, progress["generated_bytes"].get<std::size_t>());
+        }
         if (chunk["choices"].empty()) return {};
         const auto& choice = chunk["choices"][0];
         if (!choice.is_object() || !choice.contains("index") || choice["index"] != 0 ||

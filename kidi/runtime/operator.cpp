@@ -73,7 +73,8 @@ auto operation_name(Operation operation) -> std::string_view {
                                "sigmoid_multiply",
                                "causal_convolution",
                                "gated_delta_rule",
-                               "markov_draft"};
+                               "markov_draft",
+                               "sample_token"};
     return names.at(static_cast<std::size_t>(operation));
 }
 
