@@ -1124,11 +1124,15 @@ auto Context::packed_linear(const Tensor& input, const Tensor& weight, const Ten
                           {&input, &weight, &scales, prologue.scale});
     }
     if (device().kind == tensor::DeviceKind::CUDA && impl_->precision == core::InferencePrecision::CHECKPOINT &&
-        bits == 4 && group_size > 0 && input.dtype() == tensor::DType::BF16 && input_scale == 0.F &&
-        output_scale == 0.F && (!bound_zero || !bound_zero->defined()) && weight.dtype() == tensor::DType::U8 &&
-        weight.device() == device() && scales.device() == device() &&
-        (scales.dtype() == tensor::DType::F32 || scales.dtype() == tensor::DType::F16))
-        return block_scaled_linear(input, {BlockScaledFormat::INT4, weight, scales, {}, group_size});
+        bits == 4 && group_size > 0 && (input.dtype() == tensor::DType::BF16 || input.dtype() == tensor::DType::F32) &&
+        input_scale == 0.F && output_scale == 0.F && (!bound_zero || !bound_zero->defined()) &&
+        weight.dtype() == tensor::DType::U8 && weight.device() == device() && scales.device() == device() &&
+        (scales.dtype() == tensor::DType::F32 || scales.dtype() == tensor::DType::F16)) {
+        const bool f32 = input.dtype() == tensor::DType::F32;
+        const auto activation = f32 ? cast(input, tensor::DType::BF16) : input;
+        auto projected = block_scaled_linear(activation, {BlockScaledFormat::INT4, weight, scales, {}, group_size});
+        return f32 ? cast(projected, tensor::DType::F32) : projected;
+    }
     if (device().kind == tensor::DeviceKind::CUDA && bits == 8 && (!bound_zero || !bound_zero->defined()) &&
         (impl_->precision == core::InferencePrecision::Q8 ||
          (input.dtype() == tensor::DType::BF16 && input_scale == 0.F && output_scale == 0.F))) {

@@ -41,6 +41,20 @@ auto expand_to_float32(const tensor::Tensor& value) -> Result<tensor::Tensor> {
     return output;
 }
 
+// BF16 slots round wider checkpoint floats, e.g. F32 projections that QAT exports keep beside BF16 weights.
+auto narrow_to_bfloat16(const tensor::Tensor& value) -> Result<tensor::Tensor> {
+    auto wide = value.dtype() == tensor::DType::F32 ? Result<tensor::Tensor>(value) : expand_to_float32(value);
+    if (!wide) return wide;
+    try {
+        ops::Context context(wide->device());
+        auto cast = context.cast(*wide, tensor::DType::BF16);
+        context.synchronize();
+        return cast;
+    } catch (const ops::Failure& error) {
+        return std::unexpected(error.error());
+    }
+}
+
 auto normalize_for_slot(std::string_view name, tensor::Tensor value, const core::ParameterSpec& slot)
     -> Result<tensor::Tensor> {
     if (slot.dtype == tensor::DType::U8 && value.dtype() == tensor::DType::I8) {
@@ -55,6 +69,9 @@ auto normalize_for_slot(std::string_view name, tensor::Tensor value, const core:
         (value.dtype() == tensor::DType::F16 || value.dtype() == tensor::DType::BF16)) {
         return expand_to_float32(value);
     }
+    if (slot.dtype == tensor::DType::BF16 &&
+        (value.dtype() == tensor::DType::F32 || value.dtype() == tensor::DType::F16))
+        return narrow_to_bfloat16(value);
     if (!compact_scale && slot.dtype == tensor::DType::F32 && value.dtype() != tensor::DType::F32) {
         return std::unexpected(
             Error{ErrorCode::UNSUPPORTED, "unsupported checkpoint parameter dtype: " + std::string(name)});

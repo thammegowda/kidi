@@ -261,12 +261,11 @@ Inkling2Impl::Inkling2Impl(const YAML::Node& config)
     if (device().kind != tensor::DeviceKind::CUDA && device().kind != tensor::DeviceKind::CPU &&
         device().kind != tensor::DeviceKind::A_GPU)
         throw ops::Failure({ErrorCode::UNSUPPORTED, "Inkling-2 requires a CPU, CUDA, or Metal backend"});
-    activation_ = DType::BF16;
     context_ = make_context();
 }
 
 auto Inkling2Impl::make_context() const -> std::unique_ptr<ops::Context> {
-    auto context = std::make_unique<ops::Context>(device(), false, std::nullopt, activation_);
+    auto context = std::make_unique<ops::Context>(device(), false, std::nullopt, DType::BF16);
     // Room for decode, prefill chunk and one graph per batched-decode width.
     if (device().kind == tensor::DeviceKind::CUDA) context->set_replay_capacity(24);
     return context;
@@ -328,19 +327,18 @@ auto Inkling2Impl::project_bf16(const Tensor& input, const LinearBinding& bindin
                                           reinterpret_cast<std::uint16_t*>(require(output.host_bytes()).data())));
             return output;
         }
-        if (!device().profile().host && activation_ == DType::BF16) {
-            const auto x = input.dtype() == activation_ ? input : context_->cast(input, activation_);
+        if (!device().profile().host) {
+            const auto x = input.dtype() == DType::BF16 ? input : context_->cast(input, DType::BF16);
             return context_->packed_linear(x, packed.values, packed.scales, packed.bits, packed.group_size);
         }
         const auto x = input.dtype() == DType::F32 ? input : context_->cast(input, DType::F32);
-        const auto y = context_->packed_linear(x, packed.values, packed.scales, packed.bits, packed.group_size);
-        return activation_ == DType::F32 ? y : context_->cast(y, DType::BF16);
+        return context_->cast(context_->packed_linear(x, packed.values, packed.scales, packed.bits, packed.group_size),
+                              DType::BF16);
     }
-    const bool direct_bf16 = device().kind == tensor::DeviceKind::A_GPU && activation_ == DType::BF16 &&
-                             binding.dense.dtype() == DType::BF16;
+    const bool direct_bf16 = device().kind == tensor::DeviceKind::A_GPU && binding.dense.dtype() == DType::BF16;
     const auto out =
         context_->linear(input, binding.dense, {}, true, direct_bf16 ? std::optional{DType::BF16} : std::nullopt);
-    return out.dtype() == activation_ ? out : context_->cast(out, activation_);
+    return out.dtype() == DType::BF16 ? out : context_->cast(out, DType::BF16);
 }
 
 auto Inkling2Impl::bind_runtime_weights() -> void {
@@ -664,7 +662,6 @@ auto Inkling2Impl::load_prepared_vq_checkpoint(const checkpoint::Weights& weight
                                                                         load_expert(prefix + ".scales"),
                                                                         load_expert(prefix + ".global"), fmt, group};
             }
-        activation_ = DType::BF16;
         auto context = make_context();
         context_->synchronize();
         context_ = std::move(context);
@@ -1066,7 +1063,6 @@ auto Inkling2Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQua
             }
         }
         if (!native) loading.synchronize();
-        activation_ = DType::BF16;
         auto context = make_context();
         context_->synchronize();
         context_ = std::move(context);
@@ -1168,7 +1164,7 @@ auto Inkling2Impl::create_state(std::size_t capacity) -> Result<std::unique_ptr<
         state->local_capacity = local_cap;
         const auto kv = static_cast<std::int64_t>(key_heads_) * head_width_;
         const auto zeros = [&](std::vector<std::int64_t> shape) {
-            return require(Tensor::zeros(std::move(shape), activation_, device()));
+            return require(Tensor::zeros(std::move(shape), DType::BF16, device()));
         };
         const auto cache_dtype = require(kv_cache_dtype(capacity));
         const bool vq3d_cache = cache_dtype == DType::U8 && kv_cache_precision_ == core::KVCachePrecision::VQ3D;
@@ -1589,10 +1585,10 @@ auto Inkling2Impl::blend(std::int32_t layer, std::size_t stream_index, const Ten
                          const Tensor& norm) -> Tensor {
     auto& context = *context_;
     const auto& ctrl = layer_weights_[static_cast<std::size_t>(layer)].controllers[stream_index];
-    const auto pair = context.blend_prologue(destination, message, EPSILON, activation_);
+    const auto pair = context.blend_prologue(destination, message, EPSILON, DType::BF16);
     const auto hidden = project_bf16(pair, ctrl.down);
     const auto gain_forget = project_bf16(hidden, ctrl.gain_forget);
-    return context.blend_epilogue(destination, message, gain_forget, norm, EPSILON, activation_);
+    return context.blend_epilogue(destination, message, gain_forget, norm, EPSILON, DType::BF16);
 }
 
 auto Inkling2Impl::moe(std::int32_t layer, const Tensor& input) -> Tensor {
@@ -1605,7 +1601,7 @@ auto Inkling2Impl::moe(std::int32_t layer, const Tensor& input) -> Tensor {
         const auto routes = context.route_experts(router_raw, lw.gate_bias_device, experts_per_token_, route_scale_);
         const auto& [gate_up, down] = stacked_experts_[static_cast<std::size_t>(layer)];
         const auto activated = context.expert_silu(input, gate_up.block_scaled(), routes, gate_cap_, up_cap_);
-        return context.expert_linear(activated, down.block_scaled(), routes, activation_);
+        return context.expert_linear(activated, down.block_scaled(), routes, DType::BF16);
     }
     const auto routes = route_on_host(layer, router_raw);
     if (device().kind == tensor::DeviceKind::CPU)
@@ -1747,7 +1743,7 @@ auto Inkling2Impl::visit(std::int32_t layer, Stream stream, Inkling2Visit& cache
         if (messages.defined())
             return blend(layer, stream_index, destination, row(messages, static_cast<std::int64_t>(stream_index)),
                          norm);
-        return context.rms_norm(destination, norm, EPSILON, activation_);
+        return context.rms_norm(destination, norm, EPSILON, DType::BF16);
     };
     std::array<Tensor, 3> inputs;
     if (layer == 0) {
@@ -1775,7 +1771,7 @@ auto Inkling2Impl::visit(std::int32_t layer, Stream stream, Inkling2Visit& cache
     const auto mixed = row(context.residual_mix(sources.span(), lw.mlp_query, EPSILON), 0);
     const auto mlp_input = prepare(mixed, 3, lw.mlp_norm);
     stream.partial = convolve(moe(layer, mlp_input), cache.mlp_conv, lw.mlp_sconv, {}, conv_slot, tail_slots, plain,
-                              residual, activation_, cache.record_rewind ? &cache.rewind_inputs[3] : nullptr);
+                              residual, DType::BF16, cache.record_rewind ? &cache.rewind_inputs[3] : nullptr);
     return stream;
 }
 
@@ -1820,8 +1816,8 @@ auto Inkling2Impl::embed(const Tensor& ids) -> Tensor {
                 }
             }
         }
-        auto host_f32 = require(Tensor::from_host({T, hidden_}, std::span<const float>(decoded), device()));
-        return activation_ == DType::F32 ? host_f32 : context.cast(host_f32, activation_);
+        return context.cast(require(Tensor::from_host({T, hidden_}, std::span<const float>(decoded), device())),
+                            DType::BF16);
     }
     const auto& embedding = runtime_.embed;
     if (embedding.device() == device()) return context.gather(embedding, ids, 0);
@@ -1853,7 +1849,7 @@ auto Inkling2Impl::execute_step(const Tensor& ids, const Tensor& positions, cons
                                 bool need_logits, Inkling2State* draft_state) -> Tensor {
     auto& context = *context_;
     auto embedded = embed(ids);
-    if (embedded.dtype() != activation_) embedded = context.cast(embedded, activation_);
+    if (embedded.dtype() != DType::BF16) embedded = context.cast(embedded, DType::BF16);
     auto normed = context.rms_norm(embedded, runtime_.embed_norm, EPSILON);
     apply_embedding_spans(context, normed, images, position, hidden_, 0);
     Stream stream{{}, std::move(normed)};
@@ -1904,7 +1900,7 @@ auto Inkling2Impl::execute_step(const Tensor& ids, const Tensor& positions, cons
         for (auto& source : sources.span()) source = context.slice(source, 0, T - 1, 1);
     const auto mixed =
         context.reshape(context.residual_mix(sources.span(), runtime_.output_query, EPSILON), {mix_rows, hidden_});
-    auto normalized = context.rms_norm(mixed, runtime_.final_norm, EPSILON, activation_);
+    auto normalized = context.rms_norm(mixed, runtime_.final_norm, EPSILON, DType::BF16);
     if (collect_taps) {
         taps.push_back(normalized);
         store_draft_context(taps, positions, *draft_state);

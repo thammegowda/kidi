@@ -271,7 +271,6 @@ private:
     ModelWeights runtime_;
     std::vector<LayerWeights> layer_weights_;
     tensor::Tensor embed_staging_;
-    tensor::DType activation_ = tensor::DType::BF16;
     core::KVCachePrecision kv_cache_precision_ = core::KVCachePrecision::AUTO;
     std::unique_ptr<ops::Context> context_;
     Inkling2State::StepInputs batch_step_;

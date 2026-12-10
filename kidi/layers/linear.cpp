@@ -126,8 +126,8 @@ auto LinearImpl::release_workspaces() const -> void {
 }
 
 auto LinearImpl::set_packed_weights(Tensor weight, Tensor scale, std::int32_t bits, std::int32_t group_size) -> void {
-    if ((bits != 2 && bits != 4 && bits != 8) || !transpose_ || has_bias_ || group_size <= 0 ||
-        group_size % (8 / bits) || input_size_ % group_size || !weight.defined() || !scale.defined())
+    if ((bits != 2 && bits != 4 && bits != 8) || !transpose_ || group_size <= 0 || group_size % (8 / bits) ||
+        input_size_ % group_size || !weight.defined() || !scale.defined())
         throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid packed linear replacement"});
     weight_ = std::move(weight);
     packed_scale_ = std::move(scale);
@@ -187,9 +187,10 @@ auto LinearImpl::forward(ops::Context& context, const Tensor& input, const ops::
     if (!weight_.defined() || (has_bias_ && !bias_.defined()))
         throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "linear state has not been initialized"});
     if (packed_bits_) {
-        return context.packed_linear(input, weight_, packed_scale_, packed_bits_, group_size_,
-                                     require(input_scale_.data<float>())[0], require(output_scale_.data<float>())[0],
-                                     {}, prologue);
+        auto output = context.packed_linear(input, weight_, packed_scale_, packed_bits_, group_size_,
+                                            require(input_scale_.data<float>())[0],
+                                            require(output_scale_.data<float>())[0], {}, prologue);
+        return has_bias_ ? context.add(output, bias()) : output;
     }
     if (prologue.kind != ops::ProjectionPrologue::Kind::NONE) return forward(context, context.apply(input, prologue));
     if (qstate_) return context.quantized_linear(input, weight_, qstate_->scale, bias(), transpose_);

@@ -2,6 +2,7 @@
 #include "kidi/model/inkling2.h"
 #include "kidi/model/inkling2_vision.h"
 #include "kidi/ops/context.h"
+#include "kidi/ops/quantization.h"
 
 #include <algorithm>
 #include <array>
@@ -107,6 +108,101 @@ TEST_F(Inkling2VisionTest, FeaturesMatchReference) {
     const auto expected = values_of<float>(require(reference->tensor("features")));
     ASSERT_EQ(actual.size(), expected.size());
     EXPECT_LT(max_difference(actual, expected), 1e-4F);
+}
+
+// Real checkpoints are BF16 and the vision tower is built in BF16; wider F32 checkpoint tensors round into those slots.
+TEST_F(Inkling2VisionTest, Bf16ParametersLoadF32CheckpointTensors) {
+    const kidi::ModuleScope scope(kidi::tensor::DType::BF16, false, kidi::tensor::Device::cpu());
+    auto vision = kidi::model::Inkling2Vision(config);
+    require(vision->set_checkpoint(*weights));
+    const auto span = require(vision->encode_image(image, {}));
+    const auto actual = values_of<float>(span.embeddings);
+    const auto expected = values_of<float>(require(reference->tensor("features")));
+    ASSERT_EQ(actual.size(), expected.size());
+    EXPECT_LT(max_difference(actual, expected), 5e-2F);
+}
+
+TEST_F(Inkling2VisionTest, Q4PackedWeightsExecuteDirectlyOnCpuAndMetal) {
+    using namespace kidi;
+    constexpr std::string_view VISUAL = "model.visual.";
+    constexpr std::string_view Q4 = "kidi.q4.vision.";
+    ops::Context cpu_ctx(tensor::Device::cpu());
+    // Pack every vision linear projection (except patch_embedding, which stays dense) into Q4 + F16 scales.
+    const std::array ignore_all{
+        checkpoint::StateMappingSpec{.sources = {".*"}, .op = checkpoint::StateMappingOp::IGNORE}};
+    auto stripped = require(weights->mapped(ignore_all));
+    for (const auto& name : weights->names()) {
+        const auto tensor = require(weights->tensor(name));
+        const bool is_linear_weight = name.starts_with(VISUAL) && name.ends_with(".weight") &&
+                                      tensor.dimensions() == 2 && name.find("patch_embedding") == std::string::npos;
+        if (!is_linear_weight) {
+            require(stripped.add(name, tensor));
+            continue;
+        }
+        const auto host = tensor.dtype() == tensor::DType::F32 ? tensor : cpu_ctx.cast(tensor, tensor::DType::F32);
+        const auto packed = require(ops::pack_weight(host, 4, 8));
+        const auto scales_f16 = cpu_ctx.cast(packed.scales, tensor::DType::F16);
+        const auto suffix = name.substr(VISUAL.size());
+        require(stripped.add(std::string(Q4) + suffix + ".values", packed.values));
+        require(stripped.add(std::string(Q4) + suffix + ".scales", scales_f16));
+    }
+    const auto reference_features = values_of<float>(require(reference->tensor("features")));
+    // Compare Q4 packed execution against the exact dequantized FP32 reference (eliminating quantization error from
+    // the parity check, leaving only FP16-tile vs FP32 accumulation noise).
+    auto dequant_weights = require(weights->mapped(ignore_all));
+    for (const auto& name : stripped.names()) {
+        if (!name.starts_with(Q4)) {
+            require(dequant_weights.add(name, require(stripped.tensor(name))));
+            continue;
+        }
+        if (!name.ends_with(".values")) continue;
+        const auto suffix = name.substr(Q4.size(), name.size() - Q4.size() - std::string_view(".values").size());
+        const auto vals = require(stripped.tensor(name));
+        const auto scs =
+            cpu_ctx.cast(require(stripped.tensor(std::string(Q4) + suffix + ".scales")), tensor::DType::F32);
+        const auto vbytes = require(std::as_const(vals).data<std::uint8_t>());
+        const auto sfloats = require(std::as_const(scs).data<float>());
+        const auto rows = static_cast<std::size_t>(vals.size(0));
+        const auto cols = static_cast<std::size_t>(vals.size(1) * 2);
+        const auto groups = static_cast<std::size_t>(scs.size(1));
+        const auto group_size = cols / groups;
+        std::vector<float> dense(rows * cols);
+        for (std::size_t r = 0; r < rows; ++r)
+            for (std::size_t c = 0; c < cols; ++c) {
+                const auto nib = (vbytes[r * (cols / 2) + c / 2] >> ((c & 1U) * 4U)) & 0x0FU;
+                const int q = (nib ^ 8U) - 8;
+                dense[r * cols + c] = static_cast<float>(q) * sfloats[r * groups + c / group_size];
+            }
+        require(dequant_weights.add(
+            std::string(VISUAL) + suffix,
+            require(tensor::Tensor::from_host({static_cast<std::int64_t>(rows), static_cast<std::int64_t>(cols)},
+                                              std::span<const float>(dense)))));
+    }
+    std::vector<float> dequant_ref;
+    {
+        const ModuleScope scope(tensor::DType::F32, false, tensor::Device::cpu());
+        auto vision = model::Inkling2Vision(config);
+        require(vision->set_checkpoint(dequant_weights));
+        dequant_ref = values_of<float>(require(vision->encode_image(image, {})).embeddings);
+    }
+    std::vector<tensor::Device> targets{tensor::Device::cpu()};
+    if (tensor::BackendRegistry::instance().backend(tensor::Device::apple_gpu()))
+        targets.push_back(tensor::Device::apple_gpu());
+    for (const auto device : targets) {
+        SCOPED_TRACE(tensor::to_string(device));
+        const ModuleScope scope(tensor::DType::F32, false, device);
+        auto vision = model::Inkling2Vision(config);
+        require(vision->set_checkpoint(stripped));
+        const auto span = require(vision->encode_image(image, {}));
+        EXPECT_EQ(span.grid, (std::array<std::int32_t, 3>{1, grid[1], grid[2]}));
+        const auto actual = values_of<float>(span.embeddings);
+        ASSERT_EQ(actual.size(), dequant_ref.size());
+        // Metal runs floating-point activations (FP16 MPP / FP32 GEMV) against the Q4 weights; CPU YNNPACK uses
+        // dynamic INT8 activation quantization (A8W4), which adds ~0.05 max drift across 2 ViT layers.
+        const float tolerance = device == tensor::Device::cpu() ? 0.1F : 5e-3F;
+        EXPECT_LT(max_difference(actual, dequant_ref), tolerance);
+        EXPECT_LT(max_difference(actual, reference_features), 1.0F);
+    }
 }
 
 TEST_F(Inkling2VisionTest, TextDecoderSplicesImageRowsAcrossChunks) {

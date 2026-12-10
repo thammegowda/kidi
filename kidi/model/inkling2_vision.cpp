@@ -1,13 +1,13 @@
 #include "kidi/model/inkling2_vision.h"
-#include "kidi/checkpoint/ggml/dequantize.h"
 #include "kidi/layers/linear.h"
 #include "kidi/layers/transformer.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <set>
 #include <string_view>
 #include <utility>
 
@@ -17,40 +17,66 @@ using tensor::DType;
 using tensor::Tensor;
 
 namespace {
-using checkpoint::ggml::detail::fp16_to_fp32;
-constexpr std::string_view VISION_PREFIX = "model.visual.";
 constexpr std::string_view Q4_VISION_PREFIX = "kidi.q4.vision.";
 
-auto unpack_q4_g32(const Tensor& values, const Tensor& scales) -> Tensor {
-    if (values.dimensions() != 2 || scales.dimensions() != 2 || values.dtype() != DType::U8 ||
-        (scales.dtype() != DType::F16 && scales.dtype() != DType::F32))
-        throw ops::Failure({ErrorCode::INVALID_MANIFEST, "invalid Inkling-2 Q4 vision tensor"});
-    const auto rows = static_cast<std::size_t>(values.size(0));
-    const auto half_cols = static_cast<std::size_t>(values.size(1));
-    const auto cols = half_cols * 2;
-    const auto groups = static_cast<std::size_t>(scales.size(1));
-    if (scales.size(0) != values.size(0) || groups == 0 || cols % groups != 0)
-        throw ops::Failure({ErrorCode::INVALID_MANIFEST, "Inkling-2 Q4 vision scale shape mismatch"});
-    const auto group_size = cols / groups;
-    const auto packed = require(values.data<std::uint8_t>());
-    const auto scale_bytes = require(scales.host_bytes());
-    const bool f16 = scales.dtype() == DType::F16;
-    std::vector<float> out(rows * cols);
-    for (std::size_t r = 0; r < rows; ++r) {
-        for (std::size_t g = 0; g < groups; ++g) {
-            const float s = f16 ? fp16_to_fp32(reinterpret_cast<const std::uint16_t*>(scale_bytes.data())[r * groups + g])
-                                : reinterpret_cast<const float*>(scale_bytes.data())[r * groups + g];
-            const std::size_t base = r * cols + g * group_size;
-            for (std::size_t c = 0; c < group_size; ++c) {
-                const std::size_t off = base + c;
-                const std::uint8_t nib = (packed[off / 2] >> ((off & 1U) * 4U)) & 0x0FU;
-                const int q = nib >= 8 ? static_cast<int>(nib) - 16 : static_cast<int>(nib);
-                out[off] = static_cast<float>(q) * s;
-            }
+auto concat_rows(std::span<const Tensor> parts) -> Tensor {
+    if (parts.empty()) throw ops::Failure({ErrorCode::INVALID_MANIFEST, "empty Inkling-2 Q4 vision concat"});
+    const auto dtype = parts.front().dtype();
+    const auto cols = parts.front().dimensions() == 2 ? parts.front().size(1) : std::size_t{0};
+    std::int64_t total_rows = 0;
+    for (const auto& part : parts) {
+        if (part.dimensions() != 2 || part.dtype() != dtype || part.size(1) != cols)
+            throw ops::Failure({ErrorCode::INVALID_MANIFEST, "Inkling-2 Q4 vision concat shape mismatch"});
+        total_rows += static_cast<std::int64_t>(part.size(0));
+    }
+    auto out = require(Tensor::empty({total_rows, static_cast<std::int64_t>(cols)}, dtype, tensor::Device::cpu()));
+    auto dst = require(out.host_bytes());
+    std::size_t offset = 0;
+    for (const auto& part : parts) {
+        const auto host = part.is_host_accessible() ? part : require(part.to(tensor::Device::cpu()));
+        const auto src = require(std::as_const(host).host_bytes());
+        std::memcpy(dst.data() + offset, src.data(), src.size());
+        offset += src.size();
+    }
+    return out;
+}
+
+// Reorders the first 2 * hidden rows (Q and K) of a [3 * hidden, ...] tensor (1D bias, dense weight, or packed
+// values/scales) from interleaved (even, odd) channel pairs to half-split [even..., odd...] per head.
+auto reorder_qkv_rows(const Tensor& tensor, std::size_t hidden, std::size_t heads) -> Tensor {
+    if (tensor.dimensions() == 0 || tensor.size(0) != 3 * hidden)
+        throw ops::Failure({ErrorCode::INVALID_MANIFEST, "unexpected Inkling-2 vision QKV row count"});
+    const auto width = hidden / heads;
+    const auto host = tensor.is_host_accessible() ? tensor : require(tensor.to(tensor::Device::cpu()));
+    const auto src = require(std::as_const(host).host_bytes());
+    const auto row_bytes = src.size() / (3 * hidden);
+    auto out = require(Tensor::empty(std::vector<std::int64_t>(tensor.shape().begin(), tensor.shape().end()),
+                                     tensor.dtype(), tensor::Device::cpu()));
+    auto dst = require(out.host_bytes());
+    std::memcpy(dst.data(), src.data(), src.size());
+    for (std::size_t head = 0; head < 2 * hidden; head += width) {
+        for (std::size_t channel = 0; channel < width; ++channel) {
+            const auto from = head + (channel < width / 2 ? 2 * channel : 2 * (channel - width / 2) + 1);
+            std::memcpy(dst.data() + (head + channel) * row_bytes, src.data() + from * row_bytes, row_bytes);
         }
     }
-    return require(Tensor::from_host({static_cast<std::int64_t>(rows), static_cast<std::int64_t>(cols)},
-                                     std::span<const float>(out), tensor::Device::cpu()));
+    return tensor.device() == tensor::Device::cpu() ? out : require(out.to(tensor.device()));
+}
+
+auto q4_vision_source_prefix(std::string_view module_name) -> std::string {
+    if (module_name == "proj_in" || module_name == "proj_out")
+        return std::string(Q4_VISION_PREFIX) + std::string(module_name) + ".weight";
+    constexpr std::string_view LAYERS = "layers.";
+    if (!module_name.starts_with(LAYERS)) return {};
+    const auto tail = module_name.substr(LAYERS.size());
+    const auto dot = tail.find('.');
+    if (dot == std::string_view::npos) return {};
+    const auto layer = tail.substr(0, dot);
+    const auto rest = tail.substr(dot + 1);
+    const std::string base = std::string(Q4_VISION_PREFIX) + "backbone.layers." + std::string(layer) + ".";
+    if (rest == "self_attn.proj") return base + "self_attn.out_proj.weight";
+    if (rest == "mlp.c_fc" || rest == "mlp.c_proj") return base + std::string(rest) + ".weight";
+    return {};
 }
 auto get(const YAML::Node& config, const char* key) -> std::int32_t { return config[key].as<std::int32_t>(); }
 
@@ -214,53 +240,69 @@ auto Inkling2VisionImpl::state_mapping_specs() const -> std::vector<checkpoint::
 
 // The checkpoint rotates interleaved (even, odd) channel pairs; reordering each query and key head to
 // [even channels, odd channels] turns that into the half-split rotation `ops::Context::rotary` applies.
+// Pre-packed `kidi.q4.vision.*` weights stay packed in Q4 (U8 values + F16/F32 scales) instead of unpacking to FP32.
 auto Inkling2VisionImpl::set_checkpoint(const checkpoint::Weights& weights) -> Result<void> {
-    std::optional<checkpoint::Weights> expanded;
-    try {
-        bool has_q4_vision = false;
-        for (const auto& name : weights.names()) {
-            if (name.starts_with(Q4_VISION_PREFIX) && name.ends_with(".values")) {
-                has_q4_vision = true;
-                break;
-            }
-        }
-        if (has_q4_vision) {
-            expanded.emplace(require(weights.mapped({})));
-            for (const auto& name : weights.names()) {
-                if (!name.starts_with(Q4_VISION_PREFIX) || !name.ends_with(".values")) continue;
-                const auto suffix = name.substr(Q4_VISION_PREFIX.size(),
-                                                name.size() - Q4_VISION_PREFIX.size() - std::string_view(".values").size());
-                const auto vals = require(weights.tensor(name));
-                const auto scs = require(weights.tensor(std::string(Q4_VISION_PREFIX) + suffix + ".scales"));
-                require(expanded->add(std::string(VISION_PREFIX) + suffix, unpack_q4_g32(vals, scs)));
-            }
-        }
-    } catch (const ops::Failure& error) {
-        return std::unexpected(error.error());
-    }
-    auto state = prepare_checkpoint(expanded ? *expanded : weights);
+    auto state = prepare_checkpoint(weights);
     if (!state) return std::unexpected(std::move(state.error()));
     try {
         const auto hidden = static_cast<std::size_t>(impl_->hidden);
-        const auto width = hidden / static_cast<std::size_t>(impl_->heads);
+        const auto heads = static_cast<std::size_t>(impl_->heads);
         for (auto& [name, value] : *state) {
-            if (!name.ends_with(".self_attn.qkv.weight") && !name.ends_with(".self_attn.qkv.bias")) continue;
-            const auto source = require(std::as_const(value).data<float>());
-            const auto columns = source.size() / (3 * hidden);
-            std::vector<float> reordered(source.begin(), source.end());
-            for (std::size_t head = 0; head < 2 * hidden; head += width)
-                for (std::size_t channel = 0; channel < width; ++channel) {
-                    const auto from = head + (channel < width / 2 ? 2 * channel : 2 * (channel - width / 2) + 1);
-                    std::copy_n(source.begin() + (from * columns), columns,
-                                reordered.begin() + ((head + channel) * columns));
-                }
-            std::vector<std::int64_t> shape(value.shape().begin(), value.shape().end());
-            value = require(Tensor::from_host(shape, std::span<const float>(reordered), value.device()));
+            if (name.ends_with(".self_attn.qkv.weight") || name.ends_with(".self_attn.qkv.bias"))
+                value = reorder_qkv_rows(value, hidden, heads);
         }
+        const bool has_q4_vision = std::ranges::any_of(weights.names(), [](const std::string& name) {
+            return name.starts_with(Q4_VISION_PREFIX) && name.ends_with(".values");
+        });
+        if (!has_q4_vision) return set_state(*state);
+
+        struct PackedBinding {
+            layers::LinearImpl* linear;
+            Tensor values;
+            Tensor scales;
+            std::int32_t group_size;
+        };
+        std::vector<PackedBinding> packed;
+        std::set<std::string> packed_params;
+        const auto load_packed_pair = [&](const std::string& prefix) -> std::pair<Tensor, Tensor> {
+            return {require(weights.tensor(prefix + ".values")), require(weights.tensor(prefix + ".scales"))};
+        };
+        visit_modules([&](const std::string& name, core::Module& module) {
+            auto* linear = dynamic_cast<layers::LinearImpl*>(&module);
+            if (!linear || state->contains(name + ".weight")) return;
+            Tensor values, scales;
+            if (name.starts_with("layers.") && name.ends_with(".self_attn.qkv")) {
+                const auto layer = name.substr(7, name.size() - 7 - std::string_view(".self_attn.qkv").size());
+                const std::string base = std::string(Q4_VISION_PREFIX) + "backbone.layers." + layer + ".self_attn.";
+                const auto [qv, qs] = load_packed_pair(base + "q_proj.weight");
+                const auto [kv, ks] = load_packed_pair(base + "k_proj.weight");
+                const auto [vv, vs] = load_packed_pair(base + "v_proj.weight");
+                values = reorder_qkv_rows(concat_rows(std::array{qv, kv, vv}), hidden, heads);
+                scales = reorder_qkv_rows(concat_rows(std::array{qs, ks, vs}), hidden, heads);
+            } else {
+                const auto prefix = q4_vision_source_prefix(name);
+                if (prefix.empty() || !weights.contains(prefix + ".values")) return;
+                std::tie(values, scales) = load_packed_pair(prefix);
+            }
+            if (values.dimensions() != 2 || scales.dimensions() != 2 || values.dtype() != DType::U8 ||
+                (scales.dtype() != DType::F16 && scales.dtype() != DType::F32) || scales.size(0) != values.size(0) ||
+                scales.size(1) == 0 || (values.size(1) * 2) % scales.size(1) != 0)
+                throw ops::Failure({ErrorCode::INVALID_MANIFEST, "invalid Inkling-2 Q4 vision tensor: " + name});
+            const auto group_size = static_cast<std::int32_t>((values.size(1) * 2) / scales.size(1));
+            packed.push_back({linear, require(values.to(device())), require(scales.to(device())), group_size});
+            packed_params.insert(name + ".weight");
+        });
+        for (const auto& [param, _] : parameter_specs()) {
+            if (!state->contains(param) && !packed_params.contains(param))
+                return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "missing checkpoint parameter: " + param});
+        }
+        require(set_state(*state, false));
+        for (auto& entry : packed)
+            entry.linear->set_packed_weights(std::move(entry.values), std::move(entry.scales), 4, entry.group_size);
+        return {};
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
     }
-    return set_state(*state);
 }
 
 auto inkling2_image_options(const YAML::Node& config, const VisionModel::ImageRequest& request)

@@ -556,6 +556,17 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         if (!lm_head_index.empty()) {
             if (auto lm = model->configure_lm_head(lm_head_index); !lm) return std::unexpected(std::move(lm.error()));
         }
+        std::shared_ptr<model::VisionModel> vision;
+        if (const auto* descriptor = model::find_vision(config)) {
+            const core::MemoryScope memory("load:vision");
+            const auto vision_dtype = dtype == tensor::DType::BF16 ? tensor::DType::BF16 : tensor::DType::F32;
+            const ModuleScope construction(vision_dtype, false, device);
+            vision = require(descriptor->create(config));
+            if (vision->output_dim() != model->hidden_size())
+                throw ops::Failure({ErrorCode::INVALID_MANIFEST, "vision output does not match the text model"});
+            require(vision->set_checkpoint(weights));
+            vision->set_precision(runtime_precision(options.precision, device));
+        }
         std::unique_ptr<DraftBackend> drafter;
         if (!options.assistant_model.empty()) {
             drafter = require(DraftBackend::load(options.assistant_model, config["model"], device));
@@ -573,6 +584,7 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
                           .warmup_token_id = warmup,
                           .precision = options.precision,
                           .kv_cache_precision = options.kv_cache_precision});
+        result.vision_ = std::move(vision);
         result.drafter_ = std::move(drafter);
         result.draft_tokens_ = result.drafter_ ? options.draft_tokens : 0;
         return result;
@@ -1076,22 +1088,7 @@ auto Generator::add_image(std::string encoded, const GenerationOptions& options,
         embeddings = cached->embeddings;
         grid = cached->grid;
     } else {
-        if (model_->device().profile().host && model_->accelerator().empty()) {
-            model_->release_workspaces();
-            if (vision_) vision_->release_workspaces();
-        }
-        if (!vision_) {
-            if (options.on_image_progress) options.on_image_progress("Preparing image model");
-            const core::MemoryScope memory("load:vision");
-            const ModuleScope construction(tensor::DType::F32, false, model_->device());
-            auto vision = require(model::find_vision(config_)->create(config_));
-            if (vision->output_dim() != model_->hidden_size())
-                throw ops::Failure({ErrorCode::INVALID_MANIFEST, "vision output does not match the text model"});
-            auto weights = require(checkpoint::Weights::load(config_["weights_file"].as<std::string>()));
-            require(vision->set_checkpoint(weights));
-            vision->set_precision(runtime_precision(options_.precision, model_->device()));
-            vision_ = std::move(vision);
-        }
+        if (!vision_) throw ops::Failure({ErrorCode::UNSUPPORTED, "this model does not have a loaded vision encoder"});
         if (options.on_image_progress) options.on_image_progress("Encoding images");
         const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size());
         auto span = vision_->encode_image(bytes, {options.image_tokens, options.image_max_pixels});
@@ -1165,8 +1162,6 @@ auto Generator::enqueue_with_images(const std::string& prompt, GenerationOptions
     waiting_.back().images = std::move(positions);
     waiting_.back().image_tags = std::move(tags);
     images_ = std::move(batch.images);
-    // On unified-memory Apple GPUs, drop the vision tower once this turn's images are encoded into compact embeddings.
-    if (vision_ && vision_->device().kind == tensor::DeviceKind::A_GPU) vision_.reset();
     return id;
 }
 
