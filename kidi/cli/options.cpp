@@ -122,7 +122,9 @@ auto add_chat_options(ArgumentParser& parser) -> ArgumentGroup& {
         .dest("metal_prefill_cache_mib")
         .type<std::size_t>()
         .metavar("MIB")
-        .help("limit expanded FP16 weights Metal keeps for faster prefill (default: unlimited; 0 saves memory)");
+        .help(
+            "opt-in budget for expanded FP16 weights Metal caches for faster prefill (default: 0, keeps weights "
+            "packed)");
     group.add_argument("--profile-ops")
         .dest("profile_ops")
         .metavar("MODE")

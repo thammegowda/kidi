@@ -216,6 +216,7 @@ public:
     float epsilon = 0;
     MetalOperator(Stream& owner, Operation op) : stream(owner), operation(op) {}
     auto run(TensorInputs inputs) -> Tensor override {
+        const metal::AutoreleasePool pool;
         auto output = stream.acquire(shape, dtype);
         auto& commands = stream.commands();
         switch (kind) {
@@ -448,15 +449,7 @@ public:
                                         calibrated_input));
         }
         if (prefill_executable) {
-            auto weight = prefill_weight;
-            if (!weight.defined()) {
-                const std::array<std::int64_t, 2> matrix_shape{static_cast<std::int64_t>(packed_weight.size(0)),
-                                                               static_cast<std::int64_t>(inputs[0].size(-1))};
-                weight = stream.acquire(matrix_shape, DType::F16);
-                require(metal::encode_expand_packed_weight(stream.commands(), packed_weight, packed_scales, weight,
-                                                           packed_bits, packed_group));
-            }
-            const std::array feeds{calibrated_input.defined() ? calibrated_input : inputs[0], weight};
+            const std::array feeds{calibrated_input.defined() ? calibrated_input : inputs[0], prefill_weight};
             auto projected = packed_output_scale > 0 ? stream.acquire(shape, DType::F32) : output;
             std::array outputs{projected};
             require(prefill_executable->encode(stream.commands(), feeds, outputs));
@@ -471,6 +464,7 @@ public:
         }
     }
     auto run_(TensorInputs inputs, Tensor& destination) -> Tensor override {
+        const metal::AutoreleasePool pool;
         if (destination.dtype() != dtype || !std::ranges::equal(destination.shape(), shape))
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "in-place operation cannot change shape or dtype"});
         stream.invalidate_packed_input(destination);
@@ -484,6 +478,7 @@ public:
         return destination;
     }
     auto run_pair(TensorInputs inputs) -> std::array<Tensor, 2> override {
+        const metal::AutoreleasePool pool;
         auto normalized = stream.acquire(shape, dtype);
         auto residual = stream.acquire(shape, dtype);
         std::array outputs{normalized, residual};
@@ -496,8 +491,12 @@ public:
 };
 class MetalBackend final : public OperatorBackend {
 public:
-    auto synchronize() -> void override { stream_.synchronize(); }
+    auto synchronize() -> void override {
+        const metal::AutoreleasePool pool;
+        stream_.synchronize();
+    }
     auto release_cached_buffers() -> void override {
+        const metal::AutoreleasePool pool;
         stream_.packed_input_buf = {};
         stream_.packed_intermediate_buf = {};
         stream_.half_input_buf = {};
@@ -510,6 +509,7 @@ public:
     }
     auto copy_slice_(Tensor& destination, const Tensor& source, std::size_t outer, std::size_t source_bytes,
                      std::size_t destination_bytes, std::size_t offset_bytes) -> void override {
+        const metal::AutoreleasePool pool;
         stream_.invalidate_packed_input(destination);
         require(
             stream_.commands().copy_slice_(source, destination, outer, source_bytes, destination_bytes, offset_bytes));
@@ -700,6 +700,7 @@ public:
         return result;
     }
     auto prepare(const OperatorSpec& spec, TensorInputs inputs) -> std::unique_ptr<Operator> override {
+        const metal::AutoreleasePool pool;
         auto result = std::make_unique<MetalOperator>(stream_, spec.operation);
         if (spec.operation == Operation::SCATTER) result->kind = MetalOperator::Kind::SCATTER;
         result->dtype = spec.dtype;
@@ -901,12 +902,6 @@ public:
             const auto use_fp16 = rows >= 4 && spec.attributes[0] && bias &&
                                   std::ranges::all_of(*bias, [](float value) { return value == 0.F; });
             if (use_fp16) {
-                result->kind = MetalOperator::Kind::PACKED_LINEAR;
-                result->dynamic_count = 1;
-                result->packed_bits = 8;
-                result->packed_group = inputs[0].size(-1);
-                result->shape.assign(inputs[0].shape().begin(), inputs[0].shape().end());
-                result->shape.back() = inputs[1].size(0);
                 const std::array<std::int64_t, 2> matrix_shape{static_cast<std::int64_t>(inputs[1].size(0)),
                                                                static_cast<std::int64_t>(inputs[0].size(-1))};
                 const auto key =
@@ -915,39 +910,47 @@ public:
                 auto found = prefill_weights_.find(key);
                 const auto matrix_bytes =
                     static_cast<std::size_t>(matrix_shape[0]) * matrix_shape[1] * sizeof(_Float16);
-                if (found == prefill_weights_.end()) {
-                    if (matrix_bytes > stream_.prefill_cache_limit - stream_.expanded_bytes)
-                        throw ops::Failure({ErrorCode::UNSUPPORTED, "Metal FP16 projection cache limit exceeded"});
-                    auto expanded = require(Tensor::empty({matrix_shape.begin(), matrix_shape.end()}, DType::F16,
-                                                          tensor::Device::apple_gpu()));
-                    auto device_weight = require(inputs[1].to(tensor::Device::apple_gpu()));
-                    auto device_scales = require(inputs[2].to(tensor::Device::apple_gpu()));
-                    stream_.retain(device_weight);
-                    stream_.retain(device_scales);
-                    stream_.retain(expanded);
-                    require(metal::encode_expand_packed_weight(stream_.commands(), device_weight, device_scales,
-                                                               expanded, 8, result->packed_group));
-                    found =
-                        prefill_weights_.emplace(key, PrefillWeight{inputs[1], inputs[2], std::move(expanded)}).first;
-                    stream_.expanded_bytes += found->second.value.nbytes();
+                if (found != prefill_weights_.end() ||
+                    (stream_.prefill_cache_limit >= stream_.expanded_bytes &&
+                     matrix_bytes <= stream_.prefill_cache_limit - stream_.expanded_bytes)) {
+                    result->kind = MetalOperator::Kind::PACKED_LINEAR;
+                    result->dynamic_count = 1;
+                    result->packed_bits = 8;
+                    result->packed_group = inputs[0].size(-1);
+                    result->shape.assign(inputs[0].shape().begin(), inputs[0].shape().end());
+                    result->shape.back() = inputs[1].size(0);
+                    if (found == prefill_weights_.end()) {
+                        auto expanded = require(Tensor::empty({matrix_shape.begin(), matrix_shape.end()}, DType::F16,
+                                                              tensor::Device::apple_gpu()));
+                        auto device_weight = require(inputs[1].to(tensor::Device::apple_gpu()));
+                        auto device_scales = require(inputs[2].to(tensor::Device::apple_gpu()));
+                        stream_.retain(device_weight);
+                        stream_.retain(device_scales);
+                        stream_.retain(expanded);
+                        require(metal::encode_expand_packed_weight(stream_.commands(), device_weight, device_scales,
+                                                                   expanded, 8, result->packed_group));
+                        found = prefill_weights_.emplace(key, PrefillWeight{inputs[1], inputs[2], std::move(expanded)})
+                                    .first;
+                        stream_.expanded_bytes += found->second.value.nbytes();
+                    }
+                    result->prefill_weight = found->second.value;
+                    std::vector<std::int64_t> program_key(inputs[0].shape().begin(), inputs[0].shape().end());
+                    program_key.push_back(matrix_shape[0]);
+                    program_key.push_back(-8);
+                    auto program = prefill_programs_.find(program_key);
+                    if (program == prefill_programs_.end()) {
+                        auto graph = require(metal::Graph::create());
+                        const std::array feeds{graph.placeholder(inputs[0].shape(), DType::F32),
+                                               graph.placeholder(matrix_shape, DType::F16)};
+                        const auto hidden = graph.matmul(graph.cast(feeds[0], DType::F16), feeds[1], false, true);
+                        const std::array outputs{graph.cast(hidden, DType::F32)};
+                        auto executable = std::make_shared<metal::Executable>(require(graph.compile(feeds, outputs)));
+                        if (prefill_programs_.size() >= 128) prefill_programs_.clear();
+                        program = prefill_programs_.emplace(std::move(program_key), std::move(executable)).first;
+                    }
+                    result->prefill_executable = program->second;
+                    return result;
                 }
-                result->prefill_weight = found->second.value;
-                std::vector<std::int64_t> program_key(inputs[0].shape().begin(), inputs[0].shape().end());
-                program_key.push_back(matrix_shape[0]);
-                program_key.push_back(-8);
-                auto program = prefill_programs_.find(program_key);
-                if (program == prefill_programs_.end()) {
-                    auto graph = require(metal::Graph::create());
-                    const std::array feeds{graph.placeholder(inputs[0].shape(), DType::F32),
-                                           graph.placeholder(matrix_shape, DType::F16)};
-                    const auto hidden = graph.matmul(graph.cast(feeds[0], DType::F16), feeds[1], false, true);
-                    const std::array outputs{graph.cast(hidden, DType::F32)};
-                    auto executable = std::make_shared<metal::Executable>(require(graph.compile(feeds, outputs)));
-                    if (prefill_programs_.size() >= 128) prefill_programs_.clear();
-                    program = prefill_programs_.emplace(std::move(program_key), std::move(executable)).first;
-                }
-                result->prefill_executable = program->second;
-                return result;
             }
             result->kind = MetalOperator::Kind::QUANTIZED_LINEAR;
             result->dynamic_count = 1;
@@ -997,7 +1000,8 @@ public:
                 const auto matrix_bytes =
                     static_cast<std::size_t>(matrix_shape[0]) * matrix_shape[1] * sizeof(_Float16);
                 if (found != prefill_weights_.end() ||
-                    matrix_bytes <= stream_.prefill_cache_limit - stream_.expanded_bytes) {
+                    (stream_.prefill_cache_limit >= stream_.expanded_bytes &&
+                     matrix_bytes <= stream_.prefill_cache_limit - stream_.expanded_bytes)) {
                     if (found == prefill_weights_.end()) {
                         const auto columns = inputs[1].size(0), width = inputs[0].size(-1);
                         auto expanded = require(
@@ -1014,23 +1018,23 @@ public:
                         stream_.expanded_bytes += found->second.value.nbytes();
                     }
                     result->prefill_weight = found->second.value;
+                    std::vector<std::int64_t> program_key(inputs[0].shape().begin(), inputs[0].shape().end());
+                    program_key.push_back(matrix_shape[0]);
+                    program_key.push_back(spec.epsilon > 0);
+                    auto program = prefill_programs_.find(program_key);
+                    if (program == prefill_programs_.end()) {
+                        auto graph = require(metal::Graph::create());
+                        const std::array feeds{
+                            graph.placeholder(inputs[0].shape(), spec.epsilon > 0 ? DType::F16 : DType::F32),
+                            graph.placeholder(matrix_shape, DType::F16)};
+                        const auto hidden = graph.matmul(graph.cast(feeds[0], DType::F16), feeds[1], false, true);
+                        const std::array outputs{graph.cast(hidden, DType::F32)};
+                        auto executable = std::make_shared<metal::Executable>(require(graph.compile(feeds, outputs)));
+                        if (prefill_programs_.size() >= 128) prefill_programs_.clear();
+                        program = prefill_programs_.emplace(std::move(program_key), std::move(executable)).first;
+                    }
+                    result->prefill_executable = program->second;
                 }
-                std::vector<std::int64_t> program_key(inputs[0].shape().begin(), inputs[0].shape().end());
-                program_key.push_back(matrix_shape[0]);
-                program_key.push_back(spec.epsilon > 0);
-                auto program = prefill_programs_.find(program_key);
-                if (program == prefill_programs_.end()) {
-                    auto graph = require(metal::Graph::create());
-                    const std::array feeds{
-                        graph.placeholder(inputs[0].shape(), spec.epsilon > 0 ? DType::F16 : DType::F32),
-                        graph.placeholder(matrix_shape, DType::F16)};
-                    const auto hidden = graph.matmul(graph.cast(feeds[0], DType::F16), feeds[1], false, true);
-                    const std::array outputs{graph.cast(hidden, DType::F32)};
-                    auto executable = std::make_shared<metal::Executable>(require(graph.compile(feeds, outputs)));
-                    if (prefill_programs_.size() >= 128) prefill_programs_.clear();
-                    program = prefill_programs_.emplace(std::move(program_key), std::move(executable)).first;
-                }
-                result->prefill_executable = program->second;
             }
             return result;
         }
@@ -1053,10 +1057,22 @@ public:
         auto graph = require(metal::Graph::create());
         std::vector<metal::Value> operands, feeds;
         const bool paired = spec.operation == Operation::RESIDUAL_NORM;
-        const auto constant = !spec.dynamic_parameters &&
+        const std::size_t parameter_start = paired ? 2 : 1;
+        // Bind large GPU-resident linear weights as placeholders instead of graph constants so MPSGraph reads the
+        // existing Metal buffer zero-copy instead of duplicating ~1.1 GiB of vision weights per compilation.
+        const auto zero_copy_gpu_linear = [&] {
+            if (spec.operation != Operation::LINEAR || inputs.size() < 2 || inputs[1].nbytes() <= 64 * 1024)
+                return false;
+            for (std::size_t index = parameter_start; index < inputs.size(); ++index) {
+                if (inputs[index].device() != tensor::Device::apple_gpu() || !inputs[index].is_contiguous() ||
+                    inputs[index].storage_offset() != 0)
+                    return false;
+            }
+            return true;
+        }();
+        const auto constant = !spec.dynamic_parameters && !zero_copy_gpu_linear &&
                               (spec.operation == Operation::LINEAR || spec.operation == Operation::LAYER_NORM ||
                                spec.operation == Operation::RMS_NORM || paired);
-        const std::size_t parameter_start = paired ? 2 : 1;
         for (std::size_t index = 0; index < inputs.size(); ++index) {
             if (constant && index >= parameter_start)
                 operands.push_back(graph.constant(inputs[index]));

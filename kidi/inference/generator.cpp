@@ -1288,8 +1288,12 @@ auto Generator::enqueue(std::string_view prompt, GenerationOptions options) -> R
             auto required = tokens.size() + maximum;
             const auto byte_cache_limit = model_->device().profile().int8_cache_tokens;
             if (capacity > byte_cache_limit) required = std::max(required, byte_cache_limit + 1);
-            // Power-of-two buckets let growing conversations reuse states and captured decode graphs.
-            capacity = std::min(capacity, std::bit_ceil(std::max<std::size_t>(required, 128)));
+            // Power-of-two buckets let CUDA reuse captured decode graphs; on Metal/CPU above 8k, round in 8k steps
+            // so a 66k request does not double straight to 131k (+450 MiB per state).
+            const auto bucket = model_->device().kind == tensor::DeviceKind::CUDA || required <= 8192
+                                    ? std::bit_ceil(std::max<std::size_t>(required, 128))
+                                    : ((required + 8191) / 8192) * 8192;
+            capacity = std::min(capacity, bucket);
         }
         if (options.prefix_cache_bytes) tokens.reserve(capacity);
         auto search = require(GreedyState::create({.vocabulary_size = tokenizer_.vocabulary_size(),

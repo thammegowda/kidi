@@ -2,6 +2,7 @@
 #include "kidi/model/registry.h"
 #include "kidi/ops/context.h"
 #include "metal/quantized_linear.h"
+#include "metal/storage.h"
 #include "runtime/backend.h"
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -1373,5 +1375,99 @@ TEST_F(FusedMetalTest, SampleTokenMatchesCpuReference) {
             EXPECT_LT(got_bf[r], SAMPLE_VOCAB);
         }
     }
+}
+
+// A C++ std::thread has no Cocoa runloop; completed Metal command batches must release bound MTLBuffers promptly
+// instead of leaking them into a never-draining thread-local autorelease pool. Also verifies large GPU-resident F32
+// LINEAR weights run zero-copy via MPSGraph placeholders without duplicating weight memory.
+TEST(MetalMemoryTest, WorkerThreadReleasesBuffersAndLargeLinearMatchesCpu) {
+    std::size_t baseline = 0, peak_growth = 0;
+    std::thread worker([&] {
+        ops::Context gpu(Device::apple_gpu());
+        // Warm up pipelines before measuring steady-state allocation growth.
+        {
+            auto warm = require(Tensor::zeros({1, 256}, DType::F32, Device::apple_gpu()));
+            (void)gpu.add(warm, warm);
+            gpu.synchronize();
+        }
+        baseline = metal::memory_stats().allocated_bytes;
+        // 40 iterations × 4 MiB fresh Metal input buffer = 160 MiB if Metal storage or command buffers leak.
+        for (int i = 0; i < 40; ++i) {
+            auto fresh = require(Tensor::zeros({1024, 1024}, DType::F32, Device::apple_gpu()));
+            auto out = gpu.add(fresh, fresh);
+            gpu.synchronize();
+            (void)out;
+        }
+        const auto after = metal::memory_stats().allocated_bytes;
+        peak_growth = after > baseline ? after - baseline : 0;
+    });
+    worker.join();
+    EXPECT_LT(peak_growth, std::size_t{16} << 20)
+        << "Metal worker thread retained " << (peak_growth >> 20) << " MiB across 40 synced steps";
+
+    // Large (>64 KiB) GPU-resident F32 linear (like vision layers) must match CPU reference via placeholder binding.
+    ops::Context cpu(Device::cpu()), gpu(Device::apple_gpu());
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-0.2F, 0.2F);
+    auto fill = [&](std::size_t n) {
+        std::vector<float> v(n);
+        for (auto& x : v) x = dist(rng);
+        return v;
+    };
+    const auto x_c = require(Tensor::from_host({4, 256}, std::span<const float>(fill(4 * 256))));
+    const auto w_c = require(Tensor::from_host({128, 256}, std::span<const float>(fill(128 * 256))));
+    const auto b_c = require(Tensor::from_host({128}, std::span<const float>(fill(128))));
+    const auto x_g = require(x_c.to(Device::apple_gpu()));
+    const auto w_g = require(w_c.to(Device::apple_gpu()));
+    const auto b_g = require(b_c.to(Device::apple_gpu()));
+    const auto y_c = cpu.linear(x_c, w_c, b_c, true);
+    const auto y_g = gpu.linear(x_g, w_g, b_g, true);
+    gpu.synchronize();
+    const auto exp = require(std::as_const(y_c).data<float>());
+    const auto got_t = require(y_g.to(Device::cpu()));
+    const auto got = require(std::as_const(got_t).data<float>());
+    ASSERT_EQ(got.size(), exp.size());
+    for (std::size_t i = 0; i < exp.size(); ++i) EXPECT_NEAR(got[i], exp[i], 1e-3F) << "at " << i;
+}
+
+// MPSGraph executables must not retain caller MTLBuffers across calls (e.g. finished KV caches), and calibrated
+// packed_linear prefill must stay packed without expanding FP16 shadow weights or duplicating GPU weights per shape.
+TEST(MetalMemoryTest, MpsGraphAndPackedPrefillDoNotRetainOrExpandWeights) {
+    ops::Context gpu(Device::apple_gpu());
+    // Warm up the MPSGraph matmul pipeline, then pass 32 distinct 4 MiB buffers (128 MiB if retained by bindings).
+    auto rhs = require(Tensor::zeros({1024, 16}, DType::F32, Device::apple_gpu()));
+    {
+        auto warm = require(Tensor::zeros({1024, 1024}, DType::F32, Device::apple_gpu()));
+        (void)gpu.matmul(warm, rhs);
+        gpu.synchronize();
+    }
+    const auto graph_before = metal::memory_stats().allocated_bytes;
+    for (int i = 0; i < 32; ++i) {
+        auto fresh = require(Tensor::zeros({1024, 1024}, DType::F32, Device::apple_gpu()));
+        auto out = gpu.matmul(fresh, rhs);
+        gpu.synchronize();
+        (void)out;
+    }
+    const auto graph_after = metal::memory_stats().allocated_bytes;
+    const auto graph_growth = graph_after > graph_before ? graph_after - graph_before : 0;
+    EXPECT_LT(graph_growth, std::size_t{16} << 20)
+        << "MPSGraph executable retained " << (graph_growth >> 20) << " MiB across 32 distinct input buffers";
+
+    // Calibrated 4-bit packed_linear across distinct prefill lengths must neither expand to FP16 (~32 MiB) nor copy
+    // the 8 MiB packed weight per shape (default metal_prefill_cache_bytes == 0).
+    ASSERT_EQ(ops::metal_prefill_cache_bytes(), 0U);
+    auto weight = require(Tensor::zeros({4096, 2048}, DType::U8, Device::apple_gpu())); // [4096, 4096] 4-bit = 8 MiB
+    auto scales = require(Tensor::zeros({4096, 1}, DType::F32, Device::apple_gpu()));
+    const auto packed_before = metal::memory_stats().allocated_bytes;
+    for (const std::int64_t rows : {8, 12, 16, 20}) {
+        auto x = require(Tensor::zeros({1, rows, 4096}, DType::F32, Device::apple_gpu()));
+        auto y = gpu.packed_linear(x, weight, scales, 4, 4096, 0.1F, 0.1F);
+        gpu.synchronize();
+        (void)y;
+    }
+    const auto packed_after = metal::memory_stats().allocated_bytes;
+    const auto packed_growth = packed_after > packed_before ? packed_after - packed_before : 0;
+    EXPECT_LT(packed_growth, std::size_t{8} << 20)
+        << "Calibrated packed_linear prefill grew GPU memory by " << (packed_growth >> 20) << " MiB across 4 shapes";
 }
 } // namespace

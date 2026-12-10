@@ -651,7 +651,7 @@ struct Context::Impl {
 namespace {
 std::mutex profile_mutex;
 ProfileOptions configured_profile;
-std::atomic<std::size_t> configured_metal_prefill_cache{std::numeric_limits<std::size_t>::max()};
+std::atomic<std::size_t> configured_metal_prefill_cache{0};
 } // namespace
 
 auto set_profile_options(ProfileOptions options) -> void {

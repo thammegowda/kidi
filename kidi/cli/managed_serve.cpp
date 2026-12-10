@@ -644,8 +644,12 @@ auto serve_managed(inference::Generator& generator, tensor::Device device, Serve
     }
     serving.cache_token_budget = std::max(serving.cache_token_budget, options.generation.context_size);
     serving.compact_cache = true;
-    // Agent turns resend the whole conversation; keep the last state so only the new suffix is prefilled.
-    options.generation.prefix_cache_bytes = std::numeric_limits<std::size_t>::max();
+    // Agent turns resend the whole conversation; keep the last state so only the new suffix is prefilled,
+    // bounded by half of free device memory so multi-slot prefix retention never pushes a 16 GiB host into swap.
+    auto backend = tensor::BackendRegistry::instance().backend(device);
+    const auto free_bytes = backend ? (*backend)->free_memory(device) : std::size_t{0};
+    options.generation.prefix_cache_bytes = free_bytes ? std::max<std::size_t>(free_bytes / 2, std::size_t{256} << 20)
+                                                       : std::numeric_limits<std::size_t>::max();
     if (auto configured = generator.configure_serving(serving); !configured) {
         log::error("{}", configured.error().message);
         return 2;

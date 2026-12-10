@@ -10,6 +10,18 @@ class Tensor;
 }
 
 namespace kidi::metal {
+/// Drains Objective-C autoreleased objects on scope exit so C++ worker threads never accumulate Metal/MPSGraph state.
+class AutoreleasePool {
+public:
+    AutoreleasePool() noexcept;
+    ~AutoreleasePool() noexcept;
+    AutoreleasePool(const AutoreleasePool&) = delete;
+    auto operator=(const AutoreleasePool&) -> AutoreleasePool& = delete;
+
+private:
+    void* token_;
+};
+
 class CommandBatch {
 public:
     CommandBatch(CommandBatch&&) noexcept;

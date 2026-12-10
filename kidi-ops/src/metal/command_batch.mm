@@ -7,6 +7,11 @@
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
+extern "C" {
+void* objc_autoreleasePoolPush(void);
+void objc_autoreleasePoolPop(void* context);
+}
+
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -19,7 +24,7 @@
 
 namespace kidi::metal {
 namespace {
-auto command_queue() -> id<MTLCommandQueue> {
+auto command_queue() -> const id<MTLCommandQueue>& {
     static id<MTLCommandQueue> queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
     return queue;
 }
@@ -28,6 +33,10 @@ auto batch_pipeline(std::string_view name) -> id<MTLComputePipelineState> {
     return pipeline ? *pipeline : nil;
 }
 } // namespace
+
+AutoreleasePool::AutoreleasePool() noexcept : token_(objc_autoreleasePoolPush()) {}
+AutoreleasePool::~AutoreleasePool() noexcept { objc_autoreleasePoolPop(token_); }
+
 struct CommandBatch::Impl {
     MPSCommandBuffer* buffer;
     id<MTLComputeCommandEncoder> compute = nil;
@@ -73,12 +82,14 @@ CommandBatch::~CommandBatch() {
     }
 }
 auto CommandBatch::create() -> Result<CommandBatch> {
-    auto queue = command_queue();
-    if (!queue) return std::unexpected(Error{ErrorCode::UNSUPPORTED, "no Metal command queue"});
-    auto impl = std::make_unique<Impl>();
-    impl->buffer = [MPSCommandBuffer commandBufferFromCommandQueue:queue];
-    if (!impl->buffer) return std::unexpected(Error{ErrorCode::RUNTIME, "create Metal command batch"});
-    return CommandBatch(std::move(impl));
+    @autoreleasepool {
+        auto queue = command_queue();
+        if (!queue) return std::unexpected(Error{ErrorCode::UNSUPPORTED, "no Metal command queue"});
+        auto impl = std::make_unique<Impl>();
+        impl->buffer = [MPSCommandBuffer commandBufferFromCommandQueue:queue];
+        if (!impl->buffer) return std::unexpected(Error{ErrorCode::RUNTIME, "create Metal command batch"});
+        return CommandBatch(std::move(impl));
+    }
 }
 auto CommandBatch::native_handle() const noexcept -> void* {
     impl_->end_compute();
@@ -87,22 +98,24 @@ auto CommandBatch::native_handle() const noexcept -> void* {
 auto CommandBatch::compute_encoder() -> Result<void*> {
     if (impl_->finished) return std::unexpected(Error{ErrorCode::RUNTIME, "Metal command batch already finished"});
     if (impl_->compute == nil) {
-        impl_->compute = [impl_->buffer computeCommandEncoder];
+        @autoreleasepool {
+            impl_->compute = [impl_->buffer computeCommandEncoder];
+        }
         if (!impl_->compute) return std::unexpected(Error{ErrorCode::RUNTIME, "create Metal compute encoder"});
     }
     return (__bridge void*)impl_->compute;
 }
 auto CommandBatch::restart() -> Result<void> {
     if (!impl_->finished) return {};
-    auto status = finish();
-    if (!status) return status;
-    impl_->buffer = [MPSCommandBuffer commandBufferFromCommandQueue:command_queue()];
-    if (!impl_->buffer) return std::unexpected(Error{ErrorCode::RUNTIME, "restart Metal command batch"});
-    impl_->compute = nil;
-    impl_->finished = false;
-    impl_->next_ticket = 0;
-    if (impl_->index_error) *static_cast<std::int32_t*>(impl_->index_error.contents) = 0;
-    return {};
+    @autoreleasepool {
+        impl_->buffer = [MPSCommandBuffer commandBufferFromCommandQueue:command_queue()];
+        if (!impl_->buffer) return std::unexpected(Error{ErrorCode::RUNTIME, "restart Metal command batch"});
+        impl_->compute = nil;
+        impl_->finished = false;
+        impl_->next_ticket = 0;
+        if (impl_->index_error) *static_cast<std::int32_t*>(impl_->index_error.contents) = 0;
+        return {};
+    }
 }
 auto CommandBatch::copy_(const tensor::Tensor& source, tensor::Tensor& destination) -> Result<void> {
     if (impl_->finished || source.dtype() != destination.dtype() ||
@@ -117,14 +130,16 @@ auto CommandBatch::copy_(const tensor::Tensor& source, tensor::Tensor& destinati
         to->offset_bytes < from->offset_bytes + source.nbytes())
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "Metal copy requires distinct source storage"});
     impl_->end_compute();
-    auto encoder = [impl_->buffer blitCommandEncoder];
-    if (!encoder) return std::unexpected(Error{ErrorCode::RUNTIME, "create in-place copy encoder"});
-    [encoder copyFromBuffer:(__bridge id<MTLBuffer>)from->handle
-               sourceOffset:from->offset_bytes
-                   toBuffer:(__bridge id<MTLBuffer>)to->handle
-          destinationOffset:to->offset_bytes
-                       size:source.nbytes()];
-    [encoder endEncoding];
+    @autoreleasepool {
+        auto encoder = [impl_->buffer blitCommandEncoder];
+        if (!encoder) return std::unexpected(Error{ErrorCode::RUNTIME, "create in-place copy encoder"});
+        [encoder copyFromBuffer:(__bridge id<MTLBuffer>)from->handle
+                   sourceOffset:from->offset_bytes
+                       toBuffer:(__bridge id<MTLBuffer>)to->handle
+              destinationOffset:to->offset_bytes
+                           size:source.nbytes()];
+        [encoder endEncoding];
+    }
     return {};
 }
 auto CommandBatch::copy_slice_(const tensor::Tensor& source, tensor::Tensor& destination, std::size_t outer,
@@ -181,15 +196,17 @@ auto CommandBatch::copy_slice_(const tensor::Tensor& source, tensor::Tensor& des
         }
     }
     impl_->end_compute();
-    auto encoder = [impl_->buffer blitCommandEncoder];
-    if (!encoder) return std::unexpected(Error{ErrorCode::RUNTIME, "create slice copy encoder"});
-    for (std::size_t block = 0; block < outer; ++block)
-        [encoder copyFromBuffer:(__bridge id<MTLBuffer>)from->handle
-                   sourceOffset:from->offset_bytes + block * source_bytes
-                       toBuffer:(__bridge id<MTLBuffer>)to->handle
-              destinationOffset:to->offset_bytes + block * destination_bytes + offset_bytes
-                           size:source_bytes];
-    [encoder endEncoding];
+    @autoreleasepool {
+        auto encoder = [impl_->buffer blitCommandEncoder];
+        if (!encoder) return std::unexpected(Error{ErrorCode::RUNTIME, "create slice copy encoder"});
+        for (std::size_t block = 0; block < outer; ++block)
+            [encoder copyFromBuffer:(__bridge id<MTLBuffer>)from->handle
+                       sourceOffset:from->offset_bytes + block * source_bytes
+                           toBuffer:(__bridge id<MTLBuffer>)to->handle
+                  destinationOffset:to->offset_bytes + block * destination_bytes + offset_bytes
+                               size:source_bytes];
+        [encoder endEncoding];
+    }
     return {};
 }
 auto CommandBatch::scatter_(tensor::Tensor& destination, const tensor::Tensor& updates, const tensor::Tensor& indices)
@@ -208,55 +225,57 @@ auto CommandBatch::scatter_(tensor::Tensor& destination, const tensor::Tensor& u
     if (!source) return std::unexpected(std::move(source.error()));
     if (!slots) return std::unexpected(std::move(slots.error()));
     if (!updates.nbytes()) return {};
-    auto pipeline = batch_pipeline("scatter_bytes");
-    if (!pipeline) return std::unexpected(Error{ErrorCode::RUNTIME, "create Metal in-place scatter pipeline"});
-    tensor::Tensor update_snapshot, index_snapshot;
-    if (source->handle == target->handle && source->offset_bytes < target->offset_bytes + destination.nbytes() &&
-        target->offset_bytes < source->offset_bytes + updates.nbytes()) {
-        auto snapshot =
-            tensor::Tensor::empty({updates.shape().begin(), updates.shape().end()}, updates.dtype(), updates.device());
-        if (!snapshot) return std::unexpected(std::move(snapshot.error()));
-        update_snapshot = std::move(*snapshot);
-        auto copied = copy_(updates, update_snapshot);
-        if (!copied) return copied;
-        source = metal::buffer_view(update_snapshot);
-        if (!source) return std::unexpected(std::move(source.error()));
+    @autoreleasepool {
+        auto pipeline = batch_pipeline("scatter_bytes");
+        if (!pipeline) return std::unexpected(Error{ErrorCode::RUNTIME, "create Metal in-place scatter pipeline"});
+        tensor::Tensor update_snapshot, index_snapshot;
+        if (source->handle == target->handle && source->offset_bytes < target->offset_bytes + destination.nbytes() &&
+            target->offset_bytes < source->offset_bytes + updates.nbytes()) {
+            auto snapshot = tensor::Tensor::empty({updates.shape().begin(), updates.shape().end()}, updates.dtype(),
+                                                  updates.device());
+            if (!snapshot) return std::unexpected(std::move(snapshot.error()));
+            update_snapshot = std::move(*snapshot);
+            auto copied = copy_(updates, update_snapshot);
+            if (!copied) return copied;
+            source = metal::buffer_view(update_snapshot);
+            if (!source) return std::unexpected(std::move(source.error()));
+        }
+        if (slots->handle == target->handle && slots->offset_bytes < target->offset_bytes + destination.nbytes() &&
+            target->offset_bytes < slots->offset_bytes + indices.nbytes()) {
+            auto snapshot = tensor::Tensor::empty({indices.shape().begin(), indices.shape().end()}, indices.dtype(),
+                                                  indices.device());
+            if (!snapshot) return std::unexpected(std::move(snapshot.error()));
+            index_snapshot = std::move(*snapshot);
+            auto copied = copy_(indices, index_snapshot);
+            if (!copied) return copied;
+            slots = metal::buffer_view(index_snapshot);
+            if (!slots) return std::unexpected(std::move(slots.error()));
+        }
+        auto error = index_error_buffer();
+        if (!error) return std::unexpected(std::move(error.error()));
+        const std::uint64_t row_bytes = updates.size(2) * tensor::element_size(destination.dtype());
+        const std::uint64_t rows = updates.size(0) * indices.numel();
+        const std::uint32_t copy_mode =
+            f32_to_bf16                                                                                 ? 3u
+            : (row_bytes % 16 == 0 && target->offset_bytes % 16 == 0 && source->offset_bytes % 16 == 0) ? 2u
+            : (row_bytes % 4 == 0 && target->offset_bytes % 4 == 0 && source->offset_bytes % 4 == 0)    ? 1u
+                                                                                                        : 0u;
+        const struct {
+            std::uint64_t capacity, row_bytes, indices, rows;
+            std::uint32_t copy_mode;
+        } geometry{destination.size(1), row_bytes, indices.numel(), rows, copy_mode};
+        auto encoder_handle = compute_encoder();
+        if (!encoder_handle) return std::unexpected(std::move(encoder_handle.error()));
+        id<MTLComputeCommandEncoder> encoder = (__bridge id<MTLComputeCommandEncoder>)*encoder_handle;
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:(__bridge id<MTLBuffer>)target->handle offset:target->offset_bytes atIndex:0];
+        [encoder setBuffer:(__bridge id<MTLBuffer>)source->handle offset:source->offset_bytes atIndex:1];
+        [encoder setBuffer:(__bridge id<MTLBuffer>)slots->handle offset:slots->offset_bytes atIndex:2];
+        [encoder setBytes:&geometry length:sizeof(geometry) atIndex:3];
+        [encoder setBuffer:(__bridge id<MTLBuffer>)*error offset:0 atIndex:4];
+        [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return {};
     }
-    if (slots->handle == target->handle && slots->offset_bytes < target->offset_bytes + destination.nbytes() &&
-        target->offset_bytes < slots->offset_bytes + indices.nbytes()) {
-        auto snapshot =
-            tensor::Tensor::empty({indices.shape().begin(), indices.shape().end()}, indices.dtype(), indices.device());
-        if (!snapshot) return std::unexpected(std::move(snapshot.error()));
-        index_snapshot = std::move(*snapshot);
-        auto copied = copy_(indices, index_snapshot);
-        if (!copied) return copied;
-        slots = metal::buffer_view(index_snapshot);
-        if (!slots) return std::unexpected(std::move(slots.error()));
-    }
-    auto error = index_error_buffer();
-    if (!error) return std::unexpected(std::move(error.error()));
-    const std::uint64_t row_bytes = updates.size(2) * tensor::element_size(destination.dtype());
-    const std::uint64_t rows = updates.size(0) * indices.numel();
-    const std::uint32_t copy_mode =
-        f32_to_bf16                                                                                 ? 3u
-        : (row_bytes % 16 == 0 && target->offset_bytes % 16 == 0 && source->offset_bytes % 16 == 0) ? 2u
-        : (row_bytes % 4 == 0 && target->offset_bytes % 4 == 0 && source->offset_bytes % 4 == 0)    ? 1u
-                                                                                                    : 0u;
-    const struct {
-        std::uint64_t capacity, row_bytes, indices, rows;
-        std::uint32_t copy_mode;
-    } geometry{destination.size(1), row_bytes, indices.numel(), rows, copy_mode};
-    auto encoder_handle = compute_encoder();
-    if (!encoder_handle) return std::unexpected(std::move(encoder_handle.error()));
-    id<MTLComputeCommandEncoder> encoder = (__bridge id<MTLComputeCommandEncoder>)*encoder_handle;
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)target->handle offset:target->offset_bytes atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)source->handle offset:source->offset_bytes atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)slots->handle offset:slots->offset_bytes atIndex:2];
-    [encoder setBytes:&geometry length:sizeof(geometry) atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)*error offset:0 atIndex:4];
-    [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    return {};
 }
 auto CommandBatch::index_error_buffer() -> Result<void*> {
     if (!impl_->index_error) {
@@ -288,27 +307,33 @@ auto CommandBatch::track_completion() -> std::function<void(std::string)> {
     };
 }
 auto CommandBatch::finish() -> Result<void> {
-    if (!impl_->finished) {
+    if (impl_->finished) return {};
+    @autoreleasepool {
         impl_->end_compute();
         [impl_->buffer commit];
         [impl_->buffer waitUntilCompleted];
         impl_->finished = true;
+        std::unique_lock lock(impl_->completions->mutex);
+        impl_->completions->condition.wait(lock, [&] { return impl_->completions->pending == 0; });
+        std::string callback_error = std::exchange(impl_->completions->error, {});
+        lock.unlock();
+        std::string buffer_error;
+        if (impl_->buffer.status == MTLCommandBufferStatusError)
+            buffer_error =
+                impl_->buffer.error ? std::string(impl_->buffer.error.localizedDescription.UTF8String) : "unknown";
+        // Release the completed MPSCommandBuffer immediately so it does not keep bound MTLBuffers alive until restart.
+        impl_->buffer = nil;
+        if (!callback_error.empty()) return std::unexpected(Error{ErrorCode::RUNTIME, std::move(callback_error)});
+        if (!buffer_error.empty())
+            return std::unexpected(Error{ErrorCode::RUNTIME, "Metal command batch failed: " + buffer_error});
+        if (impl_->index_error) {
+            const auto error = *static_cast<const std::int32_t*>(impl_->index_error.contents);
+            if (error)
+                return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, error == 2
+                                                                              ? "Metal expert ID out of bounds"
+                                                                              : "cache scatter index out of bounds"});
+        }
+        return {};
     }
-    std::unique_lock lock(impl_->completions->mutex);
-    impl_->completions->condition.wait(lock, [&] { return impl_->completions->pending == 0; });
-    if (!impl_->completions->error.empty())
-        return std::unexpected(Error{ErrorCode::RUNTIME, impl_->completions->error});
-    if (impl_->buffer.status == MTLCommandBufferStatusError)
-        return std::unexpected(
-            Error{ErrorCode::RUNTIME,
-                  "Metal command batch failed: " + std::string(impl_->buffer.error.localizedDescription.UTF8String)});
-    if (impl_->index_error) {
-        const auto error = *static_cast<const std::int32_t*>(impl_->index_error.contents);
-        if (error)
-            return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, error == 2
-                                                                          ? "Metal expert ID out of bounds"
-                                                                          : "cache scatter index out of bounds"});
-    }
-    return {};
 }
 } // namespace kidi::metal
