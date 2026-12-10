@@ -35,6 +35,8 @@ struct SessionStatus {
 // How a front end follows a session. Every hook is optional and runs on the thread that called into the session.
 struct SessionView {
     std::function<void(std::string_view text, bool thinking)> stream; // streamed reply text
+    // Streamed fragment of an in-flight tool call before execution begins.
+    std::function<void(std::size_t index, std::string_view name, std::string_view text)> tool_delta;
     std::function<void(std::string_view phase, bool tool)> busy;      // a timed phase starts
     std::function<void(bool failed)> idle;                            // that phase ends
     std::function<void(const Event&)> event;                          // tool and compaction events

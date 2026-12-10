@@ -260,6 +260,25 @@ auto parse_function(std::string_view opening, std::string_view body) -> std::opt
     return ToolCall{std::string(name), std::move(arguments)};
 }
 
+auto infer_tool_name(std::string_view body) -> std::string {
+    body = trim(body);
+    if (body.starts_with("call:")) {
+        body.remove_prefix(5);
+        const auto brace = body.find('{');
+        if (brace != std::string_view::npos) return std::string(trim(body.substr(0, brace)));
+        return {};
+    }
+    const auto key = body.find("\"name\"");
+    if (key == std::string_view::npos) return {};
+    const auto colon = body.find(':', key + 6);
+    if (colon == std::string_view::npos) return {};
+    const auto open = body.find('"', colon + 1);
+    if (open == std::string_view::npos) return {};
+    const auto close = body.find('"', open + 1);
+    if (close == std::string_view::npos) return {};
+    return std::string(body.substr(open + 1, close - open - 1));
+}
+
 auto partial_marker(std::string_view value) -> bool;
 
 auto parse_message_blocks(std::string_view text, bool complete) -> AssistantResponse {
@@ -318,6 +337,10 @@ auto parse_message_blocks(std::string_view text, bool complete) -> AssistantResp
         }
     }
     response.pending_tool_call = block == Block::TOOL && !complete;
+    if (response.pending_tool_call) {
+        response.pending_tool_name = std::string(trim(header));
+        response.pending_tool_text = body;
+    }
     if (block != Block::TOOL || complete) finish();
     return response;
 }
@@ -403,6 +426,16 @@ auto parse_response(std::string_view text, bool complete) -> AssistantResponse {
                 if (open_end == std::string_view::npos || close == std::string_view::npos) {
                     if (!complete) {
                         response.pending_tool_call = true;
+                        if (open_end != std::string_view::npos) {
+                            const auto name_start = found_at + found->text.size();
+                            response.pending_tool_name =
+                                std::string(trim(text.substr(name_start, open_end - name_start)));
+                            auto tail = text.substr(open_end + 1);
+                            if (const auto open = tail.rfind('<');
+                                open != std::string_view::npos && partial_marker(tail.substr(open)))
+                                tail = tail.substr(0, open);
+                            response.pending_tool_text = std::string(tail);
+                        }
                         position = found_at;
                         break;
                     }
@@ -425,8 +458,12 @@ auto parse_response(std::string_view text, bool complete) -> AssistantResponse {
         }
         if (!complete && position == found_at) break;
     }
-    if (block == Block::TOOL) {
+    if (block == Block::TOOL && !response.pending_tool_call) {
         response.pending_tool_call = !complete;
+        if (response.pending_tool_call) {
+            response.pending_tool_name = infer_tool_name(tool_body);
+            response.pending_tool_text = tool_body;
+        }
         if (complete) finish_tool();
     }
     return response;
@@ -463,10 +500,21 @@ auto AssistantResponseStream::advance(std::string_view text, bool complete) -> R
     if (parsed.tool_calls.size() > emitted_.tool_calls.size())
         diff.tool_calls.assign(parsed.tool_calls.begin() + static_cast<std::ptrdiff_t>(emitted_.tool_calls.size()),
                                parsed.tool_calls.end());
+    if (parsed.pending_tool_call && !complete) {
+        const bool continued = emitted_.pending_tool_call && parsed.tool_calls.size() == emitted_.tool_calls.size() &&
+                               parsed.pending_tool_text.starts_with(emitted_.pending_tool_text);
+        const std::size_t previous = continued ? emitted_.pending_tool_text.size() : 0;
+        if (parsed.pending_tool_text.size() > previous) diff.tool_delta = parsed.pending_tool_text.substr(previous);
+        if (!parsed.pending_tool_name.empty() &&
+            (!continued || parsed.pending_tool_name != emitted_.pending_tool_name || !diff.tool_delta.empty()))
+            diff.tool_name = parsed.pending_tool_name;
+    }
     if (complete) {
         emitted_ = std::move(parsed);
     } else {
         emitted_.pending_tool_call = parsed.pending_tool_call;
+        emitted_.pending_tool_name = parsed.pending_tool_call ? std::move(parsed.pending_tool_name) : std::string{};
+        emitted_.pending_tool_text = parsed.pending_tool_call ? std::move(parsed.pending_tool_text) : std::string{};
         if (parsed.reasoning.size() > emitted_.reasoning.size()) emitted_.reasoning = std::move(parsed.reasoning);
         if (parsed.content.size() > emitted_.content.size()) emitted_.content = std::move(parsed.content);
         if (parsed.tool_calls.size() > emitted_.tool_calls.size()) emitted_.tool_calls = std::move(parsed.tool_calls);

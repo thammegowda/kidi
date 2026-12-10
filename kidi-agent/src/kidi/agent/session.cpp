@@ -399,6 +399,10 @@ struct AgentSession::Impl {
         chat.on_progress = [this](std::string_view phase, std::size_t bytes) {
             busy(std::string(phase) + " (" + std::to_string(bytes) + " bytes generated)");
         };
+        if (view.tool_delta)
+            chat.on_tool_delta = [this](std::size_t index, std::string_view name, std::string_view text) {
+                view.tool_delta(index, name, text);
+            };
         if (view.stream)
             chat.on_delta = [this](std::string_view text, bool thinking) {
                 auto& seen = thinking ? streamed_reasoning : streamed_content;

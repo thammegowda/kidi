@@ -4,6 +4,7 @@
 #include <httplib.h>
 #include <algorithm>
 #include <map>
+#include <set>
 #include <utility>
 
 namespace kidi::agent::chat {
@@ -17,10 +18,12 @@ public:
     std::map<std::size_t, Json> calls;
     bool done = false, started = false;
     std::size_t text_bytes = 0;
+    std::size_t pending_tool_bytes = 0;
     std::string data;
     RepetitionDetector reasoning_loop{RepetitionDetector::Stream::REASONING};
     RepetitionDetector content_loop{RepetitionDetector::Stream::CONTENT};
     std::map<std::size_t, RepetitionDetector> tool_loops;
+    std::set<std::size_t> streamed_tool_loops;
 
     auto event(const ChatClientOptions& options) -> Result<void> {
         if (data.empty()) return {};
@@ -46,6 +49,32 @@ public:
             if (phase != "Generating" && phase != "Thinking" && phase != "Answering" && phase != "Generating tool call")
                 return invalid("invalid generation phase");
             if (options.on_progress) options.on_progress(phase, progress["generated_bytes"].get<std::size_t>());
+        }
+        if (chunk.contains("kidi_tool_delta")) {
+            const auto& tool_delta = chunk["kidi_tool_delta"];
+            if (!tool_delta.is_object() || !tool_delta.contains("index") || !tool_delta["index"].is_number_unsigned())
+                return invalid("invalid tool delta");
+            if (tool_delta.contains("name") && !tool_delta["name"].is_string())
+                return invalid("invalid tool delta name");
+            if (tool_delta.contains("text") && !tool_delta["text"].is_string())
+                return invalid("invalid tool delta text");
+            const auto idx = tool_delta["index"].get<std::size_t>();
+            const std::string_view name =
+                tool_delta.contains("name") ? std::string_view(tool_delta["name"].get_ref<const std::string&>()) : "";
+            const std::string_view text =
+                tool_delta.contains("text") ? std::string_view(tool_delta["text"].get_ref<const std::string&>()) : "";
+            if ((pending_tool_bytes += text.size()) > options.max_response_bytes) return invalid("response too large");
+            if (!text.empty()) {
+                streamed_tool_loops.insert(idx);
+                auto& detector = tool_loops.try_emplace(idx, RepetitionDetector::Stream::TOOL_ARGUMENTS).first->second;
+                if (const auto loop = detector.append(text); loop) {
+                    return std::unexpected(
+                        Error{ErrorCode::RUNTIME, std::string(REPETITION_LOOP_MARKER) + " in tool arguments (" +
+                                                      std::to_string(loop->period) + "-byte span repeated " +
+                                                      std::to_string(loop->repeats) + " times); stopped generation"});
+                }
+            }
+            if (options.on_tool_delta && (!name.empty() || !text.empty())) options.on_tool_delta(idx, name, text);
         }
         if (chunk["choices"].empty()) return {};
         const auto& choice = chunk["choices"][0];
@@ -95,16 +124,23 @@ public:
                         if ((text_bytes += piece.size()) > options.max_response_bytes)
                             return invalid("response too large");
                         call["function"][field].get_ref<std::string&>() += piece;
-                        if (std::string_view(field) == "arguments") {
-                            auto& detector =
-                                tool_loops.try_emplace(idx, RepetitionDetector::Stream::TOOL_ARGUMENTS).first->second;
-                            if (const auto loop = detector.append(piece); loop) {
-                                return std::unexpected(
-                                    Error{ErrorCode::RUNTIME, std::string(REPETITION_LOOP_MARKER) +
-                                                                  " in tool arguments (" +
-                                                                  std::to_string(loop->period) + "-byte span repeated " +
-                                                                  std::to_string(loop->repeats) +
-                                                                  " times); stopped generation"});
+                        if (!streamed_tool_loops.contains(idx)) {
+                            if (std::string_view(field) == "arguments") {
+                                auto& detector = tool_loops.try_emplace(idx, RepetitionDetector::Stream::TOOL_ARGUMENTS)
+                                                     .first->second;
+                                if (const auto loop = detector.append(piece); loop) {
+                                    return std::unexpected(Error{
+                                        ErrorCode::RUNTIME, std::string(REPETITION_LOOP_MARKER) +
+                                                                " in tool arguments (" + std::to_string(loop->period) +
+                                                                "-byte span repeated " + std::to_string(loop->repeats) +
+                                                                " times); stopped generation"});
+                                }
+                            }
+                            if (options.on_tool_delta && !piece.empty()) {
+                                const auto& name = call["function"]["name"].get_ref<const std::string&>();
+                                options.on_tool_delta(idx, name,
+                                                      std::string_view(field) == "arguments" ? std::string_view(piece)
+                                                                                             : std::string_view{});
                             }
                         }
                     }

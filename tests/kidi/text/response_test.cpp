@@ -144,9 +144,13 @@ TEST(ResponseTest, ReportsToolGenerationBeforeArgumentsAreComplete) {
         kidi::text::AssistantResponseStream stream;
         stream.append(opening);
         EXPECT_TRUE(stream.response().pending_tool_call) << opening;
+        EXPECT_EQ(stream.response().pending_tool_name, "write_file") << opening;
         EXPECT_TRUE(stream.response().tool_calls.empty());
         const auto diff = stream.append("still generating a large file");
-        EXPECT_TRUE(diff.empty()) << "Incomplete arguments must not become executable calls or answer text";
+        EXPECT_TRUE(diff.reasoning.empty() && diff.content.empty() && diff.tool_calls.empty())
+            << "Incomplete arguments must not become executable calls or answer text";
+        EXPECT_EQ(diff.tool_name, "write_file") << opening;
+        EXPECT_EQ(diff.tool_delta, "still generating a large file") << opening;
         EXPECT_TRUE(stream.response().pending_tool_call);
         EXPECT_TRUE(stream.append({}).empty()) << "A token-limit cut flushes without leaking partial arguments";
         stream.finish(opening + "still generating a large file");

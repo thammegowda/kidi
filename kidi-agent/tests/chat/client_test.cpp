@@ -329,6 +329,69 @@ TEST_F(ChatClientTest, ReportsProgressBeforeToolCallCompletes) {
     EXPECT_TRUE(reply->content.empty());
 }
 
+TEST_F(ChatClientTest, StreamsPendingToolDeltasAndDetectsLoopsMidGeneration) {
+    std::vector<std::tuple<std::size_t, std::string, std::string>> deltas;
+    bool loop_mode = false;
+    server_.Post("/v1/chat/completions", [&](const auto&, auto& reply) {
+        reply.set_chunked_content_provider("text/event-stream", [&](std::size_t, httplib::DataSink& sink) {
+            const auto send_delta = [&](std::string_view text) {
+                const auto event =
+                    "data: " +
+                    Json{{"choices",
+                          Json::array({{{"index", 0}, {"delta", Json::object()}, {"finish_reason", nullptr}}})},
+                         {"kidi_tool_delta", {{"index", 0}, {"name", "write_file"}, {"text", text}}}}
+                        .dump() +
+                    "\n\n";
+                return sink.write(event.data(), event.size());
+            };
+            if (loop_mode) {
+                const std::string repeated = "const x = computeFlightPhysicsStep(dt, aircraft);\n";
+                for (int i = 0; i < 40; ++i)
+                    if (!send_delta(repeated)) return false;
+                sink.done();
+                return true;
+            }
+            if (!send_delta(R"({"path":"a.txt",)") || !send_delta(R"("content":"hello"})")) return false;
+            const auto tail =
+                "data: " +
+                Json{{"choices",
+                      Json::array({{{"index", 0},
+                                    {"delta",
+                                     {{"tool_calls",
+                                       Json::array({{{"index", 0},
+                                                     {"id", "w1"},
+                                                     {"type", "function"},
+                                                     {"function",
+                                                      {{"name", "write_file"},
+                                                       {"arguments", R"({"path":"a.txt","content":"hello"})"}}}}})}}},
+                                    {"finish_reason", "tool_calls"}}})}}
+                    .dump() +
+                "\n\ndata: [DONE]\n\n";
+            if (!sink.write(tail.data(), tail.size())) return false;
+            sink.done();
+            return true;
+        });
+    });
+    start();
+    auto provider = http_provider(
+        {.base_url = base_url_, .on_tool_delta = [&](std::size_t idx, std::string_view name, std::string_view text) {
+             deltas.emplace_back(idx, std::string(name), std::string(text));
+         }});
+    ASSERT_TRUE(provider);
+    auto reply = (*provider)({}, {}, {});
+    ASSERT_TRUE(reply) << reply.error().message;
+    ASSERT_EQ(deltas.size(), 2);
+    EXPECT_EQ(std::get<1>(deltas[0]), "write_file");
+    EXPECT_EQ(std::get<2>(deltas[0]) + std::get<2>(deltas[1]), R"({"path":"a.txt","content":"hello"})");
+    ASSERT_EQ(reply->tool_calls.size(), 1);
+    EXPECT_EQ(reply->tool_calls.front().arguments["content"], "hello");
+
+    loop_mode = true;
+    auto looped = (*provider)({}, {}, {});
+    ASSERT_FALSE(looped);
+    EXPECT_NE(looped.error().message.find("repetition loop"), std::string::npos) << looped.error().message;
+}
+
 TEST_F(ChatClientTest, RejectsBrokenStreamsAndCancelsDuringStreaming) {
     std::string wire;
     server_.Post("/v1/chat/completions", [&](const auto&, auto& reply) {

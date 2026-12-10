@@ -18,14 +18,20 @@ struct AssistantResponse {
     std::string reasoning, content;
     std::vector<ToolCall> tool_calls;
     bool pending_tool_call = false;
+    std::string pending_tool_name;
+    std::string pending_tool_text;
 };
 
 struct ResponseDelta {
     std::string reasoning, content;
     std::size_t first_tool_call = 0;
     std::vector<ToolCall> tool_calls;
+    std::string tool_name;
+    std::string tool_delta;
 
-    auto empty() const noexcept -> bool { return reasoning.empty() && content.empty() && tool_calls.empty(); }
+    auto empty() const noexcept -> bool {
+        return reasoning.empty() && content.empty() && tool_calls.empty() && tool_name.empty() && tool_delta.empty();
+    }
 };
 
 /// Splits common model output markup into reasoning, visible text, and completed tool calls.

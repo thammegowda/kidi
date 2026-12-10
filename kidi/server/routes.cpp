@@ -52,6 +52,11 @@ public:
         if (!diff.tool_calls.empty())
             delta["tool_calls"] = chat_tool_calls(full.tool_calls, diff.first_tool_call, "call_" + id_);
         auto payload = chunk(std::move(delta));
+        if (full.pending_tool_call && (!diff.tool_name.empty() || !diff.tool_delta.empty())) {
+            payload["kidi_tool_delta"] = {{"index", full.tool_calls.size()},
+                                          {"name", diff.tool_name.empty() ? full.pending_tool_name : diff.tool_name},
+                                          {"text", diff.tool_delta}};
+        }
         if (!progress.is_null()) payload["kidi_progress"] = std::move(progress);
         return send(payload);
     }

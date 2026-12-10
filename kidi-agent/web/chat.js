@@ -12,6 +12,7 @@ const stopButton = document.getElementById('stop');
 let turn = null;     // the assistant block of the running turn
 let segment = null;  // the reply being streamed inside it
 const toolCards = new Map();
+const draftTools = new Map();
 const approvals = new Map();
 let busy = false;
 let renderPending = new Set();
@@ -46,6 +47,7 @@ function scheduleRender(target) {
     const follow = nearBottom();
     for (const item of renderPending) {
       if (item.kind === 'answer') renderStreamingMarkdown(item.body, item.text);
+      else if (item.kind === 'draft_tool') renderDraftTool(item);
       else item.body.textContent = item.text;
     }
     renderPending = new Set();
@@ -137,6 +139,7 @@ function onDelta({text, thinking}) {
 }
 
 function onReply(reply) {
+  clearDraftTools();
   const target = segment ?? newSegment();
   if (!reply.streamed_reasoning && reply.reasoning_content) thinkingBlock(target, reply.reasoning_content);
   if (target.thinking) {
@@ -156,8 +159,151 @@ function onReply(reply) {
 function describe(name, args) {
   if (!args || typeof args !== 'object') return String(args ?? '');
   if (typeof args.command === 'string') return '$ ' + args.command;
-  if (typeof args.path === 'string') return args.path + (args.offset ? ` @${args.offset}` : '');
+  if (typeof args.path === 'string') {
+    const suffix = args.append ? ' (append)' : args.offset ? ` @${args.offset}` : '';
+    return args.path + suffix;
+  }
   return JSON.stringify(args);
+}
+
+// Decodes a JSON string literal starting just after its opening quote; tolerates an unfinished tail.
+function decodePartialJsonString(raw, start) {
+  let out = '';
+  let i = start;
+  while (i < raw.length) {
+    const ch = raw[i++];
+    if (ch === '"') return {value: out, closed: true, end: i};
+    if (ch !== '\\') {
+      out += ch;
+      continue;
+    }
+    if (i >= raw.length) break;
+    const esc = raw[i++];
+    if (esc === 'n') out += '\n';
+    else if (esc === 'r') out += '\r';
+    else if (esc === 't') out += '\t';
+    else if (esc === '"' || esc === '\\' || esc === '/') out += esc;
+    else if (esc === 'b') out += '\b';
+    else if (esc === 'f') out += '\f';
+    else if (esc === 'u') {
+      if (i + 4 > raw.length) break;
+      const code = Number.parseInt(raw.slice(i, i + 4), 16);
+      if (!Number.isNaN(code)) out += String.fromCharCode(code);
+      i += 4;
+    } else {
+      out += esc;
+    }
+  }
+  return {value: out, closed: false, end: i};
+}
+
+// Extracts readable fields (path, append, content/new_text/command) from a partial tool-call stream.
+function parsePartialTool(raw) {
+  const result = {path: '', append: false, preview: '', previewField: ''};
+  const jsonString = key => {
+    const match = new RegExp(`"${key}"\\s*:\\s*"`).exec(raw);
+    return match ? decodePartialJsonString(raw, match.index + match[0].length) : null;
+  };
+  const xmlParam = key => {
+    const open = `<parameter=${key}>`;
+    const start = raw.indexOf(open);
+    if (start < 0) return null;
+    const from = start + open.length;
+    const end = raw.indexOf('</parameter>', from);
+    const value = (end < 0 ? raw.slice(from) : raw.slice(from, end)).replace(/^\n/, '');
+    return {value, closed: end >= 0};
+  };
+  const path = jsonString('path') ?? xmlParam('path');
+  if (path?.closed) result.path = path.value;
+  result.append = /"append"\s*:\s*true\b|<parameter=append>\s*true\b/.test(raw);
+  for (const key of ['content', 'new_text', 'command']) {
+    const field = jsonString(key) ?? xmlParam(key);
+    if (field) {
+      result.preview = field.value;
+      result.previewField = key;
+      break;
+    }
+  }
+  return result;
+}
+
+function formatBytes(bytes) {
+  return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function renderDraftTool(entry) {
+  const parsed = parsePartialTool(entry.raw);
+  entry.label.textContent = entry.name || 'tool';
+  const parts = [];
+  if (parsed.path) parts.push(parsed.path + (parsed.append ? ' (append)' : ''));
+  if (parsed.preview) {
+    const lines = parsed.preview.split('\n').length;
+    parts.push(`${lines} ${lines === 1 ? 'line' : 'lines'}`);
+  } else {
+    parts.push('generating…');
+  }
+  parts.push(formatBytes(entry.raw.length));
+  entry.detail.textContent = parts.join(' · ');
+
+  const text = parsed.preview || entry.raw;
+  const shown = text.length > 8000 ? '…\n' + text.slice(-8000) : text;
+  const atBottom = entry.body.scrollHeight - entry.body.scrollTop - entry.body.clientHeight < 40;
+  entry.body.textContent = shown;
+  if (atBottom) entry.body.scrollTop = entry.body.scrollHeight;
+}
+
+function clearDraftTools() {
+  for (const entry of draftTools.values()) {
+    clearInterval(entry.interval);
+    renderPending.delete(entry);
+    entry.card.remove();
+  }
+  draftTools.clear();
+}
+
+function onToolDelta({index, name, text}) {
+  if (segment?.thinking) {
+    segment.thinking.details.open = false;
+    segment.thinking.summary.textContent = 'Thinking';
+  }
+  segment = null;
+  let entry = draftTools.get(index);
+  if (!entry) {
+    const card = element('details', 'tool drafting');
+    card.open = true;
+    const summary = element('summary');
+    const status = element('span', 'tool-status running');
+    const label = element('span', 'tool-name', name || 'tool');
+    const detail = element('span', 'tool-detail', 'generating…');
+    const timer = element('span', 'tool-time', '0.0s');
+    summary.append(status, label, detail, timer);
+    const wrap = element('div', 'tool-body');
+    const body = element('pre', 'tool-stream');
+    wrap.append(body);
+    card.append(summary, wrap);
+    entry = {
+      kind: 'draft_tool',
+      card,
+      label,
+      detail,
+      timer,
+      body,
+      name: name || '',
+      raw: '',
+      started: performance.now(),
+      interval: null,
+    };
+    entry.interval = setInterval(() => {
+      entry.timer.textContent = ((performance.now() - entry.started) / 1000).toFixed(1) + 's';
+    }, 100);
+    draftTools.set(index, entry);
+    const follow = nearBottom();
+    ensureTurn().append(card);
+    scrollIfFollowing(follow);
+  }
+  if (name) entry.name = name;
+  if (text) entry.raw += text;
+  scheduleRender(entry);
 }
 
 function toolCard(id, name, args, {done = false, result = '', error = false} = {}) {
@@ -224,6 +370,7 @@ function finishTool(entry, content, error, timed = true) {
 }
 
 function onTool({id, name, arguments: args}) {
+  clearDraftTools();
   segment = null;
   ensureTurn().append(toolCard(id, name, args));
   scrollIfFollowing(nearBottom());
@@ -349,6 +496,7 @@ function onSetupDone({id, decision}) {
 }
 
 function onDone(result) {
+  clearDraftTools();
   for (const entry of toolCards.values()) if (entry.interval) finishTool(entry, '', true);
   // The session already reported the failure as a notice; only cancellations need saying.
   if (!result.ok && /^cancelled|approval cancelled/.test(result.error ?? '')) notice('Stopped.', 'warning');
@@ -359,6 +507,7 @@ function onDone(result) {
 
 // Draws a saved conversation: user messages, replies with their reasoning and tool calls, and tool results.
 export function renderHistory(history) {
+  clearDraftTools();
   messages.replaceChildren();
   toolCards.clear();
   const results = new Map(history.filter(item => item.role === 'tool').map(item => [item.tool_call_id, item.content]));
@@ -385,6 +534,7 @@ export function renderHistory(history) {
 }
 
 export function clear() {
+  clearDraftTools();
   messages.replaceChildren();
   turn = null;
   segment = null;
@@ -655,6 +805,7 @@ on('user', ({text, images}) => {
   setBusy(true);
 });
 on('delta', onDelta);
+on('tool_delta', onToolDelta);
 on('reply', onReply);
 on('tool', onTool);
 on('tool_result', onToolResult);
@@ -666,6 +817,7 @@ on('setup_done', onSetupDone);
 on('notice', ({text, kind}) => notice(text, kind));
 on('compact', ({started, detail}) => notice(started ? 'Compacting the conversation…' : detail, 'context'));
 on('repetition_retry', ({detail}) => {
+  clearDraftTools();
   if (segment?.thinking) {
     segment.thinking.details.open = false;
     segment.thinking.summary.textContent = 'Thinking (stopped: repetition loop)';

@@ -111,7 +111,7 @@
 .tool-status.failed { background: var(--danger); }
 .tool-body { border-top: 1px solid var(--border); padding: 4px 8px; }
 .tool-actions { display: flex; gap: 6px; margin-bottom: 6px; }
-.tool-output, .tool-args, .approval-args {
+.tool-output, .tool-args, .tool-stream, .approval-args {
   font-family: var(--mono);
   font-size: 12px;
   margin: 0;
@@ -120,6 +120,7 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.tool-stream { max-height: 220px; color: var(--muted); }
 .tool-args { margin-bottom: 6px; color: var(--muted); }
 
 .approval { border: 1px solid var(--warn); border-radius: 5px; padding: 6px 8px; margin: 4px 0; background: var(--bg); }

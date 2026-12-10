@@ -391,6 +391,9 @@ private:
         view.stream = [this](std::string_view text, bool thinking) {
             broadcast("delta", {{"text", text}, {"thinking", thinking}});
         };
+        view.tool_delta = [this](std::size_t index, std::string_view name, std::string_view text) {
+            broadcast("tool_delta", {{"index", index}, {"name", name}, {"text", text}});
+        };
         view.busy = [this](std::string_view phase, bool tool) {
             broadcast("busy", {{"phase", phase}, {"tool", tool}});
         };

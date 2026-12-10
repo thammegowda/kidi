@@ -19,6 +19,8 @@ struct ChatClientOptions {
     std::chrono::milliseconds timeout{120000};
     // Called with decoded text deltas on the request thread; true denotes reasoning, not answer text.
     std::function<void(std::string_view, bool)> on_delta;
+    // Live fragment of an in-flight tool call: (call_index, tool_name, raw_text_delta).
+    std::function<void(std::size_t, std::string_view, std::string_view)> on_tool_delta;
     // Kidi's live generation phase and cumulative raw output bytes, including incomplete tool calls.
     std::function<void(std::string_view, std::size_t)> on_progress;
 };

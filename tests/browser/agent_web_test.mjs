@@ -36,6 +36,26 @@ test('generation progress updates preserve elapsed time and tool execution start
   assert.equal(phase.textContent, 'Thinking 0.0s');
 });
 
+test('parsePartialTool extracts path, append flag, and unescaped streaming content', async () => {
+  const source = await readFile(path.join(WEB_DIR, 'chat.js'), 'utf8');
+  const start = source.indexOf('function decodePartialJsonString(');
+  const end = source.indexOf('function formatBytes(');
+  const context = {};
+  runInNewContext(source.slice(start, end), context);
+
+  const partial = context.parsePartialTool(
+    '{"args":{"path":"flight.html","append":true,"content":"<h1>Hi</h1>\\n<p>\\"ok\\"');
+  assert.equal(partial.path, 'flight.html');
+  assert.equal(partial.append, true);
+  assert.equal(partial.previewField, 'content');
+  assert.equal(partial.preview, '<h1>Hi</h1>\n<p>"ok"');
+
+  const xml = context.parsePartialTool('<parameter=path>sim.js</parameter><parameter=content>\nconst a = 1;');
+  assert.equal(xml.path, 'sim.js');
+  assert.equal(xml.append, false);
+  assert.equal(xml.preview, 'const a = 1;');
+});
+
 async function readManifest() {
   const raw = await readFile(path.join(WEB_DIR, 'assets.txt'), 'utf8');
   const entries = new Map();
