@@ -145,7 +145,7 @@ Kidi adds the conversation, approvals, images, speech and settings in [`web/`](w
 | --- | --- |
 | `read_file` | Read UTF-8 text in pages (4 KiB by default) or PNG/JPEG images (up to 2 MiB) |
 | `list_files` | List one directory; `.` is the workspace root |
-| `write_file` | Atomically replace or create a UTF-8 file |
+| `write_file` | Atomically create, replace, or (`append: true`) append to a UTF-8 file |
 | `edit_file` | Replace one exact occurrence of `old_text` with `new_text` in an existing UTF-8 file (up to 4 MiB) |
 | `make_directory` | Create one directory |
 | `run_command` | Run `/bin/sh -c` in the workspace root; use `background` for servers |

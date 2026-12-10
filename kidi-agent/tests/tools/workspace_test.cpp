@@ -102,6 +102,34 @@ TEST_F(AgentWorkspace, EditFileHandlesFilesBeyondWriteLimit) {
     EXPECT_FALSE(edit->invoke({{"path", "large.txt"}, {"old_text", "NEEDLE"}, {"new_text", "needle"}}, {}));
 }
 
+TEST_F(AgentWorkspace, WriteFileAppendBuildsFileInChunks) {
+    // append=true creates a missing file, appends to an existing one, and allows growing beyond max_file_bytes.
+    const auto first = invoke("write_file", {{"path", "chunked.txt"}, {"content", "part1\n"}, {"append", true}});
+    ASSERT_TRUE(first) << first.error().message;
+    EXPECT_EQ(Json::parse(*first)["total_bytes"], 6);
+
+    const auto second = invoke("write_file", {{"path", "chunked.txt"}, {"content", "part2\n"}, {"append", true}});
+    ASSERT_TRUE(second) << second.error().message;
+    EXPECT_EQ(Json::parse(*second)["written_bytes"], 6);
+    EXPECT_EQ(Json::parse(*second)["total_bytes"], 12);
+    const auto read = invoke("read_file", {{"path", "chunked.txt"}});
+    ASSERT_TRUE(read);
+    EXPECT_EQ(*read, "part1\npart2\n");
+
+    // Non-boolean append is rejected.
+    EXPECT_FALSE(invoke("write_file", {{"path", "chunked.txt"}, {"content", "x"}, {"append", "yes"}}));
+
+    // Appending 700-byte chunks grows past max_file_bytes (1024) up to max_edit_file_bytes, while a single >1024 chunk
+    // is rejected.
+    const std::string chunk(700, 'a');
+    ASSERT_TRUE(invoke("write_file", {{"path", "grow.txt"}, {"content", chunk}}));
+    ASSERT_TRUE(invoke("write_file", {{"path", "grow.txt"}, {"content", chunk}, {"append", true}}));
+    std::ifstream in(root_ / "workspace" / "grow.txt");
+    const std::string combined((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_EQ(combined.size(), 1400);
+    EXPECT_FALSE(invoke("write_file", {{"path", "grow.txt"}, {"content", std::string(1025, 'b')}, {"append", true}}));
+}
+
 TEST_F(AgentWorkspace, RunCommand) {
     ASSERT_TRUE(invoke("write_file", {{"path", "a.txt"}, {"content", "hello"}}));
     const auto run = invoke("run_command", {{"command", "cat a.txt; echo err >&2; exit 3"}});

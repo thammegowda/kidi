@@ -475,10 +475,13 @@ private:
             auto current = workspace().read(*path);
             const auto old_content = current ? current->content : std::string{};
             if (call.arguments.contains("content") && call.arguments["content"].is_string()) {
+                const auto& content = call.arguments["content"].get_ref<const std::string&>();
+                const bool append = call.arguments.contains("append") && call.arguments["append"].is_boolean() &&
+                                    call.arguments["append"].get<bool>();
                 payload["diff"] = {{"path", *path},
                                    {"old", old_content},
                                    {"exists", current.has_value()},
-                                   {"new", call.arguments["content"].get<std::string>()}};
+                                   {"new", append ? old_content + content : content}};
             } else if (current) {
                 const auto& old_text = call.arguments["old_text"].get_ref<const std::string&>();
                 const auto& new_text = call.arguments["new_text"].get_ref<const std::string&>();

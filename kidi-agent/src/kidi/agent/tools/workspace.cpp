@@ -131,11 +131,26 @@ struct Tools {
     auto write(const Json& args, std::stop_token stop) const -> Result<ToolOutput> {
         auto path = string_argument(args, "path");
         auto content = string_argument(args, "content");
+        auto append = bool_argument(args, "append", false);
         if (!path) return std::unexpected(path.error());
         if (!content) return std::unexpected(content.error());
-        auto written = workspace.write(*path, *content, std::nullopt, stop);
+        if (!append) return std::unexpected(append.error());
+        if (!*append) {
+            auto written = workspace.write(*path, *content, std::nullopt, stop);
+            if (!written) return from_liteapp(written.error());
+            return ToolOutput{Json{{"written_bytes", content->size()}}.dump()};
+        }
+        if (stop.stop_requested()) return cancelled();
+        if (content->size() > workspace.options().limits.max_file_bytes)
+            return invalid("content exceeds max_file_bytes");
+        auto existing = edit_workspace.read(*path);
+        if (!existing && existing.error().code != "not_found") return from_liteapp(existing.error());
+        std::string combined = existing ? std::move(existing->content) : std::string{};
+        combined.append(*content);
+        auto written =
+            edit_workspace.write(*path, combined, existing ? std::optional(existing->modified_ns) : std::nullopt, stop);
         if (!written) return from_liteapp(written.error());
-        return ToolOutput{Json{{"written_bytes", content->size()}}.dump()};
+        return ToolOutput{Json{{"written_bytes", content->size()}, {"total_bytes", combined.size()}}.dump()};
     }
 
     auto edit(const Json& args, std::stop_token stop) const -> Result<ToolOutput> {
