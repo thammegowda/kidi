@@ -29,6 +29,9 @@ struct FunctionConstants {
     auto operator<=>(const FunctionConstants&) const = default;
 };
 
+// Updates the active VQ3D/VQ4D codebook baked into VQ/MPP libraries, invalidating cached pipelines only on change.
+auto set_vq_codebook(std::int32_t dim, const float (*table)[4]) -> void;
+
 // Compiled library, created once per process. MPP is UNSUPPORTED on devices without Metal 4.
 auto kernel_library(KernelLibrary library) -> Result<id<MTLLibrary>>;
 

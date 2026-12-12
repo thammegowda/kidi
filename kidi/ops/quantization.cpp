@@ -207,13 +207,55 @@ auto pack_weight(const tensor::Tensor& weight, std::int32_t bits, std::int32_t g
     }
 }
 
+auto vq_default_codebook(BlockScaledFormat format) -> Result<tensor::Tensor> {
+    const auto dim = vq_dim(format);
+    if (!dim) return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "vq_default_codebook requires a VQ format"});
+    const float (*table)[4] = dim == 3 ? ynn::vq3d_codebook() : ynn::vq4d_codebook();
+    return tensor::Tensor::from_host({128, 4}, std::span<const float>(&table[0][0], 128 * 4));
+}
+
+auto vq_codebook_from_checkpoint(BlockScaledFormat format, const tensor::Tensor& raw) -> Result<tensor::Tensor> {
+    const auto dim = vq_dim(format);
+    if (!dim) return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "expected a VQ format for codebook"});
+    if (!raw.defined() || raw.dtype() != tensor::DType::F32 || raw.dimensions() != 2 || raw.size(0) != 128 ||
+        (raw.size(1) != static_cast<std::size_t>(dim) && raw.size(1) != 4))
+        return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "invalid VQ checkpoint codebook shape or dtype"});
+    const auto host = raw.is_host_accessible() ? raw : require(raw.to(tensor::Device::cpu()));
+    const auto src = require(std::as_const(host).data<float>());
+    const auto cols = raw.size(1);
+    std::array<float, 128 * 4> padded{};
+    for (std::size_t i = 0; i < 128; ++i) {
+        for (std::size_t c = 0; c < static_cast<std::size_t>(dim); ++c) {
+            const float value = src[i * cols + c];
+            if (!std::isfinite(value))
+                return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "non-finite VQ checkpoint codebook entry"});
+            padded[i * 4 + c] = value;
+        }
+    }
+    return tensor::Tensor::from_host({128, 4}, std::span<const float>(padded));
+}
+
+auto vq_codebook_for_checkpoint(BlockScaledFormat format, const tensor::Tensor& padded) -> Result<tensor::Tensor> {
+    const auto dim = vq_dim(format);
+    if (!dim) return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "expected a VQ format for codebook export"});
+    if (!padded.defined() || padded.dtype() != tensor::DType::F32 || padded.dimensions() != 2 ||
+        padded.size(0) != 128 || padded.size(1) != 4)
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "expected F32 [128, 4] VQ codebook"});
+    const auto host = padded.is_host_accessible() ? padded : require(padded.to(tensor::Device::cpu()));
+    const auto src = require(std::as_const(host).data<float>());
+    std::vector<float> compact(static_cast<std::size_t>(128 * dim));
+    for (std::size_t i = 0; i < 128; ++i)
+        for (std::int32_t c = 0; c < dim; ++c) compact[i * static_cast<std::size_t>(dim) + c] = src[i * 4 + c];
+    return tensor::Tensor::from_host({128, dim}, std::span<const float>(compact));
+}
+
 auto pack_vq_expert_weights(const tensor::Tensor& values, const tensor::Tensor& scales, const tensor::Tensor& global,
                             bool interleaved, BlockScaledFormat format) -> Result<BlockScaledWeight> {
     using tensor::DType;
     using tensor::Tensor;
     try {
-        if (format != BlockScaledFormat::VQ3D && format != BlockScaledFormat::VQ4D)
-            throw Failure({ErrorCode::INVALID_ARGUMENT, "pack_vq_expert_weights requires VQ3D or VQ4D format"});
+        const std::int32_t dim = vq_dim(format);
+        if (!dim) throw Failure({ErrorCode::INVALID_ARGUMENT, "pack_vq_expert_weights requires VQ3D or VQ4D format"});
         const bool nvfp4 = values.dtype() == DType::U8;
         if (values.dimensions() != 3 || scales.dimensions() != 3 || !values.is_contiguous() ||
             !scales.is_contiguous() || (!nvfp4 && values.dtype() != DType::E4M3) || !values.size(0) ||
@@ -232,7 +274,6 @@ auto pack_vq_expert_weights(const tensor::Tensor& values, const tensor::Tensor& 
             (!nvfp4 && global.defined()))
             throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid expert block scales or global scales"});
 
-        const std::int32_t dim = format == BlockScaledFormat::VQ3D ? 3 : 4;
         const auto group = static_cast<std::int32_t>(ynn::vq_group_size(dim));
         const auto k_pad = static_cast<std::int64_t>(ynn::vq_padded_cols(dim, static_cast<std::size_t>(width)));
         const auto n_groups = k_pad / group;
@@ -301,7 +342,12 @@ auto pack_vq_expert_weights(const tensor::Tensor& values, const tensor::Tensor& 
                                                dst_global.data() + first_row);
                 }
             }));
-        return BlockScaledWeight{format, std::move(out_values), std::move(out_scales), std::move(out_global), group};
+        return BlockScaledWeight{format,
+                                 std::move(out_values),
+                                 std::move(out_scales),
+                                 std::move(out_global),
+                                 group,
+                                 require(vq_default_codebook(format))};
     } catch (const Failure& error) {
         return std::unexpected(error.error());
     }
@@ -311,8 +357,8 @@ auto pack_vq_weight(const tensor::Tensor& weight, BlockScaledFormat format) -> R
     using tensor::DType;
     using tensor::Tensor;
     try {
-        if (format != BlockScaledFormat::VQ3D && format != BlockScaledFormat::VQ4D)
-            throw Failure({ErrorCode::INVALID_ARGUMENT, "pack_vq_weight requires VQ3D or VQ4D format"});
+        const std::int32_t dim = vq_dim(format);
+        if (!dim) throw Failure({ErrorCode::INVALID_ARGUMENT, "pack_vq_weight requires VQ3D or VQ4D format"});
         if (!weight.defined() || (weight.dimensions() != 2 && weight.dimensions() != 3) || !weight.is_contiguous() ||
             !weight.is_host_accessible() ||
             (weight.dtype() != DType::F32 && weight.dtype() != DType::BF16 && weight.dtype() != DType::F16))
@@ -324,7 +370,6 @@ auto pack_vq_weight(const tensor::Tensor& weight, BlockScaledFormat format) -> R
         if (!experts || !rows || !cols)
             throw Failure({ErrorCode::INVALID_ARGUMENT, "VQ packing requires nonempty weight dimensions"});
 
-        const std::int32_t dim = format == BlockScaledFormat::VQ3D ? 3 : 4;
         const auto group = static_cast<std::int32_t>(ynn::vq_group_size(dim));
         const auto k_pad = static_cast<std::int64_t>(ynn::vq_padded_cols(dim, static_cast<std::size_t>(cols)));
         const auto n_groups = k_pad / group;
@@ -371,7 +416,12 @@ auto pack_vq_weight(const tensor::Tensor& weight, BlockScaledFormat format) -> R
                                                dst_global.data() + first_row);
                 }
             }));
-        return BlockScaledWeight{format, std::move(values), std::move(scales), std::move(global), group};
+        return BlockScaledWeight{format,
+                                 std::move(values),
+                                 std::move(scales),
+                                 std::move(global),
+                                 group,
+                                 require(vq_default_codebook(format))};
     } catch (const Failure& error) {
         return std::unexpected(error.error());
     }
@@ -443,7 +493,7 @@ auto pack_vq_experts_tiled(const BlockScaledWeight& weight, bool gated) -> Resul
         const std::int32_t group_size =
             weight.group_size ? weight.group_size : (weight.format == BlockScaledFormat::VQ3D ? 48 : 64);
         return BlockScaledWeight{weight.format, std::move(out_values), std::move(out_scales), std::move(out_global),
-                                 group_size};
+                                 group_size,    weight.codebook};
     } catch (const Failure& error) {
         return std::unexpected(error.error());
     }

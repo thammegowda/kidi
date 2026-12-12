@@ -361,41 +361,65 @@ struct Context::Impl {
         }
         if (spec.operation == Operation::BLOCK_SCALED_LINEAR) {
             invalid(
-                spec.attributes.size() != 7 || inputs.size() < 3 || spec.attributes[3] < 0 || spec.attributes[3] > 2,
+                spec.attributes.size() != 7 || inputs.size() < 3 || spec.attributes[3] < 0 || spec.attributes[3] > 4,
                 "invalid block-scaled projection attributes");
-            const bool fp8 = spec.attributes[3] == static_cast<int>(BlockScaledFormat::MXFP8);
-            const auto gated = spec.attributes[0];
-            const auto has_global = spec.attributes[5];
-            invalid(
-                gated < 0 || gated > 1 || has_global < 0 || has_global > 1 || inputs.size() != 3U + has_global + gated,
-                "invalid block-scaled projection operands");
-            invalid(input.dimensions() < 2 || !input.numel() ||
-                        (input.dtype() != tensor::DType::F32 && input.dtype() != tensor::DType::BF16) ||
-                        inputs[1].dimensions() != 2 || !inputs[1].numel() ||
-                        inputs[1].dtype() != (fp8 ? tensor::DType::E4M3 : tensor::DType::U8),
-                    "invalid block-scaled projection values");
-            const auto width = input.size(-1);
-            const auto block = spec.attributes[4];
-            const auto scale_type = inputs[2].dtype();
-            const bool byte_scale =
-                spec.attributes[3] != static_cast<int>(BlockScaledFormat::INT4) && scale_type == tensor::DType::U8;
-            invalid(block <= 0 || block > INT32_MAX || width % block || (!fp8 && block % 2) ||
-                        inputs[1].size(1) != width / (fp8 ? 1 : 2) || inputs[2].dimensions() != 2 ||
-                        inputs[2].size(0) != inputs[1].size(0) || inputs[2].size(1) != width / block ||
-                        (!byte_scale && scale_type != tensor::DType::E4M3 && scale_type != tensor::DType::F32 &&
-                         scale_type != tensor::DType::F16 && scale_type != tensor::DType::BF16) ||
-                        (gated && inputs[1].size(0) % 2),
-                    "invalid block-scaled projection geometry or scales");
-            if (has_global)
-                invalid(inputs[3].dtype() != tensor::DType::F32 || inputs[3].numel() != 1,
-                        "block-scaled global scale must be a scalar FP32 tensor");
-            if (gated) {
-                const auto gate_cap = std::bit_cast<float>(static_cast<std::int32_t>(spec.attributes[1]));
-                const auto up_cap = std::bit_cast<float>(static_cast<std::int32_t>(spec.attributes[2]));
-                invalid(!std::isfinite(gate_cap) || gate_cap <= 0 || !std::isfinite(up_cap) || up_cap <= 0 ||
-                            inputs.back().dtype() != tensor::DType::F32 ||
-                            inputs.back().numel() != input.numel() / width,
-                        "invalid block-scaled gate caps or routing weights");
+            const auto format = static_cast<BlockScaledFormat>(spec.attributes[3]);
+            const auto dim = vq_dim(format);
+            if (dim) {
+                const auto gated = spec.attributes[0];
+                const auto block = spec.attributes[4];
+                const auto has_global = spec.attributes[5];
+                invalid(gated != 0 || has_global != 1 || inputs.size() != 5U || input.dimensions() < 2 ||
+                            !input.numel() ||
+                            (input.dtype() != tensor::DType::F32 && input.dtype() != tensor::DType::BF16) ||
+                            inputs[1].dimensions() != 2 || !inputs[1].numel() || inputs[1].dtype() != tensor::DType::U8,
+                        "invalid VQ block-scaled projection operands");
+                const auto width = input.size(-1), rows = inputs[1].size(0);
+                const auto expected_block = dim == 3 ? 48 : 64;
+                const auto k_pad = ((width + static_cast<std::size_t>(expected_block) - 1) /
+                                    static_cast<std::size_t>(expected_block)) *
+                                   static_cast<std::size_t>(expected_block);
+                invalid(block != expected_block || inputs[1].size(1) != k_pad / static_cast<std::size_t>(dim) ||
+                            inputs[2].dimensions() != 2 || inputs[2].dtype() != tensor::DType::U8 ||
+                            inputs[2].size(0) != rows || inputs[2].size(1) != k_pad / static_cast<std::size_t>(block) ||
+                            inputs[3].dtype() != tensor::DType::F32 || inputs[3].numel() != rows ||
+                            inputs[4].dtype() != tensor::DType::F32 || inputs[4].dimensions() != 2 ||
+                            inputs[4].size(0) != 128 || inputs[4].size(1) != 4,
+                        "invalid VQ block-scaled projection geometry, scales, or codebook");
+            } else {
+                const bool fp8 = format == BlockScaledFormat::MXFP8;
+                const auto gated = spec.attributes[0];
+                const auto has_global = spec.attributes[5];
+                invalid(gated < 0 || gated > 1 || has_global < 0 || has_global > 1 ||
+                            inputs.size() != 3U + has_global + gated,
+                        "invalid block-scaled projection operands");
+                invalid(input.dimensions() < 2 || !input.numel() ||
+                            (input.dtype() != tensor::DType::F32 && input.dtype() != tensor::DType::BF16) ||
+                            inputs[1].dimensions() != 2 || !inputs[1].numel() ||
+                            inputs[1].dtype() != (fp8 ? tensor::DType::E4M3 : tensor::DType::U8),
+                        "invalid block-scaled projection values");
+                const auto width = input.size(-1);
+                const auto block = spec.attributes[4];
+                const auto scale_type = inputs[2].dtype();
+                const bool byte_scale = format != BlockScaledFormat::INT4 && scale_type == tensor::DType::U8;
+                invalid(block <= 0 || block > INT32_MAX || width % block || (!fp8 && block % 2) ||
+                            inputs[1].size(1) != width / (fp8 ? 1 : 2) || inputs[2].dimensions() != 2 ||
+                            inputs[2].size(0) != inputs[1].size(0) || inputs[2].size(1) != width / block ||
+                            (!byte_scale && scale_type != tensor::DType::E4M3 && scale_type != tensor::DType::F32 &&
+                             scale_type != tensor::DType::F16 && scale_type != tensor::DType::BF16) ||
+                            (gated && inputs[1].size(0) % 2),
+                        "invalid block-scaled projection geometry or scales");
+                if (has_global)
+                    invalid(inputs[3].dtype() != tensor::DType::F32 || inputs[3].numel() != 1,
+                            "block-scaled global scale must be a scalar FP32 tensor");
+                if (gated) {
+                    const auto gate_cap = std::bit_cast<float>(static_cast<std::int32_t>(spec.attributes[1]));
+                    const auto up_cap = std::bit_cast<float>(static_cast<std::int32_t>(spec.attributes[2]));
+                    invalid(!std::isfinite(gate_cap) || gate_cap <= 0 || !std::isfinite(up_cap) || up_cap <= 0 ||
+                                inputs.back().dtype() != tensor::DType::F32 ||
+                                inputs.back().numel() != input.numel() / width,
+                            "invalid block-scaled gate caps or routing weights");
+                }
             }
         }
         if (spec.operation == Operation::PACKED_LINEAR) {
@@ -1386,6 +1410,11 @@ auto Context::dequantize_experts(const Tensor& values, const Tensor& scales, con
 auto Context::block_scaled_linear(const Tensor& input, const BlockScaledWeight& weight) -> Tensor {
     const auto attributes = block_scaled_attributes(weight);
     const runtime::OperatorSpec spec{Operation::BLOCK_SCALED_LINEAR, attributes, input.dtype()};
+    if (vq_dim(weight.format)) {
+        if (!weight.codebook.defined())
+            throw Failure({ErrorCode::INVALID_ARGUMENT, "VQ block_scaled_linear requires a checkpoint codebook"});
+        return impl_->run(spec, {&input, &weight.values, &weight.scales, &weight.global, &weight.codebook});
+    }
     return weight.global.defined() ? impl_->run(spec, {&input, &weight.values, &weight.scales, &weight.global})
                                    : impl_->run(spec, {&input, &weight.values, &weight.scales});
 }
@@ -1422,6 +1451,11 @@ auto Context::expert_silu(const Tensor& input, const BlockScaledWeight& weight, 
     check_expert_backend(device(), weight.format);
     const auto attributes = block_scaled_attributes(weight, true, gate_cap, up_cap);
     const runtime::OperatorSpec spec{Operation::EXPERT_LINEAR, attributes, input.dtype()};
+    if (vq_dim(weight.format)) {
+        if (!weight.codebook.defined())
+            throw Failure({ErrorCode::INVALID_ARGUMENT, "VQ expert_silu requires a checkpoint codebook"});
+        return impl_->run(spec, {&input, &weight.values, &weight.scales, &weight.global, &routes, &weight.codebook});
+    }
     return weight.global.defined() ? impl_->run(spec, {&input, &weight.values, &weight.scales, &weight.global, &routes})
                                    : impl_->run(spec, {&input, &weight.values, &weight.scales, &routes});
 }
@@ -1432,6 +1466,11 @@ auto Context::expert_linear(const Tensor& input, const BlockScaledWeight& weight
     const auto attributes = block_scaled_attributes(weight);
     const auto dtype = output_dtype.value_or(tensor::DType::F32);
     const runtime::OperatorSpec spec{Operation::EXPERT_LINEAR, attributes, dtype};
+    if (vq_dim(weight.format)) {
+        if (!weight.codebook.defined())
+            throw Failure({ErrorCode::INVALID_ARGUMENT, "VQ expert_linear requires a checkpoint codebook"});
+        return impl_->run(spec, {&input, &weight.values, &weight.scales, &weight.global, &routes, &weight.codebook});
+    }
     return weight.global.defined() ? impl_->run(spec, {&input, &weight.values, &weight.scales, &weight.global, &routes})
                                    : impl_->run(spec, {&input, &weight.values, &weight.scales, &routes});
 }

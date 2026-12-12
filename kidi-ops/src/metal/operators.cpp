@@ -407,6 +407,7 @@ public:
             }
         }
         auto x_rot = stream.acquire(x_shape, use_mpp ? DType::F16 : DType::F32);
+        metal::set_vq_codebook(vq_dim, reinterpret_cast<const float (*)[4]>(require(inputs[5].data<float>()).data()));
         require(metal::encode_vq_experts(stream.commands(), inputs[0], inputs[1], inputs[2], inputs[3], routes, x_rot,
                                          interleaved, pair_scratch, route_scratch, output, vq_dim, gated, gate_cap,
                                          up_cap));
@@ -608,13 +609,16 @@ public:
             const bool gated = spec.attributes[0] != 0;
             const std::int32_t dim =
                 static_cast<ops::BlockScaledFormat>(spec.attributes[3]) == ops::BlockScaledFormat::VQ3D ? 3 : 4;
-            const bool tiled = inputs.size() == 5 && inputs[1].dimensions() == 4 && inputs[2].dimensions() == 4;
-            invalid(inputs.size() != 5 || inputs[1].dtype() != DType::U8 || inputs[2].dtype() != DType::U8 ||
+            const bool tiled = inputs.size() == 6 && inputs[1].dimensions() == 4 && inputs[2].dimensions() == 4;
+            invalid(inputs.size() != 6 || inputs[1].dtype() != DType::U8 || inputs[2].dtype() != DType::U8 ||
                         inputs[3].dtype() != DType::F32 ||
                         (!tiled && (inputs[1].dimensions() != 3 || inputs[2].dimensions() != 3)) ||
                         input.dimensions() != (gated ? 2U : 3U) || routes.dimensions() != 3 ||
-                        routes.dtype() != DType::F32,
+                        routes.dtype() != DType::F32 || inputs[5].dtype() != DType::F32 ||
+                        inputs[5].dimensions() != 2 || inputs[5].size(0) != 128 || inputs[5].size(1) != 4,
                     "invalid Metal VQ expert operands");
+            const auto codebook_data = require(inputs[5].data<float>());
+            metal::set_vq_codebook(dim, reinterpret_cast<const float (*)[4]>(codebook_data.data()));
             const auto width = input.size(-1), experts = inputs[1].size(0);
             const std::size_t groups = (width + (dim == 3 ? 47 : 63)) / (dim == 3 ? 48 : 64);
             std::size_t rows = 0;

@@ -428,9 +428,9 @@ TEST(FusedCpuTest, CudaVqExpertsMatchCpu) {
                                                  0.25F + static_cast<float>(pair % TOP) / 4.F});
                 const auto packed =
                     ops::require(ops::pack_vq_weight(make_tensor({EXPERTS, ROWS, width}, weights), format));
-                const ops::BlockScaledWeight device_packed{packed.format, to_gpu(packed.values),
+                const ops::BlockScaledWeight device_packed{packed.format,         to_gpu(packed.values),
                                                            to_gpu(packed.scales), to_gpu(packed.global),
-                                                           packed.group_size};
+                                                           packed.group_size,     to_gpu(packed.codebook)};
                 const auto route_tensor = make_tensor({tokens, TOP, 2}, routes);
                 const auto device_routes = to_gpu(route_tensor);
                 for (const auto dtype : {DType::F32, DType::BF16}) {
@@ -975,5 +975,61 @@ TEST(FusedCpuTest, LongContextGroupedAttentionMatchesReference) {
                 }
             }
     }
+}
+
+TEST(FusedCpuTest, Vq3dBlockScaledLinearUsesExplicitCodebook) {
+    using ops::require;
+    constexpr std::int64_t ROWS = 128, COLS = 256;
+    std::mt19937 rng(99);
+    std::normal_distribution<float> normal(0.F, 1.F);
+    std::vector<float> w_data(ROWS * COLS);
+    for (auto& v : w_data) v = normal(rng);
+    const auto w_dense = make_tensor({ROWS, COLS}, w_data);
+    auto packed = require(ops::pack_vq_weight(w_dense, ops::BlockScaledFormat::VQ3D));
+    ASSERT_TRUE(packed.codebook.defined());
+    ASSERT_EQ(packed.codebook.shape()[0], 128);
+    ASSERT_EQ(packed.codebook.shape()[1], 4);
+
+    // Round-trip through compact checkpoint format [128, 3] -> [128, 4].
+    const auto compact = require(ops::vq_codebook_for_checkpoint(ops::BlockScaledFormat::VQ3D, packed.codebook));
+    ASSERT_EQ(compact.shape()[0], 128);
+    ASSERT_EQ(compact.shape()[1], 3);
+    packed.codebook = require(ops::vq_codebook_from_checkpoint(ops::BlockScaledFormat::VQ3D, compact));
+
+    ops::Context cpu;
+    for (const std::int64_t tokens : {std::int64_t{1}, std::int64_t{8}}) {
+        std::vector<float> x_data(static_cast<std::size_t>(tokens * COLS));
+        for (auto& v : x_data) v = normal(rng);
+        const auto x = make_tensor({1, tokens, COLS}, x_data);
+        const auto y_vq = cpu.block_scaled_linear(x, packed);
+        const auto y_ref = cpu.linear(x, w_dense, {}, true);
+        const auto a = require(std::as_const(y_vq).data<float>());
+        const auto ref = require(std::as_const(y_ref).data<float>());
+        double err = 0, norm = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            err += std::pow(static_cast<double>(a[i]) - ref[i], 2);
+            norm += static_cast<double>(ref[i]) * ref[i];
+        }
+        EXPECT_LT(std::sqrt(err / norm), 0.24) << "tokens " << tokens;
+
+        // Scaling the checkpoint codebook by 2x must double the output (proving inference uses the passed codebook).
+        auto scaled = packed;
+        auto cb_vals = require(std::as_const(packed.codebook).data<float>());
+        std::vector<float> doubled(cb_vals.size());
+        for (std::size_t i = 0; i < cb_vals.size(); ++i) doubled[i] = 2.F * cb_vals[i];
+        scaled.codebook = make_tensor({128, 4}, doubled);
+        const auto y_2x = cpu.block_scaled_linear(x, scaled);
+        const auto b = require(std::as_const(y_2x).data<float>());
+        for (std::size_t i = 0; i < a.size(); ++i) EXPECT_NEAR(b[i], 2.F * a[i], 1e-4F * (1.F + std::abs(a[i])));
+    }
+
+    // Omitting the codebook or passing a mismatched group size must fail fast.
+    auto missing = packed;
+    missing.codebook = {};
+    const auto one = make_tensor({1, 1, COLS}, std::vector<float>(COLS, 1.F));
+    EXPECT_THROW(cpu.block_scaled_linear(one, missing), ops::Failure);
+    auto bad_group = packed;
+    bad_group.group_size = 96;
+    EXPECT_THROW(cpu.block_scaled_linear(one, bad_group), ops::Failure);
 }
 } // namespace

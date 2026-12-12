@@ -913,10 +913,13 @@ void infer_vq_experts(Descriptor& descriptor, Type requested_type) {
     const auto& scales = descriptor.inputs[2];
     const auto& global = descriptor.inputs[3];
     const auto& routes = descriptor.inputs[4];
+    const auto& codebook = descriptor.inputs[5];
     const auto* attributes = descriptor.attributes.data();
-    fail(descriptor.attribute_count != 7 || descriptor.input_count != 5 || attributes[5] != 1 ||
-             attributes[0] < 0 || attributes[0] > 1 || !vq_format(attributes[3]),
+    fail(descriptor.attribute_count != 7 || descriptor.input_count != 6 || attributes[5] != 1 || attributes[0] < 0 ||
+             attributes[0] > 1 || !vq_format(attributes[3]),
          "VQ expert projection attributes");
+    fail(codebook.rank != 2 || codebook.type != Type::F32 || codebook.shape[0] != 128 || codebook.shape[1] != 4,
+         "VQ expert projection codebook");
     const bool gated = attributes[0] != 0;
     fail(input.rank != (gated ? 2 : 3) || (input.type != Type::F32 && input.type != Type::BF16) || values.rank != 3 ||
              values.type != Type::U8 || values.shape[0] <= 0 || values.shape[1] <= 0 || (gated && values.shape[1] % 2),
@@ -960,8 +963,12 @@ auto vq_expert_workspace_bytes(const Descriptor& descriptor) -> std::size_t {
     return workspace_layout(g, descriptor.inputs[0].type == Type::BF16).bytes;
 }
 
-auto vq_expert_linear(const Launch& plan, const float* codebook, void* workspace, cudaStream_t stream) -> void {
-    if (!codebook || !workspace) throw std::runtime_error("CUDA: VQ expert projection is not prepared");
+auto vq_expert_linear(const Launch& plan, void* workspace, cudaStream_t stream) -> void {
+    if (plan.inputs[5].binding) throw std::runtime_error("CUDA: VQ expert codebook must be a resident device buffer");
+    const auto* table = static_cast<const float*>(plan.inputs[5].data);
+    if (!table || !workspace) throw std::runtime_error("CUDA: VQ expert projection is not prepared");
+    if (reinterpret_cast<std::uintptr_t>(table) & 15)
+        throw std::runtime_error("CUDA: VQ expert codebook must be 16-byte aligned");
     const auto values_addr =
         plan.inputs[1].binding ? plan.inputs[1].binding_offset : reinterpret_cast<std::uintptr_t>(plan.inputs[1].data);
     if (values_addr & 15) throw std::runtime_error("CUDA: VQ expert codes must be 16-byte aligned");
@@ -972,7 +979,6 @@ auto vq_expert_linear(const Launch& plan, const float* codebook, void* workspace
     const auto items = g.gated ? g.tokens * g.top : g.tokens;
     const auto layout = workspace_layout(g, bf16);
     auto* projected = reinterpret_cast<float*>(static_cast<unsigned char*>(workspace) + layout.projected);
-    const auto* table = codebook + (g.dim == 3 ? 0 : VQ_CODEBOOK_FLOATS / 2);
     float gate_cap = 0, up_cap = 0;
     const auto gate_bits = static_cast<std::int32_t>(plan.attributes[1]);
     const auto up_bits = static_cast<std::int32_t>(plan.attributes[2]);

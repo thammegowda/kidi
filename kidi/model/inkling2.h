@@ -263,7 +263,10 @@ private:
         tensor::Tensor values, scales, global;
         ops::BlockScaledFormat format = ops::BlockScaledFormat::NVFP4;
         std::int32_t group_size = 0;
-        auto block_scaled() const -> ops::BlockScaledWeight { return {format, values, scales, global, group_size}; }
+        tensor::Tensor codebook;
+        auto block_scaled() const -> ops::BlockScaledWeight {
+            return {format, values, scales, global, group_size, codebook};
+        }
     };
     std::vector<std::vector<std::array<ExpertWeight, 2>>> experts_weights_; // [layer][expert] = {w13, w2}
     // Native checkpoint storage stacked over experts ([layer] = {w13, w2}) for device-routed decode; empty otherwise.

@@ -255,12 +255,18 @@ TEST_F(FusedMetalTest, VqExpertsMatchCpu) {
         const auto down_w = host({EXPERTS, WIDTH, HIDDEN}, random_values(EXPERTS * WIDTH * HIDDEN, random, 0.3F));
         const auto gate_cpu = require(ops::pack_vq_weight(gate_w, gate_fmt));
         const auto down_cpu = require(ops::pack_vq_weight(down_w, down_fmt));
-        const ops::BlockScaledWeight gate_gpu{gate_fmt, require(gate_cpu.values.to(Device::apple_gpu())),
+        const ops::BlockScaledWeight gate_gpu{gate_fmt,
+                                              require(gate_cpu.values.to(Device::apple_gpu())),
                                               require(gate_cpu.scales.to(Device::apple_gpu())),
-                                              require(gate_cpu.global.to(Device::apple_gpu())), gate_cpu.group_size};
-        const ops::BlockScaledWeight down_gpu{down_fmt, require(down_cpu.values.to(Device::apple_gpu())),
+                                              require(gate_cpu.global.to(Device::apple_gpu())),
+                                              gate_cpu.group_size,
+                                              require(gate_cpu.codebook.to(Device::apple_gpu()))};
+        const ops::BlockScaledWeight down_gpu{down_fmt,
+                                              require(down_cpu.values.to(Device::apple_gpu())),
                                               require(down_cpu.scales.to(Device::apple_gpu())),
-                                              require(down_cpu.global.to(Device::apple_gpu())), down_cpu.group_size};
+                                              require(down_cpu.global.to(Device::apple_gpu())),
+                                              down_cpu.group_size,
+                                              require(down_cpu.codebook.to(Device::apple_gpu()))};
         for (const std::int64_t top : {1, 2, 3}) {
             for (const std::int64_t tokens : {1, 5, 37}) {
                 SCOPED_TRACE(top);
@@ -292,9 +298,12 @@ TEST_F(FusedMetalTest, TiledVqExpertsMatchCpu) {
     constexpr std::int64_t EXPERTS = 4, TOP = 2, WIDTH = 192, HIDDEN = 128;
     constexpr float GATE_CAP = 4.F, UP_CAP = 25.F;
     const auto to_gpu = [](const ops::BlockScaledWeight& src) {
-        return ops::BlockScaledWeight{src.format, require(src.values.to(Device::apple_gpu())),
+        return ops::BlockScaledWeight{src.format,
+                                      require(src.values.to(Device::apple_gpu())),
                                       require(src.scales.to(Device::apple_gpu())),
-                                      require(src.global.to(Device::apple_gpu())), src.group_size};
+                                      require(src.global.to(Device::apple_gpu())),
+                                      src.group_size,
+                                      require(src.codebook.to(Device::apple_gpu()))};
     };
     for (const auto [gate_fmt, down_fmt] : {std::pair{ops::BlockScaledFormat::VQ3D, ops::BlockScaledFormat::VQ3D},
                                             std::pair{ops::BlockScaledFormat::VQ4D, ops::BlockScaledFormat::VQ3D}}) {
@@ -370,6 +379,7 @@ TEST_F(FusedMetalTest, VqExpertPrefillMatchesSingleTokenArithmetic) {
             weights.values = require(weights.values.to(device));
             weights.scales = require(weights.scales.to(device));
             weights.global = require(weights.global.to(device));
+            weights.codebook = require(weights.codebook.to(device));
             return weights;
         };
         const auto gate = bank(14), down = bank(9);
@@ -546,10 +556,13 @@ log_scaling_n_floor: 0
 TEST_F(FusedMetalTest, VqPrefillReportsInvalidExpertId) {
     constexpr std::int64_t TOKENS = 16, EXPERTS = 2, ROWS = 8, WIDTH = 1024;
     const auto device = Device::apple_gpu();
-    const ops::BlockScaledWeight bank{ops::BlockScaledFormat::VQ4D,
-                                      require(Tensor::zeros({EXPERTS, ROWS, WIDTH / 4}, DType::U8, device)),
-                                      require(Tensor::zeros({EXPERTS, ROWS, WIDTH / 64}, DType::U8, device)),
-                                      require(Tensor::zeros({EXPERTS, ROWS}, DType::F32, device)), 64};
+    const ops::BlockScaledWeight bank{
+        ops::BlockScaledFormat::VQ4D,
+        require(Tensor::zeros({EXPERTS, ROWS, WIDTH / 4}, DType::U8, device)),
+        require(Tensor::zeros({EXPERTS, ROWS, WIDTH / 64}, DType::U8, device)),
+        require(Tensor::zeros({EXPERTS, ROWS}, DType::F32, device)),
+        64,
+        require(require(ops::vq_default_codebook(ops::BlockScaledFormat::VQ4D)).to(device))};
     std::array<float, 2 * TOKENS> routes{};
     routes[routes.size() - 2] = static_cast<float>(EXPERTS);
     const auto routed = require(host({TOKENS, 1, 2}, routes).to(device));
@@ -1014,9 +1027,12 @@ TEST_F(FusedMetalTest, Bf16ActivationsMatchCpu) {
         ops::pack_vq_weight(host({EXPERTS, WIDTH, HIDDEN}, random_values(EXPERTS * WIDTH * HIDDEN, random, 0.3F)),
                             ops::BlockScaledFormat::VQ3D));
     const auto to_gpu = [](const ops::BlockScaledWeight& w) {
-        return ops::BlockScaledWeight{w.format, require(w.values.to(Device::apple_gpu())),
+        return ops::BlockScaledWeight{w.format,
+                                      require(w.values.to(Device::apple_gpu())),
                                       require(w.scales.to(Device::apple_gpu())),
-                                      require(w.global.to(Device::apple_gpu())), w.group_size};
+                                      require(w.global.to(Device::apple_gpu())),
+                                      w.group_size,
+                                      require(w.codebook.to(Device::apple_gpu()))};
     };
     const auto gate_gpu = to_gpu(require(ops::pack_vq_experts_tiled(gate_cpu, true)));
     const auto down_gpu = to_gpu(require(ops::pack_vq_experts_tiled(down_cpu, false)));
@@ -1160,9 +1176,12 @@ TEST_F(FusedMetalTest, SpeculativeVerifyKernelsMatchCpu) {
         ops::pack_vq_weight(host({EXPERTS, WIDTH, HIDDEN}, random_values(EXPERTS * WIDTH * HIDDEN, random, 0.3F)),
                             ops::BlockScaledFormat::VQ3D));
     const auto to_gpu = [](const ops::BlockScaledWeight& w) {
-        return ops::BlockScaledWeight{w.format, require(w.values.to(Device::apple_gpu())),
+        return ops::BlockScaledWeight{w.format,
+                                      require(w.values.to(Device::apple_gpu())),
                                       require(w.scales.to(Device::apple_gpu())),
-                                      require(w.global.to(Device::apple_gpu())), w.group_size};
+                                      require(w.global.to(Device::apple_gpu())),
+                                      w.group_size,
+                                      require(w.codebook.to(Device::apple_gpu()))};
     };
     const auto gate_gpu = to_gpu(require(ops::pack_vq_experts_tiled(gate_cpu, true)));
     const auto down_gpu = to_gpu(require(ops::pack_vq_experts_tiled(down_cpu, false)));

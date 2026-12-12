@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <iomanip>
 #include <map>
 #include <mutex>
@@ -24,7 +25,43 @@
 namespace kidi::metal {
 namespace {
 
-void append_vq_codebooks(std::ostringstream& source) {
+struct KernelCache {
+    std::mutex mutex;
+    std::array<std::array<float, 4>, 128> vq3d;
+    std::array<std::array<float, 4>, 128> vq4d;
+    std::map<KernelLibrary, Result<id<MTLLibrary>>> libraries;
+    struct PipelineKey {
+        KernelLibrary library;
+        std::string name;
+        FunctionConstants constants;
+    };
+    struct PipelineKeyLess {
+        using is_transparent = void;
+        template <typename A, typename B>
+        auto operator()(const A& a, const B& b) const -> bool {
+            return std::tuple(a.library, std::string_view(a.name), a.constants) <
+                   std::tuple(b.library, std::string_view(b.name), b.constants);
+        }
+    };
+    struct PipelineKeyView {
+        KernelLibrary library;
+        std::string_view name;
+        FunctionConstants constants;
+    };
+    std::map<PipelineKey, Result<id<MTLComputePipelineState>>, PipelineKeyLess> pipelines;
+
+    KernelCache() {
+        std::memcpy(vq3d.data(), ynn::vq3d_codebook(), sizeof(vq3d));
+        std::memcpy(vq4d.data(), ynn::vq4d_codebook(), sizeof(vq4d));
+    }
+};
+
+auto kernel_cache() -> KernelCache& {
+    static KernelCache cache;
+    return cache;
+}
+
+void append_vq_codebooks(std::ostringstream& source, const float (*vq3d)[4], const float (*vq4d)[4]) {
     source << std::fixed << std::setprecision(8);
     const auto emit = [&](const char* name, const char* signed_name, const char* half_name, const float (*table)[4]) {
         source << "constant metal::float4 " << name << "[128] = {\n";
@@ -49,15 +86,15 @@ void append_vq_codebooks(std::ostringstream& source) {
         }
         source << "};\n";
     };
-    emit("vq3d_lut", "vq3d_lut_s", "vq3d_lut_h", ynn::vq3d_codebook());
-    emit("vq4d_lut", "vq4d_lut_s", "vq4d_lut_h", ynn::vq4d_codebook());
+    emit("vq3d_lut", "vq3d_lut_s", "vq3d_lut_h", vq3d);
+    emit("vq4d_lut", "vq4d_lut_s", "vq4d_lut_h", vq4d);
 }
 
-auto library_source(KernelLibrary library) -> std::string {
+auto library_source(KernelLibrary library, const float (*vq3d)[4], const float (*vq4d)[4]) -> std::string {
     if (library == KernelLibrary::COMMAND_BATCH) return KIDI_COMMAND_BATCH_METAL_SOURCE;
     std::ostringstream source;
     source << KIDI_COMMON_METAL_SOURCE << KIDI_GEOMETRY_METAL_SOURCE;
-    if (library == KernelLibrary::VQ || library == KernelLibrary::MPP) append_vq_codebooks(source);
+    if (library == KernelLibrary::VQ || library == KernelLibrary::MPP) append_vq_codebooks(source, vq3d, vq4d);
     if (library == KernelLibrary::QUANTIZED || library == KernelLibrary::MPP)
         source << KIDI_PACKED_WEIGHTS_METAL_SOURCE;
     switch (library) {
@@ -79,7 +116,7 @@ auto library_source(KernelLibrary library) -> std::string {
     return source.str();
 }
 
-auto compile_library(KernelLibrary library) -> Result<id<MTLLibrary>> {
+auto compile_library(KernelLibrary library, const float (*vq3d)[4], const float (*vq4d)[4]) -> Result<id<MTLLibrary>> {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) return std::unexpected(Error{ErrorCode::UNSUPPORTED, "no Metal device"});
@@ -93,7 +130,7 @@ auto compile_library(KernelLibrary library) -> Result<id<MTLLibrary>> {
         }
         NSError* error = nil;
         id<MTLLibrary> result =
-            [device newLibraryWithSource:[NSString stringWithUTF8String:library_source(library).c_str()]
+            [device newLibraryWithSource:[NSString stringWithUTF8String:library_source(library, vq3d, vq4d).c_str()]
                                  options:options
                                    error:&error];
         if (!result) {
@@ -108,9 +145,16 @@ auto compile_library(KernelLibrary library) -> Result<id<MTLLibrary>> {
     }
 }
 
-auto compile_pipeline(KernelLibrary library, std::string_view name, const FunctionConstants& constants)
-    -> Result<id<MTLComputePipelineState>> {
-    auto lib = kernel_library(library);
+auto library_locked(KernelCache& cache, KernelLibrary library) -> Result<id<MTLLibrary>> {
+    if (const auto found = cache.libraries.find(library); found != cache.libraries.end()) return found->second;
+    const auto* vq3d = reinterpret_cast<const float (*)[4]>(cache.vq3d.data());
+    const auto* vq4d = reinterpret_cast<const float (*)[4]>(cache.vq4d.data());
+    return cache.libraries.emplace(library, compile_library(library, vq3d, vq4d)).first->second;
+}
+
+auto compile_pipeline_locked(KernelCache& cache, KernelLibrary library, std::string_view name,
+                             const FunctionConstants& constants) -> Result<id<MTLComputePipelineState>> {
+    auto lib = library_locked(cache, library);
     if (!lib) return std::unexpected(std::move(lib.error()));
     @autoreleasepool {
         NSString* function_name = [[NSString alloc] initWithBytes:name.data()
@@ -144,47 +188,38 @@ auto compile_pipeline(KernelLibrary library, std::string_view name, const Functi
     }
 }
 
-struct PipelineKey {
-    KernelLibrary library;
-    std::string name;
-    FunctionConstants constants;
-};
-
-// Transparent ordering so lookups with a string_view name do not allocate.
-struct PipelineKeyLess {
-    using is_transparent = void;
-    template <typename A, typename B>
-    auto operator()(const A& a, const B& b) const -> bool {
-        return std::tuple(a.library, std::string_view(a.name), a.constants) <
-               std::tuple(b.library, std::string_view(b.name), b.constants);
-    }
-};
-
-struct PipelineKeyView {
-    KernelLibrary library;
-    std::string_view name;
-    FunctionConstants constants;
-};
-
 } // namespace
 
+auto set_vq_codebook(std::int32_t dim, const float (*table)[4]) -> void {
+    if (!table || (dim != 3 && dim != 4)) return;
+    auto& cache = kernel_cache();
+    std::scoped_lock lock(cache.mutex);
+    auto& target = dim == 3 ? cache.vq3d : cache.vq4d;
+    if (std::memcmp(target.data(), table, sizeof(target)) == 0) return;
+    std::memcpy(target.data(), table, sizeof(target));
+    cache.libraries.erase(KernelLibrary::VQ);
+    cache.libraries.erase(KernelLibrary::MPP);
+    std::erase_if(cache.pipelines, [](const auto& entry) {
+        return entry.first.library == KernelLibrary::VQ || entry.first.library == KernelLibrary::MPP;
+    });
+}
+
 auto kernel_library(KernelLibrary library) -> Result<id<MTLLibrary>> {
-    static std::mutex mutex;
-    static std::map<KernelLibrary, Result<id<MTLLibrary>>> cache;
-    std::scoped_lock lock(mutex);
-    if (const auto found = cache.find(library); found != cache.end()) return found->second;
-    return cache.emplace(library, compile_library(library)).first->second;
+    auto& cache = kernel_cache();
+    std::scoped_lock lock(cache.mutex);
+    return library_locked(cache, library);
 }
 
 auto kernel_pipeline(KernelLibrary library, std::string_view name, FunctionConstants constants)
     -> Result<id<MTLComputePipelineState>> {
-    static std::mutex mutex;
-    static std::map<PipelineKey, Result<id<MTLComputePipelineState>>, PipelineKeyLess> cache;
-    std::scoped_lock lock(mutex);
-    if (const auto found = cache.find(PipelineKeyView{library, name, constants}); found != cache.end())
+    auto& cache = kernel_cache();
+    std::scoped_lock lock(cache.mutex);
+    if (const auto found = cache.pipelines.find(KernelCache::PipelineKeyView{library, name, constants});
+        found != cache.pipelines.end())
         return found->second;
-    auto pipeline = compile_pipeline(library, name, constants);
-    return cache.emplace(PipelineKey{library, std::string(name), constants}, std::move(pipeline)).first->second;
+    auto pipeline = compile_pipeline_locked(cache, library, name, constants);
+    return cache.pipelines.emplace(KernelCache::PipelineKey{library, std::string(name), constants}, std::move(pipeline))
+        .first->second;
 }
 
 auto bind_buffers(id<MTLComputeCommandEncoder> encoder, KernelBuffers buffers, NSUInteger first) -> Result<void> {

@@ -463,8 +463,8 @@ auto Inkling2Impl::vq_preparation(const YAML::Node& config) -> Result<checkpoint
     const std::string tag(core::to_string(core::InferencePrecision::VQ3D_COMPACT));
     return checkpoint::Preparation{
         .source = config["weights_file"].as<std::string>(),
-        .cache_directory = "kidi-inkling2-" + tag + "-v1",
-        .format = "kidi-inkling2-" + tag + "-v1",
+        .cache_directory = "kidi-inkling2-" + tag + "-v2",
+        .format = "kidi-inkling2-" + tag + "-v2",
         .metadata = {{"model_config", YAML::Dump(config["model"])}, {"precision", tag}},
         .convert = vq_checkpoint,
     };
@@ -476,7 +476,7 @@ auto Inkling2Impl::vq_checkpoint(const YAML::Node& config, const checkpoint::Wei
         auto model = require(create(config));
         require(model->set_checkpoint(weights, {.precision = core::InferencePrecision::VQ3D_COMPACT}));
         StateDict result;
-        const std::array<std::int32_t, 1> version{2};
+        const std::array<std::int32_t, 1> version{3};
         result.emplace("kidi.vq.version", require(Tensor::from_host({1}, std::span<const std::int32_t>(version))));
         for (const auto& [name, value] : model->weights_) {
             if (model->packed_.contains(name) && !name.ends_with("rel_logits_proj.proj_t")) continue;
@@ -497,6 +497,9 @@ auto Inkling2Impl::vq_checkpoint(const YAML::Node& config, const checkpoint::Wei
             for (std::size_t proj = 0; proj < 2; ++proj) {
                 const auto prefix = "kidi.vq.expert." + std::to_string(layer) + "." + std::to_string(proj);
                 const auto& w = model->stacked_experts_[layer][proj];
+                const auto cb_key = "kidi.vq.codebook." + std::string(ops::vq_format_name(w.format));
+                if (!result.contains(cb_key))
+                    result.emplace(cb_key, require(ops::vq_codebook_for_checkpoint(w.format, w.codebook)));
                 const std::array<std::int32_t, 1> fmt_code{static_cast<std::int32_t>(w.format)};
                 result.emplace(prefix + ".format",
                                require(Tensor::from_host({1}, std::span<const std::int32_t>(fmt_code))));
@@ -531,8 +534,9 @@ auto Inkling2Impl::vq_checkpoint(const YAML::Node& config, const checkpoint::Wei
 auto Inkling2Impl::load_prepared_vq_checkpoint(const checkpoint::Weights& weights) -> Result<void> {
     try {
         const auto version = require(weights.tensor("kidi.vq.version"));
-        if (version.dtype() != DType::I32 || version.numel() != 1 || require(version.data<std::int32_t>()).front() != 2)
-            throw ops::Failure({ErrorCode::INVALID_MANIFEST, "invalid prepared Inkling-2 VQ checkpoint version"});
+        if (version.dtype() != DType::I32 || version.numel() != 1 || require(version.data<std::int32_t>()).front() != 3)
+            throw ops::Failure(
+                {ErrorCode::INVALID_MANIFEST, "Inkling-2 VQ checkpoint must be version 3 with embedded codebooks"});
         const bool metal = device().kind == tensor::DeviceKind::A_GPU;
         decltype(weights_) staged_weights;
         for (const auto& name : weights.names()) {
@@ -632,6 +636,14 @@ auto Inkling2Impl::load_prepared_vq_checkpoint(const checkpoint::Weights& weight
             if (metal) source.release_pages(false);
             return result;
         };
+        std::map<ops::BlockScaledFormat, Tensor> codebooks;
+        const auto load_codebook = [&](ops::BlockScaledFormat fmt) -> const Tensor& {
+            if (const auto found = codebooks.find(fmt); found != codebooks.end()) return found->second;
+            const auto key = "kidi.vq.codebook." + std::string(ops::vq_format_name(fmt));
+            auto raw = require(weights.tensor(key));
+            auto padded = require(ops::vq_codebook_from_checkpoint(fmt, raw));
+            return codebooks.emplace(fmt, require(padded.to(device()))).first->second;
+        };
         decltype(stacked_experts_) staged_stacks(static_cast<std::size_t>(layers_));
         for (std::int32_t layer = 0; layer < layers_; ++layer)
             for (std::size_t proj = 0; proj < 2; ++proj) {
@@ -640,6 +652,7 @@ auto Inkling2Impl::load_prepared_vq_checkpoint(const checkpoint::Weights& weight
                 const auto fmt = static_cast<ops::BlockScaledFormat>(require(type.data<std::int32_t>()).front());
                 if (fmt != ops::BlockScaledFormat::VQ3D && fmt != ops::BlockScaledFormat::VQ4D)
                     throw ops::Failure({ErrorCode::INVALID_MANIFEST, "invalid prepared Inkling-2 VQ expert format"});
+                const auto& codebook = load_codebook(fmt);
                 const auto group = fmt == ops::BlockScaledFormat::VQ3D ? 48 : 64;
                 if (metal) {
                     const auto src_values = require(weights.tensor(prefix + ".values"));
@@ -647,20 +660,26 @@ auto Inkling2Impl::load_prepared_vq_checkpoint(const checkpoint::Weights& weight
                     const auto src_global = require(weights.tensor(prefix + ".global"));
                     if (src_values.dimensions() == 3 && src_values.size(1) > 0 && src_values.size(1) % 64 == 0 &&
                         (proj != 0 || (src_values.size(1) / 2) % 64 == 0)) {
-                        auto tiled = require(
-                            ops::pack_vq_experts_tiled({fmt, src_values, src_scales, src_global, group}, proj == 0));
+                        auto tiled = require(ops::pack_vq_experts_tiled(
+                            {fmt, src_values, src_scales, src_global, group, codebook}, proj == 0));
                         src_values.release_pages(false);
                         src_scales.release_pages(false);
                         src_global.release_pages(false);
-                        staged_stacks[static_cast<std::size_t>(layer)][proj] = {
-                            require(tiled.values.to(device())), require(tiled.scales.to(device())),
-                            require(tiled.global.to(device())), fmt, tiled.group_size};
+                        staged_stacks[static_cast<std::size_t>(layer)][proj] = {require(tiled.values.to(device())),
+                                                                                require(tiled.scales.to(device())),
+                                                                                require(tiled.global.to(device())),
+                                                                                fmt,
+                                                                                tiled.group_size,
+                                                                                codebook};
                         continue;
                     }
                 }
                 staged_stacks[static_cast<std::size_t>(layer)][proj] = {load_expert(prefix + ".values"),
                                                                         load_expert(prefix + ".scales"),
-                                                                        load_expert(prefix + ".global"), fmt, group};
+                                                                        load_expert(prefix + ".global"),
+                                                                        fmt,
+                                                                        group,
+                                                                        codebook};
             }
         auto context = make_context();
         context_->synchronize();
@@ -1032,8 +1051,12 @@ auto Inkling2Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQua
                     (entry.index != 0 || (packed_vq.values.size(1) / 2) % 64 == 0))
                     packed_vq = require(ops::pack_vq_experts_tiled(packed_vq, entry.index == 0));
                 staged_stacks[static_cast<std::size_t>(entry.layer)][entry.index] = {
-                    require(packed_vq.values.to(device())), require(packed_vq.scales.to(device())),
-                    require(packed_vq.global.to(device())), fmt, packed_vq.group_size};
+                    require(packed_vq.values.to(device())),
+                    require(packed_vq.scales.to(device())),
+                    require(packed_vq.global.to(device())),
+                    fmt,
+                    packed_vq.group_size,
+                    require(packed_vq.codebook.to(device()))};
                 continue;
             }
             const auto& device_values = uploaded[entry.values];
