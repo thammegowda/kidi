@@ -1032,4 +1032,18 @@ TEST(FusedCpuTest, Vq3dBlockScaledLinearUsesExplicitCodebook) {
     bad_group.group_size = 96;
     EXPECT_THROW(cpu.block_scaled_linear(one, bad_group), ops::Failure);
 }
+
+TEST(FusedCpuTest, PackWeight4BitUsesMseClipping) {
+    using ops::require;
+    constexpr std::int64_t ROWS = 4, COLS = 128;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> normal(0.F, 1.F);
+    std::vector<float> w_data(ROWS * COLS);
+    for (auto& v : w_data) v = normal(rng);
+    // Inject one outlier per row so MSE clipping strictly beats naive AbsMax (amax / 7).
+    for (std::int64_t r = 0; r < ROWS; ++r) w_data[static_cast<std::size_t>(r * COLS)] = 8.F;
+    const auto packed = require(ops::pack_weight(make_tensor({ROWS, COLS}, w_data), 4, 128));
+    const auto scales = require(std::as_const(packed.scales).data<float>());
+    for (std::int64_t r = 0; r < ROWS; ++r) EXPECT_LT(scales[r], 8.F / 7.F);
+}
 } // namespace

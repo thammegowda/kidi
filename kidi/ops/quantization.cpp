@@ -166,7 +166,9 @@ auto pack_weight(const tensor::Tensor& weight, std::int32_t bits, std::int32_t g
             return static_cast<int>(std::clamp(rounded, -float(limit), float(limit)));
         };
         const auto pack = [&](auto read) {
+            constexpr std::array<float, 9> Q4_MSE_FRACS{1.00F, 0.96F, 0.92F, 0.88F, 0.84F, 0.80F, 0.76F, 0.72F, 0.68F};
             require(runtime::ynn::parallel_ranges(rows, 32, [&](std::size_t first, std::size_t last) {
+                std::vector<float> buf(bits == 4 ? static_cast<std::size_t>(group_size) : 0U);
                 for (std::size_t row = first; row < last; ++row)
                     for (std::size_t group = 0; group < groups; ++group) {
                         const auto begin = row * width + group * group_size;
@@ -176,15 +178,35 @@ auto pack_weight(const tensor::Tensor& weight, std::int32_t bits, std::int32_t g
                             const auto value = read(begin + channel);
                             finite &= std::isfinite(value);
                             maximum = std::max(maximum, std::abs(value));
+                            if (bits == 4) buf[static_cast<std::size_t>(channel)] = value;
                         }
                         if (!finite)
                             throw Failure({ErrorCode::INVALID_ARGUMENT, "non-finite weight cannot be quantized"});
-                        const auto scale = maximum == 0.F ? 1.F : maximum / limit;
+                        float scale = maximum == 0.F ? 1.F : maximum / limit;
                         if (scale == 0.F) throw Failure({ErrorCode::INVALID_ARGUMENT, "quantization scale underflow"});
+                        if (bits == 4 && maximum > 0.F) {
+                            float best_err = std::numeric_limits<float>::infinity();
+                            for (float frac : Q4_MSE_FRACS) {
+                                const float cand = (maximum * frac) / limit;
+                                if (cand <= 0.F) continue;
+                                float err = 0.F;
+                                for (std::int32_t channel = 0; channel < group_size; ++channel) {
+                                    const float v = buf[static_cast<std::size_t>(channel)];
+                                    const float d = v - static_cast<float>(quantize(v, cand)) * cand;
+                                    err += d * d;
+                                }
+                                if (err < best_err) {
+                                    best_err = err;
+                                    scale = cand;
+                                    if (err == 0.F) break;
+                                }
+                            }
+                        }
                         scale_values[row * groups + group] = scale;
                         for (std::int32_t channel = 0; channel < group_size; ++channel) {
                             const auto offset = begin + channel;
-                            packed[offset / (8 / bits)] |= (quantize(read(offset), scale) & ((1 << bits) - 1))
+                            const float value = bits == 4 ? buf[static_cast<std::size_t>(channel)] : read(offset);
+                            packed[offset / (8 / bits)] |= (quantize(value, scale) & ((1 << bits) - 1))
                                                            << ((offset % (8 / bits)) * bits);
                         }
                     }
