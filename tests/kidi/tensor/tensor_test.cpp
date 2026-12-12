@@ -98,7 +98,7 @@ TEST(TensorTest, DeviceProfileDefaultsAndRuntimeAdaptation) {
     EXPECT_EQ(Device::apple_gpu().parameter_device(kidi::tensor::ParameterRole::EMBEDDING), Device::cpu());
     EXPECT_EQ(Device::apple_gpu().parameter_device(kidi::tensor::ParameterRole::PROJECTION,
                                                    kidi::tensor::ParameterKind::QUANTIZED),
-              Device::cpu());
+              Device::apple_gpu());
     EXPECT_EQ(Device::apple_gpu().parameter_device(kidi::tensor::ParameterRole::PROJECTION), Device::apple_gpu());
 
     // Runtime profile adapts from registered backend once available, and resets when re-registered.

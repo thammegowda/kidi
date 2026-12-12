@@ -186,7 +186,8 @@ TEST_F(Inkling2VisionTest, Q4PackedWeightsExecuteDirectlyOnCpuAndMetal) {
         dequant_ref = values_of<float>(require(vision->encode_image(image, {})).embeddings);
     }
     std::vector<tensor::Device> targets{tensor::Device::cpu()};
-    if (tensor::BackendRegistry::instance().backend(tensor::Device::apple_gpu()))
+    if (const auto metal = tensor::BackendRegistry::instance().backend(tensor::Device::apple_gpu());
+        metal && (*metal)->is_available(tensor::Device::apple_gpu()))
         targets.push_back(tensor::Device::apple_gpu());
     for (const auto device : targets) {
         SCOPED_TRACE(tensor::to_string(device));
