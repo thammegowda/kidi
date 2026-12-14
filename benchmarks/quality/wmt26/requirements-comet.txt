@@ -1,0 +1,4 @@
+torch==2.8.0
+unbabel-comet==2.2.7
+# comet imports pkg_resources, removed from newer setuptools.
+setuptools<81
