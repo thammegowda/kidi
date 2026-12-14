@@ -3,6 +3,8 @@
 #include <array>
 #include <filesystem>
 #include <memory>
+#include <optional>
+#include <utility>
 #include <string_view>
 #include <vector>
 #include <initializer_list>
@@ -148,6 +150,12 @@ public:
     virtual auto stage_inputs(std::span<const tensor::Tensor> inputs, tensor::Device device)
         -> std::vector<tensor::Tensor>;
     virtual auto device_address(const tensor::Tensor&) const noexcept -> std::uint64_t { return 0; }
+    /// Device-side ops::pack_weight with identical results, as (values, scales) on the backend device; nullopt when
+    /// the backend has no packer and the caller should pack on the host.
+    virtual auto pack_weight(const tensor::Tensor&, std::int32_t /*bits*/, std::int32_t /*group_size*/)
+        -> std::optional<std::pair<tensor::Tensor, tensor::Tensor>> {
+        return std::nullopt;
+    }
     virtual auto copy_slice_(tensor::Tensor& destination, const tensor::Tensor& source, std::size_t outer,
                              std::size_t source_bytes, std::size_t destination_bytes, std::size_t offset_bytes)
         -> void = 0;

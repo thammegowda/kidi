@@ -120,6 +120,58 @@ TEST_F(CudaOpsTest, DequantizeExpertsMatchesCheckpoint) {
         }
 }
 
+TEST_F(CudaOpsTest, PackWeightMatchesHost) {
+    using namespace kidi;
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    constexpr std::int64_t ROWS = 67, WIDTH = 512;
+    std::mt19937 random(7);
+    std::student_t_distribution<float> heavy(3.F);
+    std::vector<float> weights(ROWS * WIDTH);
+    for (auto& weight : weights) weight = heavy(random) * 0.02F;
+    std::fill_n(weights.begin() + WIDTH, 128, 0.F);                          // an all-zero group
+    for (std::int64_t column = 0; column < 128; ++column) weights[2 * WIDTH + column] = 0.25F * (column % 3);
+    weights[3 * WIDTH + 5] = 4.F;                                            // an outlier
+    const auto source = require(Tensor::from_host({ROWS, WIDTH}, std::span<const float>(weights)));
+    std::vector<std::uint16_t> bf16_bits(weights.size()), f16_bits(weights.size());
+    std::ranges::transform(weights, bf16_bits.begin(), [](float value) {
+        return static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(value) >> 16);
+    });
+    std::ranges::transform(weights, f16_bits.begin(), [](float value) {
+        const auto bits = std::bit_cast<std::uint32_t>(value);
+        const auto sign = static_cast<std::uint16_t>((bits >> 16) & 0x8000U);
+        const int exp = static_cast<int>((bits >> 23) & 0xFFU) - 127 + 15;
+        if (exp <= 0) return sign;
+        if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7BFFU);
+        return static_cast<std::uint16_t>(sign | (exp << 10) | ((bits >> 13) & 0x3FFU));
+    });
+    const auto bf16 = require(Tensor::from_bytes({ROWS, WIDTH}, DType::BF16, std::as_bytes(std::span(bf16_bits))));
+    const auto f16 = require(Tensor::from_bytes({ROWS, WIDTH}, DType::F16, std::as_bytes(std::span(f16_bits))));
+    const auto backend = runtime::cuda_operators(tensor::Device::cuda());
+    for (const auto& weight : {source, bf16, f16})
+        for (const auto [bits, group] : {std::pair{4, 128}, {4, 32}, {8, 128}, {8, 512}, {2, 64}}) {
+            SCOPED_TRACE(testing::Message() << "bits=" << bits << " group=" << group << " dtype=" << int(weight.dtype()));
+            const auto expected = require(ops::pack_weight(weight, bits, group));
+            const auto actual = backend->pack_weight(weight, bits, group);
+            ASSERT_TRUE(actual);
+            EXPECT_EQ(require(actual->first.copy_to_host()), require(expected.values.copy_to_host()));
+            EXPECT_EQ(require(actual->second.copy_to_host()), require(expected.scales.copy_to_host()));
+        }
+    // Already-on-device weight path.
+    const auto device_bf16 = require(bf16.to(tensor::Device::cuda()));
+    const auto expected_dev = require(ops::pack_weight(bf16, 4, 128));
+    const auto actual_dev = backend->pack_weight(device_bf16, 4, 128);
+    ASSERT_TRUE(actual_dev);
+    EXPECT_EQ(require(actual_dev->first.copy_to_host()), require(expected_dev.values.copy_to_host()));
+    EXPECT_EQ(require(actual_dev->second.copy_to_host()), require(expected_dev.scales.copy_to_host()));
+    weights[9] = std::numeric_limits<float>::infinity();
+    EXPECT_THROW(backend->pack_weight(require(Tensor::from_host({ROWS, WIDTH}, std::span<const float>(weights))), 4, 128),
+                 ops::Failure);
+    EXPECT_THROW(backend->pack_weight(bf16, 3, 128), ops::Failure);
+    EXPECT_THROW(backend->pack_weight(bf16, 4, 0), ops::Failure);
+}
+
 TEST_F(CudaOpsTest, DequantizeExpertsRejectsInvalidScales) {
     using namespace kidi;
     using ops::require;

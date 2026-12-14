@@ -161,6 +161,8 @@ public:
     auto prefill_chunk_size(std::size_t requested) const -> std::size_t;
     auto prepare_linear_weights(const Tensor& weight, std::int32_t bits, std::int32_t group_size = 128,
                                 bool packed_prefill = true, bool eager = false) -> void;
+    /// ops::pack_weight with the result on this context's device; packs on the device when the backend can.
+    auto pack_linear_weight(const Tensor& weight, std::int32_t bits, std::int32_t group_size) -> PackedWeight;
     auto bind_packed_zero(const Tensor& scales, Tensor zeros) -> void;
     auto add(const Tensor& left, const Tensor& right) -> Tensor;
     auto add_(Tensor& left, const Tensor& right) -> Tensor&;

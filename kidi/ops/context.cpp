@@ -1026,14 +1026,8 @@ auto Context::linear(const Tensor& input, const Tensor& weight, const Tensor& bi
             auto& binding = found->second;
             if (!binding.packed.values.defined()) {
                 const auto started = Clock::now();
-                const auto host_source = binding.source.is_host_accessible()
-                                             ? binding.source
-                                             : require(binding.source.to(tensor::Device::cpu()));
-                auto packed = require(pack_weight(host_source, binding.bits, binding.group_size));
+                binding.packed = pack_linear_weight(binding.source, binding.bits, binding.group_size);
                 binding.source.release_pages(false);
-                packed.values = require(packed.values.to(device()));
-                packed.scales = require(packed.scales.to(device()));
-                binding.packed = std::move(packed);
                 impl_->preparation += nanoseconds(started);
             }
             auto output = packed_linear(input, binding.packed.values, binding.packed.scales, binding.packed.bits,
@@ -1058,14 +1052,20 @@ auto Context::linear(const Tensor& input, const Tensor& weight, const Tensor& bi
     if (!bias.defined()) return impl_->run({Operation::LINEAR, attributes, dtype}, {&activation, &weight});
     return impl_->run({Operation::LINEAR, attributes, dtype}, {&activation, &weight, &bias});
 }
-auto Context::prepare_linear_weights(const Tensor& weight, std::int32_t bits, std::int32_t group_size,
-                                     bool packed_prefill, bool eager) -> void {
+namespace {
+auto validate_packed_weight(const tensor::Tensor& weight, std::int32_t bits, std::int32_t group_size) -> void {
     if (!weight.defined() || weight.dimensions() != 2 || !weight.is_contiguous() ||
         (weight.dtype() != tensor::DType::F16 && weight.dtype() != tensor::DType::BF16 &&
          weight.dtype() != tensor::DType::F32) ||
         (bits != 2 && bits != 4 && bits != 8) || group_size <= 0 || group_size % (8 / bits) ||
         weight.size(1) % group_size || !weight.size(0) || !weight.size(1))
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid packed weight dimensions, precision or group size"});
+}
+} // namespace
+
+auto Context::prepare_linear_weights(const Tensor& weight, std::int32_t bits, std::int32_t group_size,
+                                     bool packed_prefill, bool eager) -> void {
+    validate_packed_weight(weight, bits, group_size);
     const auto address = weight.storage_identity();
     if (const auto found = impl_->packed_weights.find(address); found != impl_->packed_weights.end()) {
         if (found->second.bits != bits || found->second.group_size != group_size ||
@@ -1080,13 +1080,20 @@ auto Context::prepare_linear_weights(const Tensor& weight, std::int32_t bits, st
                                       Impl::PackedBinding{weight, {}, bits, group_size, packed_prefill, false});
         return;
     }
-    const auto host_weight = weight.is_host_accessible() ? weight : require(weight.to(tensor::Device::cpu()));
-    auto packed = require(pack_weight(host_weight, bits, group_size));
+    auto packed = pack_linear_weight(weight, bits, group_size);
     if (weight.is_host_accessible()) weight.release_pages(false);
-    packed.values = require(packed.values.to(device()));
-    packed.scales = require(packed.scales.to(device()));
     impl_->packed_weights.emplace(
         address, Impl::PackedBinding{weight, std::move(packed), bits, group_size, packed_prefill, false});
+}
+auto Context::pack_linear_weight(const Tensor& weight, std::int32_t bits, std::int32_t group_size) -> PackedWeight {
+    validate_packed_weight(weight, bits, group_size);
+    if (auto packed = impl_->backend->pack_weight(weight, bits, group_size))
+        return {std::move(packed->first), std::move(packed->second), {}, bits, group_size};
+    const auto host_weight = weight.is_host_accessible() ? weight : require(weight.to(tensor::Device::cpu()));
+    auto packed = require(pack_weight(host_weight, bits, group_size));
+    packed.values = require(packed.values.to(device()));
+    packed.scales = require(packed.scales.to(device()));
+    return packed;
 }
 auto Context::bind_packed_zero(const Tensor& scales, Tensor zeros) -> void {
     if (scales.defined() && zeros.defined()) impl_->packed_zeros[scales.storage_identity()] = std::move(zeros);

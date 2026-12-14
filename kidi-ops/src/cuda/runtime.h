@@ -119,6 +119,11 @@ void copy_device_batch(void* const* destinations, const void* const* sources, co
                        std::size_t count, int device = 0);
 void clear(void* pointer, std::size_t bytes, int device = 0);
 void synchronize(int device = 0);
+/// Quantizes a row-major [rows, width] F32, BF16 or F16 weight exactly like ops::pack_weight: symmetric codes per
+/// `group` columns (4-bit picks the MSE-best of nine clipped scales), packed low bits first. Returns false on a
+/// non-finite weight or a scale underflow.
+bool pack_weight(const void* weight, Type type, std::int64_t rows, std::int64_t width, int bits, int group,
+                 std::uint8_t* values, float* scales, int device = 0);
 void start_profiler();
 void stop_profiler();
 /// Registers the 128-centroid VQ3D and VQ4D codebooks (four floats per centroid) read by VQ expert projections.

@@ -492,11 +492,9 @@ auto Gemma4Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQuant
                 else
                     return;
                 const auto width = static_cast<std::int32_t>(source.size(1));
-                auto packed = require(ops::pack_weight(source, 8, width));
+                auto packed = impl_->context.pack_linear_weight(source, 8, width);
                 if (name != "lm_head" && source.is_host_accessible()) source.release_pages(false);
-                auto values = require(packed.values.to(device()));
-                auto scales = require(packed.scales.to(device()));
-                linear->set_packed_weights(std::move(values), std::move(scales), 8, width);
+                linear->set_packed_weights(std::move(packed.values), std::move(packed.scales), 8, width);
             });
         } else if (weight_bits) {
             for (const auto& [name, weight] : state_dict())
