@@ -1358,7 +1358,6 @@ struct Program::Impl {
                      descriptor.attributes[3] >= 2))) {
             vq_codebook = vq_device_codebook(device);
         } else if (operation == Op::EXPERT_LINEAR && vq_format(descriptor.attributes[3])) {
-            vq_codebook = vq_device_codebook(device);
             const auto bytes = vq_expert_workspace_bytes(descriptor);
             if (descriptor.projection_cache)
                 shared_workspace = descriptor.projection_cache->workspace(device, bytes);
@@ -1649,8 +1648,7 @@ void Program::run(const Tensor* inputs, int count, void* output) {
                         impl_->shared_workspace ? impl_->shared_workspace.get() : impl_->scratch.get(),
                         impl_->vq_codebook);
     } else if (operation == Op::EXPERT_LINEAR && vq_format(descriptor.attributes[3])) {
-        vq_expert_linear(launch, impl_->vq_codebook,
-                         impl_->shared_workspace ? impl_->shared_workspace.get() : impl_->scratch.get(),
+        vq_expert_linear(launch, impl_->shared_workspace ? impl_->shared_workspace.get() : impl_->scratch.get(),
                          execution_stream);
     } else if (operation == Op::EXPERT_LINEAR) {
         expert_linear(launch, impl_->shared_workspace ? impl_->shared_workspace.get() : impl_->scratch.get(),

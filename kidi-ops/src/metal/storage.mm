@@ -26,7 +26,10 @@ public:
 
     auto device() const noexcept -> Device override { return device_; }
     auto size_bytes() const noexcept -> std::size_t override { return size_bytes_; }
-    auto buffer() const noexcept -> id<MTLBuffer> { return buffer_; }
+    // Return raw pointers rather than `id<MTLBuffer>` by value: under ARC, returning an Objective-C object by value
+    // calls objc_autoreleaseReturnValue and pins the buffer in a C++ thread's autorelease pool until thread exit.
+    auto handle() const noexcept -> void* { return (__bridge void*)buffer_; }
+    auto contents() const noexcept -> void* { return buffer_.contents; }
     auto writable() const noexcept -> bool { return writable_; }
 
 private:
@@ -86,12 +89,14 @@ public:
         if (!is_available(device)) {
             return std::unexpected(Error{ErrorCode::UNSUPPORTED, unavailable_reason(device)});
         }
-        const auto allocation_size = std::max<std::size_t>(size_bytes, 1);
-        id<MTLBuffer> buffer = [device_ newBufferWithLength:allocation_size options:MTLResourceStorageModeShared];
-        if (buffer == nil) {
-            return std::unexpected(Error{ErrorCode::RUNTIME, "failed to allocate Metal tensor storage"});
+        @autoreleasepool {
+            const auto allocation_size = std::max<std::size_t>(size_bytes, 1);
+            id<MTLBuffer> buffer = [device_ newBufferWithLength:allocation_size options:MTLResourceStorageModeShared];
+            if (buffer == nil) {
+                return std::unexpected(Error{ErrorCode::RUNTIME, "failed to allocate Metal tensor storage"});
+            }
+            return std::shared_ptr<Storage>(new MetalStorage(device, buffer, size_bytes));
         }
-        return std::shared_ptr<Storage>(new MetalStorage(device, buffer, size_bytes));
     }
 
     auto wrap_host(Device device, std::span<const std::byte> bytes, std::shared_ptr<const void> owner) const
@@ -104,14 +109,17 @@ public:
         if (bytes.size() > device_.maxBufferLength)
             return std::unexpected(
                 Error{ErrorCode::UNSUPPORTED, "mapped Metal tensor exceeds the maximum buffer size"});
-        id<MTLBuffer> buffer = [device_ newBufferWithBytesNoCopy:const_cast<std::byte*>(bytes.data())
-                                                          length:bytes.size()
-                                                         options:MTLResourceStorageModeShared
-                                                     deallocator:^(void*, NSUInteger) {
-                                                       (void)owner;
-                                                     }];
-        if (!buffer) return std::unexpected(Error{ErrorCode::RUNTIME, "failed to wrap mapped Metal tensor storage"});
-        return std::shared_ptr<Storage>(new MetalStorage(device, buffer, bytes.size(), false));
+        @autoreleasepool {
+            id<MTLBuffer> buffer = [device_ newBufferWithBytesNoCopy:const_cast<std::byte*>(bytes.data())
+                                                              length:bytes.size()
+                                                             options:MTLResourceStorageModeShared
+                                                         deallocator:^(void*, NSUInteger) {
+                                                           (void)owner;
+                                                         }];
+            if (!buffer)
+                return std::unexpected(Error{ErrorCode::RUNTIME, "failed to wrap mapped Metal tensor storage"});
+            return std::shared_ptr<Storage>(new MetalStorage(device, buffer, bytes.size(), false));
+        }
     }
 
     auto copy_from_host(Storage& destination, std::size_t destination_offset, std::span<const std::byte> source) const
@@ -122,8 +130,7 @@ public:
             return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "cannot write to read-only tensor storage"});
         auto bounds = check_copy_bounds((*storage)->size_bytes(), destination_offset, source.size());
         if (!bounds) return bounds;
-        std::memcpy(static_cast<std::byte*>((*storage)->buffer().contents) + destination_offset, source.data(),
-                    source.size());
+        std::memcpy(static_cast<std::byte*>((*storage)->contents()) + destination_offset, source.data(), source.size());
         return {};
     }
 
@@ -133,7 +140,7 @@ public:
         if (!storage) return std::unexpected(std::move(storage.error()));
         auto bounds = check_copy_bounds((*storage)->size_bytes(), source_offset, destination.size());
         if (!bounds) return bounds;
-        std::memcpy(destination.data(), static_cast<const std::byte*>((*storage)->buffer().contents) + source_offset,
+        std::memcpy(destination.data(), static_cast<const std::byte*>((*storage)->contents()) + source_offset,
                     destination.size());
         return {};
     }
@@ -143,14 +150,13 @@ public:
         if (!typed) return std::unexpected(std::move(typed.error()));
         if (!(*typed)->writable())
             return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "tensor storage is read-only"});
-        return std::span<std::byte>(static_cast<std::byte*>((*typed)->buffer().contents), (*typed)->size_bytes());
+        return std::span<std::byte>(static_cast<std::byte*>((*typed)->contents()), (*typed)->size_bytes());
     }
 
     auto host_view(const Storage& storage) const -> Result<std::span<const std::byte>> override {
         auto typed = metal_storage(storage);
         if (!typed) return std::unexpected(std::move(typed.error()));
-        return std::span<const std::byte>(static_cast<const std::byte*>((*typed)->buffer().contents),
-                                          (*typed)->size_bytes());
+        return std::span<const std::byte>(static_cast<const std::byte*>((*typed)->contents()), (*typed)->size_bytes());
     }
 
     auto synchronize(Device device) const -> Result<void> override {
@@ -167,7 +173,7 @@ private:
 } // namespace
 
 auto memory_stats() -> MemoryStats {
-    auto device = MTLCreateSystemDefaultDevice();
+    static id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     return {device.currentAllocatedSize, device.recommendedMaxWorkingSetSize};
 }
 
@@ -179,7 +185,7 @@ auto buffer_view(const tensor::Tensor& tensor) -> Result<BufferView> {
     auto storage = metal_storage(std::as_const(*tensor.storage_));
     if (!storage) return std::unexpected(std::move(storage.error()));
     return BufferView{
-        .handle = (__bridge void*)(*storage)->buffer(),
+        .handle = (*storage)->handle(),
         .offset_bytes = static_cast<std::size_t>(tensor.storage_offset_) * element_size(tensor.dtype_),
     };
 }

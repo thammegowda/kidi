@@ -16,6 +16,7 @@
     <div class="brand"><img src="icons/kidi-logo.png" alt=""><span>Kidi</span></div>
     <div class="workspace" id="workspace-name"></div>
     <div class="spacer"></div>
+    <span class="badge" id="server-status" title="Inference server status">Server: checking</span>
     <div class="popover-anchor">
       <button class="pill small" id="model-btn" title="Switch model or reload inference server">
         <span class="pill-dot" id="model-pending-dot" hidden></span>
@@ -40,6 +41,7 @@
         </div>
         <div class="popover-foot">
           <button type="button" class="ghost small" id="model-reload" title="Restart managed inference server">Reload server</button>
+          <button type="button" class="ghost small" id="server-stop" title="Stop inference for all sessions using this server">Stop server</button>
           <div class="spacer"></div>
           <button type="button" class="ghost small" id="model-more-settings">All settings…</button>
         </div>

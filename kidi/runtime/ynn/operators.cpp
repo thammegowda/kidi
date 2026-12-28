@@ -2823,12 +2823,15 @@ public:
           gate_cap_(std::bit_cast<float>(static_cast<std::int32_t>(spec.attributes[1]))),
           up_cap_(std::bit_cast<float>(static_cast<std::int32_t>(spec.attributes[2]))),
           format_(static_cast<ops::BlockScaledFormat>(spec.attributes[3])),
-          dim_(format_ == ops::BlockScaledFormat::VQ3D ? 3 : 4),
+          dim_(ops::vq_dim(format_)),
           out_dtype_(spec.dtype),
           pool_(&arena) {
-        if ((inputs[0].dtype() != DType::F32 && inputs[0].dtype() != DType::BF16) ||
+        if (!dim_ || inputs.size() != 6 || inputs[5].dtype() != DType::F32 || inputs[5].dimensions() != 2 ||
+            inputs[5].size(0) != 128 || inputs[5].size(1) != 4 ||
+            (inputs[0].dtype() != DType::F32 && inputs[0].dtype() != DType::BF16) ||
             (out_dtype_ != DType::F32 && out_dtype_ != DType::BF16))
-            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "CPU VQ experts require F32 or BF16 activations"});
+            throw ops::Failure(
+                {ErrorCode::INVALID_ARGUMENT, "CPU VQ experts require F32/BF16 activations and a 128x4 F32 codebook"});
         const auto& routes = inputs[4];
         const auto tokens = static_cast<std::int64_t>(routes.size(0));
         const auto top = static_cast<std::int64_t>(routes.size(1));
@@ -2869,6 +2872,8 @@ private:
         const auto scales = require(inputs[2].data<std::uint8_t>());
         const auto global = require(inputs[3].data<float>());
         const auto route_vals = require(routes.data<float>());
+        const auto codebook_span = require(inputs[5].data<float>());
+        const auto* codebook = reinterpret_cast<const float (*)[4]>(codebook_span.data());
         auto out_raw = require(output.host_bytes());
         auto* out_f32 = out_dtype_ == DType::F32 ? reinterpret_cast<float*>(out_raw.data()) : output_f32_.data();
 
@@ -2926,10 +2931,10 @@ private:
                 const auto expert = active[item / tiles];
                 const auto first = offsets[expert], count = offsets[expert + 1] - first;
                 const auto r0 = item % tiles * TILE_ROWS;
-                ::ynn::vq_linear_rotated_f32(dim_, count, rows, cols, x_sorted.data() + first * k_pad,
-                                             values.data() + expert * rows * row_codes,
-                                             scales.data() + expert * rows * row_groups, global.data() + expert * rows,
-                                             y_sorted.data() + first * rows, r0, std::min(rows, r0 + TILE_ROWS));
+                ::ynn::vq_linear_rotated_f32(
+                    dim_, count, rows, cols, x_sorted.data() + first * k_pad, values.data() + expert * rows * row_codes,
+                    scales.data() + expert * rows * row_groups, global.data() + expert * rows, codebook,
+                    y_sorted.data() + first * rows, r0, std::min(rows, r0 + TILE_ROWS));
             }
         }));
 
@@ -3014,7 +3019,73 @@ private:
         auto bits = std::bit_cast<std::uint32_t>(value);
         return static_cast<std::uint16_t>((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16);
     }
-    auto apply(TensorInputs inputs, Tensor& output) const -> void {
+    auto apply(TensorInputs inputs, Tensor& output) -> void {
+        if (const auto dim = ops::vq_dim(format_)) {
+            const bool bf16 = inputs[0].dtype() == DType::BF16;
+            const auto cols = static_cast<std::size_t>(inputs[0].size(-1));
+            const auto tokens = inputs[0].numel() / cols;
+            const auto rows = static_cast<std::size_t>(inputs[1].size(0));
+            const auto k_pad = ::ynn::vq_padded_cols(dim, cols);
+            const auto had_col = ::ynn::vq_col_hadamard_block(cols);
+            const auto had_row = ::ynn::vq_row_hadamard_block(rows);
+            const auto in_raw = require(inputs[0].host_bytes());
+            const auto values = require(inputs[1].data<std::uint8_t>());
+            const auto scales = require(inputs[2].data<std::uint8_t>());
+            const auto global = require(inputs[3].data<float>());
+            const auto codebook_span = require(inputs[4].data<float>());
+            const auto* codebook = reinterpret_cast<const float (*)[4]>(codebook_span.data());
+            auto out_raw = require(output.host_bytes());
+
+            x_rot_.resize(tokens * k_pad);
+            if (bf16) y_f32_.resize(tokens * rows);
+            float* y_ptr = bf16 ? y_f32_.data() : reinterpret_cast<float*>(out_raw.data());
+
+            auto prepare_x = [&](std::size_t t0, std::size_t t1) {
+                for (std::size_t t = t0; t < t1; ++t) {
+                    float* row = x_rot_.data() + t * k_pad;
+                    if (!bf16)
+                        std::memcpy(row, in_raw.data() + t * cols * sizeof(float), cols * sizeof(float));
+                    else
+                        ::ynn::convert_bf16_to_f32_rows(
+                            1, cols, reinterpret_cast<const std::uint16_t*>(in_raw.data()) + t * cols, cols, row, k_pad,
+                            0, 1);
+                    if (k_pad > cols) std::fill(row + cols, row + k_pad, 0.0F);
+                    if (had_col) ::ynn::hadamard_transform_rows_f32(row, 1, cols, had_col);
+                }
+            };
+            if (tokens <= 1 || ynn::thread_count() <= 1)
+                prepare_x(0, tokens);
+            else
+                require(ynn::parallel_ranges(tokens, 4, prepare_x));
+
+            constexpr std::size_t TILE_ROWS = 64;
+            const auto tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
+            const auto workers = std::min(ynn::thread_count(), tiles);
+            const auto run_slice = [&](std::size_t r0, std::size_t r1) {
+                ::ynn::vq_linear_rotated_f32(dim, tokens, rows, cols, x_rot_.data(), values.data(), scales.data(),
+                                             global.data(), codebook, y_ptr, r0, r1);
+                if (had_row) {
+                    const auto slice_rows = r1 - r0;
+                    for (std::size_t t = 0; t < tokens; ++t)
+                        ::ynn::hadamard_transform_rows_f32(y_ptr + t * rows + r0, 1, slice_rows, had_row);
+                }
+            };
+            if (workers <= 1 || tiles <= 1) {
+                run_slice(0, rows);
+            } else {
+                require(ynn::parallel_tasks(workers, [&](std::size_t task) {
+                    const auto r0 = ((tiles * task) / workers) * TILE_ROWS;
+                    const auto r1 = std::min(rows, ((tiles * (task + 1)) / workers) * TILE_ROWS);
+                    if (r0 < r1) run_slice(r0, r1);
+                }));
+            }
+
+            if (bf16) {
+                auto* dst = reinterpret_cast<std::uint16_t*>(out_raw.data());
+                for (std::size_t i = 0; i < tokens * rows; ++i) dst[i] = bfloat(y_ptr[i]);
+            }
+            return;
+        }
         static const auto e4m3 = [] {
             std::array<float, 256> table{};
             for (std::size_t byte = 0; byte < table.size(); ++byte) {
@@ -3101,6 +3172,7 @@ private:
     std::int64_t group_, group_shift_;
     bool has_global_;
     std::vector<std::int64_t> shape_;
+    std::vector<float> x_rot_, y_f32_;
     OutputPool pool_;
 };
 
@@ -3201,8 +3273,7 @@ public:
             return std::make_unique<BlockScaledLinear>(spec, inputs, arena_);
         if (spec.operation == Operation::ROUTE_EXPERTS) return std::make_unique<RouteExperts>(spec, inputs, arena_);
         if (spec.operation == Operation::EXPERT_LINEAR && spec.attributes.size() >= 4 &&
-            (spec.attributes[3] == static_cast<std::int64_t>(ops::BlockScaledFormat::VQ3D) ||
-             spec.attributes[3] == static_cast<std::int64_t>(ops::BlockScaledFormat::VQ4D)))
+            ops::vq_dim(static_cast<ops::BlockScaledFormat>(spec.attributes[3])))
             return std::make_unique<VqExpertOp>(spec, inputs, arena_);
         if (PackedFeedForward::supports(spec, inputs))
             return std::make_unique<PackedFeedForward>(spec, inputs, feed_forward_cache_, arena_);

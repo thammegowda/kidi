@@ -1,8 +1,7 @@
-#include <metal_stdlib>
+// common.metal and packed_weights.metal are prepended.
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
-using namespace metal;
 using namespace mpp::tensor_ops;
 
 inline void store_h4(threadgroup half* dst, float4 v) {
@@ -12,27 +11,52 @@ inline void store_h4(threadgroup half* dst, float4 v) {
     dst[3] = half(v.w);
 }
 
-struct RelativeAttentionGeometry {
-    uint tokens, heads, key_heads, start, window, extent, width, key_stride, capacity, has_positions;
-    float log_alpha, log_floor;
-    uint kv_dtype, scale_stride, scale_group, ring_mode;
-};
 
-inline void load_kv_32_bf16(device const uchar* buf, device const float* scales, uint slot, uint col_base, uint stride,
-                            uint kv_dtype, uint scale_stride, uint scale_group, threadgroup bfloat* dst) {
-    threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(dst);
-    const ulong base = ulong(slot) * stride + col_base;
-    if (kv_dtype == 0u) {
-        const device bfloat4* ptr4 =
-            reinterpret_cast<const device bfloat4*>(reinterpret_cast<const device bfloat*>(buf) + base);
+template <uint KV_MODE>
+inline void load_kv_tile_bf16(device const uchar* buf, device const uchar* scales, uint slot, uint key_head, uint sub,
+                              constant RelativeAttentionGeometry& geom, threadgroup bfloat* dst_row) {
+    if (KV_MODE == 0u) {
+        const uint kc = sub * 32u;
+        threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(dst_row + kc);
+        const ulong base = ulong(slot) * geom.key_stride + key_head * 128u + kc;
+        if (geom.kv_dtype == 0u) {
+            const device bfloat4* ptr4 =
+                reinterpret_cast<const device bfloat4*>(reinterpret_cast<const device bfloat*>(buf) + base);
 #pragma unroll
-        for (uint v = 0u; v < 8u; ++v) dst4[v] = ptr4[v];
-    } else {
-        const device char4* ptr4 =
-            reinterpret_cast<const device char4*>(reinterpret_cast<const device char*>(buf) + base);
-        const float s = scales[ulong(slot) * scale_stride + col_base / scale_group];
+            for (uint v = 0u; v < 8u; ++v) dst4[v] = ptr4[v];
+        } else {
+            const device char4* ptr4 =
+                reinterpret_cast<const device char4*>(reinterpret_cast<const device char*>(buf) + base);
+            const float s = reinterpret_cast<device const float*>(scales)[ulong(slot) * geom.scale_stride +
+                                                                          (key_head * 128u + kc) / geom.scale_group];
 #pragma unroll
-        for (uint v = 0u; v < 8u; ++v) dst4[v] = bfloat4(float4(ptr4[v]) * s);
+            for (uint v = 0u; v < 8u; ++v) dst4[v] = bfloat4(float4(ptr4[v]) * s);
+        }
+        return;
+    }
+    const ulong sc_idx = ulong(slot) * (geom.key_heads * 2u) + ulong(key_head) * 2u + (sub >> 1);
+    const float s = geom.f16_scales != 0u ? float(reinterpret_cast<device const half*>(scales)[sc_idx])
+                                          : reinterpret_cast<device const float*>(scales)[sc_idx];
+    if (KV_MODE == 4u) {
+        device const uchar* row_codes = buf + ulong(slot) * (geom.key_heads * 32u) + ulong(key_head) * 32u + sub * 8u;
+        threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(dst_row + sub * 32u);
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) dst4[i] = bfloat4(vq4d_lut_s[row_codes[i]] * s);
+        return;
+    }
+    device const uchar* row_codes = buf + ulong(slot) * (geom.key_heads * 44u) + ulong(key_head) * 44u;
+    const uint c_start = sub * 11u;
+    const uint c_end = (sub == 3u) ? 42u : (c_start + 11u);
+    for (uint c = c_start; c < c_end; ++c) {
+        const float4 w = vq3d_lut_s[row_codes[c]] * s;
+        dst_row[c * 3u + 0u] = bfloat(w.x);
+        dst_row[c * 3u + 1u] = bfloat(w.y);
+        dst_row[c * 3u + 2u] = bfloat(w.z);
+    }
+    if (sub == 3u) {
+        const float4 w = vq3d_lut_s[row_codes[42u]] * s;
+        dst_row[126u] = bfloat(w.x);
+        dst_row[127u] = bfloat(w.y);
     }
 }
 
@@ -46,16 +70,15 @@ inline float4 mpp_load4<bfloat>(device const bfloat* p) {
 }
 
 // Flash-style tiled relative attention (BQ=32, BK=32, D=128) using Metal 4 Neural Accelerators (BF16 tiles,
-// FP32 online softmax & accumulation). Supports BF16 (kv_dtype=0) and group-32 INT8 (kv_dtype=1) KV caches + SWA ring
-// modulo.
-template <typename T>
+// FP32 online softmax & accumulation). KV_MODE: 0 = BF16/group-32 INT8, 3 = Hadamard VQ3D, 4 = Hadamard VQ4D.
+template <uint KV_MODE, typename T>
 kernel void relative_attention_mpp_impl(device const T* query [[buffer(0)]], device const uchar* key [[buffer(1)]],
                                         device const uchar* value [[buffer(2)]], device const T* relative [[buffer(3)]],
                                         device const T* sink [[buffer(4)]], device const T* gate [[buffer(5)]],
                                         device const int* positions [[buffer(6)]], device T* output [[buffer(7)]],
                                         constant RelativeAttentionGeometry& geometry [[buffer(8)]],
-                                        device const float* key_scales [[buffer(9)]],
-                                        device const float* value_scales [[buffer(10)]],
+                                        device const uchar* key_scales [[buffer(9)]],
+                                        device const uchar* value_scales [[buffer(10)]],
                                         uint2 group [[threadgroup_position_in_grid]],
                                         uint tid [[thread_index_in_threadgroup]],
                                         uint simd [[simdgroup_index_in_threadgroup]],
@@ -67,7 +90,7 @@ kernel void relative_attention_mpp_impl(device const T* query [[buffer(0)]], dev
     const float q_scale = precise::rsqrt(float(D));
 
     threadgroup bfloat Qs[BQ * D];     // 8 KB
-    threadgroup bfloat KVs[BK * D];    // 8 KB (shared for K then V)
+    threadgroup bfloat KVs[BK * D];    // 8 KB (shared for K then V, and output Hadamard for VQ)
     threadgroup float Scores[BQ * BK]; // 4 KB
     threadgroup bfloat Ps[BQ * BK];    // 2 KB
     threadgroup int q_pos[BQ], q_first[BQ], k_range[2];
@@ -81,32 +104,31 @@ kernel void relative_attention_mpp_impl(device const T* query [[buffer(0)]], dev
         const float tau = geometry.log_floor > 0
                               ? 1.0f + geometry.log_alpha * precise::log(max(1.0f, float(pos + 1) / geometry.log_floor))
                               : 1.0f;
-        q_tau[tid] = tau * 1.4426950408889634f; // fold log2(e) for exp2 softmax
+        q_tau[tid] = tau * LOG2E; // fold log2(e) for exp2 softmax
         q_peak[tid] = -1e30f;
         q_total[tid] = 0.0f;
         q_decay[tid] = 1.0f;
     } else if (tid < BQ) {
         q_pos[tid] = -1;
         q_first[tid] = 0x7fffffff;
-        q_tau[tid] = 1.4426950408889634f;
+        q_tau[tid] = LOG2E;
         q_peak[tid] = -1e30f;
         q_total[tid] = 0.0f;
         q_decay[tid] = 1.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (simd == 0) {
+    if (simd == 0u) {
         const int mn = simd_min(q_first[lane]);
         const int mx = simd_max(q_pos[lane]);
-        if (lane == 0) {
+        if (lane == 0u) {
             k_range[0] = mn;
             k_range[1] = mx;
         }
     }
 
-    // Load Q[q0..q0+m-1, head, 0..127] scaled by rsqrt(128): 128 threads x 32 elems = 4096 elems.
-    {
-        const uint qr = tid >> 2, qc = (tid & 3) * 32;
+    if (KV_MODE == 0u) {
+        const uint qr = tid >> 2, qc = (tid & 3u) * 32u;
         threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(Qs + qr * D + qc);
         if (qr < m) {
             const device T* qptr = query + ulong((q0 + qr) * geometry.heads + head) * D + qc;
@@ -115,6 +137,18 @@ kernel void relative_attention_mpp_impl(device const T* query [[buffer(0)]], dev
         } else {
 #pragma unroll
             for (uint v = 0u; v < 8u; ++v) dst4[v] = bfloat4(0.0bf);
+        }
+    } else {
+        for (uint qr = simd * 8u; qr < simd * 8u + 8u; ++qr) {
+            threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(Qs + qr * D + lane * 4u);
+            if (qr < m) {
+                const float4 v4 = mpp_load4(query + ulong((q0 + qr) * geometry.heads + head) * D + lane * 4u) * q_scale;
+                float qv[4] = {v4.x, v4.y, v4.z, v4.w};
+                hadamard128_simd(qv, lane);
+                *dst4 = bfloat4(float4(qv[0], qv[1], qv[2], qv[3]));
+            } else {
+                *dst4 = bfloat4(0.0bf);
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -139,18 +173,16 @@ kernel void relative_attention_mpp_impl(device const T* query [[buffer(0)]], dev
         if (cO.is_valid_element(i)) cO[i] = 0.0f;
 
     const int min_first = k_range[0], max_pos = k_range[1];
-    const uint kr = tid >> 2, kc = (tid & 3) * 32;
-    const uint kv_col_base = key_head * D + kc;
+    const uint kr = tid >> 2, sub = tid & 3u;
 
     for (int k0 = min_first; k0 <= max_pos; k0 += BK) {
         const int k_idx = k0 + int(kr);
         const bool k_valid = k_idx >= 0 && k_idx <= max_pos && (geometry.ring_mode || uint(k_idx) < geometry.capacity);
         if (k_valid) {
             const uint slot = geometry.ring_mode ? (uint(k_idx) % geometry.capacity) : uint(k_idx);
-            load_kv_32_bf16(key, key_scales, slot, kv_col_base, geometry.key_stride, geometry.kv_dtype,
-                            geometry.scale_stride, geometry.scale_group, KVs + kr * D + kc);
+            load_kv_tile_bf16<KV_MODE>(key, key_scales, slot, key_head, sub, geometry, KVs + kr * D);
         } else {
-            threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(KVs + kr * D + kc);
+            threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(KVs + kr * D + sub * 32u);
 #pragma unroll
             for (uint v = 0u; v < 8u; ++v) dst4[v] = bfloat4(0.0bf);
         }
@@ -161,16 +193,15 @@ kernel void relative_attention_mpp_impl(device const T* query [[buffer(0)]], dev
 
         if (k_valid) {
             const uint slot = geometry.ring_mode ? (uint(k_idx) % geometry.capacity) : uint(k_idx);
-            load_kv_32_bf16(value, value_scales, slot, kv_col_base, geometry.key_stride, geometry.kv_dtype,
-                            geometry.scale_stride, geometry.scale_group, KVs + kr * D + kc);
+            load_kv_tile_bf16<KV_MODE>(value, value_scales, slot, key_head, sub, geometry, KVs + kr * D);
         } else {
-            threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(KVs + kr * D + kc);
+            threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(KVs + kr * D + sub * 32u);
 #pragma unroll
             for (uint v = 0u; v < 8u; ++v) dst4[v] = bfloat4(0.0bf);
         }
 
         const int kl = k0 + int(lane);
-        for (uint q = simd * 8; q < simd * 8 + 8; ++q) {
+        for (uint q = simd * 8u; q < simd * 8u + 8u; ++q) {
             if (q < m) {
                 const int pos = q_pos[q], first = q_first[q];
                 const bool valid = kl >= first && kl <= pos;
@@ -188,7 +219,7 @@ kernel void relative_attention_mpp_impl(device const T* query [[buffer(0)]], dev
                 const float dec = exp2(old_peak - next_peak);
                 const float w = valid ? exp2(logit - next_peak) : 0.0f;
                 const float wsum = simd_sum(w);
-                if (lane == 0) {
+                if (lane == 0u) {
                     q_peak[q] = next_peak;
                     q_total[q] = q_total[q] * dec + wsum;
                     q_decay[q] = dec;
@@ -212,7 +243,7 @@ kernel void relative_attention_mpp_impl(device const T* query [[buffer(0)]], dev
     }
 
     if (tid < m) {
-        const float s_logit = float(sink[ulong(q0 + tid) * geometry.heads + head]) * 1.4426950408889634f;
+        const float s_logit = float(sink[ulong(q0 + tid) * geometry.heads + head]) * LOG2E;
         const float combined = max(q_peak[tid], s_logit);
         const float scale_o = exp2(q_peak[tid] - combined);
         const float denom = q_total[tid] * scale_o + exp2(s_logit - combined);
@@ -220,125 +251,117 @@ kernel void relative_attention_mpp_impl(device const T* query [[buffer(0)]], dev
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    if (KV_MODE == 0u) {
 #pragma unroll
-    for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
-        if (cO.is_valid_element(i)) {
-            const auto idx = cO.get_multidimensional_index(i);
-            const uint col = idx[0], q = idx[1];
-            if (q < m) {
-                const ulong out_idx = ulong((q0 + q) * geometry.heads + head) * D + col;
-                output[out_idx] = T(cO[i] * q_decay[q] / (1.0f + precise::exp(-float(gate[out_idx]))));
+        for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+            if (cO.is_valid_element(i)) {
+                const auto idx = cO.get_multidimensional_index(i);
+                const uint col = idx[0], q = idx[1];
+                if (q < m) {
+                    const ulong out_idx = ulong((q0 + q) * geometry.heads + head) * D + col;
+                    output[out_idx] = T(cO[i] * q_decay[q] / (1.0f + precise::exp(-float(gate[out_idx]))));
+                }
             }
+        }
+        return;
+    }
+    // Reuse KVs (8 KB = 16 x 128 floats) to apply inverse H_128 and sigmoid(gate) in two 16-row halves.
+    threadgroup float* out_buf = reinterpret_cast<threadgroup float*>(KVs);
+    for (uint q_half = 0u; q_half < m; q_half += 16u) {
+        if (q_half > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint half_m = min(16u, m - q_half);
+#pragma unroll
+        for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+            if (cO.is_valid_element(i)) {
+                const auto idx = cO.get_multidimensional_index(i);
+                const uint col = idx[0], q = idx[1];
+                if (q >= q_half && q < q_half + half_m) out_buf[(q - q_half) * D + col] = cO[i] * q_decay[q];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = simd * 4u; r < simd * 4u + 4u; ++r) {
+            if (r >= half_m) continue;
+            float sum[4];
+            for (uint i = 0u; i < 4u; ++i) sum[i] = out_buf[r * D + lane * 4u + i];
+            hadamard128_simd(sum, lane);
+            const ulong out_base = ulong((q0 + q_half + r) * geometry.heads + head) * D + lane * 4u;
+            const float4 g4 = mpp_load4(gate + out_base);
+            output[out_base + 0u] = T(sum[0] / (1.0f + precise::exp(-g4.x)));
+            output[out_base + 1u] = T(sum[1] / (1.0f + precise::exp(-g4.y)));
+            output[out_base + 2u] = T(sum[2] / (1.0f + precise::exp(-g4.z)));
+            output[out_base + 3u] = T(sum[3] / (1.0f + precise::exp(-g4.w)));
         }
     }
 }
-template [[host_name("relative_attention_mpp")]] kernel void relative_attention_mpp_impl<float>(
+template [[host_name("relative_attention_mpp")]] kernel void relative_attention_mpp_impl<0u, float>(
     device const float*, device const uchar*, device const uchar*, device const float*, device const float*,
-    device const float*, device const int*, device float*, constant RelativeAttentionGeometry&, device const float*,
-    device const float*, uint2, uint, uint, uint);
-template [[host_name("relative_attention_mpp_bf16")]] kernel void relative_attention_mpp_impl<bfloat>(
+    device const float*, device const int*, device float*, constant RelativeAttentionGeometry&, device const uchar*,
+    device const uchar*, uint2, uint, uint, uint);
+template [[host_name("relative_attention_mpp_bf16")]] kernel void relative_attention_mpp_impl<0u, bfloat>(
     device const bfloat*, device const uchar*, device const uchar*, device const bfloat*, device const bfloat*,
-    device const bfloat*, device const int*, device bfloat*, constant RelativeAttentionGeometry&, device const float*,
-    device const float*, uint2, uint, uint, uint);
+    device const bfloat*, device const int*, device bfloat*, constant RelativeAttentionGeometry&, device const uchar*,
+    device const uchar*, uint2, uint, uint, uint);
+template [[host_name("relative_attention_vq_mpp_d3")]] kernel void relative_attention_mpp_impl<3u, float>(
+    device const float*, device const uchar*, device const uchar*, device const float*, device const float*,
+    device const float*, device const int*, device float*, constant RelativeAttentionGeometry&, device const uchar*,
+    device const uchar*, uint2, uint, uint, uint);
+template [[host_name("relative_attention_vq_mpp_d3_bf16")]] kernel void relative_attention_mpp_impl<3u, bfloat>(
+    device const bfloat*, device const uchar*, device const uchar*, device const bfloat*, device const bfloat*,
+    device const bfloat*, device const int*, device bfloat*, constant RelativeAttentionGeometry&, device const uchar*,
+    device const uchar*, uint2, uint, uint, uint);
+template [[host_name("relative_attention_vq_mpp_d4")]] kernel void relative_attention_mpp_impl<4u, float>(
+    device const float*, device const uchar*, device const uchar*, device const float*, device const float*,
+    device const float*, device const int*, device float*, constant RelativeAttentionGeometry&, device const uchar*,
+    device const uchar*, uint2, uint, uint, uint);
+template [[host_name("relative_attention_vq_mpp_d4_bf16")]] kernel void relative_attention_mpp_impl<4u, bfloat>(
+    device const bfloat*, device const uchar*, device const uchar*, device const bfloat*, device const bfloat*,
+    device const bfloat*, device const int*, device bfloat*, constant RelativeAttentionGeometry&, device const uchar*,
+    device const uchar*, uint2, uint, uint, uint);
 
-struct PackedGeometry {
-    uint rows, width, columns;
-    float input_scale, output_scale;
-};
-
-constant uint WEIGHT_BITS [[function_constant(0)]];
-constant uint WEIGHT_GROUP [[function_constant(1)]];
-constant bool CALIBRATE_OUTPUT [[function_constant(2)]];
-
-inline float calibrate_mpp(float value, float scale) {
-    return scale > 0 ? clamp(rint(value / scale), -128.0f, 127.0f) * scale : value;
-}
-
-inline float unpack_weight_mpp(device const uchar* weights, device const float* scales,
-                               uint column, uint channel, constant PackedGeometry& geometry) {
-    uint per_byte = 8 / WEIGHT_BITS;
-    uint raw = (weights[ulong(column) * (geometry.width / per_byte) + channel / per_byte] >>
-                ((channel % per_byte) * WEIGHT_BITS)) & ((1u << WEIGHT_BITS) - 1);
-    uint sign = 1u << (WEIGHT_BITS - 1);
-    int value = int(raw ^ sign) - int(sign);
-    return float(value) * scales[ulong(column) * (geometry.width / WEIGHT_GROUP) + channel / WEIGHT_GROUP];
-}
-
-// Per-row INT8 packed projection from F16 activations using Metal 4 Neural Accelerators (device half x device int8_t -> float).
-kernel void packed_gemm_mpp_f16i8(device half* input [[buffer(0)]],
-                                  device int8_t* weights [[buffer(1)]],
-                                  device const float* scales [[buffer(2)]],
-                                  device float* output [[buffer(3)]],
-                                  constant PackedGeometry& geometry [[buffer(4)]],
-                                  uint2 tgid [[threadgroup_position_in_grid]]) {
+// Shared Metal 4 Neural Accelerator direct 64x64 matmul2d (device AType x device BType^T -> Out), optionally scaled per
+// output column and calibrated.
+template <typename AType, typename BType, typename Out, bool SCALED>
+inline void direct_matmul2d_mpp(device AType* input, device BType* weights, device const float* scales,
+                                device Out* output, uint rows, uint width, uint columns, float output_scale,
+                                uint2 tgid) {
     constexpr int BM = 64, BN = 64;
     const uint row_base = tgid.y * BM, col_base = tgid.x * BN;
-    auto A = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
-        input, dextents<int32_t, 2>(int(geometry.width), int(geometry.rows)));
-    auto B = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
-        weights, dextents<int32_t, 2>(int(geometry.width), int(geometry.columns)));
-
-    constexpr auto desc =
-        matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
-    matmul2d<desc, execution_simdgroups<4>> op;
-
-    auto mA = A.slice(0, int(row_base));
-    auto mB = B.slice(0, int(col_base));
-    auto cC = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
-    op.run(mA, mB, cC);
-
-#pragma unroll
-    for (uint16_t i = 0; i < cC.get_capacity(); ++i) {
-        if (cC.is_valid_element(i)) {
-            const auto idx = cC.get_multidimensional_index(i);
-            const uint col = col_base + idx[0], row = row_base + idx[1];
-            if (row < geometry.rows && col < geometry.columns) {
-                float value = cC[i] * scales[col];
-                output[ulong(row) * geometry.columns + col] =
-                    CALIBRATE_OUTPUT ? calibrate_mpp(value, geometry.output_scale) : value;
-            }
-        }
-    }
-}
-
-// Per-row INT8 packed projection from BF16 activations directly (zero cast pass) via Metal 4 Neural Accelerators.
-template <typename Out>
-kernel void packed_gemm_mpp_bf16i8_impl(device bfloat* input [[buffer(0)]], device int8_t* weights [[buffer(1)]],
-                                        device const float* scales [[buffer(2)]], device Out* output [[buffer(3)]],
-                                        constant PackedGeometry& geometry [[buffer(4)]],
-                                        uint2 tgid [[threadgroup_position_in_grid]]) {
-    constexpr int BM = 64, BN = 64;
-    const uint row_base = tgid.y * BM, col_base = tgid.x * BN;
-    auto A = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
-        input, dextents<int32_t, 2>(int(geometry.width), int(geometry.rows)));
-    auto B = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
-        weights, dextents<int32_t, 2>(int(geometry.width), int(geometry.columns)));
-
+    auto A = tensor<device AType, dextents<int32_t, 2>, tensor_inline>(input, dextents<int32_t, 2>(int(width), int(rows)));
+    auto B = tensor<device BType, dextents<int32_t, 2>, tensor_inline>(weights, dextents<int32_t, 2>(int(width), int(columns)));
     constexpr auto desc = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false,
                                               matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<4>> op;
-
     auto mA = A.slice(0, int(row_base));
     auto mB = B.slice(0, int(col_base));
     auto cC = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
     op.run(mA, mB, cC);
-
 #pragma unroll
     for (uint16_t i = 0; i < cC.get_capacity(); ++i) {
         if (cC.is_valid_element(i)) {
             const auto idx = cC.get_multidimensional_index(i);
             const uint col = col_base + idx[0], row = row_base + idx[1];
-            if (row < geometry.rows && col < geometry.columns) {
-                const float value = cC[i] * scales[col];
-                output[ulong(row) * geometry.columns + col] =
-                    Out(CALIBRATE_OUTPUT ? calibrate_mpp(value, geometry.output_scale) : value);
+            if (row < rows && col < columns) {
+                const float value = SCALED ? (cC[i] * scales[col]) : cC[i];
+                output[ulong(row) * columns + col] =
+                    Out(SCALED && CALIBRATE_OUTPUT ? calibrate(value, output_scale) : value);
             }
         }
     }
 }
-template [[host_name("packed_gemm_mpp_bf16i8")]] kernel void packed_gemm_mpp_bf16i8_impl<bfloat>(
+
+template <typename AType, typename Out>
+kernel void packed_gemm_mpp_direct_i8_impl(device AType* input [[buffer(0)]], device int8_t* weights [[buffer(1)]],
+                                           device const float* scales [[buffer(2)]], device Out* output [[buffer(3)]],
+                                           constant PackedGeometry& geometry [[buffer(4)]],
+                                           uint2 tgid [[threadgroup_position_in_grid]]) {
+    direct_matmul2d_mpp<AType, int8_t, Out, true>(input, weights, scales, output, geometry.rows, geometry.width,
+                                                  geometry.columns, geometry.output_scale, tgid);
+}
+template [[host_name("packed_gemm_mpp_f16i8")]] kernel void packed_gemm_mpp_direct_i8_impl<half, float>(
+    device half*, device int8_t*, device const float*, device float*, constant PackedGeometry&, uint2);
+template [[host_name("packed_gemm_mpp_bf16i8")]] kernel void packed_gemm_mpp_direct_i8_impl<bfloat, bfloat>(
     device bfloat*, device int8_t*, device const float*, device bfloat*, constant PackedGeometry&, uint2);
-template [[host_name("packed_gemm_mpp_bf16i8_f32")]] kernel void packed_gemm_mpp_bf16i8_impl<float>(
+template [[host_name("packed_gemm_mpp_bf16i8_f32")]] kernel void packed_gemm_mpp_direct_i8_impl<bfloat, float>(
     device bfloat*, device int8_t*, device const float*, device float*, constant PackedGeometry&, uint2);
 
 // Per-row INT8 packed projection using Metal 4 Neural Accelerators (half tile x device int8_t -> float).
@@ -402,16 +425,16 @@ kernel void packed_gemm_mpp_i8(device const float* input [[buffer(0)]],
             if (row < geometry.rows && col < geometry.columns) {
                 float value = cC[i] * scales[col];
                 output[ulong(row) * geometry.columns + col] =
-                    CALIBRATE_OUTPUT ? calibrate_mpp(value, geometry.output_scale) : value;
+                    CALIBRATE_OUTPUT ? calibrate(value, geometry.output_scale) : value;
             }
         }
     }
 }
 
-// General packed projection (2/4/8-bit, any group size): unpacks 64x32 tiles to half and runs MPP matmul2d.
+// General packed projection (2/4/8-bit, F16 or F32 group scales): unpacks 64x32 tiles to half and runs MPP matmul2d.
 kernel void packed_gemm_mpp(device const float* input [[buffer(0)]],
                             device const uchar* weights [[buffer(1)]],
-                            device const float* scales [[buffer(2)]],
+                            device const uchar* scales [[buffer(2)]],
                             device float* output [[buffer(3)]],
                             constant PackedGeometry& geometry [[buffer(4)]],
                             uint2 tgid [[threadgroup_position_in_grid]],
@@ -463,7 +486,7 @@ kernel void packed_gemm_mpp(device const float* input [[buffer(0)]],
                 const uint col = col_base + r, ch = base + c;
                 if (col < geometry.columns) {
                     const char4 w = *(device const char4*)(weights + ulong(col) * geometry.width + ch);
-                    const float s = scales[ulong(col) * (geometry.width / WEIGHT_GROUP) + ch / WEIGHT_GROUP];
+                    const float s = load_packed_scale(scales, ulong(col) * (geometry.width / WEIGHT_GROUP) + ch / WEIGHT_GROUP);
                     threadgroup half* dst = w_tile + r * BK + c;
                     dst[0] = half(float(w.x) * s);
                     dst[1] = half(float(w.y) * s);
@@ -485,7 +508,7 @@ kernel void packed_gemm_mpp(device const float* input [[buffer(0)]],
                 threadgroup half* dst = w_tile + r * BK + c;
                 if (col < geometry.columns) {
                     const uint word = *(device const uint*)(weights + ulong(col) * (geometry.width / 2) + ch / 2);
-                    const float s = scales[ulong(col) * (geometry.width / WEIGHT_GROUP) + ch / WEIGHT_GROUP];
+                    const float s = load_packed_scale(scales, ulong(col) * (geometry.width / WEIGHT_GROUP) + ch / WEIGHT_GROUP);
                     const int4 lo = int4(((uint4(word) >> uint4(0, 4, 8, 12)) & 15u) ^ 8u) - 8;
                     const int4 hi = int4(((uint4(word) >> uint4(16, 20, 24, 28)) & 15u) ^ 8u) - 8;
                     dst[0] = half(float(lo.x) * s);
@@ -505,7 +528,7 @@ kernel void packed_gemm_mpp(device const float* input [[buffer(0)]],
                 const uint r = idx / BK, c = idx % BK;
                 const uint col = col_base + r, ch = base + c;
                 w_tile[idx] = col < geometry.columns && ch < geometry.width
-                                  ? half(unpack_weight_mpp(weights, scales, col, ch, geometry))
+                                  ? half(unpack_weight(weights, scales, col, ch, geometry))
                                   : half(0.0f);
             }
         }
@@ -522,16 +545,127 @@ kernel void packed_gemm_mpp(device const float* input [[buffer(0)]],
             if (row < geometry.rows && col < geometry.columns) {
                 float value = cC[i];
                 output[ulong(row) * geometry.columns + col] =
-                    CALIBRATE_OUTPUT ? calibrate_mpp(value, geometry.output_scale) : value;
+                    CALIBRATE_OUTPUT ? calibrate(value, geometry.output_scale) : value;
             }
         }
     }
 }
 
-struct AttentionI8Geometry {
-    uint tokens, heads, key_heads, key_start, extent, width, key_stride, scale_stride, scale_group;
-    float scale;
-};
+// BF16-activation packed projection (4-bit / 8-bit / 2-bit, F16 or F32 group scales) via Metal 4 Neural Accelerators:
+// streams device bfloat activations directly into matmul2d (zero act_tile SMEM) and unpacks 64x64 weight tiles to
+// threadgroup bfloat (8 KB).
+template <typename Out>
+kernel void packed_gemm_mpp_bf16_impl(device bfloat* input [[buffer(0)]],
+                                      device const uchar* weights [[buffer(1)]],
+                                      device const uchar* scales [[buffer(2)]],
+                                      device Out* output [[buffer(3)]],
+                                      constant PackedGeometry& geometry [[buffer(4)]],
+                                      uint2 tgid [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int BM = 64, BN = 64, BK = 64;
+    const uint row_base = tgid.y * BM, col_base = tgid.x * BN;
+    threadgroup bfloat w_tile[BN * BK];
+
+    auto A = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        input, dextents<int32_t, 2>(int(geometry.width), int(geometry.rows)));
+    auto tB = tensor<threadgroup bfloat, extents<int32_t, BK, BN>, tensor_inline>(w_tile, extents<int32_t, BK, BN>());
+
+    constexpr auto desc =
+        matmul2d_descriptor(BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto cC = op.template get_destination_cooperative_tensor<decltype(A), decltype(tB), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < cC.get_capacity(); ++i)
+        if (cC.is_valid_element(i)) cC[i] = 0.0f;
+
+    const uint n_groups = geometry.width / WEIGHT_GROUP;
+    for (uint base = 0u; base < geometry.width; base += BK) {
+        if (WEIGHT_BITS == 4u && (WEIGHT_GROUP % 32u) == 0u && base + BK <= geometry.width) {
+            // 128 threads = 64 rows x 2 32-element chunks (one scale per thread per K-step).
+            const uint r = tid >> 1;
+            const uint half_k = tid & 1u;
+            const uint col = col_base + r;
+            const uint ch = base + half_k * 32u;
+            threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(w_tile + r * BK + half_k * 32u);
+            if (col < geometry.columns) {
+                const float s = load_packed_scale(scales, ulong(col) * n_groups + ch / WEIGHT_GROUP);
+                const device uint* wptr =
+                    reinterpret_cast<const device uint*>(weights + ulong(col) * (geometry.width / 2u) + ch / 2u);
+#pragma unroll
+                for (uint q = 0u; q < 4u; ++q) {
+                    const uint word = wptr[q];
+                    const int4 lo = int4(((uint4(word) >> uint4(0u, 4u, 8u, 12u)) & 15u) ^ 8u) - 8;
+                    const int4 hi = int4(((uint4(word) >> uint4(16u, 20u, 24u, 28u)) & 15u) ^ 8u) - 8;
+                    dst4[2u * q + 0u] = bfloat4(float4(lo) * s);
+                    dst4[2u * q + 1u] = bfloat4(float4(hi) * s);
+                }
+            } else {
+#pragma unroll
+                for (uint v = 0u; v < 8u; ++v) dst4[v] = bfloat4(0.0bf);
+            }
+        } else if (WEIGHT_BITS == 8u && (WEIGHT_GROUP % 4u) == 0u && base + BK <= geometry.width) {
+            for (uint vec = tid; vec < 1024u; vec += 128u) {
+                const uint r = vec >> 4;
+                const uint c = (vec & 15u) * 4u;
+                const uint col = col_base + r;
+                const uint ch = base + c;
+                threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(w_tile + r * BK + c);
+                if (col < geometry.columns) {
+                    const char4 w = *reinterpret_cast<const device char4*>(weights + ulong(col) * geometry.width + ch);
+                    const float s = load_packed_scale(scales, ulong(col) * n_groups + ch / WEIGHT_GROUP);
+                    *dst4 = bfloat4(float4(w) * s);
+                } else {
+                    *dst4 = bfloat4(0.0bf);
+                }
+            }
+        } else {
+            for (uint idx = tid; idx < BN * BK; idx += 128u) {
+                const uint r = idx / BK, c = idx % BK;
+                const uint col = col_base + r, ch = base + c;
+                w_tile[idx] = col < geometry.columns && ch < geometry.width
+                                  ? bfloat(unpack_weight(weights, scales, col, ch, geometry))
+                                  : bfloat(0.0bf);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto mA = A.slice(int(base), int(row_base));
+        op.run(mA, tB, cC);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+#pragma unroll
+    for (uint16_t i = 0; i < cC.get_capacity(); ++i) {
+        if (cC.is_valid_element(i)) {
+            const auto idx = cC.get_multidimensional_index(i);
+            const uint col = col_base + idx[0], row = row_base + idx[1];
+            if (row < geometry.rows && col < geometry.columns) {
+                const float value = cC[i];
+                output[ulong(row) * geometry.columns + col] =
+                    Out(CALIBRATE_OUTPUT ? calibrate(value, geometry.output_scale) : value);
+            }
+        }
+    }
+}
+template [[host_name("packed_gemm_mpp_bf16")]] kernel void packed_gemm_mpp_bf16_impl<bfloat>(
+    device bfloat*, device const uchar*, device const uchar*, device bfloat*, constant PackedGeometry&, uint2, uint);
+template [[host_name("packed_gemm_mpp_bf16_f32")]] kernel void packed_gemm_mpp_bf16_impl<float>(
+    device bfloat*, device const uchar*, device const uchar*, device float*, constant PackedGeometry&, uint2, uint);
+
+
+// Native BF16 dense GEMM via Metal 4 Neural Accelerators (device bfloat x device bfloat^T -> bfloat/float).
+template <typename Out>
+kernel void bf16_gemm_mpp_impl(device bfloat* input [[buffer(0)]], device bfloat* weights [[buffer(1)]],
+                               device Out* output [[buffer(2)]], constant LinearGeometry& geom [[buffer(3)]],
+                               uint2 tgid [[threadgroup_position_in_grid]]) {
+    direct_matmul2d_mpp<bfloat, bfloat, Out, false>(input, weights, nullptr, output, geom.rows, geom.width,
+                                                    geom.columns, 0.0f, tgid);
+}
+template [[host_name("bf16_gemm_mpp")]] kernel void bf16_gemm_mpp_impl<bfloat>(
+    device bfloat*, device bfloat*, device bfloat*, constant LinearGeometry&, uint2);
+template [[host_name("bf16_gemm_mpp_f32")]] kernel void bf16_gemm_mpp_impl<float>(
+    device bfloat*, device bfloat*, device float*, constant LinearGeometry&, uint2);
+
 
 inline void load_kv_32_i8(device const char* buf, device const float* scales, uint slot, uint col_base, uint stride,
                           uint scale_stride, uint group_idx, threadgroup half* dst) {
@@ -687,12 +821,6 @@ kernel void attention_i8_mpp(device const float* query [[buffer(0)]], device con
     }
 }
 
-constant uint VQ_MPP_DIM [[function_constant(10)]];
-
-struct VqMppGeometry {
-    uint tokens, rows, k_pad, n_groups, row_codes, top, experts;
-    float gate_cap, up_cap;
-};
 
 template <uint DIM>
 inline void unpack_vq_block_tile_t(device const uchar* group_vals, device const uchar* group_scales,
@@ -733,7 +861,7 @@ inline void unpack_vq_block_tile_t(device const uchar* group_vals, device const 
 template <uint DIM, typename Out>
 inline void vq_mpp_prefill_gated_impl(device half* x_sorted, device const uchar* values, device const uchar* scales,
                                       device const float* global_scale, device const uint* work,
-                                      device const float* routes, device Out* output, constant VqMppGeometry& geom,
+                                      device const float* routes, device Out* output, constant VqGeometry& geom,
                                       threadgroup half* w_tile, uint2 tgid, uint tid, uint lane) {
     constexpr int BM = 32, BN = 128;
     constexpr int BK = (DIM == 3u) ? 48 : 64;
@@ -844,7 +972,7 @@ kernel void vq_mpp_prefill_gated_entry(device half* x_sorted [[buffer(0)]], devi
                                        device const uchar* scales [[buffer(2)]],
                                        device const float* global_scale [[buffer(3)]],
                                        device const uint* work [[buffer(4)]], device const float* routes [[buffer(5)]],
-                                       device Out* output [[buffer(6)]], constant VqMppGeometry& geom [[buffer(7)]],
+                                       device Out* output [[buffer(6)]], constant VqGeometry& geom [[buffer(7)]],
                                        uint2 tgid [[threadgroup_position_in_grid]],
                                        uint tid [[thread_index_in_threadgroup]],
                                        uint lane [[thread_index_in_simdgroup]]) {
@@ -854,16 +982,16 @@ kernel void vq_mpp_prefill_gated_entry(device half* x_sorted [[buffer(0)]], devi
 }
 template [[host_name("vq_mpp_prefill_gated_d3")]] kernel void vq_mpp_prefill_gated_entry<3u, float>(
     device half*, device const uchar*, device const uchar*, device const float*, device const uint*,
-    device const float*, device float*, constant VqMppGeometry&, uint2, uint, uint);
+    device const float*, device float*, constant VqGeometry&, uint2, uint, uint);
 template [[host_name("vq_mpp_prefill_gated_d4")]] kernel void vq_mpp_prefill_gated_entry<4u, float>(
     device half*, device const uchar*, device const uchar*, device const float*, device const uint*,
-    device const float*, device float*, constant VqMppGeometry&, uint2, uint, uint);
+    device const float*, device float*, constant VqGeometry&, uint2, uint, uint);
 template [[host_name("vq_mpp_prefill_gated_d3_bf16")]] kernel void vq_mpp_prefill_gated_entry<3u, bfloat>(
     device half*, device const uchar*, device const uchar*, device const float*, device const uint*,
-    device const float*, device bfloat*, constant VqMppGeometry&, uint2, uint, uint);
+    device const float*, device bfloat*, constant VqGeometry&, uint2, uint, uint);
 template [[host_name("vq_mpp_prefill_gated_d4_bf16")]] kernel void vq_mpp_prefill_gated_entry<4u, bfloat>(
     device half*, device const uchar*, device const uchar*, device const float*, device const uint*,
-    device const float*, device bfloat*, constant VqMppGeometry&, uint2, uint, uint);
+    device const float*, device bfloat*, constant VqGeometry&, uint2, uint, uint);
 
 // Tilewise 4D VQ MoE down prefill on Metal 4 Neural Accelerators (BM=32, BN=128, BK=48/64, 128 threads):
 // streams expert-sorted device half activations directly into matmul2d (zero act_tile SMEM), processes two
@@ -871,7 +999,7 @@ template [[host_name("vq_mpp_prefill_gated_d4_bf16")]] kernel void vq_mpp_prefil
 template <uint DIM>
 inline void vq_mpp_prefill_down_impl(device half* x_sorted, device const uchar* values, device const uchar* scales,
                                      device const float* global_scale, device const uint* work,
-                                     device half* partial, constant VqMppGeometry& geom,
+                                     device half* partial, constant VqGeometry& geom,
                                      threadgroup half* w_tile, uint2 tgid, uint tid) {
     constexpr int BM = 32, BN = 128;
     constexpr int BK = (DIM == 3u) ? 48 : 64;
@@ -952,7 +1080,7 @@ inline void vq_mpp_prefill_down_impl(device half* x_sorted, device const uchar* 
 kernel void vq_mpp_prefill_down_d3(device half* x_sorted [[buffer(0)]], device const uchar* values [[buffer(1)]],
                                    device const uchar* scales [[buffer(2)]],
                                    device const float* global_scale [[buffer(3)]], device const uint* work [[buffer(4)]],
-                                   device half* partial [[buffer(5)]], constant VqMppGeometry& geom [[buffer(6)]],
+                                   device half* partial [[buffer(5)]], constant VqGeometry& geom [[buffer(6)]],
                                    uint2 tgid [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
     alignas(16) threadgroup half w_tile[128 * 48];
@@ -962,7 +1090,7 @@ kernel void vq_mpp_prefill_down_d3(device half* x_sorted [[buffer(0)]], device c
 kernel void vq_mpp_prefill_down_d4(device half* x_sorted [[buffer(0)]], device const uchar* values [[buffer(1)]],
                                    device const uchar* scales [[buffer(2)]],
                                    device const float* global_scale [[buffer(3)]], device const uint* work [[buffer(4)]],
-                                   device half* partial [[buffer(5)]], constant VqMppGeometry& geom [[buffer(6)]],
+                                   device half* partial [[buffer(5)]], constant VqGeometry& geom [[buffer(6)]],
                                    uint2 tgid [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
     alignas(16) threadgroup half w_tile[128 * 64];

@@ -1,14 +1,9 @@
-#include <metal_stdlib>
-using namespace metal;
-
+// common.metal is prepended.
 // Codebook tables `vq3d_lut[128]` and `vq4d_lut[128]` (float4) are prepended by quantized_linear.mm
 // from ynn::vq3d_codebook() / ynn::vq4d_codebook() so CPU and Metal share the exact same constants.
 
 constant uint VQ_DIM [[function_constant(0)]];
 
-struct HadamardGeometry {
-    uint rows, src_cols, dst_cols, block;
-};
 
 // Fast normalized Walsh-Hadamard transform along rows (supports block=64, block=32, or block=0 copy/pad).
 // Supports F32/BF16 inputs and F32/BF16 outputs.
@@ -122,9 +117,6 @@ template [[host_name("hadamard_rows_f32_f16_sorted")]] kernel void hadamard_rows
 template [[host_name("hadamard_rows_bf16_f16_sorted")]] kernel void hadamard_rows_f16_sorted_impl<bfloat>(
     device const bfloat*, device const uint*, device half*, constant HadamardGeometry&, uint2, uint, uint, uint);
 
-struct GatherRowsGeometry {
-    uint pairs, k_pad, top;
-};
 
 // Gathers pre-rotated 16-bit rows `src[sorted_pairs[j] / top]` into contiguous expert-sorted `dst[j]` using 16B vectors.
 kernel void gather_rows_u16(device const ushort* src [[buffer(0)]], device const uint* sorted_pairs [[buffer(1)]],
@@ -140,14 +132,7 @@ kernel void gather_rows_u16(device const ushort* src [[buffer(0)]], device const
     d4[vec] = s4[vec];
 }
 
-struct VqGeometry {
-    uint tokens, rows, k_pad, n_groups, row_codes, top, experts;
-    float gate_cap, up_cap;
-};
 
-struct ExpertBucketGeometry {
-    uint pairs, experts, tile_size;
-};
 
 inline bool valid_expert_id(float id, uint experts) {
     return id >= 0.f && id < float(experts) && id == trunc(id);
@@ -1097,36 +1082,6 @@ kernel void vq_tiled_verify_down(device const float* x_rot [[buffer(0)]], device
 // (head_dim == 128, F16 or F32 per-group scales).
 // -----------------------------------------------------------------------------
 
-inline void hadamard128_simd(thread float (&v)[4], uint lane) {
-    constexpr float INV_SQRT_128 = 0.08838834764831844f;
-    {
-        const float a = v[0], b = v[1], c = v[2], d = v[3];
-        v[0] = a + b;
-        v[1] = a - b;
-        v[2] = c + d;
-        v[3] = c - d;
-    }
-    {
-        const float a = v[0], b = v[2], c = v[1], d = v[3];
-        v[0] = a + b;
-        v[2] = a - b;
-        v[1] = c + d;
-        v[3] = c - d;
-    }
-    for (ushort delta = 1u; delta <= 16u; delta <<= 1) {
-        const float sign = ((lane & uint(delta)) != 0u) ? -1.0f : 1.0f;
-        for (uint i = 0u; i < 4u; ++i) {
-            const float other = simd_shuffle_xor(v[i], delta);
-            v[i] = other + sign * v[i];
-        }
-    }
-    for (uint i = 0u; i < 4u; ++i) v[i] *= INV_SQRT_128;
-}
-
-inline float read_vq_kv_scale(device const uchar* scales, uint f16_scales, ulong index) {
-    return f16_scales != 0u ? float(reinterpret_cast<device const half*>(scales)[index])
-                            : reinterpret_cast<device const float*>(scales)[index];
-}
 
 inline void write_vq_kv_scale(device uchar* scales, uint f16_scales, ulong index, float value) {
     if (f16_scales != 0u)
@@ -1135,17 +1090,15 @@ inline void write_vq_kv_scale(device uchar* scales, uint f16_scales, ulong index
         reinterpret_cast<device float*>(scales)[index] = value;
 }
 
-struct VqKvQuantGeom {
-    uint tokens, key_heads, capacity, f16_scales;
-};
 
-// One threadgroup (4 simdgroups = 128 threads) quantizes up to 4 key heads for one token.
+// Quantizes 1 or 4 key heads per threadgroup (32 or 128 threads) for one token, optionally fusing L2_CLIP (mode 1)
+// or RMS_NORM (mode 2) before H_128 and VQ3D/VQ4D codebook search.
 template <typename In>
 kernel void quantize_cache_vq_impl(device const In* input [[buffer(0)]],
                                    device const int* positions [[buffer(1)]],
                                    device uchar* cache [[buffer(2)]],
                                    device uchar* scales [[buffer(3)]],
-                                   constant VqKvQuantGeom& geom [[buffer(4)]],
+                                   constant VqKvQuantGeometry& geom [[buffer(4)]],
                                    uint2 group [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]],
                                    uint simd_id [[simdgroup_index_in_threadgroup]],
@@ -1153,13 +1106,16 @@ kernel void quantize_cache_vq_impl(device const In* input [[buffer(0)]],
     threadgroup float4 lut[128];
     threadgroup float half_norm2[128];
     threadgroup float rot[4][136];
-    const float4 c_init = (VQ_DIM == 3u) ? vq3d_lut[tid] : vq4d_lut[tid];
-    lut[tid] = c_init;
-    half_norm2[tid] = 0.5f * ((VQ_DIM == 3u) ? (c_init.x * c_init.x + c_init.y * c_init.y + c_init.z * c_init.z)
-                                             : dot(c_init, c_init));
+    const uint tg_threads = geom.heads_per_tg * 32u;
+    for (uint idx = tid; idx < 128u; idx += tg_threads) {
+        const float4 c_init = (VQ_DIM == 3u) ? vq3d_lut[idx] : vq4d_lut[idx];
+        lut[idx] = c_init;
+        half_norm2[idx] = 0.5f * ((VQ_DIM == 3u) ? (c_init.x * c_init.x + c_init.y * c_init.y + c_init.z * c_init.z)
+                                                 : dot(c_init, c_init));
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint head = group.x * 4u + simd_id;
+    const uint head = group.x * geom.heads_per_tg + simd_id;
     const uint token = group.y;
     if (head >= geom.key_heads || token >= geom.tokens) return;
     const int pos = positions[token];
@@ -1169,6 +1125,17 @@ kernel void quantize_cache_vq_impl(device const In* input [[buffer(0)]],
     const ulong base = ulong(token) * (geom.key_heads * 128u) + ulong(head) * 128u + lane * 4u;
     float v[4];
     for (uint i = 0u; i < 4u; ++i) v[i] = float(input[base + i]);
+    if (geom.norm_mode != 0u) {
+        const float total_sq = simd_sum(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]);
+        float factor = 1.0f;
+        if (geom.norm_mode == 1u) {
+            const float norm = sqrt(total_sq);
+            if (norm > geom.norm_param) factor = geom.norm_param / norm;
+        } else {
+            factor = precise::rsqrt(total_sq / 128.0f + geom.norm_param);
+        }
+        for (uint i = 0u; i < 4u; ++i) v[i] *= factor;
+    }
     hadamard128_simd(v, lane);
 
     if (VQ_DIM == 4u) {
@@ -1264,22 +1231,18 @@ kernel void quantize_cache_vq_impl(device const In* input [[buffer(0)]],
     }
 }
 template [[host_name("quantize_cache_vq")]] kernel void quantize_cache_vq_impl<float>(
-    device const float*, device const int*, device uchar*, device uchar*, constant VqKvQuantGeom&, uint2, uint, uint,
+    device const float*, device const int*, device uchar*, device uchar*, constant VqKvQuantGeometry&, uint2, uint, uint,
     uint);
 template [[host_name("quantize_cache_vq_bf16")]] kernel void quantize_cache_vq_impl<bfloat>(
-    device const bfloat*, device const int*, device uchar*, device uchar*, constant VqKvQuantGeom&, uint2, uint, uint,
+    device const bfloat*, device const int*, device uchar*, device uchar*, constant VqKvQuantGeometry&, uint2, uint, uint,
     uint);
 
-struct VqRelAttnGeom {
-    uint heads, key_heads, start, window, extent, capacity, has_positions, ring_mode, f16_scales;
-    float log_alpha, log_floor;
-};
 
 inline void load_vq_kv_row(device const uchar* cache, device const uchar* scales, uint f16_scales, uint key_heads,
                            uint key_head, ulong row, uint lane, threadgroup float* vq3_row, thread float (&values)[4]) {
     const ulong sc_base = row * (key_heads * 2u) + ulong(key_head) * 2u;
-    const float s0 = read_vq_kv_scale(scales, f16_scales, sc_base);
-    const float s1 = read_vq_kv_scale(scales, f16_scales, sc_base + 1u);
+    const float s0 = load_scale(scales, f16_scales, sc_base);
+    const float s1 = load_scale(scales, f16_scales, sc_base + 1u);
     if (VQ_DIM == 4u) {
         const uchar code = cache[row * (key_heads * 32u) + ulong(key_head) * 32u + lane];
         const float4 c = vq4d_lut_s[code] * (lane < 16u ? s0 : s1);
@@ -1319,7 +1282,7 @@ kernel void relative_attention_vq_d128_impl(device const T* query [[buffer(0)]],
                                             device const T* gate [[buffer(5)]],
                                             device const int* positions [[buffer(6)]],
                                             device T* output [[buffer(7)]],
-                                            constant VqRelAttnGeom& geom [[buffer(8)]],
+                                            constant VqRelativeAttentionGeometry& geom [[buffer(8)]],
                                             device const uchar* key_scales [[buffer(9)]],
                                             device const uchar* value_scales [[buffer(10)]],
                                             uint2 group [[threadgroup_position_in_grid]],
@@ -1399,12 +1362,35 @@ kernel void relative_attention_vq_d128_impl(device const T* query [[buffer(0)]],
 }
 template [[host_name("relative_attention_vq_d128")]] kernel void relative_attention_vq_d128_impl<float>(
     device const float*, device const uchar*, device const uchar*, device const float*, device const float*,
-    device const float*, device const int*, device float*, constant VqRelAttnGeom&, device const uchar*,
+    device const float*, device const int*, device float*, constant VqRelativeAttentionGeometry&, device const uchar*,
     device const uchar*, uint2, uint, uint);
 template [[host_name("relative_attention_vq_d128_bf16")]] kernel void relative_attention_vq_d128_impl<bfloat>(
     device const bfloat*, device const uchar*, device const uchar*, device const bfloat*, device const bfloat*,
-    device const bfloat*, device const int*, device bfloat*, constant VqRelAttnGeom&, device const uchar*,
+    device const bfloat*, device const int*, device bfloat*, constant VqRelativeAttentionGeometry&, device const uchar*,
     device const uchar*, uint2, uint, uint);
+
+inline void reduce_vq_split_warps(threadgroup float (&peaks)[4], threadgroup float (&totals)[4],
+                                  threadgroup float (&warp_scales)[4], threadgroup float (&partial)[4][128],
+                                  device float* dst, uint tid, uint simd_id, uint lane) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_id == 0u && lane == 0u) {
+        float combined = -1e30f;
+        for (uint w = 0u; w < 4u; ++w)
+            if (totals[w] > 0.0f) combined = max(combined, peaks[w]);
+        float denom = 0.0f;
+        for (uint w = 0u; w < 4u; ++w) {
+            const float s = totals[w] > 0.0f ? exp2(peaks[w] - combined) : 0.0f;
+            warp_scales[w] = s;
+            denom += totals[w] * s;
+        }
+        dst[0] = combined * LN2;
+        dst[1] = denom;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0.0f;
+    for (uint w = 0u; w < 4u; ++w) sum = fma(partial[w][tid], warp_scales[w], sum);
+    dst[2u + tid] = sum;
+}
 
 // 16-way split-KV GQA decode for VQ3D/VQ4D KV caches (4 simdgroups = 128 threads per (part, key_head, token)).
 template <typename Q>
@@ -1414,16 +1400,15 @@ kernel void relative_attention_vq_d128_split_impl(device const Q* query [[buffer
                                                   device const Q* relative [[buffer(3)]],
                                                   device const int* positions [[buffer(4)]],
                                                   device float* partials [[buffer(5)]],
-                                                  constant VqRelAttnGeom& geom [[buffer(6)]],
+                                                  constant VqRelativeAttentionGeometry& geom [[buffer(6)]],
                                                   device const uchar* key_scales [[buffer(7)]],
                                                   device const uchar* value_scales [[buffer(8)]],
                                                   uint3 group [[threadgroup_position_in_grid]],
                                                   uint tid [[thread_index_in_threadgroup]],
                                                   uint simd_id [[simdgroup_index_in_threadgroup]],
                                                   uint lane [[thread_index_in_simdgroup]]) {
-    constexpr uint WARPS = 4u, PARTS = 16u, STRIDE = 130u;
+    constexpr uint WARPS = 4u, PARTS = REL_SPLIT_PARTS, STRIDE = REL_SPLIT_STRIDE;
     threadgroup float peaks[WARPS], totals[WARPS], warp_scales[WARPS], partial[WARPS][128];
-    threadgroup float vq3_buf[WARPS][136];
     const uint part = group.x, key_head = group.y, token = group.z;
     const uint gqa = geom.heads / geom.key_heads;
     const uint head_base = key_head * gqa;
@@ -1446,9 +1431,94 @@ kernel void relative_attention_vq_d128_split_impl(device const Q* query [[buffer
     const float tau = geom.log_floor > 0.0f
                           ? (1.0f + geom.log_alpha * log(max(1.0f, float(position + 1u) / geom.log_floor)))
                           : 1.0f;
-    const float scale = rsqrt(128.0f);
-    float q[4][4], acc[4][4];
+    const float tau_log2e = tau * LOG2E;
+    const float scale = rsqrt(128.0f) * tau_log2e;
     float peak[4], total[4];
+
+    if (VQ_DIM == 3u) {
+        // Compute H_128(Q) once in parallel across warps into shared q_rot[4][132] (2 KB) so all 4 warps share Q
+        // with zero per-warp Q registers, zero inner-loop barriers, and hardware exp2().
+        threadgroup float q_rot[4][132];
+        if (simd_id < gqa) {
+            const ulong q_base = (ulong(token) * geom.heads + head_base + simd_id) * 128u + lane * 4u;
+            float q_tmp[4];
+            for (uint i = 0u; i < 4u; ++i) q_tmp[i] = float(query[q_base + i]) * scale;
+            hadamard128_simd(q_tmp, lane);
+            for (uint i = 0u; i < 4u; ++i) q_rot[simd_id][lane * 4u + i] = q_tmp[i];
+            if (lane < 4u) q_rot[simd_id][128u + lane] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float3 acc_a[4], acc_b[4];
+        for (uint g = 0u; g < gqa; ++g) {
+            acc_a[g] = float3(0.0f);
+            acc_b[g] = float3(0.0f);
+            peak[g] = -1e30f;
+            total[g] = 0.0f;
+        }
+
+        const uint b_off = (32u + lane) * 3u;
+        for (uint k = k_begin + simd_id; k < k_end; k += WARPS) {
+            const ulong row = ulong(geom.ring_mode != 0u ? (k % geom.capacity) : k);
+            const ulong sc_base = row * (geom.key_heads * 2u) + ulong(key_head) * 2u;
+            const float ks0 = load_scale(key_scales, geom.f16_scales, sc_base);
+            const float ks1 = load_scale(key_scales, geom.f16_scales, sc_base + 1u);
+            const float vs0 = load_scale(value_scales, geom.f16_scales, sc_base);
+            const float vs1 = load_scale(value_scales, geom.f16_scales, sc_base + 1u);
+            const ulong code_base = row * (geom.key_heads * 44u) + ulong(key_head) * 44u;
+            device const uchar* k_codes = key + code_base;
+            device const uchar* v_codes = value + code_base;
+            const float3 ka = float3(vq3d_lut_h[k_codes[lane]].xyz) * (lane < 22u ? ks0 : ks1);
+            const float3 kb = lane < 11u ? (float3(vq3d_lut_h[k_codes[32u + lane]].xyz) * ks1) : float3(0.0f);
+            const float3 va = float3(vq3d_lut_h[v_codes[lane]].xyz) * (lane < 22u ? vs0 : vs1);
+            const float3 vb = lane < 11u ? (float3(vq3d_lut_h[v_codes[32u + lane]].xyz) * vs1) : float3(0.0f);
+            const uint dist = position - k;
+            for (uint g = 0u; g < gqa; ++g) {
+                const float3 qa =
+                    float3(q_rot[g][lane * 3u], q_rot[g][lane * 3u + 1u], q_rot[g][lane * 3u + 2u]);
+                float d = dot(qa, ka);
+                if (lane < 11u) {
+                    const float3 qb = float3(q_rot[g][b_off], q_rot[g][b_off + 1u], q_rot[g][b_off + 2u]);
+                    d += dot(qb, kb);
+                }
+                float logit = simd_sum(d);
+                if (dist < geom.extent)
+                    logit += float(relative[(ulong(token) * geom.heads + head_base + g) * geom.extent + dist]) *
+                             tau_log2e;
+                const float next = max(peak[g], logit);
+                const float decay = exp2(peak[g] - next);
+                const float weight = exp2(logit - next);
+                total[g] = total[g] * decay + weight;
+                acc_a[g] = acc_a[g] * decay + weight * va;
+                if (lane < 11u) acc_b[g] = acc_b[g] * decay + weight * vb;
+                peak[g] = next;
+            }
+        }
+
+        for (uint g = 0u; g < gqa; ++g) {
+            if (lane == 0u) {
+                peaks[simd_id] = peak[g];
+                totals[simd_id] = total[g];
+            }
+            partial[simd_id][lane * 3u] = acc_a[g].x;
+            partial[simd_id][lane * 3u + 1u] = acc_a[g].y;
+            partial[simd_id][lane * 3u + 2u] = acc_a[g].z;
+            if (lane < 10u) {
+                partial[simd_id][b_off] = acc_b[g].x;
+                partial[simd_id][b_off + 1u] = acc_b[g].y;
+                partial[simd_id][b_off + 2u] = acc_b[g].z;
+            } else if (lane == 10u) {
+                partial[simd_id][126u] = acc_b[g].x;
+                partial[simd_id][127u] = acc_b[g].y;
+            }
+            device float* dst = partials + ((ulong(token) * geom.heads + head_base + g) * PARTS + part) * STRIDE;
+            reduce_vq_split_warps(peaks, totals, warp_scales, partial, dst, tid, simd_id, lane);
+            if (g + 1u < gqa) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return;
+    }
+
+    float q[4][4], acc[4][4];
     for (uint g = 0u; g < gqa; ++g) {
         const ulong q_base = (ulong(token) * geom.heads + head_base + g) * 128u + lane * 4u;
         for (uint i = 0u; i < 4u; ++i) {
@@ -1462,24 +1532,27 @@ kernel void relative_attention_vq_d128_split_impl(device const Q* query [[buffer
 
     for (uint k = k_begin + simd_id; k < k_end; k += WARPS) {
         const ulong row = ulong(geom.ring_mode != 0u ? (k % geom.capacity) : k);
-        float kv[4];
-        load_vq_kv_row(key, key_scales, geom.f16_scales, geom.key_heads, key_head, row, lane, vq3_buf[simd_id], kv);
-        float decay[4], weight[4];
+        const ulong sc_base = row * (geom.key_heads * 2u) + ulong(key_head) * 2u;
+        const ulong code_idx = row * (geom.key_heads * 32u) + ulong(key_head) * 32u + lane;
+        const float ks = load_scale(key_scales, geom.f16_scales, sc_base + (lane >> 4));
+        const float vs = load_scale(value_scales, geom.f16_scales, sc_base + (lane >> 4));
+        const float4 kv_k = float4(vq4d_lut_h[key[code_idx]]) * ks;
+        const float4 kv_v = float4(vq4d_lut_h[value[code_idx]]) * vs;
         const uint dist = position - k;
         for (uint g = 0u; g < gqa; ++g) {
-            float logit = simd_sum(q[g][0] * kv[0] + q[g][1] * kv[1] + q[g][2] * kv[2] + q[g][3] * kv[3]);
+            float logit = simd_sum(q[g][0] * kv_k.x + q[g][1] * kv_k.y + q[g][2] * kv_k.z + q[g][3] * kv_k.w);
             if (dist < geom.extent)
-                logit += float(relative[(ulong(token) * geom.heads + head_base + g) * geom.extent + dist]);
-            logit *= tau;
+                logit += float(relative[(ulong(token) * geom.heads + head_base + g) * geom.extent + dist]) * tau_log2e;
             const float next = max(peak[g], logit);
-            decay[g] = exp(peak[g] - next);
-            weight[g] = exp(logit - next);
-            total[g] = total[g] * decay[g] + weight[g];
+            const float decay = exp2(peak[g] - next);
+            const float weight = exp2(logit - next);
+            total[g] = total[g] * decay + weight;
+            acc[g][0] = acc[g][0] * decay + weight * kv_v.x;
+            acc[g][1] = acc[g][1] * decay + weight * kv_v.y;
+            acc[g][2] = acc[g][2] * decay + weight * kv_v.z;
+            acc[g][3] = acc[g][3] * decay + weight * kv_v.w;
             peak[g] = next;
         }
-        load_vq_kv_row(value, value_scales, geom.f16_scales, geom.key_heads, key_head, row, lane, vq3_buf[simd_id], kv);
-        for (uint g = 0u; g < gqa; ++g)
-            for (uint i = 0u; i < 4u; ++i) acc[g][i] = acc[g][i] * decay[g] + weight[g] * kv[i];
     }
 
     for (uint g = 0u; g < gqa; ++g) {
@@ -1488,34 +1561,17 @@ kernel void relative_attention_vq_d128_split_impl(device const Q* query [[buffer
             totals[simd_id] = total[g];
         }
         for (uint i = 0u; i < 4u; ++i) partial[simd_id][lane * 4u + i] = acc[g][i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         device float* dst = partials + ((ulong(token) * geom.heads + head_base + g) * PARTS + part) * STRIDE;
-        if (simd_id == 0u && lane == 0u) {
-            float combined = -1e30f;
-            for (uint w = 0u; w < WARPS; ++w)
-                if (totals[w] > 0.0f) combined = max(combined, peaks[w]);
-            float denom = 0.0f;
-            for (uint w = 0u; w < WARPS; ++w) {
-                const float s = totals[w] > 0.0f ? exp(peaks[w] - combined) : 0.0f;
-                warp_scales[w] = s;
-                denom += totals[w] * s;
-            }
-            dst[0] = combined;
-            dst[1] = denom;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sum = 0.0f;
-        for (uint w = 0u; w < WARPS; ++w) sum = fma(partial[w][tid], warp_scales[w], sum);
-        dst[2u + tid] = sum;
+        reduce_vq_split_warps(peaks, totals, warp_scales, partial, dst, tid, simd_id, lane);
         if (g + 1u < gqa) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 template [[host_name("relative_attention_vq_d128_split")]] kernel void relative_attention_vq_d128_split_impl<float>(
     device const float*, device const uchar*, device const uchar*, device const float*, device const int*,
-    device float*, constant VqRelAttnGeom&, device const uchar*, device const uchar*, uint3, uint, uint, uint);
+    device float*, constant VqRelativeAttentionGeometry&, device const uchar*, device const uchar*, uint3, uint, uint, uint);
 template [[host_name("relative_attention_vq_d128_split_bf16")]] kernel void relative_attention_vq_d128_split_impl<bfloat>(
     device const bfloat*, device const uchar*, device const uchar*, device const bfloat*, device const int*,
-    device float*, constant VqRelAttnGeom&, device const uchar*, device const uchar*, uint3, uint, uint, uint);
+    device float*, constant VqRelativeAttentionGeometry&, device const uchar*, device const uchar*, uint3, uint, uint, uint);
 
 // Merges 16 split-KV partitions in rotated V space, applies inverse hadamard128_simd, and multiplies by sigmoid(gate).
 template <typename T>
@@ -1525,7 +1581,7 @@ kernel void relative_attention_vq_d128_merge_impl(device const float* partials [
                                                   device T* output [[buffer(3)]],
                                                   uint th [[threadgroup_position_in_grid]],
                                                   uint lane [[thread_index_in_simdgroup]]) {
-    constexpr uint PARTS = 16u, STRIDE = 130u;
+    constexpr uint PARTS = REL_SPLIT_PARTS, STRIDE = REL_SPLIT_STRIDE;
     threadgroup float p_scales[PARTS];
     device const float* head_partials = partials + ulong(th) * PARTS * STRIDE;
     if (lane == 0u) {

@@ -15,13 +15,18 @@
 #include <optional>
 #include <random>
 
+namespace kidi::ops {
+class Context;
+}
+
 namespace kidi::inference {
 struct GenerationOptions {
     std::size_t maximum_new_tokens = 0, context_size = 0, prefill_chunk_size = 128;
     std::size_t prefix_cache_bytes = 0, maximum_prompt_tokens = 0;
     bool raw_prompt = false, ignore_eos = false, full_attention_cache = false;
     bool stream_text = false;
-    // temperature 0 selects greedily on the fastest path; > 0 samples on the host from the last-row logits.
+    // temperature 0 selects greedily on the fastest path; > 0 samples from the last-row logits (on the GPU for Metal
+    // top_k 1..64, otherwise on the host).
     float temperature = 0, top_p = 1;
     std::size_t top_k = 0;
     std::optional<std::uint64_t> seed = std::nullopt;
@@ -83,6 +88,20 @@ struct GeneratorMemory {
     std::size_t cache_bytes = 0; // KV caches of running requests, retained prefixes and reusable CUDA states
     std::size_t image_bytes = 0; // reusable image embeddings
 };
+
+/// Identifies one multimodal image span inside a tokenized prompt for prefix-cache matching.
+struct ImageSpanKey {
+    std::size_t position = 0;
+    std::size_t length = 0;
+    std::shared_ptr<const std::string> encoded;
+    std::int32_t tokens = 0;
+    std::size_t max_pixels = 0;
+};
+
+/// Longest reusable prefix length where both token IDs and any overlapping image spans match identically.
+auto common_prefix_tokens(std::span<const std::int32_t> cached, std::span<const std::int32_t> request,
+                          std::span<const ImageSpanKey> cached_images, std::span<const ImageSpanKey> request_images)
+    -> std::size_t;
 
 /// Creates a tensor that config.json lists under `external_tensors`: checkpoint data the embedder keeps outside
 /// linear memory, such as browser-held lookup tables.
@@ -177,7 +196,7 @@ private:
     std::size_t draft_tokens_ = 0;
     std::shared_ptr<model::VisionModel> vision_;
     struct CachedImage {
-        std::string encoded;
+        std::shared_ptr<const std::string> encoded;
         tensor::Tensor embeddings;
         std::array<std::int32_t, 3> grid;
         std::int32_t tokens;
@@ -186,7 +205,6 @@ private:
     std::vector<CachedImage> images_;
     struct ImageBatch {
         std::vector<CachedImage> images;
-        std::string key;
     };
     auto check_image_request(const GenerationOptions& options) const -> void;
     // Encodes one image (or reuses its cached embeddings) and returns its soft-token count.
@@ -201,7 +219,7 @@ private:
         std::unique_ptr<model::LanguageModelState> state;
         std::size_t bytes = 0, chunk_size = 0;
         bool crop_local_attention = true;
-        std::string image_key;
+        std::vector<ImageSpanKey> image_tags;
     };
     std::optional<PrefixEntry> prefix_;
     std::vector<PrefixEntry> serving_prefixes_;
@@ -227,7 +245,7 @@ private:
         std::chrono::steady_clock::time_point enqueued;
         std::string streamed_text;
         std::vector<model::EmbeddingSpan> images;
-        std::string image_key;
+        std::vector<ImageSpanKey> image_tags;
         std::optional<DeviceDecode> decode;
         bool completion_emitted = false;
         tensor::Tensor draft_hidden;
@@ -235,6 +253,28 @@ private:
         std::mt19937_64 random{};
     };
     auto retain_serving_prefix(QueuedGeneration& request) -> void;
+    // step() phases: admit waiting requests, decode every running request once, then run one prefill chunk.
+    auto admit_waiting() -> void;
+    auto retire_completed() -> void;
+    auto accept_pending_tokens(GenerationStep& result) -> void;
+    auto complete(QueuedGeneration& request) -> TextGeneration;
+    auto emit_token(GenerationStep& result, QueuedGeneration& request, std::optional<std::int32_t> token,
+                    std::span<const std::int32_t> history, bool finished) -> void;
+    auto accept_token(GenerationStep& result, QueuedGeneration& request, std::int32_t token) -> void;
+    auto next_prefill() -> std::vector<QueuedGeneration>::iterator;
+    auto prefill_chunk_length(const QueuedGeneration& request) const -> std::size_t;
+    auto final_prefill_chunk(const QueuedGeneration& request) const -> bool;
+    auto decode_sampled(GenerationStep& result, QueuedGeneration& request) -> void;
+    auto decode_speculative(GenerationStep& result, QueuedGeneration& request) -> void;
+    auto uses_device_chained_decode() const -> bool;
+    auto decode_device_chained(GenerationStep& result, QueuedGeneration& request) -> void;
+    auto decode_batch(GenerationStep& result, std::span<const std::size_t> rows) -> void;
+    auto prefill_chunk(GenerationStep& result, QueuedGeneration& request) -> void;
+    auto fail_serving(Error error) -> Error;
+    auto sample_token_from_logits(const tensor::Tensor& logits, const GenerationOptions& options,
+                                  std::mt19937_64& random) -> std::int32_t;
+    std::unique_ptr<ops::Context> sampler_context_;
+    tensor::Tensor sampler_uniform_;
     /// Wraps a plain prompt as one user turn using the checkpoint chat template.
     auto user_prompt(std::string_view prompt) const -> std::string;
     auto acquire_state(std::size_t capacity) -> std::unique_ptr<model::LanguageModelState>;

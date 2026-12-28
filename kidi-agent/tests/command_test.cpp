@@ -4,6 +4,9 @@
 #include "kidi/agent/session.h"
 #include "kidi/agent/ui/terminal.h"
 #include "kidi/agent/transcript.h"
+#if defined(KIDI_AGENT_WEB)
+#include "kidi/agent/ui/web.h"
+#endif
 
 #include <gtest/gtest.h>
 
@@ -50,6 +53,19 @@ auto test_provider(chat::ChatClientOptions options) -> Result<Provider> {
             return Message{.role = Role::ASSISTANT, .content = "first piece and last piece",
                            .reasoning_content = "Inspecting.\n"};
         }
+        if (text == "progress") {
+            if (options.on_progress) {
+                options.on_progress("Thinking", 128);
+                options.on_progress("Generating tool call", 1024);
+                options.on_progress("Generating tool call", 2048);
+            }
+            return Message{.role = Role::ASSISTANT, .content = "done"};
+        }
+        if (text == "progress-wait") {
+            if (options.on_progress) options.on_progress("Generating tool call", 2048);
+            while (!stop.stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return std::unexpected(Error{ErrorCode::RUNTIME, "cancelled"});
+        }
         if (text == "wait") {
             std::cerr << "provider waiting\n" << std::flush;
             while (!stop.stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -92,15 +108,22 @@ protected:
         tcflag_t flags;
     };
 
-    std::filesystem::path root_;
+    std::filesystem::path root_, bin_;
     int input_ = -1, output_ = -1, slave_ = -1, terminal_state_ = -1;
     pid_t child_ = -1;
     std::string output_text_;
+    ManagedRuntime runtime_;
 
     auto SetUp() -> void override {
         char path[] = "/tmp/kidi-terminal-test-XXXXXX";
         ASSERT_NE(::mkdtemp(path), nullptr);
         root_ = path;
+        // The shipped Playwright server runs through npx; a failing stub keeps tests offline and browser-free.
+        char bin[] = "/tmp/kidi-terminal-bin-XXXXXX";
+        ASSERT_NE(::mkdtemp(bin), nullptr);
+        bin_ = bin;
+        std::ofstream(bin_ / "npx") << "#!/bin/sh\nexit 1\n";
+        std::filesystem::permissions(bin_ / "npx", std::filesystem::perms::owner_all);
     }
 
     auto TearDown() -> void override {
@@ -113,6 +136,7 @@ protected:
         if (output_ >= 0 && output_ != input_) ::close(output_);
         if (terminal_state_ >= 0) ::close(terminal_state_);
         std::filesystem::remove_all(root_);
+        if (!bin_.empty()) std::filesystem::remove_all(bin_);
     }
 
     auto start(bool tty = true, std::vector<std::string> extra = {}, bool no_color = false) -> void {
@@ -159,6 +183,8 @@ protected:
             if (child_output != child_input && child_output > STDERR_FILENO) ::close(child_output);
             ::setenv("TERM", "xterm", 1);
             ::setenv("XDG_CACHE_HOME", (root_ / "cache").c_str(), 1);
+            const auto* path = std::getenv("PATH");
+            ::setenv("PATH", (bin_.string() + ":" + (path ? path : "/usr/bin:/bin")).c_str(), 1);
             ::unsetenv("LINENOISE_ASSUME_TTY");
             if (no_color)
                 ::setenv("NO_COLOR", "1", 1);
@@ -169,7 +195,7 @@ protected:
             std::vector<std::string> args{"--workspace", root_.string()};
             args.insert(args.end(), extra.begin(), extra.end());
             const std::vector<std::string_view> views(args.begin(), args.end());
-            const auto status = agent_command(parser.parse_args(views), test_provider);
+            const auto status = agent_command(parser.parse_args(views), test_provider, {}, runtime_);
             std::cout.flush();
             std::cerr.flush();
             if (tty) {
@@ -400,6 +426,21 @@ TEST_F(AgentTerminal, ApprovalPasteAndInvalidInput) {
     ASSERT_TRUE(wait_approval(output_text_.find("Choose y, a or n", from)));
     send("n");
     ASSERT_TRUE(wait_task("approval denied: write_file", from));
+    send("/exit\r");
+    finish();
+}
+
+TEST_F(AgentTerminal, KeepsLiveProgressVisibleBeforeServerStatus) {
+    runtime_.server_status = []() -> Result<Json> {
+        return Json{{"state", "running"}, {"pid", 123}, {"ram_bytes", 1073741824}, {"cpu_percent", 25.0}};
+    };
+    start();
+    const auto from = output_text_.size();
+    send("progress-wait\r");
+    // At 80 columns the metrics and server details are cut, but the live byte count must stay visible.
+    ASSERT_TRUE(wait_for("Generating tool call (2048 bytes generated)", from));
+    send("\003");
+    ASSERT_TRUE(wait_for("cancelled", from));
     send("/exit\r");
     finish();
 }
@@ -737,6 +778,23 @@ TEST_F(AgentSessionTest, ListsAndResumesTranscripts) {
     EXPECT_EQ(sessions->front().messages, 8);
 }
 
+TEST_F(AgentSessionTest, ShowsLiveGenerationProgressWithoutStreamingText) {
+    std::vector<std::string> phases;
+    AgentSession session({.chat = {.model = "test"},
+                          .system_prompt = "system",
+                          .workspace = root,
+                          .save = false,
+                          .create_provider = test_provider},
+                         {.busy = [&](std::string_view phase, bool tool) {
+                             EXPECT_FALSE(tool);
+                             phases.emplace_back(phase);
+                         }});
+    ASSERT_TRUE(session.run("progress"));
+    EXPECT_NE(std::ranges::find(phases, "Thinking (128 bytes generated)"), phases.end());
+    EXPECT_NE(std::ranges::find(phases, "Generating tool call (1024 bytes generated)"), phases.end());
+    EXPECT_NE(std::ranges::find(phases, "Generating tool call (2048 bytes generated)"), phases.end());
+}
+
 TEST_F(AgentSessionTest, SendsResumesAndRefusesImages) {
     bool vision = true;
     std::vector<Json> completions;
@@ -917,6 +975,208 @@ TEST(CodeTerminalText, Utf8AndControls) {
     EXPECT_EQ(terminal_text("\xc0\xaf\xed\xa0\x80\xff"), "\\xc0\\xaf\\xed\\xa0\\x80\\xff");
     EXPECT_EQ(terminal_text("\xc2\x9b\xe2\x80\xae"), "\\xc2\\x9b\\xe2\\x80\\xae");
 }
+
+#if defined(KIDI_AGENT_WEB)
+TEST(AgentWebService, SettingsPermissionsToolsJobsAndSessionsRpc) {
+    const auto temp = std::filesystem::temp_directory_path() /
+                      ("kidi-agent-web-test-" + std::to_string(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    std::filesystem::create_directories(temp / "workspace");
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+        }
+    } cleanup{temp};
+
+    const auto config = default_agent_config();
+    ASSERT_TRUE(config) << config.error().message;
+    const auto defaults = default_agent_settings(*config, 4);
+    const auto settings_path = temp / "cache" / "settings.json";
+    auto perms = permissions_for_mode("ask");
+    ASSERT_TRUE(perms);
+
+    const auto make_tools_fn = [ws = temp / "workspace", cfg = *config]() -> Result<SessionTools> {
+        return tools::open_workspace_tools(ws, cfg);
+    };
+
+    int reload_count = 0;
+    bool server_stopped = false;
+    bool stop_fails = false;
+    ui::WebController controller{
+        .managed = true,
+        .save_enabled = true,
+        .settings_path = settings_path,
+        .defaults = defaults,
+        .persisted = defaults,
+        .active = defaults,
+        .mcp_servers = {{.name = "playwright",
+                         .transport = "stdio",
+                         .target = "npx @playwright/mcp",
+                         .default_enabled = true}},
+        .apply_settings =
+            [make_tools_fn](AgentSession& live_session, SessionOptions& opts, const AgentSettings& next,
+                            bool reload_provider, bool) -> Result<void> {
+            auto next_perms = permissions_for_mode(next.permissions);
+            if (!next_perms) return std::unexpected(next_perms.error());
+            auto next_chat = opts.chat;
+            next_chat.model = next.runtime.model;
+            next_chat.temperature = next.temperature;
+            next_chat.max_tokens = next.max_tokens;
+            next_chat.reasoning_effort = next.reasoning_effort;
+            if (auto updated = live_session.update_chat(next_chat, reload_provider); !updated) return updated;
+            live_session.update_permissions(next.permissions, *next_perms);
+            live_session.update_tools(make_tools_fn, {});
+            live_session.set_system_prompt(next.system_prompt);
+            opts.chat = next_chat;
+            opts.mode = next.permissions;
+            opts.run.permissions = *next_perms;
+            return {};
+        },
+        .reload_server =
+            [&](AgentSession&) -> Result<void> {
+            ++reload_count;
+            server_stopped = false;
+            return {};
+        },
+        .list_models =
+            [models = config->models]() {
+                std::vector<ModelChoice> out;
+                for (const auto& m : models) {
+                    out.push_back({.id = m.id,
+                                   .group = m.family,
+                                   .cached = m.id == "@thinkingmachines/Inkling-2-Mini",
+                                   .name = m.name,
+                                   .description = m.description,
+                                   .precisions = m.precisions,
+                                   .kv_cache_precisions = m.kv_cache_precisions,
+                                   .default_precision = m.default_precision,
+                                   .default_kv_cache_precision = m.default_kv_cache_precision,
+                                   .supports_mtp = m.supports_mtp,
+                                   .supports_vision = m.supports_vision});
+                }
+                return out;
+            },
+        .server_status = [&]() -> Result<Json> {
+            if (server_stopped) return Json{{"state", "stopped"}};
+            return Json{{"state", "running"}, {"pid", 123}, {"ram_bytes", 1048576}, {"cpu_percent", 25.0}};
+        },
+        .stop_server = [&](AgentSession&) -> Result<void> {
+            if (stop_fails) return failure(ErrorCode::RUNTIME, "cannot stop server");
+            server_stopped = true;
+            return {};
+        },
+    };
+
+    SessionOptions options{.chat = {.model = "test-model"},
+                           .run = {.permissions = *perms},
+                           .make_tools = make_tools_fn,
+                           .system_prompt = defaults.system_prompt,
+                           .workspace = temp / "workspace",
+                           .mode = "ask",
+                           .save = false,
+                           .create_provider = test_provider};
+
+    auto service = ui::create_web_service(std::move(options), {}, std::move(controller));
+    ASSERT_TRUE(service) << service.error().message;
+    ASSERT_TRUE(service->subscribe());
+    const auto initial_events = service->take_events();
+    ASSERT_FALSE(initial_events.empty());
+    EXPECT_EQ(initial_events.front().first, "sync");
+
+    const auto info = service->call("app.info");
+    ASSERT_TRUE(info) << info.error().message;
+    EXPECT_EQ((*info)["mode"], "ask");
+    EXPECT_EQ((*info)["settings"]["managed"], true);
+
+    const auto got = service->call("settings.get");
+    ASSERT_TRUE(got) << got.error().message;
+    ASSERT_TRUE((*got)["models"].is_array() && !(*got)["models"].empty());
+    EXPECT_EQ((*got)["active"]["permissions"], "ask");
+    EXPECT_EQ((*got)["mcp_servers"][0]["name"], "playwright");
+    EXPECT_EQ((*got)["mcp_servers"][0]["enabled"], true);
+
+    // Hot update persists sparse overrides and emits settings_changed without marking runtime pending.
+    const auto updated = service->call(
+        "settings.update",
+        {{"patch",
+          {{"reasoning_effort", "low"},
+           {"temperature", 0.25},
+           {"permissions", "workspace-write"},
+           {"mcp_enabled", {{"playwright", false}}}}},
+         {"apply_now", false}});
+    ASSERT_TRUE(updated) << updated.error().message;
+    EXPECT_EQ((*updated)["active"]["reasoning_effort"], "low");
+    EXPECT_EQ((*updated)["active"]["permissions"], "workspace-write");
+    EXPECT_EQ((*updated)["active"]["mcp_enabled"]["playwright"], false);
+    EXPECT_EQ((*updated)["runtime_changed"], false);
+    EXPECT_TRUE(std::filesystem::exists(settings_path));
+    const auto events = service->take_events();
+    EXPECT_TRUE(std::ranges::any_of(events, [](const auto& ev) { return ev.first == "settings_changed"; }));
+
+    // tools.list reflects live permission mode changes (workspace-write -> write_file=allow, run_command=ask).
+    auto tools = service->call("tools.list");
+    ASSERT_TRUE(tools) << tools.error().message;
+    const auto access_of = [&](const nlohmann::json& list, std::string_view name) -> std::string {
+        for (const auto& item : list["tools"])
+            if (item["name"] == name) return item["access"].get<std::string>();
+        return {};
+    };
+    EXPECT_EQ(access_of(*tools, "write_file"), "allow");
+    EXPECT_EQ(access_of(*tools, "run_command"), "ask");
+
+    ASSERT_TRUE(service->call("permissions.set", {{"mode", "read-only"}}));
+    tools = service->call("tools.list");
+    ASSERT_TRUE(tools);
+    EXPECT_EQ(access_of(*tools, "write_file"), "deny");
+    EXPECT_EQ(access_of(*tools, "read_file"), "allow");
+
+    // Invalid updates fail cleanly without mutating active settings.
+    EXPECT_FALSE(service->call("settings.update", {{"patch", {{"temperature", 9.9}}}}));
+    const auto still_valid = service->call("settings.get");
+    ASSERT_TRUE(still_valid);
+    EXPECT_NEAR((*still_valid)["active"]["temperature"].get<double>(), 0.25, 1e-4);
+
+    // Runtime change sets runtime_pending until server.reload runs.
+    const auto rt = service->call("settings.update",
+                                  {{"patch", {{"kv_cache_precision", "vq3d"}}}, {"apply_now", false}});
+    ASSERT_TRUE(rt) << rt.error().message;
+    EXPECT_EQ((*rt)["runtime_changed"], true);
+    EXPECT_EQ((*rt)["runtime_pending"], true);
+    ASSERT_TRUE(service->call("server.reload"));
+    EXPECT_EQ(reload_count, 1);
+    const auto running_server = service->call("server.status");
+    ASSERT_TRUE(running_server);
+    EXPECT_EQ((*running_server)["state"], "running");
+    EXPECT_EQ((*running_server)["ram_bytes"], 1048576);
+    stop_fails = true;
+    EXPECT_FALSE(service->call("server.stop"));
+    EXPECT_FALSE(server_stopped);
+    stop_fails = false;
+    ASSERT_TRUE(service->call("server.stop"));
+    const auto stopped_server = service->call("server.status");
+    ASSERT_TRUE(stopped_server);
+    EXPECT_EQ((*stopped_server)["state"], "stopped");
+    ASSERT_TRUE(service->call("server.reload"));
+    EXPECT_FALSE(server_stopped);
+
+    // jobs.list, sessions.list, and sessions.delete path-traversal rejection.
+    const auto jobs = service->call("jobs.list");
+    ASSERT_TRUE(jobs) << jobs.error().message;
+    EXPECT_TRUE((*jobs)["jobs"].is_array());
+    ASSERT_TRUE(service->call("sessions.list"));
+    EXPECT_FALSE(service->call("sessions.delete", {{"id", "../escape.jsonl"}}));
+
+    // Full settings.reset restores defaults and removes sparse settings.json.
+    const auto reset = service->call("settings.reset", {{"key", ""}, {"apply_now", false}});
+    ASSERT_TRUE(reset) << reset.error().message;
+    EXPECT_EQ((*reset)["active"]["permissions"], "ask");
+    EXPECT_EQ((*reset)["active"]["kv_cache_precision"], "auto");
+    EXPECT_FALSE(std::filesystem::exists(settings_path));
+}
+#endif
 
 } // namespace
 } // namespace kidi::agent

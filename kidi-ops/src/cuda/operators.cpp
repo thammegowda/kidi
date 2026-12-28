@@ -615,23 +615,35 @@ private:
         }
         if (changed) {
             CudaUpload* upload = nullptr;
-            for (const auto& candidate : resources_->bindings) {
+            const auto count = resources_->bindings.size();
+            for (std::size_t offset = 0; offset < count; ++offset) {
+                const auto idx = (next_binding_ + offset) % count;
+                auto& candidate = resources_->bindings[idx];
                 const auto status = cudaEventQuery(candidate->ready);
                 if (status == cudaErrorNotReady) continue;
                 check_cuda(status);
                 upload = candidate.get();
+                next_binding_ = (idx + 1) % count;
                 break;
             }
             if (!upload) {
-                if (resources_->bindings.size() == 64)
-                    throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "CUDA binding update queue is full"});
-                auto created = std::make_shared<CudaUpload>();
-                created->device = device_.index;
-                created->capacity = direct_slots_.size() * sizeof(void*);
-                check_cuda(cudaHostAlloc(&created->data, created->capacity, cudaHostAllocDefault));
-                check_cuda(cudaEventCreateWithFlags(&created->ready, cudaEventDisableTiming));
-                upload = created.get();
-                resources_->bindings.push_back(std::move(created));
+                if (count < 64) {
+                    auto created = std::make_shared<CudaUpload>();
+                    created->device = device_.index;
+                    created->capacity = direct_slots_.size() * sizeof(void*);
+                    check_cuda(cudaHostAlloc(&created->data, created->capacity, cudaHostAllocDefault));
+                    check_cuda(cudaEventCreateWithFlags(&created->ready, cudaEventDisableTiming));
+                    upload = created.get();
+                    resources_->bindings.push_back(std::move(created));
+                    next_binding_ = 0;
+                } else {
+                    // All 64 pinned upload slots are still in flight (e.g. concurrent serving alternating graph
+                    // bindings); wait for the oldest recorded copy to finish instead of failing the request.
+                    auto& oldest = resources_->bindings[next_binding_];
+                    check_cuda(cudaEventSynchronize(oldest->ready));
+                    upload = oldest.get();
+                    next_binding_ = (next_binding_ + 1) % count;
+                }
             }
             for (std::size_t index = 0; index < direct_slots_.size(); ++index)
                 latest_bindings_[index] = require(buffer_view(inputs[direct_slots_[index]])).data;
@@ -902,6 +914,7 @@ private:
     Tensor binding_table_;
     std::string key_;
     bool profiled_ = false;
+    std::size_t next_binding_ = 0;
     std::unique_ptr<CudaGraphResources> resources_;
 };
 
@@ -1123,6 +1136,30 @@ public:
     auto synchronize() -> void override {
         const CudaDeviceScope selected(device_);
         check_cuda(cudaStreamSynchronize(nullptr));
+    }
+    auto pack_weight(const Tensor& weight, std::int32_t bits, std::int32_t group_size)
+        -> std::optional<std::pair<Tensor, Tensor>> override {
+        if (!weight.defined() || weight.dimensions() != 2 || !weight.is_contiguous() ||
+            (weight.dtype() != tensor::DType::F16 && weight.dtype() != tensor::DType::BF16 &&
+             weight.dtype() != tensor::DType::F32) ||
+            (bits != 2 && bits != 4 && bits != 8) || group_size <= 0 || group_size % (8 / bits) ||
+            weight.size(1) % group_size || !weight.size(0) || !weight.size(1))
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid packed weight dimensions, precision or group size"});
+        const CudaDeviceScope selected(device_);
+        const auto source = weight.device() == device_ ? weight : require(weight.to(device_));
+        const auto rows = static_cast<std::int64_t>(weight.size(0)), width = static_cast<std::int64_t>(weight.size(1));
+        auto values = require(Tensor::empty({rows, width / (8 / bits)}, tensor::DType::U8, device_));
+        auto scales = require(Tensor::empty({rows, width / group_size}, tensor::DType::F32, device_));
+        try {
+            if (!kidi::cuda::pack_weight(require(buffer_view(source)).data, static_cast<kidi::cuda::Type>(weight.dtype()),
+                                         rows, width, bits, group_size,
+                                         static_cast<std::uint8_t*>(require(buffer_view(values)).data),
+                                         static_cast<float*>(require(buffer_view(scales)).data), device_.index))
+                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "non-finite weight or quantization scale underflow"});
+        } catch (const std::runtime_error& error) {
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, error.what()});
+        }
+        return std::pair{std::move(values), std::move(scales)};
     }
     auto copy_slice_(Tensor& destination, const Tensor& source, std::size_t outer, std::size_t source_bytes,
                      std::size_t destination_bytes, std::size_t offset) -> void override {

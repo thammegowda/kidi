@@ -149,7 +149,8 @@ auto chat_usage(const TextGeneration& generation) -> ChatJson {
 
 auto chat_completion(const TextGeneration& generation, std::string_view id, std::string_view model,
                        std::int64_t created) -> ChatJson {
-    const auto parsed = text::parse_assistant_response(generation.text);
+    // A reply cut by the token limit may end inside a tool call; drop it rather than return its raw text as content.
+    const auto parsed = text::parse_assistant_response(generation.text, !generation.generation.truncated);
     return {{"id", id},
             {"object", "chat.completion"},
             {"created", created},

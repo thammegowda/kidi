@@ -1,6 +1,7 @@
 #include "kidi/agent/config.h"
 #include "kidi/agent/settings.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <gtest/gtest.h>
 
@@ -82,7 +83,10 @@ TEST(AgentConfig, ParsesYamlRegistry) {
     EXPECT_EQ(shipped->mcp_servers.at("tinyfish").name, "TinyFish");
     EXPECT_TRUE(shipped->mcp_servers.at("tinyfish").enabled);
     ASSERT_TRUE(shipped->mcp_servers.contains("playwright"));
-    EXPECT_FALSE(shipped->mcp_servers.at("playwright").enabled);
+    const auto& playwright = shipped->mcp_servers.at("playwright");
+    EXPECT_TRUE(playwright.enabled);
+    EXPECT_EQ(std::ranges::find(playwright.command, "--headless"), playwright.command.end());
+    EXPECT_NE(std::ranges::find(playwright.command, "--isolated"), playwright.command.end());
     const auto servers = parse_agent_config("version: 1\nprompts: {system: Hi}\ntools: []\nmcp_servers:\n"
                                             "  docs: {url: 'https://docs.test/mcp'}");
     ASSERT_TRUE(servers) << servers.error().message;
@@ -264,7 +268,7 @@ TEST(AgentSettings, SparsePersistenceAndValidation) {
     EXPECT_FALSE(runtime_changed);
     ASSERT_TRUE(set_setting(current, defaults, "kv-cache", "vq3d", &runtime_changed));
     EXPECT_TRUE(runtime_changed);
-    ASSERT_TRUE(set_setting(current, defaults, "mcp.playwright", "on", &runtime_changed));
+    ASSERT_TRUE(set_setting(current, defaults, "mcp.playwright", "off", &runtime_changed));
     EXPECT_FALSE(runtime_changed);
     EXPECT_FALSE(set_setting(current, defaults, "precision", "bogus"));
     EXPECT_FALSE(set_setting(current, defaults, "temperature", "5.0"));
@@ -275,7 +279,7 @@ TEST(AgentSettings, SparsePersistenceAndValidation) {
     const auto loaded_patch = load_user_settings(path);
     ASSERT_TRUE(loaded_patch);
     EXPECT_EQ((*loaded_patch)["kv_cache_precision"], "vq3d");
-    EXPECT_EQ((*loaded_patch)["mcp_enabled"]["playwright"], true);
+    EXPECT_EQ((*loaded_patch)["mcp_enabled"]["playwright"], false);
     EXPECT_FALSE(loaded_patch->contains("permissions")) << "unchanged defaults must stay omitted";
 
     AgentSettings restored = defaults;

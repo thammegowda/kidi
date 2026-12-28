@@ -25,7 +25,7 @@ void infer_vq_experts(Descriptor& descriptor, Type requested_type);
 /// Workspace for rotated activations/projections and prefill routing buckets (no expanded expert cache).
 auto vq_expert_workspace_bytes(const Descriptor& descriptor) -> std::size_t;
 
-/// Routed VQ expert projection: inputs are activations, codes, group scales, row scales and routes.
-auto vq_expert_linear(const Launch& plan, const float* codebook, void* workspace, cudaStream_t stream) -> void;
+/// Routed VQ expert projection: inputs are activations, codes, group scales, row scales, routes, and codebook.
+auto vq_expert_linear(const Launch& plan, void* workspace, cudaStream_t stream) -> void;
 
 } // namespace kidi::cuda

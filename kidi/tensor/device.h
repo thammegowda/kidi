@@ -179,7 +179,7 @@ consteval auto make_default_device_profiles() -> EnumArray<DeviceKind, DevicePro
         .fused_attention = true,
         .mixed_cache_dtypes = {DType::BF16},
         .host_access = HostAccess::DIRECT,
-        .projection_residency = ParameterResidency::HOST_QUANTIZED,
+        .projection_residency = ParameterResidency::DEVICE,
         .embedding_residency = ParameterResidency::HOST,
         .audio_residency = ParameterResidency::HOST,
         .gelu_kernel = FeedForwardKernel::PACKED_INT8,

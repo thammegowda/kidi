@@ -316,7 +316,7 @@ TEST_F(Inkling2Test, PrefixReuseFallback) {
     // full requests, so BF16 rounding may reword the brief thinking trace; the one-word answer must still match.
     const nlohmann::ordered_json direct{{"reasoning_effort", 0.0}};
     const auto answer = [&](const nlohmann::ordered_json& messages) {
-        auto result = chat_messages(generator, messages, direct);
+        auto result = chat_messages(generator, messages, direct, 128);
         auto response = text::parse_assistant_response(result.text);
         return std::pair{std::move(result), std::move(response)};
     };

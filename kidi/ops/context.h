@@ -161,6 +161,8 @@ public:
     auto prefill_chunk_size(std::size_t requested) const -> std::size_t;
     auto prepare_linear_weights(const Tensor& weight, std::int32_t bits, std::int32_t group_size = 128,
                                 bool packed_prefill = true, bool eager = false) -> void;
+    /// ops::pack_weight with the result on this context's device; packs on the device when the backend can.
+    auto pack_linear_weight(const Tensor& weight, std::int32_t bits, std::int32_t group_size) -> PackedWeight;
     auto bind_packed_zero(const Tensor& scales, Tensor zeros) -> void;
     auto add(const Tensor& left, const Tensor& right) -> Tensor;
     auto add_(Tensor& left, const Tensor& right) -> Tensor&;
@@ -184,7 +186,8 @@ public:
                                         const BlockwiseQuantization& key_quantization = {},
                                         const BlockwiseQuantization& value_quantization = {}) -> Tensor;
     auto rotary(const Tensor& input, const Tensor& cosine, const Tensor& sine) -> Tensor;
-    auto linear(const Tensor& input, const Tensor& weight, const Tensor& bias, bool transpose_weight = false) -> Tensor;
+    auto linear(const Tensor& input, const Tensor& weight, const Tensor& bias, bool transpose_weight = false,
+                std::optional<tensor::DType> output_dtype = std::nullopt) -> Tensor;
     auto quantized_linear(const Tensor& input, const Tensor& weight, const Tensor& scale, const Tensor& bias,
                           bool transpose_weight = false) -> Tensor;
     auto packed_linear(const Tensor& input, const Tensor& weight, const Tensor& scales, std::int32_t bits,
@@ -248,6 +251,14 @@ public:
     auto tanh(const Tensor& input) -> Tensor;
     auto static_round(const Tensor& input, float scale) -> Tensor;
     auto greedy_token(const Tensor& logits, TokenOutput output = TokenOutput::HOST) -> Tensor;
+    struct Sampling {
+        float temperature;  // > 0
+        std::int32_t top_k; // 1..64
+        float top_p;        // (0, 1]
+    };
+    /// Samples one token per row on device with per-row uniform draws `uniform` (F32 [rows] in [0, 1)).
+    /// Returns I32 [rows] (-1 if a row has no finite logits).
+    auto sample_token(const Tensor& logits, const Tensor& uniform, const Sampling& sampling) -> Tensor;
     /// Runs `count` recurrent DSpark Markov drafting steps on device (RNN update + folded INT8 logit correction +
     /// argmax), returning `I32 [count]` drafted tokens without intermediate host synchronization.
     auto markov_draft(const Tensor& context_rows, const Tensor& base_logits, const Tensor& fold_bias,

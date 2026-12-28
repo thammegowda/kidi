@@ -1,0 +1,183 @@
+= VQ2D versus scalar Q4: Gemma-3 reproduction protocol
+:toc:
+
+== Status and question
+
+Prepared for a future CUDA run; no new translation results have been collected.
+The current Mac is not the evaluation machine. Do not start large model or metric downloads here.
+
+First reproduce the earlier qualitative finding that sensitive translation metrics can detect a residual from scalar Q4.
+Then ask whether one frozen 256-entry VQ2D candidate improves over asymmetric Q4 with mean-squared-error (MSE) clipping.
+Do not set out to prove universal losslessness.
+
+Sources:
+
+* https://aclanthology.org/2026.wmt-main.136/[Quantize, Qualify, Rerank, WMT 2026].
+* https://github.com/thammegowda/wmt26-model-compression/tree/652d2bf7da880bccb30a7753b7649cdcc72ddf17[Public evaluation repository, pinned revision].
+* Public protocol files: `modelzip/submission.py`, `modelzip/data.py`, `evals/compute_scores.py`, `evals/score_extra_qe.sh`, and `evals/score_metricx_qe.sh`.
+
+This is a new, public-runtime reproduction, not a bit-identical rerun of private Tahoma.
+Do not depend on Tahoma binaries, paths, or converted metric checkpoints referenced by organizer scripts.
+In particular, `compute_scores.py` currently writes system averages even under `--save-jsonl`; it does not supply the per-paragraph scores needed for this analysis.
+
+== Fixed systems
+
+All systems start independently from the same authorized `google/gemma-3-12b-it` BF16 checkpoint revision.
+Never quantize a Q8 or Q4 reconstruction to create another variant.
+
+[cols="1,3",options="header"]
+|===
+| System | Purpose
+
+| BF16 | Original 16-bit bfloat16 weights: reference.
+| Q8 | Eight-bit weight control; record the exact Kidi quantizer and scale layout.
+| Q4-MSE | Strong scalar baseline: asymmetric 4-bit values with a weight-only MSE clipping search.
+| VQ2D | Experimental 256-entry vector codebook: one byte reconstructs two weights.
+|===
+
+Use the same quantized tensor list in Q8, Q4-MSE, and VQ2D.
+Initially quantize text-model linear weights only; keep embeddings, the output head, normalization parameters, and all other tensors identical to BF16.
+Record tied-weight handling explicitly. Apply identical text-only vision-stack handling in every system; do not prune vocabulary.
+This tensor policy is an intentional controlled comparison and may differ from the paper's pruned submission.
+
+Before calling a baseline Q4-MSE, inspect its actual reconstruction.
+`kidi/ops/quantization.cpp::pack_weight` currently uses a symmetric maximum-magnitude grid.
+`kidi/model/inkling2.cpp::pack_q4_mse` clips by MSE but is also symmetric (`-7..+7`).
+Neither should silently stand in for the requested asymmetric baseline.
+Locate/reuse the intended asymmetric implementation, or adapt it explicitly and verify its values, offset, clipping search, group size, rounding, and stored scales against a small reference fixture.
+Use group size 128 as the initial baseline, matching the prior study's chosen operating point; any different setting must be frozen and explained before evaluation.
+The public BitsAndBytes examples are not substitutes for Kidi's Q4-MSE or Q8 controls.
+
+=== Freeze the VQ2D candidate before scoring
+
+* Reuse the antipodal Gaussian fitter in `kidi-libs/ynnpack-dev/ynnpack/composites/vq_codebook.py`; its `fit` routine accepts dimension 2, although its current CLI only exposes dimensions 3 and 4.
+* Fit once on 2,000,000 synthetic standard-Gaussian pairs with seed `20261208`, at most 200 Lloyd iterations, and relative-improvement tolerance `1e-6`. Store the exact resulting table and its hash. This is not the smaller illustration fit used in the blog.
+* Use 128 stored pairs and their negatives, giving 256 distinct reconstruction choices. Byte `k` selects pair `k`; byte `128+k` selects its negative.
+* Use 64-by-64 block Hadamard mixing on both matrix axes and consecutive pairs in each transformed row. Freeze padding and cropping; never mix different matrices.
+* Use groups of 128 weights, magnitude-preserving scale selection, and the existing VQ two-level scale convention (8-bit group multipliers and 32-bit row scales). Record the exact rounding and zero-group behavior from the implementation.
+* With half-precision (FP16) codebook coordinates the shared half-table takes 512 bytes. Weight codes take 4 bits per logical weight before padding, scales, row globals, and this table. Count all of these in the actual artifact.
+* First validate the transform/quantize/inverse-transform reconstruction on zero, constant, outlier, and padded matrix fixtures. With rounding disabled, the transform round trip must reproduce the input within floating-point tolerance.
+
+This candidate changes rotation, scale selection, and codebook geometry together.
+A win would establish an improvement by the complete recipe, not an isolated causal effect of vector coding.
+Do not sweep codebooks, scales, or bit assignments on the final translation set.
+
+== Common execution path and preflight gates
+
+First establish that the chosen public runtime can load Gemma-3 correctly.
+Do not assume Gemma-4 support implies Gemma-3 support.
+If Kidi lacks the required model path, use the public Transformers Gemma-3 implementation as the common quality harness, with weights reconstructed by the verified Kidi quantizers and VQ2D candidate.
+Keep the forward path, BF16 activations, attention implementation, BF16 KV cache, accumulation policy, and output processing identical for all four systems.
+
+Fake quantization is acceptable for this first quality experiment: dequantize each variant into BF16 and use the same forward kernels.
+Report its hypothetical packed size separately from its actual BF16 runtime memory.
+Do not compare a native integer kernel to a BF16 reference and attribute every difference solely to the quantizer.
+Native packed-kernel quality, speed, and memory validation are subsequent work.
+
+Before the full run:
+
+. Record model/tokenizer revisions, checkpoint hashes, Kidi and YNNPACK revisions plus dirty diffs, CUDA/GPU details, package lock, precision flags, and tensor policy.
+. Check the unchanged BF16 path against the public Transformers reference on a fixed smoke set, including prompt token IDs, next-token logits, output IDs, and stop behavior. Record tolerances; investigate unexpected divergence rather than hiding it.
+. Validate one-item and multi-item generation behavior, but use batch size 1 for the primary quality run to avoid batch-dependent output limits.
+. Use a separate smoke set to verify output alignment and metric execution. Do not select candidates using final-set metric scores.
+. Confirm authorized access to Gemma and the required public metric checkpoints. Run generation and large metric models sequentially if GPU memory requires it.
+
+== Data and generation
+
+Use the pinned repository's reference-bearing WMT25 paragraph files:
+
+[cols="2,1,1,1",options="header"]
+|===
+| File under `data/wmt25/` | Direction | Paragraphs | Documents
+
+| `wmt25.cs-de_DE.paragraphs.jsonl` | Czech -> German | 457 | 256
+| `wmt25.en-zh_CN.paragraphs.jsonl` | English -> Simplified Chinese | 332 | 87
+| `wmt25.en-ar_EG.paragraphs.jsonl` | English -> Egyptian Arabic | 332 | 87
+|===
+
+These are 1,121 paragraphs in total, verified at the pinned revision.
+The files contain `doc_id`, `paragraph_id`, `src_text`, and `refs.refA`; no `_testsuite_` rows were present.
+Preserve both IDs and file order; hash sources and references after the declared normalization.
+Reject duplicates, missing references, mismatches, and partial runs instead of silently dropping items.
+Treat the language direction as part of the document identity.
+
+Use the public `TRANSLATE_PROMPT` verbatim, with its language names and final newline, and the checkpoint's official chat template:
+
+[source,text]
+----
+Translate the following text from {src} to {tgt}. Return only the translation, with no explanation, labels, or quotes.
+
+{text}
+----
+
+The public helper uses the checkpoint's tokenizer to count source tokens, with special tokens disabled.
+At batch size 1, set the generation budget to `min(1024, source_token_count + 64)`.
+Use greedy generation, one beam, no sampling, no reranking, and identical EOS handling.
+Match `modelzip/data.py` input/reference normalization and `modelzip/submission.py` output processing; retain raw generated IDs/text as well as scored text.
+Record token-limit hits and empty outputs. A model-generated empty output stays in evaluation; a crashed or missing output makes the run incomplete.
+Do not truncate one system differently or silently retry with different generation settings.
+
+The paper's WMT26 results used a different, reference-free MetricX setting.
+Leave that set out of this first experiment; it was a blind test historically, but is no longer an untouched holdout.
+
+== Metrics and saved records
+
+Primary: reference-based *MetricX24-XXL*, lower is better.
+Use the public `google/metricx-24-hybrid-xxl-v2p6` checkpoint with reference-mode preprocessing; pin its revision and the official scorer revision.
+Do not substitute the XL checkpoint in the old helper's defaults or accidentally enable reference-free (QE) mode.
+
+Cross-check: *CometKiwi-XXL*, higher is better.
+Use public `Unbabel/wmt23-cometkiwi-da-xxl` with its reference-free source/translation inputs and pinned scorer/checkpoint revisions.
+The organizer scripts show the intended metric family but some wrappers depend on private Tahoma assets or local wheels; use public upstream scoring implementations instead.
+
+Use unquantized metric weights and the same metric precision and preprocessing for every system.
+Record input limits and truncation counts; never silently drop long paragraphs.
+Save each metric's native score scale. Do not multiply CometKiwi scores by 100 in one output but not another.
+chrF and weight reconstruction error are optional diagnostics, not substitutes for the primary and cross-check metrics.
+
+Keep one prediction record and one score record per `(system, direction, doc_id, paragraph_id)`.
+Include source/reference/prediction hashes, model and quantizer artifact hashes, raw/scored text, token counts, finish reason, both metric scores, scorer revisions, precision, and truncation flags.
+Use JSONL records joined by stable IDs, never positional zips of possibly incomplete files.
+Validate exact ID sets, unique rows, expected counts, and finite scores before analysis.
+
+== Fresh paired bootstrap analysis
+
+The public average-score files are insufficient; implement this analysis from saved per-paragraph scores.
+This is a newly specified document-clustered analysis, not a claim to have recovered the private paper's original resampling code.
+
+. Define a gain so positive always means the candidate is better: baseline minus candidate for MetricX, candidate minus baseline for CometKiwi.
+. Within each language direction, draw the original number of document IDs with replacement. Include all paragraphs of every selected document, preserving repeated draws.
+. Use the identical sampled IDs and multiplicities for all systems and both metrics. Never bootstrap systems independently or treat dependent paragraphs as independent draws.
+. Compute each direction's paragraph-weighted mean from the sampled documents. For the pooled result, average the three direction means equally. Also report raw per-direction means and clearly label this macro-average.
+. Use 100,000 replicates with NumPy's PCG64 generator and seed `20261208`; save the analysis version and enough metadata to reproduce the draws.
+. Report the observed gain, a percentile 95% confidence interval, and bootstrap support for a positive gain. Support is descriptive, not a calibrated p-value.
+
+Prespecify four contrasts on both metrics: Q8 vs BF16, Q4-MSE vs BF16, VQ2D vs BF16, and VQ2D vs Q4-MSE.
+The primary scientific contrast is VQ2D vs Q4-MSE on MetricX; the Q4/BF16 contrast checks whether the earlier qualitative finding recurs.
+Report all eight pooled contrasts, not just favorable ones.
+If making joint "resolved difference" claims across those eight contrasts, additionally use Bonferroni-adjusted 99.375% intervals (95% family coverage); label per-direction 95% intervals descriptive.
+Report metric disagreement rather than using one metric to erase the other.
+
+Do not infer equivalence from an interval spanning zero.
+An equivalence or non-inferiority study would first need an externally justified maximum tolerable loss, frozen before looking at these results, and enough data to resolve that margin.
+No such margin is selected for this improvement study.
+
+== Reporting and stopping point
+
+Report, for each system, actual packed weight bytes including all metadata, effective bits per original weight, quantized parameter coverage, per-direction and macro-average scores, paired intervals, and failures/truncations.
+Label hypothetical packed sizes, fake-quant runtime memory, and native-kernel memory separately.
+Published paper scores are historical context, not required exact targets: this run changes the engine, controls tensor coverage, and uses a declared new uncertainty analysis.
+
+Stop after:
+
+. The BF16 preflight and all alignment/scoring checks pass.
+. All four frozen systems produce 1,121 scored paragraphs on both metrics.
+. The complete contrast table and uncertainty analysis are saved.
+. A short conclusion states whether Q4's residual recurred and whether VQ2D improved on Q4, including unresolved or adverse results.
+
+If Q4's residual is not reproduced, report that first and audit the declared protocol differences before making a claim of "closing" it.
+Do not keep changing VQ2D until a favorable score appears. Any follow-up candidate needs a new, explicitly exploratory experiment or an independent confirmation set.
+No QLoRA, activation quantization, reranking, or extra VQ3D/VQ4D model runs are in scope.
+
+Keep predictions, per-item scores, manifests, codebooks, and logs under `.cache/benchmarks/vq2d-wmt26/`.
+No generation or GPU jobs have been started by preparing this protocol.

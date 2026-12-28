@@ -28,4 +28,12 @@ inline auto size_argument(const Json& args, std::string_view key, std::size_t fa
     return static_cast<std::size_t>(value);
 }
 
+inline auto bool_argument(const Json& args, std::string_view key, bool fallback) -> Result<bool> {
+    const auto item = args.find(key);
+    if (item == args.end()) return fallback;
+    if (!item->is_boolean())
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, std::string(key) + " must be a boolean"});
+    return item->get<bool>();
+}
+
 } // namespace kidi::agent::tools

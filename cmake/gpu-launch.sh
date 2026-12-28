@@ -6,13 +6,32 @@
 #                               pool, so CTest reports GPU tests as Not Run.
 #   gpu-launch.sh CMD...        runs CMD pinned via CUDA_VISIBLE_DEVICES to the GPUs CTest
 #                               allocated; without an allocation it runs CMD unchanged.
+#   --min-sm N                  optional leading flag; drops GPUs whose compute capability is
+#                               below SM N (e.g. 80), since the build has no kernels for them.
 # Visible GPUs are the caller's CUDA_VISIBLE_DEVICES list, or all nvidia-smi GPUs when unset.
 set -e
-if [ -n "$CUDA_VISIBLE_DEVICES" ]; then
-    visible=$(echo "$CUDA_VISIBLE_DEVICES" | tr ',' ' ')
-else
-    visible=$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | tr '\n' ' ' || true)
+min_sm=0
+if [ "$1" = "--min-sm" ]; then
+    min_sm=$2
+    shift 2
 fi
+if [ -n "$CUDA_VISIBLE_DEVICES" ]; then
+    candidates=$(echo "$CUDA_VISIBLE_DEVICES" | tr ',' ' ')
+else
+    candidates=$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | tr '\n' ' ' || true)
+fi
+visible=
+for gpu in $candidates; do
+    if [ "$min_sm" -gt 0 ]; then
+        # GPUs nvidia-smi cannot resolve (e.g. MIG handles) are kept rather than guessed at.
+        sm=$(nvidia-smi -i "$gpu" --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d '. ' || true)
+        if [ -n "$sm" ] && [ "$sm" -lt "$min_sm" ]; then
+            echo "gpu-launch.sh: skipping GPU $gpu (SM $sm < SM $min_sm)" >&2
+            continue
+        fi
+    fi
+    visible="${visible:+$visible }$gpu"
+done
 total=$(echo $visible | wc -w)
 
 if [ "$1" = "--spec" ]; then

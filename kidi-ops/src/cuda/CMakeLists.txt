@@ -29,6 +29,7 @@ add_library(kidi_ops_cuda_runtime STATIC
     dense_gemm.cu
     flash_attention.cu
     vq_experts.cu
+    pack.cu
 )
 add_library(kidi_ops::cuda_runtime ALIAS kidi_ops_cuda_runtime)
 target_include_directories(kidi_ops_cuda_runtime PUBLIC "${kidi_ops_SOURCE_DIR}/src")

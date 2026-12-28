@@ -1,12 +1,10 @@
-#include <metal_stdlib>
+// common.metal and packed_weights.metal are prepended.
 #include <metal_simdgroup_matrix>
-using namespace metal;
-struct Geometry { uint rows; uint width; uint columns; };
 kernel void quantize_rows(device const float* input [[buffer(0)]],
                           device char* quantized [[buffer(1)]],
                           device float* scales [[buffer(2)]],
                           device int* zero_points [[buffer(3)]],
-                          constant Geometry& geometry [[buffer(4)]],
+                          constant LinearGeometry& geometry [[buffer(4)]],
                           uint row [[threadgroup_position_in_grid]],
                           uint lane [[thread_index_in_threadgroup]]) {
     threadgroup float minima[256];
@@ -45,7 +43,7 @@ kernel void linear_a8w8_packed(device const char* input [[buffer(0)]],
                         device const float* weight_scales [[buffer(4)]],
                         device const float* bias [[buffer(5)]],
                         device float* output [[buffer(6)]],
-                        constant Geometry& geometry [[buffer(7)]],
+                        constant LinearGeometry& geometry [[buffer(7)]],
                         uint2 group [[threadgroup_position_in_grid]],
                         uint2 lane [[thread_position_in_threadgroup]]) {
     uint column = group.x * 4 + lane.y;
@@ -78,7 +76,7 @@ kernel void linear_a8w8_tiled(device const char* input [[buffer(0)]],
                         device const float* weight_scales [[buffer(4)]],
                         device const float* bias [[buffer(5)]],
                         device float* output [[buffer(6)]],
-                        constant Geometry& geometry [[buffer(7)]],
+                        constant LinearGeometry& geometry [[buffer(7)]],
                         uint2 group [[threadgroup_position_in_grid]],
                         uint thread_index [[thread_index_in_threadgroup]],
                         uint simd_group [[simdgroup_index_in_threadgroup]]) {
@@ -138,40 +136,11 @@ kernel void linear_a8w8_tiled(device const char* input [[buffer(0)]],
                 (input_scales[row] * weight_scales[column]) + bias[column];
     }
 }
-struct PackedGeometry { uint rows; uint width; uint columns; float input_scale; float output_scale; };
-struct GateUpGeometry {
-    uint rows;
-    uint width;
-    uint columns;
-    float input_scale;
-    float output_scale;
-    float hidden_scale;
-};
-constant bool CALIBRATE_OUTPUT [[function_constant(2)]];
-inline float calibrate(float value, float scale) {
-    return scale > 0 ? clamp(rint(value / scale), -128.0f, 127.0f) * scale : value;
-}
 inline float gelu_approx(float value) {
     if (value > 10.0f) return value;
     if (value < -10.0f) return 0.0f;
     return 0.5f * value *
            (1.0f + tanh(clamp(0.7978845608028654f * (value + 0.044715f * value * value * value), -10.0f, 10.0f)));
-}
-constant uint WEIGHT_BITS [[function_constant(0)]];
-constant uint WEIGHT_GROUP [[function_constant(1)]];
-constant bool SCALE_F16 [[function_constant(3)]];
-inline float load_packed_scale(device const uchar* scales, ulong index) {
-    return SCALE_F16 ? float(reinterpret_cast<device const half*>(scales)[index])
-                     : reinterpret_cast<device const float*>(scales)[index];
-}
-inline float unpack_weight(device const uchar* weights, device const uchar* scales,
-                           uint column, uint channel, constant PackedGeometry& geometry) {
-    uint per_byte = 8 / WEIGHT_BITS;
-    uint raw = (weights[column * (geometry.width / per_byte) + channel / per_byte] >>
-                ((channel % per_byte) * WEIGHT_BITS)) & ((1u << WEIGHT_BITS) - 1);
-    uint sign = 1u << (WEIGHT_BITS - 1);
-    int value = int(raw ^ sign) - int(sign);
-    return float(value) * load_packed_scale(scales, ulong(column) * (geometry.width / WEIGHT_GROUP) + channel / WEIGHT_GROUP);
 }
 kernel void expand_packed_weight(device const uchar* weights [[buffer(0)]], device const uchar* scales [[buffer(1)]],
                                   device half* output [[buffer(2)]], constant PackedGeometry& geometry [[buffer(3)]],
@@ -179,14 +148,12 @@ kernel void expand_packed_weight(device const uchar* weights [[buffer(0)]], devi
     if (index < geometry.width * geometry.columns)
         output[index] = half(unpack_weight(weights, scales, index / geometry.width, index % geometry.width, geometry));
 }
-template <typename T>
-inline float4 load_act4(device const T* p) {
-    return *reinterpret_cast<const device float4*>(p);
+inline float dot_q4_word(float4 a_lo, float4 a_hi, uint word) {
+    const int4 lo = int4(((uint4(word) >> uint4(0u, 4u, 8u, 12u)) & 15u) ^ 8u) - 8;
+    const int4 hi = int4(((uint4(word) >> uint4(16u, 20u, 24u, 28u)) & 15u) ^ 8u) - 8;
+    return dot(a_lo, float4(lo)) + dot(a_hi, float4(hi));
 }
-template <>
-inline float4 load_act4<bfloat>(device const bfloat* p) {
-    return float4(*reinterpret_cast<const device bfloat4*>(p));
-}
+
 template <typename In, typename Out>
 kernel void packed_gemv_impl(device const In* input [[buffer(0)]],
                              device const uchar* weights [[buffer(1)]],
@@ -206,7 +173,7 @@ kernel void packed_gemv_impl(device const In* input [[buffer(0)]],
                 float partial = 0;
                 for (uint part = 0; part < 4; ++part) {
                     int4 weight = int4(((uint4(word) >> (uint4(0, 2, 4, 6) + part * 8)) & 3u) ^ 2u) - 2;
-                    float4 activation = load_act4(act_row + channel + part * 4);
+                    float4 activation = load4(act_row + channel + part * 4);
                     partial += dot(activation, float4(weight));
                 }
                 sum += partial * load_packed_scale(scales, ulong(column) * (geometry.width / WEIGHT_GROUP) + channel / WEIGHT_GROUP);
@@ -214,29 +181,24 @@ kernel void packed_gemv_impl(device const In* input [[buffer(0)]],
         } else if (WEIGHT_BITS == 4 && WEIGHT_GROUP % 8 == 0) {
             device const uint* packed = (device const uint*)(weights + ulong(column) * (geometry.width / 2));
             for (uint channel = lane.x * 8; channel < geometry.width; channel += 256) {
-                uint word = packed[channel / 8];
-                int4 lower = int4(((uint4(word) >> uint4(0, 4, 8, 12)) & 15u) ^ 8u) - 8;
-                int4 upper = int4(((uint4(word) >> uint4(16, 20, 24, 28)) & 15u) ^ 8u) - 8;
-                float4 first = load_act4(act_row + channel);
-                float4 second = load_act4(act_row + channel + 4);
                 float scale = load_packed_scale(scales, ulong(column) * (geometry.width / WEIGHT_GROUP) + channel / WEIGHT_GROUP);
-                sum += (dot(first, float4(lower)) + dot(second, float4(upper))) * scale;
+                sum += dot_q4_word(load4(act_row + channel), load4(act_row + channel + 4), packed[channel / 8]) * scale;
             }
         } else if (WEIGHT_BITS == 8 && WEIGHT_GROUP % 4 == 0) {
             device const char4* packed = (device const char4*)(weights + ulong(column) * geometry.width);
             if (WEIGHT_GROUP == geometry.width && (geometry.width & 15u) == 0u) {
                 float partial = 0.0f;
                 for (uint c4 = lane.x * 4; c4 < geometry.width / 4; c4 += 128) {
-                    partial += dot(load_act4(act_row + c4 * 4u), float4(packed[c4]));
-                    partial += dot(load_act4(act_row + (c4 + 1u) * 4u), float4(packed[c4 + 1]));
-                    partial += dot(load_act4(act_row + (c4 + 2u) * 4u), float4(packed[c4 + 2]));
-                    partial += dot(load_act4(act_row + (c4 + 3u) * 4u), float4(packed[c4 + 3]));
+                    partial += dot(load4(act_row + c4 * 4u), float4(packed[c4]));
+                    partial += dot(load4(act_row + (c4 + 1u) * 4u), float4(packed[c4 + 1]));
+                    partial += dot(load4(act_row + (c4 + 2u) * 4u), float4(packed[c4 + 2]));
+                    partial += dot(load4(act_row + (c4 + 3u) * 4u), float4(packed[c4 + 3]));
                 }
                 sum = partial * load_packed_scale(scales, ulong(column));
             } else {
                 for (uint channel = lane.x * 4; channel < geometry.width; channel += 128) {
                     float scale = load_packed_scale(scales, ulong(column) * (geometry.width / WEIGHT_GROUP) + channel / WEIGHT_GROUP);
-                    sum += dot(load_act4(act_row + channel), float4(packed[channel / 4])) * scale;
+                    sum += dot(load4(act_row + channel), float4(packed[channel / 4])) * scale;
                 }
             }
         } else {
@@ -280,7 +242,7 @@ kernel void packed_gemv_i8_2col_impl(device const In* input [[buffer(0)]],
         float sum = 0.0f;
         if (col < geometry.columns) {
             const device char4* packed = reinterpret_cast<const device char4*>(weights + ulong(col) * 64ul);
-            sum = dot(load_act4(act_row + half_lane * 4u), float4(packed[half_lane]));
+            sum = dot(load4(act_row + half_lane * 4u), float4(packed[half_lane]));
         }
         sum += simd_shuffle_xor(sum, 1u);
         sum += simd_shuffle_xor(sum, 2u);
@@ -304,10 +266,10 @@ kernel void packed_gemv_i8_2col_impl(device const In* input [[buffer(0)]],
             reinterpret_cast<const device char4*>(weights + ulong(has1 ? col1 : col0) * geometry.width);
         const uint w4 = geometry.width >> 2;
         for (uint c4 = lane.x * 4u; c4 < w4; c4 += 128u) {
-            const float4 a0 = load_act4(act_row + c4 * 4u);
-            const float4 a1 = load_act4(act_row + (c4 + 1u) * 4u);
-            const float4 a2 = load_act4(act_row + (c4 + 2u) * 4u);
-            const float4 a3 = load_act4(act_row + (c4 + 3u) * 4u);
+            const float4 a0 = load4(act_row + c4 * 4u);
+            const float4 a1 = load4(act_row + (c4 + 1u) * 4u);
+            const float4 a2 = load4(act_row + (c4 + 2u) * 4u);
+            const float4 a3 = load4(act_row + (c4 + 3u) * 4u);
             p0 += dot(a0, float4(w0[c4])) + dot(a1, float4(w0[c4 + 1u])) + dot(a2, float4(w0[c4 + 2u])) +
                   dot(a3, float4(w0[c4 + 3u]));
             if (has1) {
@@ -339,6 +301,67 @@ template [[host_name("packed_gemv_i8_2col_bf16")]] kernel void packed_gemv_i8_2c
     uint2);
 template [[host_name("packed_gemv_i8_2col_bf16_f32")]] kernel void packed_gemv_i8_2col_impl<bfloat, float>(
     device const bfloat*, device const uchar*, device const float*, device float*, constant PackedGeometry&, uint2,
+    uint2);
+
+// 2-column-per-simdgroup Q4 GEMV (8 columns/TG, WEIGHT_GROUP % 32 == 0): 128-bit uint4 weight loads (32 weights =
+// 16 bytes per lane per iteration) with shared activation loads across 2 output columns and 1 scale load per 32 weights.
+template <typename In, typename Out>
+kernel void packed_gemv_q4_2col_impl(device const In* input [[buffer(0)]], device const uchar* weights [[buffer(1)]],
+                                     device const uchar* scales [[buffer(2)]], device Out* output [[buffer(3)]],
+                                     constant PackedGeometry& geometry [[buffer(4)]],
+                                     uint2 group [[threadgroup_position_in_grid]],
+                                     uint2 lane [[thread_position_in_threadgroup]]) {
+    const uint col0 = group.x * 8u + lane.y * 2u;
+    const uint col1 = col0 + 1u;
+    const bool has0 = col0 < geometry.columns;
+    const bool has1 = col1 < geometry.columns;
+    float p0 = 0.0f, p1 = 0.0f;
+    if (has0) {
+        device const In* act_row = input + ulong(group.y) * geometry.width;
+        const uint n_chunks = geometry.width >> 5;
+        const uint n_groups = geometry.width / WEIGHT_GROUP;
+        const uint chunks_per_group = WEIGHT_GROUP >> 5;
+        const device uint4* w0 = reinterpret_cast<const device uint4*>(weights + ulong(col0) * (geometry.width >> 1));
+        const device uint4* w1 =
+            reinterpret_cast<const device uint4*>(weights + ulong(has1 ? col1 : col0) * (geometry.width >> 1));
+        for (uint g = lane.x; g < n_chunks; g += 32u) {
+            const uint ch = g << 5;
+            const uint sg = g / chunks_per_group;
+            const uint4 ww0 = w0[g];
+            const uint4 ww1 = has1 ? w1[g] : uint4(0u);
+            const float s0 = load_packed_scale(scales, ulong(col0) * n_groups + sg);
+            const float s1 = has1 ? load_packed_scale(scales, ulong(col1) * n_groups + sg) : 0.0f;
+            float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+            for (uint q = 0u; q < 4u; ++q) {
+                const float4 a_lo = load4(act_row + ch + q * 8u);
+                const float4 a_hi = load4(act_row + ch + q * 8u + 4u);
+                acc0 += dot_q4_word(a_lo, a_hi, ww0[q]);
+                if (has1) acc1 += dot_q4_word(a_lo, a_hi, ww1[q]);
+            }
+            p0 = fma(acc0, s0, p0);
+            if (has1) p1 = fma(acc1, s1, p1);
+        }
+    }
+    p0 = simd_sum(p0);
+    p1 = simd_sum(p1);
+    if (lane.x == 0u) {
+        if (has0)
+            output[ulong(group.y) * geometry.columns + col0] =
+                Out(CALIBRATE_OUTPUT ? calibrate(p0, geometry.output_scale) : p0);
+        if (has1)
+            output[ulong(group.y) * geometry.columns + col1] =
+                Out(CALIBRATE_OUTPUT ? calibrate(p1, geometry.output_scale) : p1);
+    }
+}
+template [[host_name("packed_gemv_q4_2col")]] kernel void packed_gemv_q4_2col_impl<float, float>(
+    device const float*, device const uchar*, device const uchar*, device float*, constant PackedGeometry&, uint2,
+    uint2);
+template [[host_name("packed_gemv_q4_2col_bf16")]] kernel void packed_gemv_q4_2col_impl<bfloat, bfloat>(
+    device const bfloat*, device const uchar*, device const uchar*, device bfloat*, constant PackedGeometry&, uint2,
+    uint2);
+template [[host_name("packed_gemv_q4_2col_bf16_f32")]] kernel void packed_gemv_q4_2col_impl<bfloat, float>(
+    device const bfloat*, device const uchar*, device const uchar*, device float*, constant PackedGeometry&, uint2,
     uint2);
 
 template <typename In, typename Out>
@@ -539,3 +562,72 @@ kernel void packed_gate_up_i8w8(device const char* input [[buffer(0)]],
         }
     }
 }
+
+
+// Native BF16 dense GEMV (input [rows, width] @ weights [columns, width]^T -> Out [rows, columns]):
+// stays inside the active MTLComputeCommandEncoder (no MPSGraph breaks or trailing F32->BF16 casts).
+template <typename Out>
+kernel void bf16_gemv_impl(device const bfloat* input [[buffer(0)]], device const bfloat* weights [[buffer(1)]],
+                           device Out* output [[buffer(2)]], constant LinearGeometry& geom [[buffer(3)]],
+                           uint2 group [[threadgroup_position_in_grid]], uint2 lane [[thread_position_in_threadgroup]]) {
+    device const bfloat* act_row = input + ulong(group.y) * geom.width;
+    if (geom.width == 16u) {
+        // 8 columns per simdgroup (4 lanes x bfloat4 = 16 elements per column).
+        const uint sub_col = lane.x >> 2;
+        const uint sub_lane = lane.x & 3u;
+        const uint col = group.x * 32u + lane.y * 8u + sub_col;
+        float sum = 0.0f;
+        if (col < geom.columns) {
+            const device bfloat4* a4 = reinterpret_cast<const device bfloat4*>(act_row);
+            const device bfloat4* w4 = reinterpret_cast<const device bfloat4*>(weights + ulong(col) * 16ul);
+            sum = dot(float4(a4[sub_lane]), float4(w4[sub_lane]));
+        }
+        sum += simd_shuffle_xor(sum, 1u);
+        sum += simd_shuffle_xor(sum, 2u);
+        if (sub_lane == 0u && col < geom.columns) output[ulong(group.y) * geom.columns + col] = Out(sum);
+        return;
+    }
+    if (geom.width == 64u) {
+        // 2 columns per simdgroup (16 lanes x bfloat4 = 64 elements per column).
+        const uint half_id = lane.x >> 4;
+        const uint half_lane = lane.x & 15u;
+        const uint col = group.x * 8u + lane.y * 2u + half_id;
+        float sum = 0.0f;
+        if (col < geom.columns) {
+            const device bfloat4* a4 = reinterpret_cast<const device bfloat4*>(act_row);
+            const device bfloat4* w4 = reinterpret_cast<const device bfloat4*>(weights + ulong(col) * 64ul);
+            sum = dot(float4(a4[half_lane]), float4(w4[half_lane]));
+        }
+        sum += simd_shuffle_xor(sum, 1u);
+        sum += simd_shuffle_xor(sum, 2u);
+        sum += simd_shuffle_xor(sum, 4u);
+        sum += simd_shuffle_xor(sum, 8u);
+        if (half_lane == 0u && col < geom.columns) output[ulong(group.y) * geom.columns + col] = Out(sum);
+        return;
+    }
+    const uint col = group.x * 4u + lane.y;
+    float sum = 0.0f;
+    if (col < geom.columns) {
+        device const bfloat* w_row = weights + ulong(col) * geom.width;
+        if ((geom.width & 3u) == 0u) {
+            const device bfloat4* a4 = reinterpret_cast<const device bfloat4*>(act_row);
+            const device bfloat4* w4 = reinterpret_cast<const device bfloat4*>(w_row);
+            const uint n4 = geom.width >> 2;
+            uint c4 = lane.x;
+            for (; c4 + 96u < n4; c4 += 128u) {
+                sum += dot(float4(a4[c4]), float4(w4[c4])) + dot(float4(a4[c4 + 32u]), float4(w4[c4 + 32u])) +
+                       dot(float4(a4[c4 + 64u]), float4(w4[c4 + 64u])) +
+                       dot(float4(a4[c4 + 96u]), float4(w4[c4 + 96u]));
+            }
+            for (; c4 < n4; c4 += 32u) sum += dot(float4(a4[c4]), float4(w4[c4]));
+        } else {
+            for (uint ch = lane.x; ch < geom.width; ch += 32u) sum = fma(float(act_row[ch]), float(w_row[ch]), sum);
+        }
+    }
+    sum = simd_sum(sum);
+    if (lane.x == 0u && col < geom.columns) output[ulong(group.y) * geom.columns + col] = Out(sum);
+}
+template [[host_name("bf16_gemv")]] kernel void bf16_gemv_impl<bfloat>(
+    device const bfloat*, device const bfloat*, device bfloat*, constant LinearGeometry&, uint2, uint2);
+template [[host_name("bf16_gemv_f32")]] kernel void bf16_gemv_impl<float>(
+    device const bfloat*, device const bfloat*, device float*, constant LinearGeometry&, uint2, uint2);

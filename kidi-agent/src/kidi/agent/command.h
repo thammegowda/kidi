@@ -14,6 +14,8 @@ namespace kidi::agent {
 struct ManagedRuntime {
     std::function<Result<Provider>(chat::ChatClientOptions, const RuntimeSettings&, bool restart)> create_provider;
     std::function<std::vector<ModelChoice>()> list_models;
+    std::function<Result<Json>()> server_status;
+    std::function<Result<void>()> stop_server;
 };
 
 auto configure_parser(cli::ArgumentParser& parser, bool managed = false) -> void;

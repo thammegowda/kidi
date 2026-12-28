@@ -334,4 +334,35 @@ TEST_F(ChatTest, PromptsAndStopTokens) {
     EXPECT_FALSE(multiple_stops.enqueue("a b c d e f g h i j k l m n o p", clamped))
         << "prompt at or beyond context capacity must still be rejected";
 }
+
+TEST(ChatPrefixTest, ImagePrefixCacheMatching) {
+    using kidi::inference::common_prefix_tokens;
+    using kidi::inference::ImageSpanKey;
+    const auto img_a = std::make_shared<const std::string>("png-A");
+    const auto img_b = std::make_shared<const std::string>("png-B");
+    const std::vector<std::int32_t> cached{1, 2, 3, 99, 99, 4, 5, 6};
+    const std::vector<std::int32_t> extended{1, 2, 3, 99, 99, 4, 5, 6, 99, 99, 7};
+    const ImageSpanKey span_a{3, 2, img_a, 280, 1024};
+    const ImageSpanKey span_b{8, 2, img_b, 280, 1024};
+    const std::vector<ImageSpanKey> empty{};
+    const std::vector<ImageSpanKey> only_a{span_a};
+    const std::vector<ImageSpanKey> only_b{span_b};
+    const std::vector<ImageSpanKey> a_then_b{span_a, span_b};
+    const std::vector<ImageSpanKey> only_a_other{{3, 2, img_b, 280, 1024}};
+    const std::vector<ImageSpanKey> only_a_resized{{3, 2, img_a, 512, 1024}};
+
+    // Appending an image after a text-only prefix reuses the entire text prefix up to the new image.
+    EXPECT_EQ(common_prefix_tokens(cached, extended, empty, only_b), 8U);
+    // Appending a second image after an identical earlier image reuses everything up to the second image.
+    EXPECT_EQ(common_prefix_tokens(cached, extended, only_a, a_then_b), 8U);
+    // Replacing an image at the same placeholder tokens clamps to the image start.
+    EXPECT_EQ(common_prefix_tokens(cached, extended, only_a, only_a_other), 3U);
+    // Different vision options on identical bytes also clamp to the image start.
+    EXPECT_EQ(common_prefix_tokens(cached, extended, only_a, only_a_resized), 3U);
+    // Pruning an earlier image clamps to where that image began.
+    EXPECT_EQ(common_prefix_tokens(cached, extended, only_a, empty), 3U);
+    // Token divergence inside an image span clamps to the start of that span rather than splitting it.
+    const std::vector<std::int32_t> cut_mid{1, 2, 3, 99, 88};
+    EXPECT_EQ(common_prefix_tokens(cached, cut_mid, only_a, only_a), 3U);
+}
 } // namespace

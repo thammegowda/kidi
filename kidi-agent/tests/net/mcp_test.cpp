@@ -335,8 +335,9 @@ for line in sys.stdin:
         ]}
     elif method == "tools/call":
         label = msg["params"]["arguments"].get("label", "")
+        out_dir = sys.argv[2] if len(sys.argv) > 2 else ""
         res = {"content": [
-            {"type": "text", "text": f"pid={os.getpid()} label={label}"},
+            {"type": "text", "text": f"pid={os.getpid()} label={label} out={out_dir}"},
             {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}
         ]}
     else:
@@ -355,7 +356,7 @@ for line in sys.stdin:
 
     McpServerConfig cfg;
     cfg.name = "FakeBrowser";
-    cfg.command = {"python3", script.string(), starts_file.string()};
+    cfg.command = {"python3", script.string(), starts_file.string(), "{temp_dir}"};
     cfg.include = {"snap"};
     auto cache = std::make_shared<CredentialStore>(dir / "mcp-cache.json");
 
@@ -381,6 +382,10 @@ for line in sys.stdin:
     ASSERT_EQ(out_a->images.size(), 1u);
     EXPECT_EQ(out_a->images[0], "data:image/png;base64,iVBORw0KGgo=");
     const auto pid_a = static_cast<pid_t>(std::stoi(out_a->text.substr(4)));
+    const auto out_pos = out_a->text.find("out=");
+    ASSERT_NE(out_pos, std::string::npos);
+    const std::filesystem::path temp_a = out_a->text.substr(out_pos + 4);
+    EXPECT_TRUE(std::filesystem::is_directory(temp_a));
 
     // Session B: warm cache does NOT spawn on discovery; spawns its OWN isolated process lazily on first tool call.
     auto tools_b = discover({}, {}, {});
@@ -393,10 +398,11 @@ for line in sys.stdin:
     const auto pid_b = static_cast<pid_t>(std::stoi(out_b->text.substr(4)));
     EXPECT_NE(pid_a, pid_b) << "each session must own an isolated stdio MCP process";
 
-    // Destroying Session A stops PID A while leaving PID B alive.
+    // Destroying Session A stops PID A and removes its private temp_dir while leaving PID B alive.
     tools_a.clear();
     EXPECT_EQ(::kill(pid_a, 0), -1);
     EXPECT_EQ(errno, ESRCH);
+    EXPECT_FALSE(std::filesystem::exists(temp_a));
     EXPECT_EQ(::kill(pid_b, 0), 0);
 
     // Destroying Session B stops PID B.

@@ -112,17 +112,6 @@ struct Graph::Impl {
 };
 
 struct Executable::Impl {
-    struct BindingView {
-        metal::BufferView buffer;
-        tensor::DType dtype;
-        std::vector<std::int64_t> shape;
-    };
-    struct Bindings {
-        std::vector<BindingView> inputs, outputs;
-        NSArray<MPSGraphTensorData*>* input_data;
-        NSArray<MPSGraphTensorData*>* output_data;
-    };
-    std::vector<Bindings> bindings;
     std::shared_ptr<void> graph;
     MPSGraphExecutable* executable;
     NSArray<MPSGraphType*>* input_types;
@@ -582,88 +571,53 @@ auto Executable::encode(CommandBatch& batch, TensorInputs inputs, std::span<tens
     }
     @autoreleasepool {
         @try {
-            const auto matches = [](TensorInputs current, const std::vector<Impl::BindingView>& previous) {
-                if (current.size() != previous.size()) return false;
-                for (std::size_t index = 0; index < current.size(); ++index) {
-                    if (current[index].dtype() != previous[index].dtype ||
-                        !std::ranges::equal(current[index].shape(), previous[index].shape))
-                        return false;
-                    auto buffer = metal::buffer_view(current[index]);
-                    const auto& old_buffer = previous[index].buffer;
-                    if (!buffer || buffer->handle != old_buffer.handle ||
-                        buffer->offset_bytes != old_buffer.offset_bytes)
-                        return false;
+            // Build MPSGraphTensorData per call inside this pool rather than caching it on the Executable:
+            // MPSGraphTensorData strongly retains its MTLBuffer, so caching would pin dead KV-cache buffers.
+            NSMutableArray<MPSGraphTensorData*>* input_data = [NSMutableArray arrayWithCapacity:inputs.size()];
+            for (const auto index : impl_->input_order) {
+                const auto& input = inputs[index];
+                auto buffer = metal::buffer_view(input);
+                auto type = mps_type(input.dtype());
+                if (!buffer) return std::unexpected(std::move(buffer.error()));
+                if (!type) return std::unexpected(std::move(type.error()));
+                id<MTLBuffer> metal_buffer = (__bridge id<MTLBuffer>)buffer->handle;
+                if (buffer->offset_bytes != 0) {
+                    return std::unexpected(
+                        Error{ErrorCode::UNSUPPORTED, "MPSGraph does not accept tensor storage offsets"});
                 }
-                return true;
-            };
-            auto found = std::find_if(impl_->bindings.begin(), impl_->bindings.end(), [&](const auto& entry) {
-                return matches(inputs, entry.inputs) &&
-                       matches(std::span<const tensor::Tensor>(outputs), entry.outputs);
-            });
-            if (found == impl_->bindings.end()) {
-                NSMutableArray<MPSGraphTensorData*>* input_data = [NSMutableArray arrayWithCapacity:inputs.size()];
-                for (const auto index : impl_->input_order) {
-                    const auto& input = inputs[index];
-                    auto buffer = metal::buffer_view(input);
-                    auto type = mps_type(input.dtype());
-                    if (!buffer) return std::unexpected(std::move(buffer.error()));
-                    if (!type) return std::unexpected(std::move(type.error()));
-                    id<MTLBuffer> metal_buffer = (__bridge id<MTLBuffer>)buffer->handle;
-                    if (buffer->offset_bytes != 0) {
-                        return std::unexpected(
-                            Error{ErrorCode::UNSUPPORTED, "MPSGraph does not accept tensor storage offsets"});
-                    }
-                    [input_data addObject:[[MPSGraphTensorData alloc] initWithMTLBuffer:metal_buffer
-                                                                                  shape:mps_shape(input.shape())
-                                                                               dataType:*type]];
-                }
-                NSMutableArray<MPSGraphTensorData*>* output_data = [NSMutableArray arrayWithCapacity:outputs.size()];
-                for (const auto index : impl_->output_order) {
-                    auto& output = outputs[index];
-                    auto buffer = metal::buffer_view(output);
-                    auto type = mps_type(output.dtype());
-                    if (!buffer) return std::unexpected(std::move(buffer.error()));
-                    if (!type) return std::unexpected(std::move(type.error()));
-                    id<MTLBuffer> metal_buffer = (__bridge id<MTLBuffer>)buffer->handle;
-                    if (buffer->offset_bytes != 0) {
-                        return std::unexpected(
-                            Error{ErrorCode::UNSUPPORTED, "MPSGraph does not accept tensor storage offsets"});
-                    }
-                    [output_data addObject:[[MPSGraphTensorData alloc] initWithMTLBuffer:metal_buffer
-                                                                                   shape:mps_shape(output.shape())
-                                                                                dataType:*type]];
-                }
-                if (impl_->bindings.size() == 64) impl_->bindings.erase(impl_->bindings.begin());
-                std::vector<Impl::BindingView> input_views, output_views;
-                input_views.reserve(inputs.size());
-                output_views.reserve(outputs.size());
-                for (std::size_t index = 0; index < inputs.size(); ++index) {
-                    auto buffer = metal::buffer_view(inputs[index]);
-                    if (!buffer) return std::unexpected(std::move(buffer.error()));
-                    input_views.push_back(
-                        {*buffer, inputs[index].dtype(), {inputs[index].shape().begin(), inputs[index].shape().end()}});
-                }
-                for (const auto& output : outputs) {
-                    auto buffer = metal::buffer_view(output);
-                    if (!buffer) return std::unexpected(std::move(buffer.error()));
-                    output_views.push_back({*buffer, output.dtype(), {output.shape().begin(), output.shape().end()}});
-                }
-                impl_->bindings.push_back({std::move(input_views), std::move(output_views), input_data, output_data});
-                found = impl_->bindings.end() - 1;
+                [input_data addObject:[[MPSGraphTensorData alloc] initWithMTLBuffer:metal_buffer
+                                                                              shape:mps_shape(input.shape())
+                                                                           dataType:*type]];
             }
-                        MPSGraphExecutableExecutionDescriptor* descriptor = [MPSGraphExecutableExecutionDescriptor new];
-                        descriptor.waitUntilCompleted = NO;
-                        completion = batch.track_completion();
-                        descriptor.completionHandler = ^(NSArray<MPSGraphTensorData*>*, NSError* error) {
-                            completion(error ? std::string(error.localizedDescription.UTF8String) : std::string{});
-                        };
+            NSMutableArray<MPSGraphTensorData*>* output_data = [NSMutableArray arrayWithCapacity:outputs.size()];
+            for (const auto index : impl_->output_order) {
+                auto& output = outputs[index];
+                auto buffer = metal::buffer_view(output);
+                auto type = mps_type(output.dtype());
+                if (!buffer) return std::unexpected(std::move(buffer.error()));
+                if (!type) return std::unexpected(std::move(type.error()));
+                id<MTLBuffer> metal_buffer = (__bridge id<MTLBuffer>)buffer->handle;
+                if (buffer->offset_bytes != 0) {
+                    return std::unexpected(
+                        Error{ErrorCode::UNSUPPORTED, "MPSGraph does not accept tensor storage offsets"});
+                }
+                [output_data addObject:[[MPSGraphTensorData alloc] initWithMTLBuffer:metal_buffer
+                                                                               shape:mps_shape(output.shape())
+                                                                            dataType:*type]];
+            }
+            MPSGraphExecutableExecutionDescriptor* descriptor = [MPSGraphExecutableExecutionDescriptor new];
+            descriptor.waitUntilCompleted = NO;
+            completion = batch.track_completion();
+            descriptor.completionHandler = ^(NSArray<MPSGraphTensorData*>*, NSError* error) {
+              completion(error ? std::string(error.localizedDescription.UTF8String) : std::string{});
+            };
             MPSCommandBuffer* command_buffer = (__bridge MPSCommandBuffer*)batch.native_handle();
             NSArray<MPSGraphTensorData*>* results = [impl_->executable encodeToCommandBuffer:command_buffer
-                                                                                 inputsArray:found->input_data
-                                                                                resultsArray:found->output_data
-                                                                                                                                                 executionDescriptor:descriptor];
+                                                                                 inputsArray:input_data
+                                                                                resultsArray:output_data
+                                                                         executionDescriptor:descriptor];
             if (results.count != outputs.size()) {
-                                                                                        completion("MPSGraph returned an unexpected result count");
+                completion("MPSGraph returned an unexpected result count");
                 return std::unexpected(Error{ErrorCode::RUNTIME, "MPSGraph returned an unexpected result count"});
             }
             return {};

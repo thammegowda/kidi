@@ -399,15 +399,20 @@ exactly. The 512-key prefill/decode contexts are 319/804 MiB, compile in about
 
 ### Kidi HTP op package (fused RMSNorm and GELU*up)
 
-`kidi/runtime/qnn/htp/KidiOpsPackage` builds the custom HTP operators that
-keep Kidi's CPU fusions on the NPU. The DSP library needs the Hexagon SDK 6.3
-toolchain (x86-64 Linux); the host library uses the NDK:
+The [KidiOps Makefile](../../kidi-ops/Makefile) builds the custom HTP operators
+that keep Kidi's CPU fusions on the NPU. The DSP library needs the QAIRT and
+Hexagon SDK 6.3 toolchain (x86-64 Linux); the host library also needs the Android
+NDK. From the repository root:
 
 ```sh
-cd kidi/runtime/qnn/htp/KidiOpsPackage
-make all sim-fused-test   # build/hexagon-v79/libQnnKidiOpsHtp.so + V79 simulator checks
-make aarch64              # build/aarch64-android/libQnnKidiOps.so
+make -C kidi-ops all sim-fused-test  # kidi-ops/build/hexagon-v79/libQnnKidiOpsHtp.so + V79 simulator checks
+make -C kidi-ops aarch64            # kidi-ops/build/aarch64-android/libQnnKidiOps.so
 ```
+
+Override `QNN_SDK_ROOT`, `HEXAGON_SDK_ROOT`, or `ANDROID_NDK_ROOT` on the Make
+command line if the SDKs are installed elsewhere. The `aarch64` target defaults
+to the macOS NDK toolchain path; on Linux, set `AARCH64_CXX` and `AARCH64_SYSROOT`
+to the compiler and sysroot from the NDK's `linux-x86_64` toolchain.
 
 Push `libQnnKidiOpsHtp.so` next to the V79 skel (on `ADSP_LIBRARY_PATH`) and
 `libQnnKidiOps.so` on `LD_LIBRARY_PATH`, then add

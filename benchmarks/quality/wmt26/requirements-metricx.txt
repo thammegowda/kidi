@@ -1,0 +1,8 @@
+# Pinned by google-research/metricx@fc4978eb (requirements.txt), plus a CUDA torch for H100.
+torch==2.8.0
+transformers[torch]==4.30.2
+sentencepiece==0.1.99
+protobuf==3.20.3
+datasets==2.13.1
+numpy<2
+pyarrow<15

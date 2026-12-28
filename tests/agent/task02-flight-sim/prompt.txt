@@ -1,0 +1,97 @@
+Build a playable 3D flight simulation game that runs locally in the browser using only HTML, CSS, WebGL or Canvas, and vanilla JavaScript.
+
+Goal:
+Create a complete single-file flight simulator prototype where the player pilots an aircraft through a 3D environment, follows objectives, manages flight behavior, and can win or fail. This benchmark tests 3D math, simulation, camera control, input handling, rendering, UI, and game-state design without external engines or assets.
+
+Technical requirements:
+- Use only browser-native HTML, CSS, WebGL/WebGL2 or Canvas, and vanilla JavaScript.
+- Do not use Three.js, Babylon.js, PlayCanvas, external libraries, frameworks, CDNs, npm packages, build tools, TypeScript, preprocessors, backend services, generated assets, image files, audio files, or font files.
+- Everything must be contained in one HTML file.
+- The game must run by opening the HTML file in the latest version of Google Chrome.
+- All geometry, terrain, sky, markers, aircraft visuals, and effects must be generated procedurally or defined directly in code.
+- If using WebGL, write the shaders directly in the file.
+- Do not rely on internet access, server routes, or browser extensions.
+
+Core simulation requirements:
+1. Implement a controllable aircraft with pitch, roll, yaw, throttle, velocity, altitude, and heading.
+2. Flight should feel aircraft-like: banking should affect turning, throttle should affect speed, pitch should affect climb/descent, and stalls or low-speed handling should matter.
+3. Include gravity, drag, lift or simplified lift-like behavior, and collision/failure conditions.
+4. Clamp or stabilize values where needed so the simulation remains playable.
+5. Add a chase camera, cockpit-style camera, or both with a toggle.
+6. Use delta-time based simulation so aircraft speed is not tied directly to frame rate.
+
+Controls:
+1. Arrow keys or mouse for pitch and roll.
+2. A/D or Q/E for yaw/rudder.
+3. W/S or Shift/Ctrl for throttle.
+4. C to toggle camera mode.
+5. R to restart.
+6. P or Escape to pause.
+7. Show the controls in an in-game help overlay or pause menu.
+
+Rendering requirements:
+1. Render a 3D aircraft, terrain, sky or horizon, objective rings/checkpoints, and obstacles or landmarks.
+2. Use perspective projection and proper depth ordering. If using Canvas instead of WebGL, implement the projection math manually.
+3. Include a readable sense of speed and altitude through ground movement, horizon motion, particles, contrails, shadows, or atmospheric cues.
+4. Use procedural colors and simple lighting/shading to make aircraft orientation and world depth understandable.
+5. Keep the game playable at a stable frame rate on a typical laptop.
+
+World requirements:
+1. Include a terrain or airspace larger than the immediate starting area.
+2. Add mountains, towers, floating gates, rings, runways, clouds, or other procedural landmarks.
+3. Include at least eight checkpoint rings or navigation targets arranged into a course.
+4. Add at least three hazards or obstacles that the player must avoid.
+5. Include a runway, carrier deck, landing zone, or final objective area.
+
+Gameplay requirements:
+1. Start with the aircraft in stable flight or on a runway with clear takeoff behavior.
+2. Require the player to fly through checkpoints in order.
+3. Track elapsed time, current checkpoint, altitude, speed, throttle, damage, and mission status.
+4. Add collision or near-miss logic for terrain and obstacles.
+5. Include a mission failure state for crashing, excessive damage, leaving the flight area, or stalling too long.
+6. Include a mission success state after all checkpoints are completed and the player reaches or lands at the final objective.
+7. Provide restart behavior without reloading the page.
+
+HUD and instruments:
+1. Airspeed indicator.
+2. Altitude indicator.
+3. Throttle indicator.
+4. Heading or compass.
+5. Artificial horizon or pitch/roll indicator.
+6. Checkpoint progress and timer.
+7. Warning messages for stall, low altitude, collision risk, wrong direction, or mission failure.
+8. Clear next-checkpoint marker visible in the world or on the HUD.
+
+Architecture requirements:
+1. Use requestAnimationFrame for the main loop.
+2. Separate input, simulation, collision, camera, rendering, HUD, and game-state logic.
+3. Use vector and matrix helper functions or classes for 3D math.
+4. Keep constants and tuning values easy to find.
+5. Avoid large unstructured blocks of repeated logic.
+6. Handle browser focus loss gracefully.
+
+Optional stretch goals:
+- Landing scoring based on descent rate, alignment, and touchdown speed.
+- Multiple camera modes.
+- Wind gusts or turbulence.
+- Procedural terrain height map.
+- Replay ghost, best time, or localStorage high score.
+- Basic WebGL lighting with normals.
+
+README or inline notes:
+If producing only the HTML file, include concise usage notes in comments near the top of the file:
+- How to run the simulation.
+- Controls.
+- Any intentional simplifications in the flight model.
+
+Scoring emphasis:
+- Correctness, controllability, and mission completion matter more than visual polish.
+- Full credit requires an actual 3D flight simulation loop, not a static aircraft model or scripted animation.
+- Penalize heavily for external dependencies, missing flight physics, broken checkpoints, nonfunctional controls, or code that cannot run by opening the file locally.
+
+Before finishing, verify:
+- The aircraft can take off or begins in stable flight, then can climb, descend, turn, and change speed.
+- All checkpoint rings can be flown through in order.
+- Crash, stall, mission success, pause, and restart states work.
+- HUD instruments update continuously and match the aircraft state.
+- No console errors appear during a normal mission.

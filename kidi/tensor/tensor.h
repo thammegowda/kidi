@@ -126,6 +126,8 @@ public:
     }
     auto narrow(std::int64_t axis, std::int64_t start, std::int64_t length) const -> Result<Tensor>;
     auto select(std::int64_t axis, std::int64_t index) const -> Result<Tensor>;
+    /// Reinterprets a contiguous tensor's owned byte range with a new shape and dtype (no copy).
+    auto view_as(std::span<const std::int64_t> shape, DType dtype) const -> Result<Tensor>;
 
     template <typename Value>
     auto data() -> Result<std::span<Value>> {

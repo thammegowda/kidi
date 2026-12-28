@@ -25,7 +25,8 @@ struct McpServerConfig {
     std::vector<std::string> include;
     bool include_all = false;
     bool enabled = true;
-    std::vector<std::string> command; // local stdio MCP argv (mutually exclusive with url)
+    // Local stdio MCP argv (mutually exclusive with url). "{temp_dir}" expands to a private per-session temp dir.
+    std::vector<std::string> command;
 };
 
 struct ModelProfile {

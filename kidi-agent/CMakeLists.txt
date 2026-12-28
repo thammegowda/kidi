@@ -100,7 +100,7 @@ if(TARGET kidi_cli_main OR KIDI_AGENT_BUILD_CLI)
         target_sources(kidi_agent_command PRIVATE src/kidi/agent/ui/web.cpp)
         target_link_libraries(kidi_agent_command PRIVATE kidi_agent_web_assets liteapp::app liteapp::service
             liteapp::vfs liteapp::workspace)
-        target_compile_definitions(kidi_agent_command PRIVATE KIDI_AGENT_WEB=1)
+        target_compile_definitions(kidi_agent_command PUBLIC KIDI_AGENT_WEB=1)
     endif()
     if(KIDI_AGENT_BUILD_CLI)
         add_executable(kidi_agent_cli src/main.cpp)

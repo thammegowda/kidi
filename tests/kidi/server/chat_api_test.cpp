@@ -75,4 +75,15 @@ TEST(ChatApiTest, BuildsCompletion) {
     EXPECT_EQ(completion["usage"]["prompt_tokens"], 3) << "completion usage matches generation statistics";
     EXPECT_EQ(completion["usage"]["completion_tokens"], 2) << "completion usage matches generation statistics";
 }
+
+TEST(ChatApiTest, DropsToolCallCutByTokenLimit) {
+    kidi::server::TextGeneration generation;
+    generation.text = R"(Writing it.<tool_call>{"name":"write_file","arguments":{"path":"a.html","content":"<html>)";
+    generation.generation.truncated = true;
+    const auto completion = kidi::server::chat_completion(generation, "chatcmpl-8", "model", 123);
+    const auto& choice = completion["choices"][0];
+    EXPECT_EQ(choice["finish_reason"], "length");
+    EXPECT_EQ(choice["message"]["content"], "Writing it.") << "partial tool arguments are not returned as text";
+    EXPECT_FALSE(choice["message"].contains("tool_calls"));
+}
 } // namespace

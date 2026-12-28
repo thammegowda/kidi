@@ -555,4 +555,34 @@ TEST(GraphTest, PendingCompileAllowsEvict) {
     EXPECT_EQ(compiler->completed, 1) << "an evicted compile may finish and populate its persistent cache";
 }
 
+TEST(GraphTest, OutputPoolReuse) {
+    kidi::runtime::OutputPool pool;
+    const void* large_id = nullptr;
+    {
+        const std::array<std::int64_t, 2> s512{512, 64};
+        auto first = pool.acquire(s512, DType::F32, kidi::tensor::Device::cpu());
+        large_id = first.storage_identity();
+    }
+    EXPECT_EQ(pool.allocations().count, 1U);
+    {
+        // A different smaller shape within 4x reuses the existing storage without allocating.
+        const std::array<std::int64_t, 2> s277{277, 64};
+        auto reused = pool.acquire(s277, DType::F32, kidi::tensor::Device::cpu());
+        EXPECT_EQ(reused.storage_identity(), large_id);
+        EXPECT_EQ(pool.allocations().count, 1U);
+        // While held, a second request allocates a distinct buffer.
+        const std::array<std::int64_t, 2> s200{200, 64};
+        auto concurrent = pool.acquire(s200, DType::F32, kidi::tensor::Device::cpu());
+        EXPECT_NE(concurrent.storage_identity(), large_id);
+        EXPECT_EQ(pool.allocations().count, 2U);
+    }
+    {
+        // A tiny request must not hijack a >4x larger buffer.
+        const std::array<std::int64_t, 1> tiny{8};
+        auto small = pool.acquire(tiny, DType::F32, kidi::tensor::Device::cpu());
+        EXPECT_NE(small.storage_identity(), large_id);
+        EXPECT_EQ(pool.allocations().count, 3U);
+    }
+}
+
 } // namespace
