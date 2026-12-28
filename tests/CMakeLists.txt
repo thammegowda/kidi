@@ -11,7 +11,15 @@ if(NOT TARGET gtest)
     )
 endif()
 
-set(KIDI_GPU_LAUNCHER sh "${PROJECT_SOURCE_DIR}/cmake/gpu-launch.sh")
+# The lowest numeric SM in CMAKE_CUDA_ARCHITECTURES (e.g. 80 for "80-real;90"); the launcher skips
+# older GPUs at test time. `native`, `all`, and non-CUDA builds keep every GPU.
+set(KIDI_TEST_MIN_SM 0)
+foreach(arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+    if(arch MATCHES "^([0-9]+)" AND (KIDI_TEST_MIN_SM EQUAL 0 OR CMAKE_MATCH_1 LESS KIDI_TEST_MIN_SM))
+        set(KIDI_TEST_MIN_SM ${CMAKE_MATCH_1})
+    endif()
+endforeach()
+set(KIDI_GPU_LAUNCHER sh "${PROJECT_SOURCE_DIR}/cmake/gpu-launch.sh" --min-sm ${KIDI_TEST_MIN_SM})
 # CTest 3.28+ runs this first and schedules GPU tests from the pool it writes, sized to the
 # GPUs visible at test time; tests with RESOURCE_GROUPS must require the `gpu_pool` fixture.
 set(KIDI_GPU_POOL "${CMAKE_CURRENT_BINARY_DIR}/ctest-resources.json")
