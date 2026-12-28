@@ -24,11 +24,13 @@ using tensor::Tensor;
 constexpr std::size_t VQ_PAIRED_EXPERT_TILE = 4;
 constexpr std::size_t VQ_MPP_EXPERT_TILE = 32;
 
-auto vq_pipeline(std::string_view name, std::uint32_t dim) -> Result<id<MTLComputePipelineState>> {
-    return kernel_pipeline(KernelLibrary::VQ, name, FunctionConstants::vq(dim));
+// Codebook 0 is the built-in table; only kernels that decode checkpoint VQ weights pass the checkpoint's codebook.
+auto vq_pipeline(std::string_view name, std::uint32_t dim, std::uint32_t codebook = 0)
+    -> Result<id<MTLComputePipelineState>> {
+    return kernel_pipeline(KernelLibrary::VQ, name, FunctionConstants::vq(dim), codebook);
 }
-auto mpp_pipeline(std::string_view name) -> Result<id<MTLComputePipelineState>> {
-    return kernel_pipeline(KernelLibrary::MPP, name);
+auto mpp_pipeline(std::string_view name, std::uint32_t codebook = 0) -> Result<id<MTLComputePipelineState>> {
+    return kernel_pipeline(KernelLibrary::MPP, name, {}, codebook);
 }
 // Kernels are instantiated per activation dtype: F32 in/out, BF16 in/out, and BF16 in with F32 out.
 struct KernelVariants {
@@ -112,8 +114,8 @@ auto vq_expert_route_words(std::size_t tokens, std::size_t top, std::size_t expe
 
 auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& values, const Tensor& scales,
                        const Tensor& global, const Tensor& routes, Tensor& x_rot_scratch, Tensor& interleaved,
-                       Tensor& pair_scratch, Tensor& route_scratch, Tensor& output, std::int32_t dim, bool gated,
-                       float gate_cap, float up_cap) -> Result<void> {
+                       Tensor& pair_scratch, Tensor& route_scratch, Tensor& output, std::int32_t dim,
+                       std::uint32_t codebook, bool gated, float gate_cap, float up_cap) -> Result<void> {
     const bool tiled = values.dimensions() == 4 && scales.dimensions() == 4;
     const bool in_ok = input.dtype() == DType::F32 || input.dtype() == DType::BF16;
     const bool out_ok = output.dtype() == DType::F32 || output.dtype() == DType::BF16;
@@ -163,7 +165,7 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
             [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             const char* kname = dim == 3 ? (out_bf16 ? "vq_mpp_prefill_gated_d3_bf16" : "vq_mpp_prefill_gated_d3")
                                          : (out_bf16 ? "vq_mpp_prefill_gated_d4_bf16" : "vq_mpp_prefill_gated_d4");
-            status = bind_kernel(encoder, mpp_pipeline(kname),
+            status = bind_kernel(encoder, mpp_pipeline(kname, codebook),
                                  {interleaved, values, scales, global, route_scratch, routes, output}, geom);
             if (!status) return status;
             [encoder dispatchThreadgroups:MTLSizeMake((rows / 2) / 64, m_tiles, 1)
@@ -175,8 +177,9 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
             encode_hadamard_rows_sorted(encoder, input, route_scratch, x_rot_scratch, in_rows, cols, k_pad, had_col);
         if (!status) return status;
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        status = bind_kernel(encoder, mpp_pipeline(dim == 3 ? "vq_mpp_prefill_down_d3" : "vq_mpp_prefill_down_d4"),
-                             {x_rot_scratch, values, scales, global, route_scratch, pair_scratch}, geom);
+        status =
+            bind_kernel(encoder, mpp_pipeline(dim == 3 ? "vq_mpp_prefill_down_d3" : "vq_mpp_prefill_down_d4", codebook),
+                        {x_rot_scratch, values, scales, global, route_scratch, pair_scratch}, geom);
         if (!status) return status;
         const auto blocks = rows / 64u;
         [encoder dispatchThreadgroups:MTLSizeMake((blocks + 1u) / 2u, m_tiles, 1)
@@ -185,7 +188,7 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
         status = bind_kernel(
             encoder,
             vq_pipeline(out_bf16 ? "vq_reduce_expert_rows_had64_f16_bf16" : "vq_reduce_expert_rows_had64_f16",
-                        static_cast<std::uint32_t>(dim)),
+                        static_cast<std::uint32_t>(dim), codebook),
             {pair_scratch, output}, geom);
         if (!status) return status;
         [encoder dispatchThreadgroups:MTLSizeMake(rows / 64, tokens, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -208,7 +211,7 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
             const auto m_tiles = static_cast<NSUInteger>(tokens) * top;
             if (gated) {
                 const char* kname = out_bf16 ? "vq_tiled_verify_gated_bf16" : "vq_tiled_verify_gated";
-                auto pipe = vq_pipeline(kname, static_cast<std::uint32_t>(dim));
+                auto pipe = vq_pipeline(kname, static_cast<std::uint32_t>(dim), codebook);
                 if (!pipe) return std::unexpected(std::move(pipe.error()));
                 status =
                     bind_kernel(encoder, *pipe, {*x_buf, values, scales, global, route_scratch, routes, output}, geom);
@@ -222,7 +225,7 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
                         threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
                 return {};
             }
-            auto pipe = vq_pipeline("vq_tiled_verify_down", static_cast<std::uint32_t>(dim));
+            auto pipe = vq_pipeline("vq_tiled_verify_down", static_cast<std::uint32_t>(dim), codebook);
             if (!pipe) return std::unexpected(std::move(pipe.error()));
             status = bind_kernel(encoder, *pipe, {*x_buf, values, scales, global, route_scratch, pair_scratch}, geom);
             if (!status) return status;
@@ -237,7 +240,7 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
             status = bind_kernel(
                 encoder,
                 vq_pipeline(out_bf16 ? "vq_reduce_expert_rows_had64_f32_bf16" : "vq_reduce_expert_rows_had64_f32",
-                            static_cast<std::uint32_t>(dim)),
+                            static_cast<std::uint32_t>(dim), codebook),
                 {pair_scratch, output}, geom);
             if (!status) return status;
             [encoder dispatchThreadgroups:MTLSizeMake(rows / 64, tokens, 1)
@@ -248,7 +251,7 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
         if (!error) return std::unexpected(std::move(error.error()));
         const char* kname = gated ? (out_bf16 ? "vq_tiled_decode_gated_bf16" : "vq_tiled_decode_gated")
                                   : (out_bf16 ? "vq_tiled_decode_down_bf16" : "vq_tiled_decode_down");
-        auto status = bind_kernel(encoder, vq_pipeline(kname, static_cast<std::uint32_t>(dim)),
+        auto status = bind_kernel(encoder, vq_pipeline(kname, static_cast<std::uint32_t>(dim), codebook),
                                   {*x_buf, values, scales, global, routes, output}, geom);
         if (!status) return status;
         [encoder setBuffer:(__bridge id<MTLBuffer>)*error offset:0 atIndex:7];
@@ -265,7 +268,7 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
     Result<void> status;
     bool hadamard_done = false;
     if (interleaved.defined()) {
-        status = bind_kernel(encoder, vq_pipeline("vq_interleave_groups", static_cast<std::uint32_t>(dim)),
+        status = bind_kernel(encoder, vq_pipeline("vq_interleave_groups", static_cast<std::uint32_t>(dim), codebook),
                              {*x_buf, interleaved}, geom);
         if (!status) return status;
         [encoder dispatchThreads:MTLSizeMake(16u * n_groups, in_rows, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -275,7 +278,7 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
         if (!status) return status;
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
         const std::uint32_t gate = gated;
-        status = bind_kernel(encoder, vq_pipeline("vq_interleaved_expert", static_cast<std::uint32_t>(dim)),
+        status = bind_kernel(encoder, vq_pipeline("vq_interleaved_expert", static_cast<std::uint32_t>(dim), codebook),
                              {interleaved, values, scales, global, route_scratch, pair_scratch}, geom, gate);
         if (!status) return status;
         [encoder dispatchThreadgroups:MTLSizeMake((rows + 7) / 8,
@@ -286,7 +289,7 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
             [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             status = bind_kernel(encoder,
                                  vq_pipeline(fused_had64 ? "vq_reduce_expert_rows_had64" : "vq_reduce_expert_rows",
-                                             static_cast<std::uint32_t>(dim)),
+                                             static_cast<std::uint32_t>(dim), codebook),
                                  {pair_scratch, global, routes, output}, geom);
             if (!status) return status;
             if (fused_had64) {
@@ -300,7 +303,8 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
         }
     } else {
         status = bind_kernel(
-            encoder, vq_pipeline(gated ? "vq_expert_gate_rot" : "vq_expert_down_rot", static_cast<std::uint32_t>(dim)),
+            encoder,
+            vq_pipeline(gated ? "vq_expert_gate_rot" : "vq_expert_down_rot", static_cast<std::uint32_t>(dim), codebook),
             {*x_buf, values, scales, global, routes, gated ? pair_scratch : output}, geom);
         if (!status) return status;
         const auto token_pairs = (top + 1) / 2;
@@ -312,8 +316,9 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
     if (gated) {
         if (had_row == 64 && (rows / 2) % 64 == 0) {
             [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            status = bind_kernel(encoder, vq_pipeline("vq_expert_silu_had64", static_cast<std::uint32_t>(dim)),
-                                 {pair_scratch, routes, output}, geom);
+            status =
+                bind_kernel(encoder, vq_pipeline("vq_expert_silu_had64", static_cast<std::uint32_t>(dim), codebook),
+                            {pair_scratch, routes, output}, geom);
             if (status)
                 [encoder dispatchThreadgroups:MTLSizeMake((rows / 2) / 64, static_cast<NSUInteger>(tokens) * top, 1)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -324,8 +329,9 @@ auto encode_vq_experts(CommandBatch& batch, const Tensor& input, const Tensor& v
                 if (!status) return status;
             }
             [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            status = bind_kernel(encoder, vq_pipeline("vq_expert_silu_epilogue", static_cast<std::uint32_t>(dim)),
-                                 {pair_scratch, routes, output}, geom);
+            status =
+                bind_kernel(encoder, vq_pipeline("vq_expert_silu_epilogue", static_cast<std::uint32_t>(dim), codebook),
+                            {pair_scratch, routes, output}, geom);
             if (status)
                 [encoder dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(tokens) * top * (rows / 2), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];

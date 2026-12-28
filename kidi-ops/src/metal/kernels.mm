@@ -12,6 +12,7 @@
 
 #import <Foundation/Foundation.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -21,17 +22,25 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 namespace kidi::metal {
 namespace {
 
-struct KernelCache {
-    std::mutex mutex;
+struct VqCodebooks {
     std::array<std::array<float, 4>, 128> vq3d;
     std::array<std::array<float, 4>, 128> vq4d;
-    std::map<KernelLibrary, Result<id<MTLLibrary>>> libraries;
+};
+
+struct KernelCache {
+    std::mutex mutex;
+    // Index 0 holds the packer's built-in codebooks; checkpoint codebooks are appended once per distinct table.
+    std::vector<VqCodebooks> codebooks;
+    std::map<std::pair<KernelLibrary, std::uint32_t>, Result<id<MTLLibrary>>> libraries;
     struct PipelineKey {
         KernelLibrary library;
+        std::uint32_t codebook;
         std::string name;
         FunctionConstants constants;
     };
@@ -39,26 +48,33 @@ struct KernelCache {
         using is_transparent = void;
         template <typename A, typename B>
         auto operator()(const A& a, const B& b) const -> bool {
-            return std::tuple(a.library, std::string_view(a.name), a.constants) <
-                   std::tuple(b.library, std::string_view(b.name), b.constants);
+            return std::tuple(a.library, a.codebook, std::string_view(a.name), a.constants) <
+                   std::tuple(b.library, b.codebook, std::string_view(b.name), b.constants);
         }
     };
     struct PipelineKeyView {
         KernelLibrary library;
+        std::uint32_t codebook;
         std::string_view name;
         FunctionConstants constants;
     };
     std::map<PipelineKey, Result<id<MTLComputePipelineState>>, PipelineKeyLess> pipelines;
 
     KernelCache() {
-        std::memcpy(vq3d.data(), ynn::vq3d_codebook(), sizeof(vq3d));
-        std::memcpy(vq4d.data(), ynn::vq4d_codebook(), sizeof(vq4d));
+        auto& defaults = codebooks.emplace_back();
+        std::memcpy(defaults.vq3d.data(), ynn::vq3d_codebook(), sizeof(defaults.vq3d));
+        std::memcpy(defaults.vq4d.data(), ynn::vq4d_codebook(), sizeof(defaults.vq4d));
     }
 };
 
 auto kernel_cache() -> KernelCache& {
     static KernelCache cache;
     return cache;
+}
+
+// Only VQ and MPP sources embed codebooks; other libraries share one compilation across codebook IDs.
+auto library_codebook(KernelLibrary library, std::uint32_t codebook) -> std::uint32_t {
+    return library == KernelLibrary::VQ || library == KernelLibrary::MPP ? codebook : 0;
 }
 
 void append_vq_codebooks(std::ostringstream& source, const float (*vq3d)[4], const float (*vq4d)[4]) {
@@ -145,16 +161,20 @@ auto compile_library(KernelLibrary library, const float (*vq3d)[4], const float 
     }
 }
 
-auto library_locked(KernelCache& cache, KernelLibrary library) -> Result<id<MTLLibrary>> {
-    if (const auto found = cache.libraries.find(library); found != cache.libraries.end()) return found->second;
-    const auto* vq3d = reinterpret_cast<const float (*)[4]>(cache.vq3d.data());
-    const auto* vq4d = reinterpret_cast<const float (*)[4]>(cache.vq4d.data());
-    return cache.libraries.emplace(library, compile_library(library, vq3d, vq4d)).first->second;
+auto library_locked(KernelCache& cache, KernelLibrary library, std::uint32_t codebook) -> Result<id<MTLLibrary>> {
+    const auto key = std::pair{library, library_codebook(library, codebook)};
+    if (const auto found = cache.libraries.find(key); found != cache.libraries.end()) return found->second;
+    if (key.second >= cache.codebooks.size())
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "unknown Metal VQ codebook"});
+    const auto& tables = cache.codebooks[key.second];
+    const auto* vq3d = reinterpret_cast<const float (*)[4]>(tables.vq3d.data());
+    const auto* vq4d = reinterpret_cast<const float (*)[4]>(tables.vq4d.data());
+    return cache.libraries.emplace(key, compile_library(library, vq3d, vq4d)).first->second;
 }
 
-auto compile_pipeline_locked(KernelCache& cache, KernelLibrary library, std::string_view name,
+auto compile_pipeline_locked(KernelCache& cache, KernelLibrary library, std::uint32_t codebook, std::string_view name,
                              const FunctionConstants& constants) -> Result<id<MTLComputePipelineState>> {
-    auto lib = library_locked(cache, library);
+    auto lib = library_locked(cache, library, codebook);
     if (!lib) return std::unexpected(std::move(lib.error()));
     @autoreleasepool {
         NSString* function_name = [[NSString alloc] initWithBytes:name.data()
@@ -190,35 +210,40 @@ auto compile_pipeline_locked(KernelCache& cache, KernelLibrary library, std::str
 
 } // namespace
 
-auto set_vq_codebook(std::int32_t dim, const float (*table)[4]) -> void {
-    if (!table || (dim != 3 && dim != 4)) return;
+auto vq_codebook(std::int32_t dim, const float (*table)[4]) -> Result<std::uint32_t> {
+    if (!table || (dim != 3 && dim != 4))
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Metal VQ codebook"});
     auto& cache = kernel_cache();
     std::scoped_lock lock(cache.mutex);
-    auto& target = dim == 3 ? cache.vq3d : cache.vq4d;
-    if (std::memcmp(target.data(), table, sizeof(target)) == 0) return;
+    // The other dimension keeps its built-in table: a VQ3D (VQ4D) kernel only reads the VQ3D (VQ4D) codebook.
+    auto tables = cache.codebooks.front();
+    auto& target = dim == 3 ? tables.vq3d : tables.vq4d;
     std::memcpy(target.data(), table, sizeof(target));
-    cache.libraries.erase(KernelLibrary::VQ);
-    cache.libraries.erase(KernelLibrary::MPP);
-    std::erase_if(cache.pipelines, [](const auto& entry) {
-        return entry.first.library == KernelLibrary::VQ || entry.first.library == KernelLibrary::MPP;
+    const auto found = std::ranges::find_if(cache.codebooks, [&](const VqCodebooks& entry) {
+        return std::memcmp(&entry, &tables, sizeof(VqCodebooks)) == 0;
     });
+    if (found != cache.codebooks.end()) return static_cast<std::uint32_t>(found - cache.codebooks.begin());
+    cache.codebooks.push_back(tables);
+    return static_cast<std::uint32_t>(cache.codebooks.size() - 1);
 }
 
-auto kernel_library(KernelLibrary library) -> Result<id<MTLLibrary>> {
+auto kernel_library(KernelLibrary library, std::uint32_t codebook) -> Result<id<MTLLibrary>> {
     auto& cache = kernel_cache();
     std::scoped_lock lock(cache.mutex);
-    return library_locked(cache, library);
+    return library_locked(cache, library, codebook);
 }
 
-auto kernel_pipeline(KernelLibrary library, std::string_view name, FunctionConstants constants)
+auto kernel_pipeline(KernelLibrary library, std::string_view name, FunctionConstants constants, std::uint32_t codebook)
     -> Result<id<MTLComputePipelineState>> {
+    codebook = library_codebook(library, codebook);
     auto& cache = kernel_cache();
     std::scoped_lock lock(cache.mutex);
-    if (const auto found = cache.pipelines.find(KernelCache::PipelineKeyView{library, name, constants});
+    if (const auto found = cache.pipelines.find(KernelCache::PipelineKeyView{library, codebook, name, constants});
         found != cache.pipelines.end())
         return found->second;
-    auto pipeline = compile_pipeline_locked(cache, library, name, constants);
-    return cache.pipelines.emplace(KernelCache::PipelineKey{library, std::string(name), constants}, std::move(pipeline))
+    auto pipeline = compile_pipeline_locked(cache, library, codebook, name, constants);
+    return cache.pipelines
+        .emplace(KernelCache::PipelineKey{library, codebook, std::string(name), constants}, std::move(pipeline))
         .first->second;
 }
 

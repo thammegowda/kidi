@@ -190,7 +190,11 @@ auto LinearImpl::forward(ops::Context& context, const Tensor& input, const ops::
         auto output = context.packed_linear(input, weight_, packed_scale_, packed_bits_, group_size_,
                                             require(input_scale_.data<float>())[0],
                                             require(output_scale_.data<float>())[0], {}, prologue);
-        return has_bias_ ? context.add(output, bias()) : output;
+        if (!has_bias_) return output;
+        const auto& b = bias();
+        if (output.dtype() == b.dtype()) return context.add(output, b);
+        // Packed GEMMs may emit BF16 while the bias stays F32; add in the bias dtype, then restore the output dtype.
+        return context.cast(context.add(context.cast(output, b.dtype()), b), output.dtype());
     }
     if (prologue.kind != ops::ProjectionPrologue::Kind::NONE) return forward(context, context.apply(input, prologue));
     if (qstate_) return context.quantized_linear(input, weight_, qstate_->scale, bias(), transpose_);

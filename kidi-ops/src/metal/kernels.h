@@ -29,15 +29,16 @@ struct FunctionConstants {
     auto operator<=>(const FunctionConstants&) const = default;
 };
 
-// Updates the active VQ3D/VQ4D codebook baked into VQ/MPP libraries, invalidating cached pipelines only on change.
-auto set_vq_codebook(std::int32_t dim, const float (*table)[4]) -> void;
+// Registers a checkpoint VQ3D/VQ4D codebook and returns its ID; ID 0 is the packer's built-in codebooks. VQ and MPP
+// libraries and pipelines are compiled per ID, so models with different codebooks can run concurrently.
+auto vq_codebook(std::int32_t dim, const float (*table)[4]) -> Result<std::uint32_t>;
 
-// Compiled library, created once per process. MPP is UNSUPPORTED on devices without Metal 4.
-auto kernel_library(KernelLibrary library) -> Result<id<MTLLibrary>>;
+// Compiled library, created once per process and codebook ID. MPP is UNSUPPORTED on devices without Metal 4.
+auto kernel_library(KernelLibrary library, std::uint32_t codebook = 0) -> Result<id<MTLLibrary>>;
 
 // Cached compute pipeline; failures are cached too so a missing kernel is not recompiled on every call.
-auto kernel_pipeline(KernelLibrary library, std::string_view name, FunctionConstants constants = {})
-    -> Result<id<MTLComputePipelineState>>;
+auto kernel_pipeline(KernelLibrary library, std::string_view name, FunctionConstants constants = {},
+                     std::uint32_t codebook = 0) -> Result<id<MTLComputePipelineState>>;
 
 using KernelBuffers = std::initializer_list<std::reference_wrapper<const tensor::Tensor>>;
 

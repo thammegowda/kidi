@@ -94,7 +94,7 @@ run_variant() {
         --system "$name" --model-dir "$model_dir" --precision "$prec" \
         --prompts "$prompts" --out-dir "$out_dir" --gpu "$gpu" \
         --threads "$gen_threads" --max-active "$MAX_ACTIVE" --cache-tokens "$CACHE_TOKENS"
-    (( cleanup )) && rm -rf "$tmp_ckpt"
+    if (( cleanup )); then rm -rf "$tmp_ckpt"; fi
 }
 
 score_subset() {
@@ -121,6 +121,14 @@ run_list() {
 
 names_of() {
     for entry in "$@"; do printf '%s\n' "${entry%%|*}"; done
+}
+
+# Waits for every worker PID, then fails if any of them failed (`wait p0 p1` reports only the last status).
+wait_all() {
+    local stage=$1; shift
+    local pid failed=0
+    for pid in "$@"; do wait "$pid" || failed=1; done
+    if (( failed )); then echo "[wmt26-$model] $stage failed on at least one GPU" >&2; exit 1; fi
 }
 
 if [[ "$model" == "gemma4" ]]; then
@@ -173,14 +181,14 @@ fi
 echo "[wmt26-$model] generation across 2 GPUs at $(date -u +%FT%TZ)"
 run_list 0 "${GPU0[@]}" & p0=$!
 run_list 1 "${GPU1[@]}" & p1=$!
-wait "$p0" "$p1"
+wait_all generation "$p0" "$p1"
 
 echo "[wmt26-$model] MetricX-24-XXL scoring across 2 GPUs at $(date -u +%FT%TZ)"
 mapfile -t N0 < <(names_of "${GPU0[@]}")
 mapfile -t N1 < <(names_of "${GPU1[@]}")
 score_subset 0 "${N0[@]}" & m0=$!
 score_subset 1 "${N1[@]}" & m1=$!
-wait "$m0" "$m1"
+wait_all scoring "$m0" "$m1"
 
 echo "[wmt26-$model] 100k paired bootstrap at $(date -u +%FT%TZ)"
 "$py_tools" "$here/eval_wmt25.py" analyze --runs-dir "$run_root"

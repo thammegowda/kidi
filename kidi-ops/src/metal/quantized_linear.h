@@ -30,9 +30,8 @@ auto encode_bf16_linear(CommandBatch& batch, const tensor::Tensor& input, const 
 auto encode_packed_gate_up(CommandBatch& batch, const tensor::Tensor& input, const tensor::Tensor& weight,
                            const tensor::Tensor& scales, tensor::Tensor& output, float input_scale, float output_scale,
                            float hidden_scale) -> Result<void>;
-/// Updates the active VQ3D/VQ4D codebook baked into Metal VQ/MPP shaders (invalidates cached libraries only if
-/// changed).
-auto set_vq_codebook(std::int32_t dim, const float (*table)[4]) -> void;
+/// Registers a checkpoint VQ3D/VQ4D codebook (F32 [128, 4]) and returns the ID to pass to encode_vq_experts.
+auto vq_codebook(std::int32_t dim, const float (*table)[4]) -> Result<std::uint32_t>;
 /// Scratch words for interleaved VQ prefill, or zero for the GEMV path.
 auto vq_expert_route_words(std::size_t tokens, std::size_t top, std::size_t experts) -> std::int64_t;
 /// VQ3D/VQ4D routed MoE projection (`gated=true` computes softcapped SiLU(gate)*up*route_weight;
@@ -40,8 +39,8 @@ auto vq_expert_route_words(std::size_t tokens, std::size_t top, std::size_t expe
 auto encode_vq_experts(CommandBatch& batch, const tensor::Tensor& input, const tensor::Tensor& values,
                        const tensor::Tensor& scales, const tensor::Tensor& global, const tensor::Tensor& routes,
                        tensor::Tensor& x_rot_scratch, tensor::Tensor& interleaved, tensor::Tensor& pair_scratch,
-                       tensor::Tensor& route_scratch, tensor::Tensor& output, std::int32_t dim, bool gated,
-                       float gate_cap, float up_cap) -> Result<void>;
+                       tensor::Tensor& route_scratch, tensor::Tensor& output, std::int32_t dim, std::uint32_t codebook,
+                       bool gated, float gate_cap, float up_cap) -> Result<void>;
 /// Quantizes 128-dim KV heads into Hadamard-rotated VQ3D/VQ4D U8 codes and F16/F32 scales.
 auto encode_quantize_cache_vq(CommandBatch& batch, const tensor::Tensor& input, const tensor::Tensor& positions,
                               tensor::Tensor& cache, tensor::Tensor& scales,
