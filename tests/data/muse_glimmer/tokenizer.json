@@ -1,0 +1,53 @@
+{
+  "model": {
+    "type": "WordLevel",
+    "unk_token": "t0",
+    "vocab": {
+      "t0": 0,
+      "t1": 1,
+      "t2": 2,
+      "t3": 3,
+      "t4": 4,
+      "t5": 5,
+      "t6": 6,
+      "t7": 7,
+      "t8": 8,
+      "t9": 9,
+      "t10": 10,
+      "t11": 11,
+      "t12": 12,
+      "t13": 13,
+      "t14": 14,
+      "t15": 15,
+      "t16": 16,
+      "t17": 17,
+      "t18": 18,
+      "t19": 19
+    }
+  },
+  "pre_tokenizer": {
+    "type": "WhitespaceSplit"
+  },
+  "added_tokens": [
+    {
+      "id": 20,
+      "content": "<|patch|>",
+      "special": true
+    },
+    {
+      "id": 21,
+      "content": "<|image_start|>",
+      "special": true
+    },
+    {
+      "id": 22,
+      "content": "<|image_end|>",
+      "special": true
+    },
+    {
+      "id": 23,
+      "content": "<|eot|>",
+      "special": true
+    }
+  ]
+}

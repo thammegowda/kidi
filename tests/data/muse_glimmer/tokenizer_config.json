@@ -1,0 +1,4 @@
+{
+  "eos_token": "<|eot|>",
+  "chat_template": "{% for m in messages %}{% for p in m.content %}{% if p.type == 'image' %}<|patch|>{% else %}{{ p.text }}{% endif %}{% endfor %}{% endfor %}"
+}

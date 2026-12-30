@@ -1,0 +1,67 @@
+{
+  "model_type": "muse_glimmer",
+  "text_config": {
+    "model_type": "muse_glimmer_text",
+    "hidden_size": 16,
+    "intermediate_size": 24,
+    "num_hidden_layers": 4,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 1,
+    "head_dim": 8,
+    "hidden_activation": "silu",
+    "max_position_embeddings": 64,
+    "rms_norm_eps": 1e-05,
+    "post_norm_eps": 1e-08,
+    "qk_scale_factor": 3.87,
+    "output_multiplier": 0.19611613513818404,
+    "final_logit_softcapping": 20.0,
+    "sliding_window": 3,
+    "vocab_size": 24,
+    "rope_parameters": {
+      "rope_type": "default",
+      "rope_theta": 10000.0
+    },
+    "layer_rope_theta": [
+      10000.0,
+      0,
+      10000.0,
+      0
+    ],
+    "layer_types": [
+      "sliding_attention",
+      "full_attention",
+      "sliding_attention",
+      "full_attention"
+    ]
+  },
+  "vision_config": {
+    "model_type": "muse_glimmer_vision",
+    "hidden_size": 16,
+    "intermediate_size": 24,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 2,
+    "patch_size": 2,
+    "patch_temporal": 2,
+    "merge_size": 2,
+    "pos_emb_height": 2,
+    "pos_emb_width": 2,
+    "hidden_act": "gelu",
+    "layer_norm_eps": 1e-05,
+    "rms_norm_eps": 1e-05,
+    "rope_parameters": {
+      "rope_theta": 10000.0
+    },
+    "use_ij_pos_encoding": true,
+    "layer_types": [
+      "window_attention",
+      "full_attention"
+    ]
+  },
+  "out_hidden_size": 64,
+  "projector_hidden_size": 20,
+  "projector_hidden_act": "gelu",
+  "image_token_id": 20,
+  "image_start_token_id": 21,
+  "image_end_token_id": 22,
+  "eos_token_id": 23
+}

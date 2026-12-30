@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#include <tuple>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/wait.h>
@@ -119,6 +120,84 @@ TEST_F(ConfigTest, LoadsGemmaManifest) {
     gemma["tokenizer_file"] = "../outside";
     write(directory / "invalid-gemma.json", YAML::Dump(gemma));
     EXPECT_FALSE(kidi::checkpoint::load_config(directory / "invalid-gemma.json"));
+}
+
+TEST_F(ConfigTest, VisionTokenizerMarkersComeFromPackageMetadata) {
+    write_hub_files(true);
+    for (const auto& [type, placeholder, prefix, suffix] :
+         {std::tuple{"gemma4", "<|image|>", "<|image>", "<image|>"},
+          std::tuple{"gemma4_text", "<|image|>", "<|image>", "<image|>"},
+          std::tuple{"inkling2_loop", "<|unused_200054|>", "", ""}, std::tuple{"qwen3_5", "<|image_pad|>", "", ""},
+          std::tuple{"qwen3_5_text", "<|image_pad|>", "", ""},
+          std::tuple{"muse_glimmer", "<|patch|>", "<|image_start|>", "<|image_end|>"},
+          std::tuple{"muse_glimmer_text", "<|patch|>", "<|image_start|>", "<|image_end|>"}}) {
+        YAML::Node config;
+        config["model_type"] = type;
+        config["vision_config"]["hidden_size"] = 16;
+        write(directory / "config.json", YAML::Dump(config));
+        auto loaded = kidi::checkpoint::load_config(directory);
+        ASSERT_TRUE(loaded) << loaded.error().message;
+        const auto markers = (*loaded)["vision"]["tokenizer"];
+        EXPECT_EQ(markers["placeholder"].as<std::string>(), placeholder);
+        EXPECT_EQ(markers["prefix"].as<std::string>(), prefix);
+        EXPECT_EQ(markers["suffix"].as<std::string>(), suffix);
+        config["vision_config"]["tokenizer"]["placeholder"] = "<custom>";
+        write(directory / "config.json", YAML::Dump(config));
+        loaded = kidi::checkpoint::load_config(directory);
+        ASSERT_TRUE(loaded) << loaded.error().message;
+        EXPECT_EQ((*loaded)["vision"]["tokenizer"]["placeholder"].as<std::string>(), "<custom>");
+    }
+    YAML::Node text_only;
+    text_only["model_type"] = "qwen3_5";
+    text_only["vision_config"] = YAML::Node(YAML::NodeType::Null);
+    write(directory / "config.json", YAML::Dump(text_only));
+    const auto loaded = kidi::checkpoint::load_config(directory);
+    ASSERT_TRUE(loaded) << loaded.error().message;
+    EXPECT_FALSE((*loaded)["vision"]);
+}
+
+TEST_F(ConfigTest, TextAliasesShareCanonicalPackageAndModelLayouts) {
+    write_hub_files(true);
+    for (const auto& [canonical, alias] : {std::pair{"gemma4", "gemma4_text"}, std::pair{"qwen3_5", "qwen3_5_text"},
+                                           std::pair{"muse_glimmer", "muse_glimmer_text"}}) {
+        SCOPED_TRACE(alias);
+        YAML::Node canonical_document;
+        canonical_document["model_type"] = canonical;
+        const auto canonical_files = kidi::checkpoint::hub_files(canonical_document, true);
+        ASSERT_TRUE(canonical_files) << canonical_files.error().message;
+        for (const auto* layout : {"flat", "wrapped", "nested"}) {
+            SCOPED_TRACE(layout);
+            YAML::Node document;
+            document["model_type"] = alias;
+            YAML::Node model;
+            model["model_type"] = alias;
+            model["hidden_size"] = 16;
+            if (std::string_view(layout) == "flat") {
+                document["hidden_size"] = 16;
+            } else if (std::string_view(layout) == "wrapped") {
+                document["model"] = model;
+            } else {
+                document["text_config"] = model;
+            }
+            if (std::string_view(canonical) == "muse_glimmer") {
+                document["vision_config"]["hidden_size"] = 8;
+                document["out_hidden_size"] = 32;
+            }
+            const auto alias_files = kidi::checkpoint::hub_files(document, true);
+            ASSERT_TRUE(alias_files) << alias_files.error().message;
+            EXPECT_EQ(*alias_files, *canonical_files);
+            write(directory / "config.json", YAML::Dump(document));
+            const auto loaded = kidi::checkpoint::load_config(directory);
+            ASSERT_TRUE(loaded) << loaded.error().message;
+            EXPECT_EQ((*loaded)["model"]["type"].as<std::string>(), canonical);
+            EXPECT_EQ((*loaded)["model"]["model_type"].as<std::string>(), alias);
+            EXPECT_EQ((*loaded)["model"]["hidden_size"].as<int>(), 16);
+            if (std::string_view(canonical) == "muse_glimmer") {
+                EXPECT_EQ((*loaded)["vision"]["text_hidden_size"].as<int>(), 16);
+                EXPECT_EQ((*loaded)["vision"]["out_hidden_size"].as<int>(), 32);
+            }
+        }
+    }
 }
 
 TEST_F(ConfigTest, LoadsOmniVoiceManifest) {

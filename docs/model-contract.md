@@ -50,6 +50,7 @@ Every model directory (local or `<hub_cache>/<owner>/<repo>/`) stores `config.js
 |---|---|---|---|---|
 | `TEXT_GENERATION` | `gemma4` (HF `gemma4` or `gemma4_text`) | `Gemma4Impl` (+ optional `Gemma4VisionImpl`, `Gemma4AssistantImpl`) | `config.json`, `model.safetensors`, `tokenizer.json`, optional `lm_head.hnsw` | `kv_proj`, `gate_up_proj` (`q_proj` separate for QAT scales & shared KV) |
 | `TEXT_GENERATION` | `qwen3_5` (HF `qwen3_5` or `qwen3_5_text`) | `Qwen3_5Impl` (CPU, CUDA, Metal; hybrid Gated DeltaNet + gated full attention, M-RoPE) + optional `Qwen3_5VisionImpl` (images) | `config.json`, `model.safetensors` or `model.safetensors.index.json` + shards, `tokenizer.json`, `tokenizer_config.json` | `in_proj` (GDN qkv/z/b/a), `qkv_proj`, `gate_up_proj` |
+| `TEXT_GENERATION` | `muse_glimmer` (HF `muse_glimmer` or `muse_glimmer_text`) | `MuseGlimmerImpl` + optional `MuseGlimmerVisionImpl` (images) | `config.json`, `model.safetensors.index.json` + shards, `tokenizer.json`, `tokenizer_config.json` | `qkv_proj`, `gate_up_proj` |
 | *(Backbone LLM)* | `qwen3` | `Qwen3Impl` | Embedded under `llm_config` or standalone `config.json` + `model.safetensors` | `qkv_proj`, `gate_up_proj` |
 | `TRANSLATION` | `rtg_transformer_nmt` | `TransformerImpl` | `config.json`, `model.safetensors`, `tokenizer.src.json`, `tokenizer.tgt.json` | `qkv` (self-attn), `source` (`kv` cross-attn) |
 | `SPEECH_RECOGNITION` | `whisper` | `WhisperImpl` | `config.json`, `model.safetensors` (or GGML `.bin`), `tokenizer.json`, `preprocessor_config.json`, `generation_config.json` | `qkv_proj` (self-attn), `kv_proj` (cross-attn) |
@@ -57,6 +58,16 @@ Every model directory (local or `<hub_cache>/<owner>/<repo>/`) stores `config.js
 | `TTS` | `kokoro` | `KokoroImpl` | `config.json`, `model.safetensors`, `lexicon-us.tsv` | Conv / LSTM / AdaIN blocks |
 
 `checkpoint::load_config(directory)` reads `config.json`, normalizes Hugging Face `model_type` / `architectures` into `config["model"]["type"]`, and resolves companion file paths (`weights_file`, `tokenizer_file`, etc.).
+Hugging Face `_text` names are aliases of their canonical package; `text_config`, a wrapped `model`, and flat model
+configs are accepted without duplicating package metadata.
+Vision packages also supply `vision.tokenizer` marker metadata (`placeholder`, `prefix`, `suffix`). Tokenizers++
+expands those markers and returns exact soft-token spans; Kidi owns image decoding, vision encoding, and cache identity.
+
+`CausalLanguageModel` takes `CausalModelConfig` for hidden size, effective vocabulary size, maximum positions, and
+state recycling. Its public `set_checkpoint(weights, RuntimeQuantization)` delegates to `load_checkpoint`; the
+default maps and loads registered parameters, and rejects nonzero weight packing unless the model overrides that hook.
+The one-argument form selects checkpoint precision. KV-cache precision selection is shared; each model still decides
+which storage dtypes it supports.
 
 Qwen3 and Qwen3.5 share dimension parsing/validation, projection mapping rules, and device-targeted rotary
 tables through `model/qwen_utils.h`, with common layer dimensions in `layers/qwen3.h`. Their attention and
@@ -67,6 +78,13 @@ checkpoint has a vision encoder but no native audio encoder. Image soft tokens u
 (`qwen_mrope_positions`/`qwen_mrope_tables`); a request's `image_tokens` (default 280) caps the resized image at
 `image_tokens * 32 * 32` pixels, a tighter bound than Transformers' 16.7M-pixel default. The 65,536-pixel minimum
 is a target, but the token cap takes priority when the budget is small or rounding prevents satisfying both.
+
+Muse Glimmer 1.5 uses gated attention, scaleless Q/K RMS normalization, centered layer norms, and per-layer rotary
+theta (zero means NoPE). The BF16 checkpoint is loaded directly; `--precision q4` or `--precision q8` packs
+projections and the output head at runtime. Q8 reads raw projections in bounded 4096-row chunks, packs on CUDA,
+and also packs token embeddings; it does not retain the full fused BF16 checkpoint in host memory. To create a
+persistent W8A16 checkpoint for vLLM, run `tools/converters/muse_glimmer_int8.py SOURCE DESTINATION --device cuda:0`.
+Images use the perception tower and projector; video input is not exposed by Kidi's current generation interface.
 
 For Qwen3.5 CPU inference, `--precision q8` or `--precision q4` quantizes projections and the output head
 in memory at load time, using the configured worker pool. These explicit low-bit modes use packed operators
@@ -278,7 +296,12 @@ How concrete models load checkpoints using `Model`:
 
 ### 6.4 `ModalityEncoder` / `VisionModel` (`VISION_ENCODER`)
 
-`ModalityEncoder : public Model` defines `output_dim()` and `set_precision(...)`; `VisionModel` adds `encode_image(const image::Gemma4Image&) -> Result<tensor::Tensor>`.
+`ModalityEncoder : public Model` defines `output_dim()` and `set_precision(...)`. `VisionModel` stores the output
+width supplied by each implementation and adds `encode_image(encoded bytes, ImageRequest) -> Result<EmbeddingSpan>`.
+`CausalLanguageModel` owns the optional vision component. The registry binds a family descriptor when the checkpoint
+declares vision; the model loads its weights, counts image tokens without running the tower, and releases its workspaces.
+An absent or null vision config is text-only; declared but invalid or incomplete vision is a load error. Gemma 4's
+token budget is rounded to whole 48-pixel blocks; token counting returns the actual pooled count.
 
 ### 6.5 `SpeechSynthesisModel` (`SPEECH_SYNTHESIS`)
 
@@ -296,6 +319,7 @@ namespace kidi::model {
 struct CreateOptions {
     tensor::Device device = tensor::Device::cpu();
     std::optional<tensor::DType> parameter_dtype;
+    YAML::Node vision_config;
 };
 
 struct Descriptor {
@@ -304,6 +328,7 @@ struct Descriptor {
     ModelKind kind;
     auto (*validate_config)(const YAML::Node& config) -> Result<void>;
     auto (*create)(const YAML::Node& config) -> Result<std::shared_ptr<Model>> = nullptr;
+    const VisionDescriptor* vision = nullptr;
 };
 
 auto validate_model_config(const YAML::Node& config) -> Result<void>;
