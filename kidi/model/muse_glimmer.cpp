@@ -1,11 +1,12 @@
 #include "kidi/model/muse_glimmer.h"
 
+#include "kidi/checkpoint/quantization.h"
 #include "kidi/model/qwen_utils.h"
 #include "kidi/ops/quantization.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
-#include <cstring>
 #include <numeric>
 
 namespace kidi::model {
@@ -16,60 +17,6 @@ using tensor::Tensor;
 namespace {
 auto scalar(float value, tensor::Device device) -> Tensor {
     return require(Tensor::from_host({}, std::span<const float>(&value, 1), device));
-}
-
-auto raw_name(const checkpoint::Weights& weights, std::string name) -> std::string {
-    if (weights.contains(name)) return name;
-    if (name.starts_with("model.language_model.")) {
-        auto legacy = "model." + name.substr(std::string_view("model.language_model.").size());
-        if (weights.contains(legacy)) return legacy;
-    }
-    throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "missing Muse Glimmer checkpoint tensor: " + name});
-}
-
-auto projection_sources(const std::string& name) -> std::vector<std::string> {
-    if (name == "lm_head") return {"lm_head.weight"};
-    if (name == "layers") return {};
-    const auto prefix = std::string("model.language_model.");
-    const auto parent = name.substr(0, name.find_last_of('.') + 1);
-    if (name.ends_with(".qkv_proj"))
-        return {prefix + parent + "self_attn.q_proj.weight", prefix + parent + "self_attn.k_proj.weight",
-                prefix + parent + "self_attn.v_proj.weight"};
-    if (name.ends_with(".gate_up_proj"))
-        return {prefix + parent + "gate_proj.weight", prefix + parent + "up_proj.weight"};
-    if (name.ends_with(".gate_proj") || name.ends_with(".o_proj"))
-        return {prefix + parent + "self_attn." + name.substr(name.find_last_of('.') + 1) + ".weight"};
-    return {prefix + name + ".weight"};
-}
-
-auto packed_rows(ops::Context& context, const checkpoint::Weights& weights, const std::vector<std::string>& sources,
-                 const core::ParameterSpec& slot) -> ops::PackedWeight {
-    const auto rows = slot.shape[0], width = slot.shape[1];
-    const auto device = context.device();
-    auto values = require(Tensor::empty({rows, width}, DType::U8, device));
-    auto scales = require(Tensor::empty({rows, 1}, DType::F32, device));
-    constexpr std::int64_t CHUNK = 4096;
-    std::int64_t offset = 0;
-    for (const auto& source : sources) {
-        const auto name = raw_name(weights, source);
-        auto raw = require(weights.tensor(name));
-        if (offset > rows || raw.dimensions() != 2 || raw.size(1) != static_cast<std::size_t>(width) ||
-            raw.size(0) > static_cast<std::size_t>(rows - offset))
-            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Muse Glimmer projection geometry mismatch: " + name});
-        const auto count = static_cast<std::int64_t>(raw.size(0));
-        for (std::int64_t start = 0; start < count; start += CHUNK) {
-            const auto length = std::min(CHUNK, count - start);
-            auto chunk = require(raw.narrow(0, start, length));
-            auto packed = context.pack_linear_weight(chunk, 8, static_cast<std::int32_t>(width));
-            context.copy_slice_(values, packed.values, 0, offset + start);
-            context.copy_slice_(scales, packed.scales, 0, offset + start);
-        }
-        offset += count;
-        raw.release_pages(false);
-    }
-    if (offset != rows)
-        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Muse Glimmer fused projection rows mismatch"});
-    return {std::move(values), std::move(scales), {}, 8, static_cast<std::int32_t>(width)};
 }
 
 KIDI_MODULE(Block);
@@ -123,20 +70,28 @@ public:
         query = context.reshape(query, {batch, tokens, q_width});
         key = context.reshape(key, {batch, tokens, kv_width});
         auto value = context.slice(projected, -1, q_width + kv_width, kv_width);
-        const auto write = [&](Tensor& destination, const Tensor& source) {
-            const auto stored =
-                source.dtype() == destination.dtype() ? source : context.cast(source, destination.dtype());
-            context.copy_slice_(destination, stored, 1, first);
-        };
-        write(cache.key, key);
-        write(cache.value, value);
+        if (cache.key.dtype() == DType::I8) {
+            const auto key_rows = require(key.reshape({tokens, key_heads_, width_}));
+            const auto value_rows = require(value.reshape({tokens, key_heads_, width_}));
+            context.quantize_cache_(cache.key, cache.key_quantization.dynamic_scales, key_rows, positions);
+            context.quantize_cache_(cache.value, cache.value_quantization.dynamic_scales, value_rows, positions);
+        } else {
+            const auto write = [&](Tensor& destination, const Tensor& source) {
+                const auto stored =
+                    source.dtype() == destination.dtype() ? source : context.cast(source, destination.dtype());
+                context.copy_slice_(destination, stored, 1, first);
+            };
+            write(cache.key, key);
+            write(cache.value, value);
+        }
         const auto extent = first + tokens;
         const auto prefix = [&](const Tensor& memory) {
             return require(require(require(memory.select(0, 0)).narrow(0, 0, extent)).reshape({1, extent, kv_width}));
         };
         const auto attended = context.grouped_query_attention_causal(
             query, prefix(cache.key), prefix(cache.value), heads_, key_heads_,
-            require(positions.reshape({1, 1, tokens, 1})), window, 1.F / std::sqrt(static_cast<float>(width_)));
+            require(positions.reshape({1, 1, tokens, 1})), window, 1.F / std::sqrt(static_cast<float>(width_)), 0,
+            cache.key_quantization, cache.value_quantization);
         const auto gate = gate_->forward(context, normalized);
         const auto mixed = output_->forward(context, context.sigmoid_multiply(gate, attended));
         context.add_(input, attention_norm_->forward(context, mixed));
@@ -195,7 +150,9 @@ struct MuseGlimmerImpl::State {
 
 auto MuseGlimmerState::cache_bytes() const noexcept -> std::size_t {
     std::size_t total = 0;
-    for (const auto& cache : caches) total += cache.key.nbytes() + cache.value.nbytes();
+    for (const auto& cache : caches)
+        total += cache.key.nbytes() + cache.value.nbytes() + cache.key_quantization.dynamic_scales.nbytes() +
+                 cache.value_quantization.dynamic_scales.nbytes();
     return total;
 }
 
@@ -279,26 +236,44 @@ auto MuseGlimmerImpl::state_mapping_specs() const -> std::vector<checkpoint::Sta
 auto MuseGlimmerImpl::load_checkpoint(const checkpoint::Weights& weights,
                                       RuntimeQuantization quantization) -> Result<void> {
     try {
+        const auto targets = require(quantization_targets(weights));
+        std::optional<ops::WeightFormat> checkpoint_format;
+        for (const auto& target : targets)
+            if (const auto format = checkpoint::packed_weight_format(weights, target)) {
+                checkpoint_format = format;
+                break;
+            }
+        if (!checkpoint_format && std::ranges::any_of(targets, [&](const auto& target) {
+                return checkpoint::is_packed_weight(weights, target);
+            }))
+            throw ops::Failure({ErrorCode::UNSUPPORTED, "unsupported packed checkpoint format"});
+        const auto format = checkpoint_format.value_or(quantization.format.value_or(ops::WeightFormat::Q8));
+        if (checkpoint_format && quantization.format && *checkpoint_format != *quantization.format)
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "checkpoint and requested quantization formats differ"});
         if ((quantization.weight_bits != 0 && quantization.weight_bits != 4 && quantization.weight_bits != 8) ||
-            quantization.group_size <= 0)
+            quantization.group_size <= 0 || (checkpoint_format && quantization.weight_bits == 4 &&
+                                             *checkpoint_format == ops::WeightFormat::Q8))
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Muse Glimmer runtime quantization"});
-        if (quantization.weight_bits == 8) {
+        if (checkpoint_format || quantization.weight_bits == 8 || quantization.format) {
             const auto specs = parameter_specs();
             for (const auto& [name, slot] : specs) {
                 if (name == "embed_tokens.weight") {
-                    auto packed = packed_rows(impl_->context, weights, {"model.language_model.embed_tokens.weight"}, slot);
-                    impl_->tokens->set_packed_weights(std::move(packed.values), std::move(packed.scales), 8);
-                } else if (name.ends_with("layernorm.weight") || name == "norm.weight") {
-                    const auto raw = raw_name(weights, "model.language_model." + name);
-                    auto value = require(weights.float32_tensor(raw));
-                    if (name.ends_with("layernorm.weight")) {
-                        const auto bytes = require(value.copy_to_host());
-                        std::vector<float> shifted(bytes.size() / sizeof(float));
-                        std::memcpy(shifted.data(), bytes.data(), bytes.size());
-                        for (auto& entry : shifted) entry += 1.F;
-                        value = require(Tensor::from_host({value.shape().begin(), value.shape().end()},
-                                                          std::span<const float>(shifted), value.device()));
+                    if (checkpoint_format || format != ops::WeightFormat::Q8) {
+                        impl_->tokens->clear_packed_weights();
+                        const auto raw = require(checkpoint::resolve_weight_name(
+                            weights, "model.language_model.embed_tokens.weight"));
+                        require(set_state({{name, require(weights.tensor(raw))}}, false));
+                    } else {
+                        const std::array<std::string, 1> sources{require(checkpoint::resolve_weight_name(
+                            weights, "model.language_model.embed_tokens.weight"))};
+                        auto packed = require(checkpoint::load_packed_linear(
+                            impl_->context, weights, sources, slot.shape[0], slot.shape[1], ops::WeightFormat::Q8));
+                        impl_->tokens->set_packed_weights(std::move(packed.values), std::move(packed.scales), 8);
                     }
+                } else if (name.ends_with("layernorm.weight") || name == "norm.weight") {
+                    const auto raw = require(checkpoint::resolve_weight_name(weights, "model.language_model." + name));
+                    auto value = require(weights.float32_tensor(raw));
+                    if (name.ends_with("layernorm.weight")) value = centered_norm_weight(std::move(value), name);
                     require(set_state({{name, std::move(value)}}, false));
                 }
             }
@@ -307,24 +282,34 @@ auto MuseGlimmerImpl::load_checkpoint(const checkpoint::Weights& weights,
                 if (!linear) return;
                 const auto found = specs.find(name + ".weight");
                 if (found == specs.end()) return;
-                auto packed = packed_rows(impl_->context, weights, projection_sources(name), found->second);
+                const auto sources = linear_weight_sources(name, weights);
+                if (format == ops::WeightFormat::NVFP4) {
+                    linear->set_block_scaled_weights(require(checkpoint::load_block_scaled_linear(
+                        impl_->context, weights, sources)));
+                    return;
+                }
+                const auto group =
+                    format == ops::WeightFormat::Q4_ASYM
+                        ? std::gcd(quantization.group_size, static_cast<std::int32_t>(found->second.shape[1]))
+                        : 128;
+                auto packed = require(checkpoint::load_packed_linear(
+                    impl_->context, weights, sources, found->second.shape[0], found->second.shape[1], format, group));
                 linear->set_packed_weights(std::move(packed.values), std::move(packed.scales), packed.bits,
-                                           packed.group_size);
+                                           packed.group_size, std::move(packed.zeros));
             });
             return {};
         }
         impl_->tokens->clear_packed_weights();
+        visit_modules([&](const std::string&, core::Module& module) {
+            if (auto* linear = dynamic_cast<layers::LinearImpl*>(&module)) {
+                linear->clear_block_scaled_weights();
+                linear->clear_packed_weights();
+            }
+        });
         auto state = require(prepare_checkpoint(weights));
         for (auto& [name, value] : state) {
             if (!name.ends_with("layernorm.weight")) continue;
-            if (value.dtype() != DType::F32)
-                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Muse Glimmer norm weights must be F32: " + name});
-            const auto bytes = require(value.copy_to_host());
-            std::vector<float> shifted(bytes.size() / sizeof(float));
-            std::memcpy(shifted.data(), bytes.data(), bytes.size());
-            for (auto& weight : shifted) weight += 1.F;
-            value = require(Tensor::from_host({value.shape().begin(), value.shape().end()},
-                                              std::span<const float>(shifted), value.device()));
+            value = centered_norm_weight(std::move(value), name);
         }
         const auto bits = quantization.weight_bits;
         const bool device_packing = bits && !device().profile().host;
@@ -379,6 +364,15 @@ auto MuseGlimmerImpl::create_state(std::size_t capacity) -> Result<std::unique_p
             auto& cache = state->caches.emplace_back();
             cache.key = require(Tensor::zeros(shape, dtype, device()));
             cache.value = require(Tensor::zeros(shape, dtype, device()));
+            if (dtype == DType::I8) {
+                const auto group = std::gcd(std::int32_t{32}, impl_->width);
+                const std::vector<std::int64_t> scales{static_cast<std::int64_t>(capacity),
+                                                       impl_->key_heads * (impl_->width / group)};
+                cache.key_quantization = {.block_size = static_cast<std::size_t>(group),
+                                          .dynamic_scales = require(Tensor::zeros(scales, DType::F32, device()))};
+                cache.value_quantization = {.block_size = static_cast<std::size_t>(group),
+                                            .dynamic_scales = require(Tensor::zeros(scales, DType::F32, device()))};
+            }
         }
         return std::unique_ptr<LanguageModelState>(std::move(state));
     } catch (const ops::Failure& error) {
@@ -390,6 +384,12 @@ auto MuseGlimmerImpl::kv_cache_dtype(std::size_t capacity) const -> Result<DType
     if (!capacity || capacity > max_positions())
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Muse Glimmer cache capacity"});
     const auto activation = impl_->context.activation_dtype();
+    if (kv_cache_precision() == core::KVCachePrecision::INT8) {
+        if (!impl_->context.supports_causal_positions())
+            return std::unexpected(
+                Error{ErrorCode::UNSUPPORTED, "Muse Glimmer INT8 KV cache requires CPU, CUDA, or Metal"});
+        return DType::I8;
+    }
     if (kv_cache_precision() == core::KVCachePrecision::FP32) {
         if (!device().profile().accepts_cache(activation, DType::F32))
             return std::unexpected(
@@ -403,7 +403,7 @@ auto MuseGlimmerImpl::kv_cache_dtype(std::size_t capacity) const -> Result<DType
         return DType::BF16;
     }
     if (kv_cache_precision() != core::KVCachePrecision::AUTO)
-        return std::unexpected(Error{ErrorCode::UNSUPPORTED, "Muse Glimmer KV caches support FP32 and BF16"});
+        return std::unexpected(Error{ErrorCode::UNSUPPORTED, "Muse Glimmer KV caches support FP32, BF16, and INT8"});
     return impl_->parameter_dtype == DType::BF16 && device().profile().accepts_cache(activation, DType::BF16)
                ? DType::BF16
                : DType::F32;

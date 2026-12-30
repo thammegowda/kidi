@@ -1,4 +1,5 @@
 #include "kidi/inference/generator.h"
+#include "kidi/checkpoint/quantization.h"
 #include "kidi/model/qwen3_5.h"
 #include "kidi/model/qwen3_5_vision.h"
 #include "kidi/tensor/backend.h"
@@ -86,6 +87,32 @@ TEST_F(Qwen3_5Test, PrefillMatchesReference) {
     const auto logits = values_of<float>(require(model->forward(reference.tokens, *state, true)));
     ASSERT_EQ(logits.size(), reference.logits.size()) << "logits must be narrowed to the unpadded vocabulary";
     EXPECT_LT(max_difference(logits, reference.logits), 1e-2F);
+}
+
+TEST_F(Qwen3_5Test, GenericQuantizationTargetsUseCheckpointNames) {
+    const std::filesystem::path directory(KIDI_QWEN3_5_FIXTURE);
+    const auto weights = require(kidi::checkpoint::Weights::load(directory / "model.safetensors"));
+    const auto targets = require(model->quantization_targets(weights));
+    EXPECT_FALSE(targets.empty());
+    EXPECT_TRUE(std::ranges::any_of(targets, [](const auto& name) { return name.ends_with(".q_proj.weight"); }));
+    EXPECT_TRUE(std::ranges::any_of(targets, [](const auto& name) { return name.ends_with(".gate_proj.weight"); }));
+    EXPECT_FALSE(std::ranges::any_of(targets, [](const auto& name) { return name.contains("vision"); }));
+}
+
+TEST_F(Qwen3_5Test, GenericQuantizationExportUsesPortableNames) {
+    const std::filesystem::path directory(KIDI_QWEN3_5_FIXTURE);
+    const auto destination = std::filesystem::temp_directory_path() /
+                             ("kidi-qwen-portable-" + std::to_string(::getpid()));
+    const auto weights = require(kidi::checkpoint::Weights::load(directory / "model.safetensors"));
+    const auto targets = require(model->quantization_targets(weights));
+    require(kidi::checkpoint::export_quantized(directory, destination, weights, targets, {.shard_bytes = 8192}));
+    const auto exported = require(kidi::checkpoint::Weights::load(destination / "model.safetensors.index.json"));
+    EXPECT_TRUE(
+        std::ranges::any_of(exported.names(), [](const auto& name) { return name.ends_with(".weight_packed"); }));
+    EXPECT_FALSE(std::ranges::any_of(exported.names(), [](const auto& name) { return name.starts_with("kidi."); }));
+    const auto config = YAML::LoadFile((destination / "config.json").string());
+    EXPECT_EQ(config["quantization_config"]["quant_method"].as<std::string>(), "compressed-tensors");
+    std::filesystem::remove_all(destination);
 }
 
 TEST_F(Qwen3_5Test, ChunkedPrefillMatchesReference) {

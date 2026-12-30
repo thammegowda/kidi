@@ -1361,6 +1361,7 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
     const uint row = token * geometry.heads + head;
     const int max_key = positions[token] - int(geometry.key_start);
     const uint limit = max_key < 0 ? 0u : min(geometry.extent, uint(max_key) + 1u);
+    const uint first = geometry.window && max_key >= int(geometry.window) ? uint(max_key) - geometry.window + 1u : 0u;
     float peak = -1e30f, total = 0.0f;
     if (width == 256 && geometry.scale_group == 32) {
         const ulong qbase = ulong(row) * 256 + lane;
@@ -1370,7 +1371,7 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
         const float q6 = query[qbase + 192] * geometry.scale, q7 = query[qbase + 224] * geometry.scale;
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
         const uint key_col = key_head * 256 + lane, s_col = key_head * 8;
-        for (uint k = simd; k < limit; k += GROUPS) {
+        for (uint k = first + simd; k < limit; k += GROUPS) {
             const uint slot = geometry.key_start + k;
             const ulong kbase = ulong(slot) * geometry.key_stride + key_col;
             const ulong sbase = ulong(slot) * geometry.scale_stride + s_col;
@@ -1416,7 +1417,7 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
             q[i] = c < width ? query[ulong(row) * width + c] * geometry.scale : 0.0f;
             accumulator[i] = 0.0f;
         }
-        for (uint k = simd; k < limit; k += GROUPS) {
+        for (uint k = first + simd; k < limit; k += GROUPS) {
             const uint slot = geometry.key_start + k;
             float dot = 0.0f;
             for (uint i = 0; i < values; ++i) {

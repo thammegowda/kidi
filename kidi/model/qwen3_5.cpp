@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <numeric>
 #include <utility>
 
@@ -183,14 +182,7 @@ auto Qwen3_5Impl::load_checkpoint(const checkpoint::Weights& weights,
         state.insert_or_assign("lm_head.weight", require(head.narrow(0, 0, vocabulary_size())));
         for (auto& [name, value] : state) {
             if (!zero_centered_norm(name)) continue;
-            if (value.dtype() != DType::F32)
-                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Qwen3.5 norm weights must be F32: " + name});
-            const auto bytes = require(value.copy_to_host());
-            std::vector<float> shifted(bytes.size() / sizeof(float));
-            std::memcpy(shifted.data(), bytes.data(), bytes.size());
-            for (auto& weight : shifted) weight += 1.F;
-            value = require(Tensor::from_host({value.shape().begin(), value.shape().end()},
-                                              std::span<const float>(shifted), value.device()));
+            value = centered_norm_weight(std::move(value), name);
         }
         // Accelerators pack projections straight from the host checkpoint so their full-precision copies never
         // occupy device memory; prefill then runs the packed kernels too.

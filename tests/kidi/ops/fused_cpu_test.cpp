@@ -1,5 +1,6 @@
 #include "kidi/ops/context.h"
 #include "kidi/ops/cpu_kernels.h"
+#include "kidi/layers/linear.h"
 
 #include <algorithm>
 #include <array>
@@ -1045,5 +1046,129 @@ TEST(FusedCpuTest, PackWeight4BitUsesMseClipping) {
     const auto packed = require(ops::pack_weight(make_tensor({ROWS, COLS}, w_data), 4, 128));
     const auto scales = require(std::as_const(packed.scales).data<float>());
     for (std::int64_t r = 0; r < ROWS; ++r) EXPECT_LT(scales[r], 8.F / 7.F);
+}
+
+TEST(FusedCpuTest, AsymmetricInt4UsesMseClippingAndScaledZeros) {
+    using ops::require;
+    constexpr std::int64_t rows = 2, width = 128;
+    std::vector<float> data(static_cast<std::size_t>(rows * width));
+    for (std::int64_t row = 0; row < rows; ++row)
+        for (std::int64_t column = 0; column < width; ++column)
+            data[static_cast<std::size_t>(row * width + column)] =
+                row ? std::sin(static_cast<float>(column) * 0.73F) : 2.F + static_cast<float>(column % 7) * 0.13F;
+    data[0] = 8.F;
+    data[width] = 8.F;
+    const auto packed = require(ops::pack_asymmetric_int4(make_tensor({rows, width}, data), 128));
+    const auto values = require(std::as_const(packed.values).data<std::uint8_t>());
+    const auto scales = require(std::as_const(packed.scales).data<float>());
+    const auto zeros = require(std::as_const(packed.zeros).data<float>());
+    EXPECT_EQ(packed.bits, 4);
+    EXPECT_EQ(packed.group_size, 128);
+    EXPECT_LT(scales[1], 8.F / 15.F);
+    EXPECT_EQ(zeros[0], 8.F * scales[0]);
+    float error = 0.F;
+    for (std::int64_t row = 0; row < rows; ++row)
+        for (std::int64_t column = 0; column < width; ++column) {
+            const auto position = row * width + column;
+            const auto nibble = (values[position / 2] >> ((position % 2) * 4)) & 15U;
+            const int signed_code = nibble < 8 ? static_cast<int>(nibble) : static_cast<int>(nibble) - 16;
+            const auto decoded = signed_code * scales[row] + zeros[row];
+            const auto difference = decoded - data[static_cast<std::size_t>(position)];
+            error += difference * difference;
+        }
+    EXPECT_LT(error, 30.F);
+}
+
+TEST(FusedCpuTest, Nvfp4PacksStandardE2m1AndE4m3) {
+    using ops::require;
+    using tensor::DType;
+    constexpr std::int64_t rows = 2, width = 32;
+    std::vector<float> data(static_cast<std::size_t>(rows * width));
+    for (std::size_t index = 0; index < data.size(); ++index)
+        data[index] = static_cast<float>(static_cast<int>(index % 13) - 6) * 0.37F;
+    const auto packed = require(ops::pack_nvfp4(make_tensor({rows, width}, data)));
+    EXPECT_EQ(packed.format, ops::BlockScaledFormat::NVFP4);
+    EXPECT_EQ(packed.values.dtype(), DType::U8);
+    EXPECT_EQ(packed.scales.dtype(), DType::E4M3);
+    EXPECT_EQ(packed.values.size(1), width / 2);
+    EXPECT_EQ(packed.scales.size(1), width / 16);
+    EXPECT_EQ(packed.global.numel(), 1U);
+    const auto global = require(std::as_const(packed.global).data<float>()).front();
+    EXPECT_GT(global, 0.F);
+    const auto maximum = std::abs(*std::ranges::max_element(
+        data, [](float a, float b) { return std::abs(a) < std::abs(b); }));
+    EXPECT_FLOAT_EQ(global, maximum / (6.F * 448.F));
+    EXPECT_EQ(require(ops::nvfp4_global_scale(make_tensor({rows, width}, std::vector<float>(data.size(), 0.F)))), 1.F);
+}
+
+TEST(FusedCpuTest, NewFormatsRunThroughPackedProjectionBackends) {
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    std::vector devices{tensor::Device::cpu()};
+#if defined(KIDI_HAS_CUDA)
+    if (cuda::available()) devices.push_back(tensor::Device::cuda());
+#endif
+    constexpr std::int64_t rows = 4, width = 32;
+    std::vector<float> weights(static_cast<std::size_t>(rows * width));
+    for (std::size_t index = 0; index < weights.size(); ++index)
+        weights[index] = 1.F + static_cast<float>(index % 11) * 0.17F;
+    const auto raw = make_tensor({rows, width}, weights);
+    const auto asymmetric = require(ops::pack_asymmetric_int4(raw, 32));
+    const auto nvfp4 = require(ops::pack_nvfp4(raw));
+    const std::vector<float> ones(width, 1.F);
+    for (const auto device : devices) {
+        ops::Context context(device);
+        auto input = require(Tensor::from_host({1, 1, width}, std::span<const float>(ones), device));
+        auto a = context.pack_weight_format(raw, ops::WeightFormat::Q4_ASYM, 32).packed.value();
+        auto a_values = std::move(a.values), a_scales = std::move(a.scales), a_zeros = std::move(a.zeros);
+        EXPECT_EQ(require(a_values.copy_to_host()), require(asymmetric.values.copy_to_host()));
+        const auto actual = context.packed_linear(input, a_values, a_scales, 4, 32, 0.F, 0.F, a_zeros);
+        const auto output = require(actual.copy_to_host());
+        const auto* result = reinterpret_cast<const float*>(output.data());
+        for (std::int64_t row = 0; row < rows; ++row) {
+            float expected = 0.F;
+            for (std::int64_t column = 0; column < width; ++column)
+                expected += weights[static_cast<std::size_t>(row * width + column)];
+            EXPECT_NEAR(result[row], expected, 2.F);
+        }
+
+        auto n = context.pack_weight_format(raw, ops::WeightFormat::NVFP4).block.value();
+        auto n_values = std::move(n.values), n_scales = std::move(n.scales), n_global = std::move(n.global);
+        EXPECT_EQ(require(n_values.copy_to_host()), require(nvfp4.values.copy_to_host()));
+        EXPECT_EQ(require(n_scales.copy_to_host()), require(nvfp4.scales.copy_to_host()));
+        const auto nv = context.block_scaled_linear(input, {ops::BlockScaledFormat::NVFP4, n_values, n_scales,
+                                                            n_global, 16});
+        EXPECT_EQ(nv.numel(), rows);
+        const auto nv_bytes = require(nv.copy_to_host());
+        const auto* nv_result = reinterpret_cast<const float*>(nv_bytes.data());
+        for (std::int64_t row = 0; row < rows; ++row) {
+            float expected = 0.F;
+            for (std::int64_t column = 0; column < width; ++column)
+                expected += weights[static_cast<std::size_t>(row * width + column)];
+            EXPECT_NEAR(nv_result[row], expected, 3.F);
+        }
+    }
+}
+
+TEST(FusedCpuTest, Nvfp4LinearConcatenatesIndependentGlobalScales) {
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    constexpr std::int64_t width = 32, rows = 2;
+    std::vector<float> a(static_cast<std::size_t>(rows * width), 1.F);
+    std::vector<float> b(static_cast<std::size_t>(rows * width), 2.F);
+    const auto left = require(ops::pack_nvfp4(make_tensor({rows, width}, a)));
+    const auto right = require(ops::pack_nvfp4(make_tensor({rows, width}, b)));
+    const ModuleScope scope(DType::F32, false, tensor::Device::cpu());
+    layers::Linear linear(width, rows * 2, true, false);
+    linear->set_block_scaled_weights({left, right});
+    ops::Context context;
+    const std::vector<float> ones(width, 1.F);
+    auto input = require(Tensor::from_host({1, 1, width}, std::span<const float>(ones)));
+    const auto output = require(linear->forward(context, input).copy_to_host());
+    const auto* values = reinterpret_cast<const float*>(output.data());
+    EXPECT_NEAR(values[0], 32.F, 1e-3F);
+    EXPECT_NEAR(values[2], 64.F, 1e-3F);
 }
 } // namespace

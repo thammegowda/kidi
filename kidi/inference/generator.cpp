@@ -33,7 +33,8 @@ constexpr std::size_t CPU_PREFILL_BUCKET = 128;
 /// Compute policy after load-time packing: Q4 and Q8 run the native packed kernels, except that CUDA Q8 keeps BF16
 /// activations (W8A16).
 auto runtime_precision(core::InferencePrecision precision, tensor::Device device) -> core::InferencePrecision {
-    if (precision == core::InferencePrecision::Q4 ||
+    if (precision == core::InferencePrecision::Q4 || precision == core::InferencePrecision::Q4_ASYM ||
+        precision == core::InferencePrecision::NVFP4 ||
         (precision == core::InferencePrecision::Q8 && device.kind != tensor::DeviceKind::CUDA))
         return core::InferencePrecision::CHECKPOINT;
     return precision;
@@ -402,14 +403,21 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         const auto model_type = config["model"]["type"].as<std::string>();
         const auto cuda_w8a16 =
             options.device.kind == tensor::DeviceKind::CUDA && options.precision == core::InferencePrecision::Q8;
-        if (options.precision == core::InferencePrecision::Q4 || options.precision == core::InferencePrecision::Q8) {
+        if (options.precision == core::InferencePrecision::Q4 ||
+            options.precision == core::InferencePrecision::Q4_ASYM ||
+            options.precision == core::InferencePrecision::NVFP4 || options.precision == core::InferencePrecision::Q8) {
             // QAT weights keep their trained widths; only CUDA can run trained INT8 layers with BF16 activations.
             if (qat && !cuda_w8a16)
                 return std::unexpected(
                     Error{ErrorCode::UNSUPPORTED, "QAT checkpoints keep their trained precision; use checkpoint"});
-            weight_bits = options.precision == core::InferencePrecision::Q4 ? 4 : (qat ? 0 : 8);
-            group_size = 128;
+            weight_bits = options.precision == core::InferencePrecision::Q8 ? (qat ? 0 : 8) : 4;
+            group_size = options.precision == core::InferencePrecision::NVFP4 ? 16 : 128;
         }
+        const auto format = options.precision == core::InferencePrecision::Q4_ASYM
+                                ? std::optional{ops::WeightFormat::Q4_ASYM}
+                                : options.precision == core::InferencePrecision::NVFP4
+                                      ? std::optional{ops::WeightFormat::NVFP4}
+                                      : std::nullopt;
         const auto precision = runtime_precision(options.precision, options.device);
         if (options.precision == core::InferencePrecision::QAT_FP32 && !qat)
             return std::unexpected(Error{ErrorCode::UNSUPPORTED, "qat-fp32 requires a native QAT checkpoint"});
@@ -515,6 +523,8 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
             config["model"]["unpadded_vocab_size"] = tokenizer.vocabulary_size();
         auto model = require(model::create_model_as<model::CausalLanguageModel>(
             config["model"], {.device = device, .parameter_dtype = dtype, .vision_config = config["vision"]}));
+        if (format && !model->supports_weight_format(*format))
+            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "model does not support the selected weight format"});
         if (auto valid_precision = model->validate_precision(options.precision); !valid_precision)
             return std::unexpected(std::move(valid_precision.error()));
         if (options.prompt_lookup && !model->supports_prompt_lookup())
@@ -534,7 +544,8 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
             if (auto bound = model->set_checkpoint(weights, {.weight_bits = weight_bits,
                                                              .group_size = group_size,
                                                              .packed_prefill = options.packed_prefill,
-                                                             .precision = precision});
+                                                             .precision = precision,
+                                                             .format = format});
                 !bound)
                 return std::unexpected(std::move(bound.error()));
         }

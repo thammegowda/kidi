@@ -169,11 +169,14 @@ auto validate_attention_quantization(const Tensor& key, const tensor::Device& de
     if (quantized && !dynamic_scaled() && !device.profile().int8_cache_tokens)
         throw Failure({ErrorCode::UNSUPPORTED, "INT8 attention caches are unsupported by this backend"});
     if (quantized && dynamic_scaled() && device.kind != tensor::DeviceKind::A_GPU &&
-        device.kind != tensor::DeviceKind::CPU)
-        throw Failure({ErrorCode::UNSUPPORTED, "dynamic INT8 attention caches require CPU or Metal"});
-    if (quantized && dynamic_scaled() && device.kind == tensor::DeviceKind::A_GPU &&
+        device.kind != tensor::DeviceKind::CPU && device.kind != tensor::DeviceKind::CUDA)
+        throw Failure({ErrorCode::UNSUPPORTED, "dynamic INT8 attention caches require CPU, CUDA, or Metal"});
+    if (quantized && dynamic_scaled() && key.size(0) != 1)
+        throw Failure({ErrorCode::INVALID_ARGUMENT, "dynamic INT8 attention caches require one batch"});
+    if (quantized && dynamic_scaled() && device.kind != tensor::DeviceKind::CPU &&
+        key_quantization.dynamic_scales.size(1) &&
         key.size(2) / key_quantization.dynamic_scales.size(1) > 32)
-        throw Failure({ErrorCode::INVALID_ARGUMENT, "Metal INT8 attention supports up to 32 columns/group"});
+        throw Failure({ErrorCode::INVALID_ARGUMENT, "GPU INT8 attention supports up to 32 columns/group"});
     const auto valid_static = [](const BlockwiseQuantization& metadata) {
         return !metadata.dynamic_scales.defined() && metadata.block_size > 0 && !metadata.scales.empty() &&
                metadata.scales.size() == metadata.zero_points.size() &&
@@ -1095,6 +1098,35 @@ auto Context::pack_linear_weight(const Tensor& weight, std::int32_t bits, std::i
     packed.scales = require(packed.scales.to(device()));
     return packed;
 }
+
+auto Context::pack_weight_format(const Tensor& weight, WeightFormat format, std::int32_t group_size,
+                                 std::optional<float> global_scale) -> QuantizedWeight {
+    if (format == WeightFormat::Q8) {
+        if (!weight.defined() || weight.dimensions() != 2 || !weight.size(1))
+            throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid Q8 weight"});
+        return {pack_linear_weight(weight, 8, static_cast<std::int32_t>(weight.size(1))), {}};
+    }
+    if (format == WeightFormat::Q4_ASYM) {
+        if (auto packed = impl_->backend->pack_asymmetric_int4(weight, group_size))
+            return {std::move(*packed), {}};
+        const auto host = weight.is_host_accessible() ? weight : require(weight.to(tensor::Device::cpu()));
+        auto packed = require(pack_asymmetric_int4(host, group_size));
+        packed.values = require(packed.values.to(device()));
+        packed.scales = require(packed.scales.to(device()));
+        packed.zeros = require(packed.zeros.to(device()));
+        return {std::move(packed), {}};
+    }
+    if (global_scale && (!std::isfinite(*global_scale) || *global_scale <= 0.F))
+        throw Failure({ErrorCode::INVALID_ARGUMENT, "NVFP4 global scale must be finite and positive"});
+    const auto host = weight.is_host_accessible() ? weight : require(weight.to(tensor::Device::cpu()));
+    const auto global = global_scale ? *global_scale : require(nvfp4_global_scale(host));
+    if (auto packed = impl_->backend->pack_nvfp4(weight, global)) return {{}, std::move(*packed)};
+    auto packed = require(pack_nvfp4(host, global));
+    packed.values = require(packed.values.to(device()));
+    packed.scales = require(packed.scales.to(device()));
+    packed.global = require(packed.global.to(device()));
+    return {{}, std::move(packed)};
+}
 auto Context::bind_packed_zero(const Tensor& scales, Tensor zeros) -> void {
     if (scales.defined() && zeros.defined()) impl_->packed_zeros[scales.storage_identity()] = std::move(zeros);
 }
@@ -1812,8 +1844,7 @@ auto Context::quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input
                    (scales.dtype() == tensor::DType::F16 || scales.dtype() == tensor::DType::F32))
                 : (scales.dtype() == tensor::DType::F32 && scales.size(1) != 0 && scales.size(1) % input.size(1) == 0 &&
                    cache.size(2) % scales.size(1) == 0 &&
-                   (device().kind == tensor::DeviceKind::A_GPU ? cache.size(2) / scales.size(1) <= 32
-                                                               : cache.size(2) / scales.size(1) == 32)));
+                   cache.size(2) / scales.size(1) <= 32));
         if (!input.dimensions() || input.size(0) == 0 || (!batched && (!valid_cols || !valid_scales)))
             throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid GPU quantized cache update"});
         auto flat = require(input.reshape(
@@ -1906,8 +1937,6 @@ auto Context::grouped_query_attention_causal(const Tensor& query, const Tensor& 
     const std::array<std::int64_t, 7> attributes{
         heads, key_value_heads, key_start, static_cast<std::int64_t>(key.size(1)) - key_start, parity_math, 1, window};
     if (key.dtype() == tensor::DType::I8 && key_quantization.dynamic_scales.defined()) {
-        if (window && device().kind == tensor::DeviceKind::A_GPU)
-            throw Failure({ErrorCode::UNSUPPORTED, "Metal INT8 causal attention has no sliding window"});
         return impl_->run({Operation::ATTENTION, attributes, query.dtype(), scale},
                           {&query, &key, &value, &query_positions, &key_quantization.dynamic_scales,
                            &value_quantization.dynamic_scales});

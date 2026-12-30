@@ -1800,25 +1800,29 @@ __global__ void __launch_bounds__(32)
     }
 }
 
-/// Quantizes rows [tokens, width] to INT8 with one F32 scale per 32 columns (max |x| / 127, rounded to nearest even)
-/// and writes them to cache row `positions[token]`. One warp per 32-column group.
+/// Quantizes rows [tokens, width] to INT8 with one F32 scale per group (max |x| / 127, rounded to nearest even)
+/// and writes them to cache row `positions[token]`. One warp per group (up to 32 columns).
 __global__ void quantize_cache(Launch plan) {
     const auto& cache = plan.inputs[2];
     const auto width = plan.inputs[0].shape[1];
+    const auto groups = plan.inputs[3].rank == 2 ? plan.inputs[3].shape[1] : width / 32;
+    const auto group_width = width / groups;
     const auto group = static_cast<std::int64_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
-    if (group * 32 >= width) return;
+    if (group >= groups) return;
     const int lane = threadIdx.x & 31;
     const auto token = static_cast<std::int64_t>(blockIdx.y);
     const auto row = static_cast<std::int64_t>(static_cast<const int*>(address(plan.inputs[1]))[token]);
-    const float value = read(plan.inputs[0], token * width + group * 32 + lane);
+    const float value = lane < group_width ? read(plan.inputs[0], token * width + group * group_width + lane) : 0.F;
     float maximum = fabsf(value);
     for (int offset = 16; offset > 0; offset >>= 1)
         maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, offset));
     // IEEE division and rounding match the CPU cache quantizer.
     const float scale = maximum > 0 ? __fdiv_rn(maximum, 127.F) : 1.F;
     const float code = fminf(fmaxf(rintf(__fmul_rn(value, __fdiv_rn(1.F, scale))), -127.F), 127.F);
-    request_base<signed char>(cache, token)[row * width + group * 32 + lane] = static_cast<signed char>(code);
-    if (lane == 0) request_base<float>(plan.inputs[3], token)[row * (width / 32) + group] = scale;
+    if (lane < group_width)
+        request_base<signed char>(cache, token)[row * width + group * group_width + lane] =
+            static_cast<signed char>(code);
+    if (lane == 0) request_base<float>(plan.inputs[3], token)[row * groups + group] = scale;
 }
 
 /// Position of query `token`: `start + token`, or the I32 positions operand. Linear caches clamp it to their last row;
@@ -3293,7 +3297,7 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
                 }
                 break;
             }
-            const auto groups = plan.inputs[0].shape[1] / 32;
+            const auto groups = plan.inputs[3].rank == 2 ? plan.inputs[3].shape[1] : plan.inputs[0].shape[1] / 32;
             const dim3 grid(static_cast<unsigned>((groups + 7) / 8), static_cast<unsigned>(plan.inputs[0].shape[0]));
             kernel::quantize_cache<<<grid, 256, 0, stream>>>(plan);
             break;

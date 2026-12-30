@@ -28,6 +28,10 @@ public:
     static auto validate_config(const YAML::Node& config) -> Result<void>;
     static auto create(const YAML::Node& config) -> Result<MuseGlimmer>;
     auto state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> override;
+    auto supports_weight_format(ops::WeightFormat format) const noexcept -> bool override {
+        return format == ops::WeightFormat::Q8 || format == ops::WeightFormat::Q4_ASYM ||
+               format == ops::WeightFormat::NVFP4;
+    }
     auto kv_cache_dtype(std::size_t capacity) const -> Result<tensor::DType> override;
     auto create_state(std::size_t capacity) -> Result<std::unique_ptr<LanguageModelState>> override;
     auto rewind(LanguageModelState& state, std::size_t position) -> Result<void> override;

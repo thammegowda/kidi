@@ -1,9 +1,13 @@
 #include "kidi/model/muse_glimmer.h"
 #include "kidi/model/registry.h"
 #include "kidi/checkpoint/config.h"
+#include "kidi/checkpoint/quantization.h"
 #include "kidi/inference/generator.h"
+#include "kidi/ops/quantization.h"
+#include "kidi/tensor/backend.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -48,6 +52,25 @@ auto base64(std::span<const std::uint8_t> bytes) -> std::string {
         encoded.push_back(index + 2 < bytes.size() ? alphabet[value & 63] : '=');
     }
     return encoded;
+}
+
+auto available(kidi::tensor::Device device) -> bool {
+    const auto backend = kidi::tensor::BackendRegistry::instance().backend(device);
+    return backend && (*backend)->is_available(device) && (*backend)->supports_execution();
+}
+
+auto expect_int8_kv(kidi::model::CausalLanguageModel& model, std::span<const std::int32_t> tokens,
+                    std::span<const float> logits) -> void {
+    model.set_kv_cache_precision(kidi::core::KVCachePrecision::INT8);
+    auto state = require(model.create_state(16));
+    EXPECT_LT(difference(values<float>(require(model.forward(tokens, *state, true))), logits), 0.05F);
+    require(model.rewind(*state, 0));
+    require(model.prefill(tokens.first(3), *state));
+    for (std::size_t index = 3; index < tokens.size(); ++index) {
+        const auto output = values<float>(require(model.forward(tokens.subspan(index, 1), *state)));
+        const auto row = logits.subspan(index * model.vocabulary_size(), model.vocabulary_size());
+        EXPECT_LT(difference(output, row), 0.05F) << index;
+    }
 }
 
 class MuseGlimmerTest : public ::testing::Test {
@@ -130,6 +153,179 @@ TEST_F(MuseGlimmerTest, Int8StreamingPacksEmbeddingsAndFusedProjections) {
     EXPECT_EQ(state.at("layers.0.mlp.gate_up_proj.weight").dtype(), kidi::tensor::DType::U8);
     auto cache = require(model->create_state(16));
     EXPECT_LT(difference(values<float>(require(model->forward(tokens, *cache, true))), logits), 0.02F);
+}
+
+TEST_F(MuseGlimmerTest, Int8KvPrefillDecodeAndRewindMatchReference) {
+    model->set_kv_cache_precision(kidi::core::KVCachePrecision::INT8);
+    EXPECT_EQ(require(model->kv_cache_dtype(16)), kidi::tensor::DType::I8);
+    auto state = require(model->create_state(16));
+    const auto& cache = dynamic_cast<kidi::model::MuseGlimmerState&>(*state);
+    ASSERT_EQ(cache.caches.size(), 4U);
+    EXPECT_EQ(cache.caches[0].key_quantization.block_size, 8U);
+    EXPECT_EQ(cache.caches[0].key_quantization.dynamic_scales.size(0), 16U);
+    EXPECT_EQ(cache.caches[0].key_quantization.dynamic_scales.size(1), 1U);
+    EXPECT_EQ(state->cache_bytes(), 4U * (16U * 8U * 2U + 16U * 4U * 2U));
+    EXPECT_LT(difference(values<float>(require(model->forward(tokens, *state, true))), logits), 0.05F);
+    require(model->rewind(*state, 0));
+    require(model->prefill(std::span(tokens).first(3), *state));
+    for (int pass = 0; pass < 2; ++pass) {
+        for (std::size_t index = 3; index < tokens.size(); ++index) {
+            const auto output = values<float>(require(model->forward(std::span(tokens).subspan(index, 1), *state)));
+            EXPECT_LT(difference(output, row(index)), 0.05F) << index;
+        }
+        require(model->rewind(*state, 3));
+    }
+}
+
+TEST_F(MuseGlimmerTest, PortableQ8CheckpointLoadsExplicitly) {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto root = std::filesystem::temp_directory_path() / ("portable-muse-q8-" + std::to_string(stamp));
+    const auto variant = root / "model-q8";
+    std::filesystem::create_directories(root);
+    const auto source = require(kidi::checkpoint::Weights::load(directory / "model.safetensors"));
+    const auto targets = require(model->quantization_targets(source));
+    EXPECT_NE(std::ranges::find(targets, "model.language_model.layers.0.self_attn.q_proj.weight"), targets.end());
+    EXPECT_EQ(std::ranges::find(targets, "model.language_model.embed_tokens.weight"), targets.end());
+    EXPECT_EQ(std::ranges::find(targets, "model.vision_tower.layers.0.attn.q_proj.weight"), targets.end());
+    require(kidi::checkpoint::export_quantized(directory, variant, source, targets, {.shard_bytes = 8192}));
+    const auto weights = require(kidi::checkpoint::Weights::load(variant / "model.safetensors.index.json"));
+    EXPECT_TRUE(weights.contains("model.language_model.layers.0.self_attn.q_proj.weight_packed"));
+    EXPECT_TRUE(weights.contains("model.language_model.embed_tokens.weight"));
+    EXPECT_EQ(require(weights.tensor("model.language_model.layers.0.self_attn.q_proj.weight_packed")).dtype(),
+              kidi::tensor::DType::I32);
+    EXPECT_EQ(require(weights.tensor("model.language_model.layers.0.self_attn.q_proj.weight_scale")).dtype(),
+              kidi::tensor::DType::F32);
+    EXPECT_FALSE(std::ranges::any_of(weights.names(), [](const auto& name) { return name.starts_with("kidi."); }));
+    const std::string projection = "model.language_model.layers.0.self_attn.q_proj.weight";
+    const auto runtime = require(kidi::ops::pack_rows_int8(require(source.tensor(projection))));
+    const auto portable = require(kidi::checkpoint::packed_int8_rows(weights, projection, 0, runtime.values.size(0)));
+    EXPECT_EQ(values<std::uint8_t>(portable.values), values<std::uint8_t>(runtime.values));
+    EXPECT_EQ(values<float>(portable.scales), values<float>(runtime.scales));
+    if (available(kidi::tensor::Device::cuda())) {
+        kidi::ops::Context cuda(kidi::tensor::Device::cuda());
+        const auto rows = static_cast<std::int64_t>(runtime.values.size(0));
+        const auto width = static_cast<std::int64_t>(runtime.values.size(1));
+        auto codes = require(Tensor::empty({rows, width}, kidi::tensor::DType::U8, cuda.device()));
+        auto scales = require(Tensor::empty({rows, 1}, kidi::tensor::DType::F32, cuda.device()));
+        require(kidi::checkpoint::copy_packed_int8_rows(weights, projection, 0, runtime.values.size(0), codes, scales,
+                                                        0, cuda));
+        EXPECT_EQ(values<std::uint8_t>(codes), values<std::uint8_t>(runtime.values));
+        EXPECT_EQ(values<float>(scales), values<float>(runtime.scales));
+    }
+    EXPECT_FALSE(std::filesystem::exists(variant / "config.json.lock"));
+    require(model->set_checkpoint(weights));
+    EXPECT_EQ(model->state_dict().at("embed_tokens.weight").dtype(), kidi::tensor::DType::F32);
+    auto state = require(model->create_state(16));
+    EXPECT_LT(difference(values<float>(require(model->forward(tokens, *state, true))), logits), 0.03F);
+    auto generator =
+        require(kidi::inference::Generator::load(variant, {.precision = kidi::core::InferencePrecision::Q8}));
+    EXPECT_TRUE(generator.vision_supported());
+    auto explicit_variant = require(kidi::inference::Generator::load(variant, kidi::inference::ModelLoadOptions{}));
+    EXPECT_TRUE(explicit_variant.vision_supported());
+    std::filesystem::remove_all(root);
+}
+
+TEST_F(MuseGlimmerTest, PortableQ4AsymmetricExportMatchesRuntime) {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto destination = std::filesystem::temp_directory_path() / ("muse-q4-asym-" + std::to_string(stamp));
+    const auto source = require(kidi::checkpoint::Weights::load(directory / "model.safetensors"));
+    const auto targets = require(model->quantization_targets(source));
+    require(model->set_checkpoint(source, {.weight_bits = 4, .group_size = 8,
+                                           .format = kidi::ops::WeightFormat::Q4_ASYM}));
+    auto online = require(model->create_state(16));
+    const auto expected = values<float>(require(model->forward(tokens, *online, true)));
+    require(kidi::checkpoint::export_quantized(directory, destination, source, targets,
+                                               {.format = kidi::ops::WeightFormat::Q4_ASYM, .group_size = 8}));
+    const auto weights = require(kidi::checkpoint::Weights::load(destination / "model.safetensors.index.json"));
+    EXPECT_TRUE(weights.contains("model.language_model.layers.0.self_attn.q_proj.weight_zero_point"));
+    EXPECT_EQ(require(weights.tensor("model.language_model.layers.0.self_attn.q_proj.weight_zero_point")).dtype(),
+              kidi::tensor::DType::I32);
+    const auto config = YAML::LoadFile((destination / "config.json").string());
+    EXPECT_FALSE(config["quantization_config"]["config_groups"]["group_0"]["weights"]["symmetric"].as<bool>());
+    require(model->set_checkpoint(weights));
+    auto portable = require(model->create_state(16));
+    EXPECT_LT(difference(values<float>(require(model->forward(tokens, *portable, true))), expected), 1e-3F);
+    std::filesystem::remove_all(destination);
+}
+
+TEST_F(MuseGlimmerTest, Nvfp4ExporterUsesStandardTensors) {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto destination = std::filesystem::temp_directory_path() / ("muse-nvfp4-" + std::to_string(stamp));
+    const auto source = require(kidi::checkpoint::Weights::load(directory / "model.safetensors"));
+    const std::array<std::string, 1> targets{"model.language_model.layers.0.self_attn.q_proj.weight"};
+    require(kidi::checkpoint::export_quantized(directory, destination, source, targets,
+                                               {.format = kidi::ops::WeightFormat::NVFP4}));
+    const auto weights = require(kidi::checkpoint::Weights::load(destination / "model.safetensors.index.json"));
+    EXPECT_EQ(require(weights.tensor(targets[0].substr(0, targets[0].size() - 7) + ".weight_packed")).dtype(),
+              kidi::tensor::DType::U8);
+    EXPECT_EQ(require(weights.tensor(targets[0].substr(0, targets[0].size() - 7) + ".weight_scale")).dtype(),
+              kidi::tensor::DType::E4M3);
+    EXPECT_EQ(require(weights.tensor(targets[0].substr(0, targets[0].size() - 7) + ".weight_global_scale")).dtype(),
+              kidi::tensor::DType::F32);
+    const auto config = YAML::LoadFile((destination / "config.json").string());
+    EXPECT_EQ(config["quantization_config"]["format"].as<std::string>(), "nvfp4-pack-quantized");
+    std::filesystem::remove_all(destination);
+}
+
+TEST_F(MuseGlimmerTest, CudaInt8KvMatchesReference) {
+    const auto device = kidi::tensor::Device::cuda();
+    if (!available(device)) GTEST_SKIP() << "CUDA unavailable";
+    const kidi::ModuleScope scope(kidi::tensor::DType::F32, true, device);
+    auto cuda = require(kidi::model::create_model_as<kidi::model::CausalLanguageModel>(
+        config["model"], {.device = device, .parameter_dtype = kidi::tensor::DType::F32}));
+    require(cuda->set_checkpoint(require(kidi::checkpoint::Weights::load(directory / "model.safetensors"))));
+    expect_int8_kv(*cuda, tokens, logits);
+}
+
+TEST_F(MuseGlimmerTest, MetalInt8KvMatchesReference) {
+    const auto device = kidi::tensor::Device::apple_gpu();
+    if (!available(device)) GTEST_SKIP() << "Metal unavailable";
+    const kidi::ModuleScope scope(kidi::tensor::DType::F32, true, device);
+    auto metal = require(kidi::model::create_model_as<kidi::model::CausalLanguageModel>(
+        config["model"], {.device = device, .parameter_dtype = kidi::tensor::DType::F32}));
+    require(metal->set_checkpoint(require(kidi::checkpoint::Weights::load(directory / "model.safetensors"))));
+    expect_int8_kv(*metal, tokens, logits);
+}
+
+TEST_F(MuseGlimmerTest, CudaInt8KvFlashHead128) {
+    const auto device = kidi::tensor::Device::cuda();
+    if (!available(device)) GTEST_SKIP() << "CUDA unavailable";
+    constexpr std::int64_t heads = 32, key_heads = 2, width = 128, keys = 600;
+    const auto make = [&](std::int64_t rows, std::int64_t columns, float phase) {
+        std::vector<float> data(static_cast<std::size_t>(rows * columns));
+        for (std::size_t index = 0; index < data.size(); ++index)
+            data[index] = std::sin(static_cast<float>(index) * 0.13F + phase);
+        return require(Tensor::from_host({1, rows, columns}, std::span<const float>(data), device));
+    };
+    kidi::ops::Context context(device, false, std::nullopt, kidi::tensor::DType::BF16);
+    auto key = context.cast(make(keys, key_heads * width, 0.2F), kidi::tensor::DType::BF16);
+    auto value = context.cast(make(keys, key_heads * width, 0.7F), kidi::tensor::DType::BF16);
+    auto key_i8 = require(Tensor::zeros({1, keys, key_heads * width}, kidi::tensor::DType::I8, device));
+    auto value_i8 = require(Tensor::zeros({1, keys, key_heads * width}, kidi::tensor::DType::I8, device));
+    auto key_scales = require(Tensor::zeros({keys, key_heads * width / 32}, kidi::tensor::DType::F32, device));
+    auto value_scales = require(Tensor::zeros({keys, key_heads * width / 32}, kidi::tensor::DType::F32, device));
+    std::vector<std::int32_t> positions(static_cast<std::size_t>(keys));
+    for (std::size_t index = 0; index < positions.size(); ++index) positions[index] = static_cast<std::int32_t>(index);
+    auto all_positions = require(Tensor::from_host({keys}, std::span<const std::int32_t>(positions), device));
+    context.quantize_cache_(key_i8, key_scales, require(key.reshape({keys, key_heads, width})), all_positions);
+    context.quantize_cache_(value_i8, value_scales, require(value.reshape({keys, key_heads, width})), all_positions);
+    const kidi::ops::BlockwiseQuantization key_quant{.block_size = 32, .dynamic_scales = key_scales};
+    const kidi::ops::BlockwiseQuantization value_quant{.block_size = 32, .dynamic_scales = value_scales};
+    for (const auto queries : {8, 1}) {
+        auto query = context.cast(make(queries, heads * width, 1.1F), kidi::tensor::DType::BF16);
+        std::vector<std::int32_t> current(static_cast<std::size_t>(queries));
+        for (std::size_t index = 0; index < current.size(); ++index)
+            current[index] = static_cast<std::int32_t>(keys - queries + index);
+        auto pos = require(Tensor::from_host({1, 1, queries, 1}, std::span<const std::int32_t>(current), device));
+        const auto reference = context.grouped_query_attention_causal(query, key, value, heads, key_heads, pos, 4,
+                                                                      1.F / std::sqrt(float(width)));
+        const auto actual = context.grouped_query_attention_causal(query, key_i8, value_i8, heads, key_heads, pos, 4,
+                                                                   1.F / std::sqrt(float(width)), 0, key_quant,
+                                                                   value_quant);
+        EXPECT_LT(difference(values<float>(context.cast(actual, kidi::tensor::DType::F32)),
+                             values<float>(context.cast(reference, kidi::tensor::DType::F32))),
+                  0.02F);
+    }
 }
 
 TEST_F(MuseGlimmerTest, Bf16CheckpointAndCache) {

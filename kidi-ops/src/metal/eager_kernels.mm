@@ -410,7 +410,8 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
                                                u32(inputs[1].size(2)),
                                                u32(inputs[4].size(1)),
                                                u32(inputs[1].size(2) / inputs[4].size(1)),
-                                               epsilon};
+                                               epsilon,
+                                               attributes.size() > 6 ? u32(attributes[6]) : 0u};
             auto accelerated = encode_attention_i8_mpp(batch, geometry, inputs, output);
             if (!accelerated) return std::unexpected(std::move(accelerated.error()));
             if (*accelerated) return {};

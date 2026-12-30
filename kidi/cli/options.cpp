@@ -46,7 +46,8 @@ auto add_quantization_options(ArgumentParser& parser, QuantizationOptions defaul
 
     std::string precision_help =
         "weight and compute policy: checkpoint (stored format), bf16 (reference), q8 (INT8 per channel), "
-        "q4 (INT4 groups of 128), vq3d-compact (Inkling-2 compact VQ/Q4)";
+        "q4 (symmetric INT4 groups of 128), q4-asym (affine INT4 with MSE clipping), nvfp4 (E2M1 groups of 16), "
+        "vq3d-compact (Inkling-2 compact VQ/Q4)";
     if (defaults.allow_auto_precision) precision_help = "auto selects vq3d-compact for Inkling-2 on Metal; " + precision_help;
     if (defaults.allow_qat_oracle) precision_help += ", qat-fp32 (QAT oracle)";
 

@@ -347,7 +347,9 @@ auto supports_mpp() -> bool { return kernel_library(KernelLibrary::MPP).has_valu
 
 auto encode_attention_i8_mpp(CommandBatch& batch, const AttentionI8Geometry& geometry, TensorInputs inputs,
                              Tensor& output) -> Result<bool> {
-    if (!supports_mpp() || geometry.tokens < 16 || geometry.width != 256 || geometry.scale_group != 32) return false;
+    if (!supports_mpp() || geometry.window || geometry.tokens < 16 || geometry.width != 256 ||
+        geometry.scale_group != 32)
+        return false;
     auto pipeline = mpp_pipeline("attention_i8_mpp");
     if (!pipeline) return false;
     auto handle = batch.compute_encoder();

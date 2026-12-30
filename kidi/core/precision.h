@@ -11,10 +11,11 @@ namespace kidi::core {
 
 /// Weight and compute policy. CHECKPOINT runs each layer in its stored format with native kernels; BF16 is the
 /// reference. Q8 packs BF16 weights to per-channel INT8 at load (INT8 experts for Inkling-2; CUDA keeps BF16
-/// activations), and Q4 packs them to INT4 in groups of 128. QAT_FP32 is a developer oracle for QAT checkpoints that
+/// activations), Q4 packs symmetric INT4 in groups of 128, Q4_ASYM packs affine INT4 with MSE clipping, and NVFP4
+/// packs E2M1 with E4M3 group-16 scales. QAT_FP32 is a developer oracle for QAT checkpoints that
 /// dequantizes to FP32 and keeps trained activation rounding; VQ3D_COMPACT stores Inkling-2 looped-core experts as
 /// VQ3D, prelude/tail experts as VQ4D, dense projections/embeddings as Q4-g32-MSE (F16 scales), and routers in BF16.
-KIDI_DEFINE_ENUM(InferencePrecision, CHECKPOINT, BF16, Q8, Q4, QAT_FP32, VQ3D_COMPACT);
+KIDI_DEFINE_ENUM(InferencePrecision, CHECKPOINT, BF16, Q8, Q4, QAT_FP32, VQ3D_COMPACT, Q4_ASYM, NVFP4);
 
 /// Storage policy for language-model keys and values. AUTO picks the model and device default.
 KIDI_DEFINE_ENUM(KVCachePrecision, AUTO, FP32, BF16, INT8, VQ3D, VQ4D);

@@ -1,9 +1,13 @@
 #pragma once
 
+#include <optional>
 #include <string_view>
+#include "kidi/core/enum.h"
 #include "kidi/tensor/tensor.h"
 
 namespace kidi::ops {
+KIDI_DEFINE_ENUM(WeightFormat, Q8, Q4_ASYM, NVFP4);
+
 enum class BlockScaledFormat { NVFP4, MXFP8, INT4, VQ3D, VQ4D };
 /// A composite weight format, not a scalar tensor dtype: packed values, block scales, optional global scale, and
 /// (for VQ3D/VQ4D) the 128x4 F32 codebook loaded from the checkpoint.
@@ -31,11 +35,24 @@ auto vq_codebook_from_checkpoint(BlockScaledFormat format, const tensor::Tensor&
 /// Extracts the compact F32 [128, dim] codebook tensor for saving into a safetensors checkpoint.
 auto vq_codebook_for_checkpoint(BlockScaledFormat format, const tensor::Tensor& padded) -> Result<tensor::Tensor>;
 struct PackedWeight {
+    /// For affine INT4, `zeros` are scaled additive offsets for signed nibble kernels.
     tensor::Tensor values, scales, zeros;
     std::int32_t bits, group_size;
 };
+struct QuantizedWeight {
+    std::optional<PackedWeight> packed;
+    std::optional<BlockScaledWeight> block;
+};
+auto pack_weight_format(const tensor::Tensor& weight, WeightFormat format, std::int32_t group_size = 128,
+                        std::optional<float> global_scale = {})
+    -> Result<QuantizedWeight>;
 auto pack_weight(const tensor::Tensor& weight, std::int32_t bits = 4, std::int32_t group_size = 128)
     -> Result<PackedWeight>;
+/// Affine INT4 (0..15) with MSE clipping; runtime nibbles and zero points are offset by 8 for signed packed kernels.
+auto pack_asymmetric_int4(const tensor::Tensor& weight, std::int32_t group_size = 128) -> Result<PackedWeight>;
+auto nvfp4_global_scale(const tensor::Tensor& weight) -> Result<float>;
+/// E2M1 values (two per U8), E4M3 block scales (group 16), and one F32 global scale per tensor.
+auto pack_nvfp4(const tensor::Tensor& weight, std::optional<float> global_scale = {}) -> Result<BlockScaledWeight>;
 /// Same result as pack_weight(weight, 8, width) for a host matrix, packed in row chunks on the CPU worker pool.
 auto pack_rows_int8(const tensor::Tensor& weight) -> Result<PackedWeight>;
 /// Requantizes checkpoint experts [experts, rows, width] to row-scaled INT8, without expanding the whole bank.

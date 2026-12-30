@@ -29,6 +29,7 @@
 #include "kidi/checkpoint/package.h"
 #include "kidi/checkpoint/config.h"
 #include "kidi/checkpoint/hub.h"
+#include "kidi/checkpoint/quantization.h"
 #include "kidi/checkpoint/weights.h"
 #include "kidi/inference/translator.h"
 #include "kidi/inference/generator.h"
@@ -225,6 +226,58 @@ auto inspect(const std::filesystem::path& directory) -> int {
         if (!backend.storage_available) std::cout << " reason=" << backend.unavailable_reason;
         std::cout << '\n';
     }
+    return 0;
+}
+
+auto export_command(const kidi::cli::Namespace& arguments, const std::filesystem::path& directory) -> int {
+    const auto format = kidi::core::parse_enum<kidi::ops::WeightFormat>(arguments.get<std::string>("precision"));
+    if (!format) {
+        kidi::log::error("unsupported export precision");
+        return 2;
+    }
+    const auto shard_mib = arguments.get<std::size_t>("shard_mib");
+    const auto group = arguments.get<std::int32_t>("group_size");
+    if (arguments.get<std::int64_t>("rows") <= 0 || !shard_mib || group <= 0 || group % 2 ||
+        shard_mib > std::numeric_limits<std::size_t>::max() / (1U << 20)) {
+        kidi::log::error("rows and shard-mib must be positive; group-size must be positive and even");
+        return 2;
+    }
+    const auto device = inference_device(arguments);
+    configure_cpu_threads(arguments.get<std::int32_t>("threads"), device);
+    auto config = kidi::checkpoint::load_config(directory);
+    if (!config) {
+        kidi::log::error("{}", config.error().message);
+        return 1;
+    }
+    auto model = kidi::model::create_model((*config)["model"], {.device = kidi::tensor::Device::cpu()});
+    if (!model) {
+        kidi::log::error("{}", model.error().message);
+        return 1;
+    }
+    auto weights = kidi::checkpoint::Weights::load((*config)["weights_file"].as<std::string>());
+    if (!weights) {
+        kidi::log::error("{}", weights.error().message);
+        return 1;
+    }
+    auto targets = (*model)->quantization_targets(*weights);
+    if (!targets) {
+        kidi::log::error("{}", targets.error().message);
+        return 1;
+    }
+    const auto status = kidi::checkpoint::export_quantized(
+        directory, arguments.get<std::filesystem::path>("output"), *weights, *targets,
+        {.device = device,
+         .format = *format,
+         .group_size = group,
+         .rows = arguments.get<std::int64_t>("rows"),
+         .shard_bytes = shard_mib * (1U << 20),
+         .force = arguments.get<bool>("force")});
+    if (!status) {
+        kidi::log::error("{}", status.error().message);
+        return 1;
+    }
+    kidi::log::info("exported {} {} weights to {}", targets->size(), kidi::ops::to_string(*format),
+                    arguments.get<std::filesystem::path>("output").string());
     return 0;
 }
 
@@ -891,6 +944,19 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
     auto& index_parser = commands.add_parser("index", "build a reusable CPU HNSW index for a model");
     kidi::cli::configure_index_parser(index_parser);
     index_parser.epilog(format_model_examples("chat"));
+    auto& export_parser = commands.add_parser("export", "export portable quantized safetensors");
+    export_parser.description("Streams model linear weights through Kidi's quantizers into compressed-tensors.");
+    export_parser.add_argument("-o", "--output").type<std::filesystem::path>().required().help("destination directory");
+    export_parser.add_argument("-q", "--precision")
+        .default_value(std::string("q8"))
+        .choices(kidi::core::enum_names<kidi::ops::WeightFormat>());
+    export_parser.add_argument("--group-size").dest("group_size").type<std::int32_t>().default_value<std::int32_t>(128)
+        .help("asymmetric INT4 group size; NVFP4 uses 16");
+    export_parser.add_argument("--rows").type<std::int64_t>().default_value<std::int64_t>(4096);
+    export_parser.add_argument("--shard-mib").dest("shard_mib").type<std::size_t>().default_value<std::size_t>(512);
+    export_parser.add_argument("--force").action(kidi::cli::Action::STORE_TRUE).help("replace an existing directory");
+    kidi::cli::add_model_options(export_parser);
+    kidi::cli::add_runtime_options(export_parser, {.include_profile = false});
     auto& translate_parser = commands.add_parser("translate", "translate one Moses-tokenized line per input line");
     translate_parser.description("Translate with an RTG model. Output preserves input order.");
     translate_parser.epilog(format_model_examples("translation"));
@@ -1062,6 +1128,7 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
             return status;
         if (command == "index") return kidi::cli::index_command(arguments, directory);
         if (command == "inspect") return inspect(directory);
+        if (command == "export") return export_command(arguments, directory);
         if (command == "translate") return translate_command(arguments, directory);
         if (command == "generate") return generate_command(arguments, directory);
         if (command == "serve") return serve_command(arguments, directory);

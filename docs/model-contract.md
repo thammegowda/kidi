@@ -82,8 +82,16 @@ is a target, but the token cap takes priority when the budget is small or roundi
 Muse Glimmer 1.5 uses gated attention, scaleless Q/K RMS normalization, centered layer norms, and per-layer rotary
 theta (zero means NoPE). The BF16 checkpoint is loaded directly; `--precision q4` or `--precision q8` packs
 projections and the output head at runtime. Q8 reads raw projections in bounded 4096-row chunks, packs on CUDA,
-and also packs token embeddings; it does not retain the full fused BF16 checkpoint in host memory. To create a
-persistent W8A16 checkpoint for vLLM, run `tools/converters/muse_glimmer_int8.py SOURCE DESTINATION --device cuda:0`.
+and also packs token embeddings; it does not retain the full fused BF16 checkpoint in host memory. Export portable
+row-wise Q8 with `kidi export -m MODEL -o DESTINATION --precision q8 --backend cuda:0`. It uses the same runtime
+packer and standard compressed-tensors `pack-quantized` safetensors: `weight_packed`, `weight_scale`, `weight_shape`.
+Embeddings and vision stay in their source precision, matching vLLM's W8A16 checkpoint convention. Pass the exported
+model directory or Hub ID directly to load it; Kidi does not guess a sibling checkpoint name.
+`kidi export` also supports `--precision q4-asym` (affine INT4 with MSE clipping and packed `weight_zero_point`)
+and `--precision nvfp4` (`nvfp4-pack-quantized`, E2M1 values, E4M3 group-16 scales, and F32 `weight_global_scale`).
+The same format packers are used by Muse inference when selected with `--precision q4-asym` or `--precision nvfp4`.
+`--kv-cache-precision int8` enables dynamic group-scaled INT8 KV caches on CPU, CUDA, and Metal, including
+sliding-window layers.
 Images use the perception tower and projector; video input is not exposed by Kidi's current generation interface.
 Its chat template advertises `<atem:function_calls>` tool calls; Kidi parses them into OpenAI `tool_calls`.
 Assistant response parsing uses a fixed streaming core and explicit format registry in `kidi/text/tool/`;

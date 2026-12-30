@@ -250,7 +250,7 @@ __global__ void quantized_matrix(Launch plan, const signed char* quantized, cons
     const auto groups = width / group;
     float result = 0;
     for (std::int64_t block = 0; block < groups; ++block) {
-        int sum = 0;
+        int sum = 0, activation_sum = 0;
         for (std::int64_t slot = 0; slot < group; ++slot) {
             const auto contraction = block * group + slot;
             int weight;
@@ -263,9 +263,13 @@ __global__ void quantized_matrix(Launch plan, const signed char* quantized, cons
                 weight = static_cast<const signed char*>(
                     plan.inputs[1]
                         .data)[plan.attributes[0] ? column * width + contraction : contraction * columns + column];
-            sum += (static_cast<int>(quantized[row * width + contraction]) - zeros[row]) * weight;
+            const int activation = static_cast<int>(quantized[row * width + contraction]) - zeros[row];
+            activation_sum += activation;
+            sum += activation * weight;
         }
         result += static_cast<float>(sum) * scales[row] * read(plan.inputs[2], column * groups + block);
+        if (packed && plan.count == 4)
+            result += static_cast<float>(activation_sum) * scales[row] * read(plan.inputs[3], column * groups + block);
     }
     if (!packed) result += read(plan.inputs[3], column);
     if (packed && plan.attribute_count > 2) {

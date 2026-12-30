@@ -146,12 +146,13 @@ __global__ void __launch_bounds__(kThreads)
     const std::int64_t k_batch = args.key.shape[0] == 1 ? 0 : batch;
     const std::int64_t v_batch = args.value.shape[0] == 1 ? 0 : batch;
     const std::int64_t kv_stride = args.key_heads * HeadDim;
-    const auto* k_base = k_ptr + (k_batch * args.key.shape[1] + (HasRelative ? 0 : args.key_offset)) * kv_stride +
-                         static_cast<std::int64_t>(key_head) * HeadDim;
-    const auto* v_base = v_ptr + (v_batch * args.value.shape[1] + (HasRelative ? 0 : args.key_offset)) * kv_stride +
-                         static_cast<std::int64_t>(key_head) * HeadDim;
+    const bool int8 = args.key.type == static_cast<int>(Type::I8);
+    const auto k_start = k_batch * args.key.shape[1] + (HasRelative || int8 ? 0 : args.key_offset);
+    const auto v_start = v_batch * args.value.shape[1] + (HasRelative || int8 ? 0 : args.key_offset);
+    const auto head_start = int8 ? 0 : static_cast<std::int64_t>(key_head) * HeadDim;
+    const auto* k_base = k_ptr + k_start * kv_stride + head_start;
+    const auto* v_base = v_ptr + v_start * kv_stride + head_start;
     // INT8 caches (one batch) convert to BF16 as tiles load.
-    const bool int8 = HasRelative && args.key.type == static_cast<int>(Type::I8);
     const auto* k_codes = static_cast<const signed char*>(resolve_view(args.key));
     const auto* v_codes = static_cast<const signed char*>(resolve_view(args.value));
     const auto* k_scales = static_cast<const float*>(resolve_view(args.key_scales));
@@ -332,7 +333,8 @@ __global__ void __launch_bounds__(kThreads)
             const bool valid = k_pos < keys;
             auto* destination = kv_smem + row * HeadDim + kv_swizzle_chunk(row, chunk) * 8;
             if (int8)
-                load_int8_chunk(destination, k_codes, k_scales, valid ? key_row(args, k_pos) : 0,
+                load_int8_chunk(destination, k_codes, k_scales,
+                                valid ? key_row(args, k_pos) + (HasRelative ? 0 : args.key_offset) : 0,
                                 head_column + chunk * 8, kv_stride, valid);
             else
                 ptx::cp_async_zfill_16<false>(
@@ -380,7 +382,8 @@ __global__ void __launch_bounds__(kThreads)
             const bool valid = k_pos < keys;
             auto* destination = kv_smem + row * HeadDim + kv_swizzle_chunk(row, chunk) * 8;
             if (int8)
-                load_int8_chunk(destination, v_codes, v_scales, valid ? key_row(args, k_pos) : 0,
+                load_int8_chunk(destination, v_codes, v_scales,
+                                valid ? key_row(args, k_pos) + (HasRelative ? 0 : args.key_offset) : 0,
                                 head_column + chunk * 8, kv_stride, valid);
             else
                 ptx::cp_async_zfill_16<false>(
@@ -611,17 +614,17 @@ __global__ void __launch_bounds__(FaConfig<HeadDim>::Threads)
     auto* o_ptr = static_cast<IO*>(resolve_mut(args.output));
     const std::int64_t q_row_stride = args.heads * HeadDim;
     const std::int64_t kv_stride = args.key_heads * HeadDim;
+    const bool int8 = args.key.type == static_cast<int>(Type::I8);
+    const auto k_start = (args.key.shape[0] == 1 ? 0 : batch) * args.key.shape[1] +
+                         (HasRelative || int8 ? 0 : args.key_offset);
+    const auto v_start = (args.value.shape[0] == 1 ? 0 : batch) * args.value.shape[1] +
+                         (HasRelative || int8 ? 0 : args.key_offset);
+    const auto head_start = int8 ? 0 : static_cast<std::int64_t>(key_head) * HeadDim;
     const auto* k_base =
-        static_cast<const __nv_bfloat16*>(resolve_view(args.key)) +
-        ((args.key.shape[0] == 1 ? 0 : batch) * args.key.shape[1] + (HasRelative ? 0 : args.key_offset)) * kv_stride +
-        static_cast<std::int64_t>(key_head) * HeadDim;
+        static_cast<const __nv_bfloat16*>(resolve_view(args.key)) + k_start * kv_stride + head_start;
     const auto* v_base =
-        static_cast<const __nv_bfloat16*>(resolve_view(args.value)) +
-        ((args.value.shape[0] == 1 ? 0 : batch) * args.value.shape[1] + (HasRelative ? 0 : args.key_offset)) *
-            kv_stride +
-        static_cast<std::int64_t>(key_head) * HeadDim;
+        static_cast<const __nv_bfloat16*>(resolve_view(args.value)) + v_start * kv_stride + head_start;
     // INT8 caches (one batch) convert to BF16 as tiles load.
-    const bool int8 = HasRelative && args.key.type == static_cast<int>(Type::I8);
     const auto* k_codes = static_cast<const signed char*>(resolve_view(args.key));
     const auto* v_codes = static_cast<const signed char*>(resolve_view(args.value));
     const auto* k_scales = static_cast<const float*>(resolve_view(args.key_scales));
@@ -796,7 +799,7 @@ __global__ void __launch_bounds__(FaConfig<HeadDim>::Threads)
                 const int chunk = v % KChunks;
                 const int key = first_key + row;
                 const bool valid = key < keys;
-                const auto cache_row = valid ? key_row(args, key) : 0;
+                const auto cache_row = valid ? key_row(args, key) + (HasRelative ? 0 : args.key_offset) : 0;
                 const int slot = (buffer * Bc + row) * HeadDim + kv_swizzle_chunk(row, chunk) * 8;
                 if (int8) {
                     load_int8_chunk(k_smem + slot, k_codes, k_scales, cache_row, head_column + chunk * 8, kv_stride, valid);
@@ -1129,7 +1132,7 @@ auto flash_attention_bf16(const FlashAttentionArgs& args, cudaStream_t stream) -
         args.heads % args.key_heads != 0)
         return false;
     if (args.key.type == static_cast<int>(Type::I8) &&
-        (args.batches != 1 || !args.has_relative || args.value.type != static_cast<int>(Type::I8) ||
+        (args.batches != 1 || args.value.type != static_cast<int>(Type::I8) ||
          (!args.key_scales.data && !args.key_scales.binding) ||
          (!args.value_scales.data && !args.value_scales.binding)))
         return false;

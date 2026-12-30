@@ -536,8 +536,8 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
                          positions.type != Type::I32 ||
                          positions.elements() != static_cast<std::size_t>(input.shape[0]) || cache.type != Type::I8 ||
                          (cache.rank != 2 && !(cache.rank == 3 && cache.shape[0] == 1)) || width != input.shape[1] ||
-                         width % 32 || scales.type != Type::F32 || scales.rank != 2 || scales.shape[0] != rows ||
-                         scales.shape[1] * 32 != width,
+                         scales.type != Type::F32 || scales.rank != 2 || scales.shape[0] != rows ||
+                         scales.shape[1] <= 0 || width % scales.shape[1] || width / scales.shape[1] > 32,
                      "INT8 cache update");
             }
             output.rank = 1;
@@ -564,12 +564,26 @@ void validate_attention(const Descriptor& descriptor) {
     const std::int64_t heads = count >= 1 ? descriptor.attributes[0] : 0;
     const std::int64_t key_heads = count >= 2 ? descriptor.attributes[1] : heads;
     const std::int64_t offset = count >= 3 ? descriptor.attributes[2] : 0;
-    if (descriptor.input_count > 4 || query.rank != 3 || key.rank != 3 || value.rank != 3 || heads <= 0 ||
+    if (descriptor.input_count > 6 || descriptor.input_count == 5 || query.rank != 3 || key.rank != 3 ||
+        value.rank != 3 || heads <= 0 ||
         key_heads <= 0 || heads % key_heads || query.shape[2] % heads ||
         key.shape[2] != key_heads * (query.shape[2] / heads) ||
         !std::equal(key.shape.begin(), key.shape.begin() + 3, value.shape.begin()) ||
         (key.shape[0] != 1 && key.shape[0] != query.shape[0]))
         throw std::runtime_error("CUDA: invalid attention geometry");
+    if (descriptor.input_count == 6) {
+        const auto& key_scales = descriptor.inputs[4];
+        const auto& value_scales = descriptor.inputs[5];
+        if (key.type != Type::I8 || value.type != Type::I8 || descriptor.inputs[3].type != Type::I32 ||
+            count < 7 || descriptor.attributes[5] != 1 || key_scales.type != Type::F32 ||
+            value_scales.type != Type::F32 || key_scales.rank != 2 || value_scales.rank != 2 ||
+            key_scales.shape[0] < key.shape[1] || value_scales.shape[0] < key.shape[1] ||
+            key_scales.shape[1] <= 0 || key_scales.shape[1] != value_scales.shape[1] ||
+            key.shape[2] % key_scales.shape[1] || key.shape[2] / key_scales.shape[1] > 32)
+            throw std::runtime_error("CUDA: invalid dynamic INT8 attention scales");
+    } else if (key.type == Type::I8 || value.type == Type::I8) {
+        throw std::runtime_error("CUDA: INT8 attention requires dynamic scales");
+    }
     const std::int64_t keys = count >= 4 ? descriptor.attributes[3] : key.shape[1];
     if (offset < 0 || keys < 0 || offset > key.shape[1] || keys > key.shape[1] - offset)
         throw std::runtime_error("CUDA: attention keys exceed the cache");
@@ -1306,14 +1320,15 @@ struct Program::Impl {
                 operation == Op::QUANTIZED_LINEAR || convolution || snake_linear ||
                 (operation == Op::PACKED_LINEAR &&
                  (descriptor.attributes[0] == 2 || descriptor.attributes[0] == 4 || descriptor.attributes[0] == 8) &&
-                 descriptor.attributes[1] == width);
+                 descriptor.attributes[1] == width && descriptor.input_count == 3);
             cudaDeviceProp properties{};
             check(cudaGetDeviceProperties(&properties, device));
             const auto bits = operation == Op::PACKED_LINEAR ? descriptor.attributes[0] : 8;
             vector_projection = !descriptor.reference_projection && properties.major >= 7 &&
                                 (transposed || operation == Op::PACKED_LINEAR) &&
                                 (bits == 2 || bits == 4 || bits == 8) &&
-                                (operation != Op::PACKED_LINEAR || descriptor.attributes[1] == width) && rows > 0 &&
+                                (operation != Op::PACKED_LINEAR ||
+                                 (descriptor.attributes[1] == width && descriptor.input_count == 3)) && rows > 0 &&
                                 rows <= 4 && width > 0 && width <= 65536 && width % (32 / bits) == 0 &&
                                 output_columns > 0 && output_columns <= INT32_MAX &&
                                 prologue == ProjectionPrologue::NONE;
@@ -1380,13 +1395,15 @@ struct Program::Impl {
                 descriptor.output.elements() * ((input.shape[input.rank - 1] + 2047) / 2048) * token_candidate_bytes(),
                 device));
         } else if (operation == Op::ATTENTION) {
-            if ((descriptor.inputs[1].type != Type::F32 && descriptor.inputs[1].type != Type::BF16) ||
+            if ((descriptor.inputs[1].type != Type::F32 && descriptor.inputs[1].type != Type::BF16 &&
+                 descriptor.inputs[1].type != Type::I8) ||
                 descriptor.inputs[2].type != descriptor.inputs[1].type)
                 throw std::runtime_error("CUDA: quantized KV attention not yet supported");
             const auto keys =
                 descriptor.attribute_count >= 4 ? descriptor.attributes[3] : descriptor.inputs[1].shape[1];
             const auto head_width = input.shape[2] / descriptor.attributes[0];
-            if (!descriptor.reference_attention && (input.type == Type::BF16 || input.type == Type::F32) &&
+            if (!descriptor.reference_attention && descriptor.inputs[1].type != Type::I8 &&
+                (input.type == Type::BF16 || input.type == Type::F32) &&
                 (descriptor.inputs[1].type == input.type ||
                  (input.type == Type::F32 && descriptor.inputs[1].type == Type::BF16)) &&
                 descriptor.output.type == input.type &&

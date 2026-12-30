@@ -163,6 +163,8 @@ public:
                                 bool packed_prefill = true, bool eager = false) -> void;
     /// ops::pack_weight with the result on this context's device; packs on the device when the backend can.
     auto pack_linear_weight(const Tensor& weight, std::int32_t bits, std::int32_t group_size) -> PackedWeight;
+    auto pack_weight_format(const Tensor& weight, WeightFormat format, std::int32_t group_size = 128,
+                            std::optional<float> global_scale = {}) -> QuantizedWeight;
     auto bind_packed_zero(const Tensor& scales, Tensor zeros) -> void;
     auto add(const Tensor& left, const Tensor& right) -> Tensor;
     auto add_(Tensor& left, const Tensor& right) -> Tensor&;

@@ -15,6 +15,7 @@ auto validate_qwen_config(const YAML::Node& config) -> Result<void>;
 
 /// Projection mappings after model-specific checkpoint prefixes have been removed.
 auto qwen_projection_mappings(bool quantized) -> std::vector<checkpoint::StateMappingSpec>;
+auto centered_norm_weight(tensor::Tensor value, std::string_view name) -> tensor::Tensor;
 
 struct QwenRotaryTables {
     tensor::Tensor cosine, sine;

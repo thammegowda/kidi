@@ -102,6 +102,7 @@ add_library(kidi
     kidi/checkpoint/ggml/reader.cpp
     kidi/checkpoint/package.cpp
     kidi/checkpoint/prepare.cpp
+    kidi/checkpoint/quantization.cpp
     kidi/checkpoint/weights.cpp
     kidi/core/memory.cpp
     kidi/core/module.cpp

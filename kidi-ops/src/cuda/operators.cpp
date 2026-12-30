@@ -1161,6 +1161,44 @@ public:
         }
         return std::pair{std::move(values), std::move(scales)};
     }
+    auto pack_asymmetric_int4(const Tensor& weight, std::int32_t group)
+        -> std::optional<ops::PackedWeight> override {
+        if (!weight.defined() || weight.dimensions() != 2 || !weight.is_contiguous() || !weight.size(0) ||
+            !weight.size(1) || group <= 0 || group % 2 || weight.size(1) % group ||
+            (weight.dtype() != tensor::DType::F32 && weight.dtype() != tensor::DType::BF16 &&
+             weight.dtype() != tensor::DType::F16))
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid CUDA asymmetric INT4 geometry"});
+        const auto source = weight.device() == device_ ? weight : require(weight.to(device_));
+        const auto rows = static_cast<std::int64_t>(weight.size(0)), width = static_cast<std::int64_t>(weight.size(1));
+        auto values = require(Tensor::empty({rows, width / 2}, tensor::DType::U8, device_));
+        auto scales = require(Tensor::empty({rows, width / group}, tensor::DType::F32, device_));
+        auto zeros = require(Tensor::empty({rows, width / group}, tensor::DType::F32, device_));
+        if (!kidi::cuda::pack_asymmetric_int4(require(buffer_view(source)).data,
+                                              static_cast<kidi::cuda::Type>(weight.dtype()), rows, width, group,
+                                              static_cast<std::uint8_t*>(require(buffer_view(values)).data),
+                                              static_cast<float*>(require(buffer_view(scales)).data),
+                                              static_cast<float*>(require(buffer_view(zeros)).data), device_.index))
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "non-finite asymmetric INT4 weight"});
+        return ops::PackedWeight{std::move(values), std::move(scales), std::move(zeros), 4, group};
+    }
+    auto pack_nvfp4(const Tensor& weight, float global) -> std::optional<ops::BlockScaledWeight> override {
+        if (!weight.defined() || weight.dimensions() != 2 || !weight.is_contiguous() || !weight.size(0) ||
+            !weight.size(1) || weight.size(1) % 16 ||
+            (weight.dtype() != tensor::DType::F32 && weight.dtype() != tensor::DType::BF16 &&
+             weight.dtype() != tensor::DType::F16))
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid CUDA NVFP4 geometry"});
+        const auto source = weight.device() == device_ ? weight : require(weight.to(device_));
+        const auto rows = static_cast<std::int64_t>(weight.size(0)), width = static_cast<std::int64_t>(weight.size(1));
+        auto values = require(Tensor::empty({rows, width / 2}, tensor::DType::U8, device_));
+        auto scales = require(Tensor::empty({rows, width / 16}, tensor::DType::E4M3, device_));
+        auto factor = require(Tensor::from_host({}, std::span<const float>(&global, 1), device_));
+        if (!kidi::cuda::pack_nvfp4(require(buffer_view(source)).data, static_cast<kidi::cuda::Type>(weight.dtype()),
+                                    rows, width, global, static_cast<std::uint8_t*>(require(buffer_view(values)).data),
+                                    static_cast<std::uint8_t*>(require(buffer_view(scales)).data), device_.index))
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "non-finite NVFP4 weight"});
+        return ops::BlockScaledWeight{ops::BlockScaledFormat::NVFP4, std::move(values), std::move(scales),
+                                      std::move(factor), 16};
+    }
     auto copy_slice_(Tensor& destination, const Tensor& source, std::size_t outer, std::size_t source_bytes,
                      std::size_t destination_bytes, std::size_t offset) -> void override {
         if (destination.device() != device_ || source.device() != device_)

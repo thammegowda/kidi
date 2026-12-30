@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 #include "kidi/ops/context.h"
@@ -35,6 +36,17 @@ auto validate_qwen_config(const YAML::Node& config) -> Result<void> {
     } catch (const std::exception& error) {
         return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, error.what()});
     }
+}
+
+auto centered_norm_weight(tensor::Tensor value, std::string_view name) -> tensor::Tensor {
+    if (value.dtype() != tensor::DType::F32)
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "centered norm weights must be F32: " + std::string(name)});
+    const auto bytes = require(value.copy_to_host());
+    std::vector<float> shifted(bytes.size() / sizeof(float));
+    std::memcpy(shifted.data(), bytes.data(), bytes.size());
+    for (auto& entry : shifted) entry += 1.F;
+    return require(tensor::Tensor::from_host({value.shape().begin(), value.shape().end()},
+                                             std::span<const float>(shifted), value.device()));
 }
 
 auto qwen_projection_mappings(bool quantized) -> std::vector<checkpoint::StateMappingSpec> {

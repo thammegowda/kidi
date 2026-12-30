@@ -8,7 +8,9 @@
 #include <vector>
 
 #include "kidi/checkpoint/ggml/dequantize.h"
+#include "kidi/checkpoint/quantization.h"
 #include "kidi/core/memory.h"
+#include "kidi/layers/linear.h"
 #include "kidi/ops/context.h"
 
 namespace kidi::model {
@@ -127,6 +129,61 @@ auto apply_embedding_spans(ops::Context& context, tensor::Tensor& target, std::s
 auto Model::map_checkpoint(const checkpoint::Weights& weights) const -> Result<checkpoint::Weights> {
     const auto specs = state_mapping_specs();
     return weights.mapped(specs);
+}
+
+auto linear_weight_sources(std::string_view name, const checkpoint::Weights& weights) -> std::vector<std::string> {
+    const auto resolve = [&](std::string_view candidate) -> std::string {
+        for (const auto prefix : {"", "model.", "model.language_model."}) {
+            const auto full = std::string(prefix) + std::string(candidate);
+            if (weights.contains(full) || checkpoint::is_packed_weight(weights, full)) return full;
+        }
+        return {};
+    };
+    const auto split = name.find_last_of('.');
+    const auto parent = split == std::string_view::npos ? std::string{} : std::string(name.substr(0, split + 1));
+    const auto leaf = split == std::string_view::npos ? name : name.substr(split + 1);
+    const auto component = [&](std::string_view projection) {
+        auto found = resolve(parent + std::string(projection) + ".weight");
+        if (found.empty() && !parent.ends_with("self_attn.") && !parent.ends_with("mlp."))
+            found = resolve(parent + "self_attn." + std::string(projection) + ".weight");
+        return found;
+    };
+    if (leaf == "qkv_proj") {
+        std::vector<std::string> sources;
+        for (const auto projection : {"q_proj", "k_proj", "v_proj"}) {
+            auto found = component(projection);
+            if (found.empty()) return {};
+            sources.push_back(std::move(found));
+        }
+        return sources;
+    }
+    if (leaf == "gate_up_proj") {
+        std::vector<std::string> sources;
+        for (const auto projection : {"gate_proj", "up_proj"}) {
+            auto found = resolve(parent + std::string(projection) + ".weight");
+            if (found.empty() && !parent.ends_with("mlp."))
+                found = resolve(parent + "mlp." + std::string(projection) + ".weight");
+            if (found.empty()) return {};
+            sources.push_back(std::move(found));
+        }
+        return sources;
+    }
+    auto found = resolve(std::string(name) + ".weight");
+    if (found.empty() && (leaf == "gate_proj" || leaf == "o_proj")) found = component(leaf);
+    return found.empty() ? std::vector<std::string>{} : std::vector<std::string>{std::move(found)};
+}
+
+auto Model::quantization_targets(const checkpoint::Weights& weights) -> Result<std::vector<std::string>> {
+    std::vector<std::string> targets;
+    visit_modules([&](const std::string& name, core::Module& module) {
+        if (!dynamic_cast<layers::LinearImpl*>(&module)) return;
+        auto sources = linear_weight_sources(name, weights);
+        for (auto& source : sources)
+            if (!std::ranges::contains(targets, source)) targets.push_back(std::move(source));
+    });
+    if (targets.empty())
+        return std::unexpected(Error{ErrorCode::UNSUPPORTED, "model has no checkpoint linear weights to quantize"});
+    return targets;
 }
 
 auto Model::prepare_checkpoint(const checkpoint::Weights& weights, StateDict* extras) const -> Result<StateDict> {

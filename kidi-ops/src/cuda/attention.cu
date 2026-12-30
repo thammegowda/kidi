@@ -10,6 +10,16 @@
 namespace kidi::cuda {
 namespace {
 
+__device__ auto read_cache(const Launch& plan, int operand, std::int64_t row, std::int64_t column) -> float {
+    const auto& cache = plan.inputs[operand];
+    const auto value = read(cache, row * cache.shape[2] + column);
+    if (plan.count != 6 || cache.type != static_cast<int>(Type::I8)) return value;
+    const auto& scales = plan.inputs[operand + 3];
+    const auto group_width = cache.shape[2] / scales.shape[1];
+    const auto scale = static_cast<const float*>(address(scales))[row * scales.shape[1] + column / group_width];
+    return value * scale;
+}
+
 __global__ void attention_scores(Launch plan, float* scores, std::int64_t heads, std::int64_t key_heads,
                                  std::int64_t keys) {
     const std::size_t index = blockIdx.x * blockDim.x + threadIdx.x;
@@ -22,12 +32,11 @@ __global__ void attention_scores(Launch plan, float* scores, std::int64_t heads,
     float value = 0;
     for (std::int64_t column = 0; column < width; ++column)
         value += read(plan.inputs[0], (batch * queries + query) * heads * width + head * width + column) *
-                 read(plan.inputs[1], ((plan.inputs[1].shape[0] == 1 ? 0 : batch) * plan.inputs[1].shape[1] + key +
-                                       (plan.attribute_count >= 3 ? plan.attributes[2] : 0)) *
-                                              key_heads * width +
-                                          (head / (heads / key_heads)) * width + column);
+                 read_cache(plan, 1, (plan.inputs[1].shape[0] == 1 ? 0 : batch) * plan.inputs[1].shape[1] + key +
+                                         (plan.attribute_count >= 3 ? plan.attributes[2] : 0),
+                            (head / (heads / key_heads)) * width + column);
     value *= plan.epsilon > 0 ? plan.epsilon : rsqrtf(static_cast<float>(width));
-    if (plan.count == 4) {
+    if (plan.count >= 4) {
         View score_view{};
         score_view.rank = 4;
         score_view.shape[0] = batches;
@@ -58,10 +67,9 @@ __global__ void attention_values(Launch plan, const float* scores, std::int64_t 
     float value = 0;
     for (std::int64_t key = 0; key < keys; ++key)
         value += scores[((batch * heads + head) * queries + query) * keys + key] *
-                 read(plan.inputs[2], ((plan.inputs[2].shape[0] == 1 ? 0 : batch) * plan.inputs[2].shape[1] + key +
-                                       (plan.attribute_count >= 3 ? plan.attributes[2] : 0)) *
-                                              key_heads * width +
-                                          head / (heads / key_heads) * width + column);
+                 read_cache(plan, 2, (plan.inputs[2].shape[0] == 1 ? 0 : batch) * plan.inputs[2].shape[1] + key +
+                                         (plan.attribute_count >= 3 ? plan.attributes[2] : 0),
+                            head / (heads / key_heads) * width + column);
     write(plan.output, index, value);
 }
 
@@ -345,7 +353,9 @@ void dispatch_flash_attention(Launch plan, std::int64_t heads, std::int64_t key_
                          reinterpret_cast<std::uintptr_t>(plan.output.data) % 16 == 0;
     const bool bfloat = plan.inputs[0].type == static_cast<int>(Type::BF16);
     const bool bfloat_cache = plan.inputs[1].type == static_cast<int>(Type::BF16);
+    const bool int8_cache = plan.inputs[1].type == static_cast<int>(Type::I8);
     if (!aligned) {
+        if (int8_cache) throw std::runtime_error("CUDA: unaligned INT8 attention buffers");
         if (keys <= 8192) {
             if (bfloat)
                 run_parallel_attention<__nv_bfloat16, Width>(plan, heads, key_heads, keys, stream);
@@ -361,7 +371,7 @@ void dispatch_flash_attention(Launch plan, std::int64_t heads, std::int64_t key_
     args.query = to_flash_view(plan.inputs[0]);
     args.key = to_flash_view(plan.inputs[1]);
     args.value = to_flash_view(plan.inputs[2]);
-    args.has_mask = plan.count == 4;
+    args.has_mask = plan.count >= 4;
     if (args.has_mask) {
         args.mask = to_flash_view(plan.inputs[3]);
         const auto mask_type = static_cast<Type>(plan.inputs[3].type);
@@ -377,6 +387,10 @@ void dispatch_flash_attention(Launch plan, std::int64_t heads, std::int64_t key_
             throw std::runtime_error("CUDA: unsupported FlashAttention mask dtype");
         args.mask_window = args.mask.type == 3 ? plan.attributes[6] : 0;
     }
+    if (int8_cache) {
+        args.key_scales = to_flash_view(plan.inputs[4]);
+        args.value_scales = to_flash_view(plan.inputs[5]);
+    }
     args.output = to_flash_view(plan.output);
     args.batches = plan.inputs[0].shape[0];
     args.queries = plan.inputs[0].shape[1];
@@ -386,7 +400,8 @@ void dispatch_flash_attention(Launch plan, std::int64_t heads, std::int64_t key_
     args.keys = keys;
     args.head_dim = Width;
     args.scale = plan.epsilon > 0.F ? plan.epsilon : 1.F / std::sqrt(static_cast<float>(Width));
-    const bool launched = bfloat_cache ? flash_attention_bf16(args, stream) : flash_attention_f32(args, stream);
+    const bool launched =
+        bfloat_cache || int8_cache ? flash_attention_bf16(args, stream) : flash_attention_f32(args, stream);
     if (!launched) throw std::runtime_error("CUDA: unsupported FlashAttention launch configuration");
     check(cudaGetLastError());
 }
@@ -413,8 +428,17 @@ auto select_parallel_attention(const Descriptor& descriptor, std::int64_t keys, 
     const auto type = descriptor.inputs[0].type;
     const auto cache_type = descriptor.inputs[1].type;
     const bool mixed = type == Type::F32 && cache_type == Type::BF16;
-    if (descriptor.reference_attention || keys <= 0 || (!mixed && type != cache_type) || type != descriptor.output.type)
+    const bool int8 = cache_type == Type::I8 && descriptor.input_count == 6 &&
+                      (type == Type::BF16 || type == Type::F32);
+    if (descriptor.reference_attention || keys <= 0 || (!mixed && !int8 && type != cache_type) ||
+        type != descriptor.output.type)
         return nullptr;
+    if (int8) {
+        if (descriptor.inputs[1].shape[2] / descriptor.inputs[4].shape[1] == 32 &&
+            dense_device(device).major >= 8 && descriptor.inputs[0].shape[0] == 1)
+            return flash_attention_launcher(width);
+        return nullptr;
+    }
     if (cache_type == Type::BF16 && descriptor.inputs[0].shape[1] > 1 && dense_device(device).major >= 8) {
         if (auto launcher = flash_attention_launcher(width)) return launcher;
     }
