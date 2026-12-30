@@ -232,12 +232,15 @@ auto Inkling2Impl::validate_config(const YAML::Node& config) -> Result<void> {
 }
 
 Inkling2Impl::Inkling2Impl(const YAML::Node& config)
-    : hidden_(config["hidden_size"].as<std::int32_t>()),
+    : CausalLanguageModel(
+          {.hidden_size = config["hidden_size"].as<std::int32_t>(),
+           .vocabulary_size = config["unpadded_vocab_size"].as<std::int32_t>(config["vocab_size"].as<std::int32_t>()),
+           .max_positions = config["model_max_length"].as<std::size_t>(1U << 20),
+           .state_recycling = true}),
       layers_(config["num_hidden_layers"].as<std::int32_t>()),
       heads_(config["num_attention_heads"].as<std::int32_t>()),
       key_heads_(config["num_key_value_heads"].as<std::int32_t>()),
       head_width_(config["head_dim"].as<std::int32_t>()),
-      vocabulary_(config["unpadded_vocab_size"].as<std::int32_t>(config["vocab_size"].as<std::int32_t>())),
       padded_vocabulary_(config["vocab_size"].as<std::int32_t>()),
       experts_(config["n_routed_experts"].as<std::int32_t>()),
       experts_per_token_(config["num_experts_per_tok"].as<std::int32_t>()),
@@ -248,7 +251,6 @@ Inkling2Impl::Inkling2Impl(const YAML::Node& config)
       core_start_(config["loop_config"] ? config["loop_config"]["core_start"].as<std::int32_t>() : layers_),
       core_end_(config["loop_config"] ? config["loop_config"]["core_end"].as<std::int32_t>() : layers_),
       passes_(config["loop_config"] ? config["loop_config"]["num_passes"].as<std::int32_t>() : 0),
-      max_positions_(config["model_max_length"].as<std::size_t>(1U << 20)),
       route_scale_(config["route_scale"].as<float>()),
       gate_cap_(config["mlp_gate_softcap"].as<float>()),
       up_cap_(config["mlp_up_softcap"].as<float>()),
@@ -443,10 +445,6 @@ auto Inkling2Impl::bind_runtime_weights() -> void {
     }
 }
 
-auto Inkling2Impl::set_checkpoint(const checkpoint::Weights& weights) -> Result<void> {
-    return set_checkpoint(weights, {});
-}
-
 auto Inkling2Impl::int8_preparation(const YAML::Node& config) -> Result<checkpoint::Preparation> {
     if (const auto valid = validate_config(config["model"]); !valid) return std::unexpected(valid.error());
     return checkpoint::Preparation{
@@ -545,8 +543,8 @@ auto Inkling2Impl::load_prepared_vq_checkpoint(const checkpoint::Weights& weight
             auto t = require(weights.tensor(name));
             // Stage only the requested rows instead of keeping the full vocabulary resident on Metal.
             if (metal && local_name == "embed.weight") {
-                if (t.dimensions() != 2 || t.size(0) < static_cast<std::size_t>(vocabulary_) ||
-                    t.size(1) != static_cast<std::size_t>(hidden_) || !t.is_host_accessible())
+                if (t.dimensions() != 2 || t.size(0) < static_cast<std::size_t>(vocabulary_size()) ||
+                    t.size(1) != static_cast<std::size_t>(hidden_size()) || !t.is_host_accessible())
                     throw ops::Failure({ErrorCode::INVALID_MANIFEST, "invalid Inkling-2 host embedding matrix"});
                 staged_weights.emplace(local_name, std::move(t));
                 continue;
@@ -763,8 +761,8 @@ auto Inkling2Impl::load_prepared_checkpoint(const checkpoint::Weights& weights) 
                 for (std::size_t projection = 0; projection < 2; ++projection) {
                     const auto prefix = "kidi.cpu.expert." + std::to_string(layer) + "." + std::to_string(expert) +
                                         "." + std::to_string(projection);
-                    auto packed = load_packed(prefix, projection ? hidden_ : 2 * intermediate_,
-                                              projection ? intermediate_ : hidden_);
+                    auto packed = load_packed(prefix, projection ? hidden_size() : 2 * intermediate_,
+                                              projection ? intermediate_ : hidden_size());
                     staged_experts[layer][expert][projection] = {
                         std::move(packed.values), std::move(packed.scales), {}};
                 }
@@ -782,8 +780,8 @@ auto Inkling2Impl::load_prepared_checkpoint(const checkpoint::Weights& weights) 
     }
 }
 
-auto Inkling2Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization)
-    -> Result<void> {
+auto Inkling2Impl::load_checkpoint(const checkpoint::Weights& weights,
+                                   RuntimeQuantization quantization) -> Result<void> {
     try {
         const bool vq = quantization.precision == core::InferencePrecision::VQ3D_COMPACT;
         if ((quantization.weight_bits != 0 && quantization.weight_bits != 8) ||
@@ -823,7 +821,7 @@ auto Inkling2Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQua
             return queue_host(
                 require(Tensor::from_host(std::move(shape), std::span<const float>(values), tensor::Device::cpu())));
         };
-        const auto D = static_cast<std::int64_t>(hidden_);
+        const auto D = static_cast<std::int64_t>(hidden_size());
         // Small tensors that kernels read as FP32, with load-time layout changes.
         const auto convert = [&](const std::string& name, const std::string& stored) {
             auto values = host_floats(weights, name);
@@ -1002,8 +1000,8 @@ auto Inkling2Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQua
                 std::size_t global_index = SIZE_MAX;
                 auto host_global = expert_global_scale(weights, prefix + projection, values);
                 if (!vq && host_global.defined()) global_index = queue_host(host_global);
-                const auto width = index ? intermediate_ : hidden_;
-                const auto rows = index ? hidden_ : 2 * intermediate_;
+                const auto width = index ? intermediate_ : hidden_size();
+                const auto rows = index ? hidden_size() : 2 * intermediate_;
                 const bool nvfp4 = values.dtype() == DType::U8;
                 if (values.dimensions() != 3 || scales.dimensions() != 3 || (!nvfp4 && values.dtype() != DType::E4M3) ||
                     values.size(0) != static_cast<std::size_t>(experts_) ||
@@ -1152,11 +1150,11 @@ auto Inkling2Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQua
 }
 
 auto Inkling2Impl::preparation_ns() const noexcept -> std::uint64_t { return context_->preparation_ns(); }
-auto Inkling2Impl::release_workspaces() -> void {
+auto Inkling2Impl::release_model_workspaces() -> void {
     embed_staging_ = {};
     context_->release_workspaces();
 }
-auto Inkling2Impl::trim_workspaces() -> void {
+auto Inkling2Impl::trim_model_workspaces() -> void {
     context_->synchronize();
     embed_staging_ = {};
     context_->clear_replays();
@@ -1170,7 +1168,7 @@ auto Inkling2Impl::supports_device_tokens() const -> bool {
 }
 
 auto Inkling2Impl::cache_capacities(std::size_t capacity) const -> std::pair<std::size_t, std::size_t> {
-    const auto global = std::min(max_positions_, ((capacity + 255) / 256) * 256);
+    const auto global = std::min(max_positions(), ((capacity + 255) / 256) * 256);
     const auto local_cap = ring_caches(device()) && window_ > 0
                                ? std::min(global, static_cast<std::size_t>(window_) + RING_SPARE_ROWS)
                                : global;
@@ -1179,7 +1177,7 @@ auto Inkling2Impl::cache_capacities(std::size_t capacity) const -> std::pair<std
 
 auto Inkling2Impl::create_state(std::size_t capacity) -> Result<std::unique_ptr<LanguageModelState>> {
     try {
-        if (!capacity || capacity > max_positions_)
+        if (!capacity || capacity > max_positions())
             return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Inkling-2 state capacity"});
         auto state = std::make_unique<Inkling2State>();
         state->capacity = capacity;
@@ -1190,7 +1188,7 @@ auto Inkling2Impl::create_state(std::size_t capacity) -> Result<std::unique_ptr<
             return require(Tensor::zeros(std::move(shape), DType::BF16, device()));
         };
         const auto cache_dtype = require(kv_cache_dtype(capacity));
-        const bool vq3d_cache = cache_dtype == DType::U8 && kv_cache_precision_ == core::KVCachePrecision::VQ3D;
+        const bool vq3d_cache = cache_dtype == DType::U8 && kv_cache_precision() == core::KVCachePrecision::VQ3D;
         const auto cache_width =
             cache_dtype == DType::U8 ? (vq3d_cache ? static_cast<std::int64_t>(key_heads_) * 44 : kv / 4) : kv;
         const auto make_cache = [&](std::size_t cap) {
@@ -1207,8 +1205,8 @@ auto Inkling2Impl::create_state(std::size_t capacity) -> Result<std::unique_ptr<
         for (const auto layer : schedule()) {
             const auto cap = local(layer) ? local_cap : global_cap;
             state->visits.push_back({make_cache(cap), make_cache(cap), zeros({1, CONV_WIDTH, kv}),
-                                     zeros({1, CONV_WIDTH, kv}), zeros({1, CONV_WIDTH, hidden_}),
-                                     zeros({1, CONV_WIDTH, hidden_}), make_scales(cap), make_scales(cap)});
+                                     zeros({1, CONV_WIDTH, kv}), zeros({1, CONV_WIDTH, hidden_size()}),
+                                     zeros({1, CONV_WIDTH, hidden_size()}), make_scales(cap), make_scales(cap)});
         }
         if (draft_head_) allocate_draft_caches(*state, global_cap);
         return state;
@@ -1222,7 +1220,7 @@ auto Inkling2Impl::grow_state(LanguageModelState& base, std::size_t capacity) ->
         return CausalLanguageModel::grow_state(base, capacity);
     auto* state = dynamic_cast<Inkling2State*>(&base);
     if (!state || !state->capacity || state->position > state->capacity || capacity < state->capacity ||
-        capacity > max_positions_)
+        capacity > max_positions())
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Inkling-2 cache growth"});
     if (capacity == state->capacity) return {};
     try {
@@ -1682,8 +1680,8 @@ auto Inkling2Impl::moe_cpu_fused(std::int32_t layer, const Tensor& input, const 
         if (route.empty()) continue;
         const auto& gate_up = experts[e][0];
         const auto& down = experts[e][1];
-        if (!row_int8(gate_up) || !row_int8(down) || gate_up.values.size(1) != hidden_ ||
-            down.values.size(0) != hidden_ || gate_up.values.size(0) != 2 * down.values.size(1))
+        if (!row_int8(gate_up) || !row_int8(down) || gate_up.values.size(1) != hidden_size() ||
+            down.values.size(0) != hidden_size() || gate_up.values.size(0) != 2 * down.values.size(1))
             return std::nullopt;
         intermediate = static_cast<std::int64_t>(down.values.size(1));
         chosen.push_back({reinterpret_cast<const std::int8_t*>(require(gate_up.values.data<std::uint8_t>()).data()),
@@ -1695,12 +1693,12 @@ auto Inkling2Impl::moe_cpu_fused(std::int32_t layer, const Tensor& input, const 
         batch_offset += route.size();
     }
     const auto values = require(context_->cast(input, DType::F32).to(tensor::Device::cpu()));
-    auto result = require(Tensor::empty({T, hidden_}, DType::F32, device()));
+    auto result = require(Tensor::empty({T, hidden_size()}, DType::F32, device()));
     if (T == 1)
-        require(ops::cpu::expert_decode(require(values.data<float>()).data(), chosen, hidden_, intermediate, gate_cap_,
-                                        up_cap_, require(result.data<float>()).data()));
+        require(ops::cpu::expert_decode(require(values.data<float>()).data(), chosen, hidden_size(), intermediate,
+                                        gate_cap_, up_cap_, require(result.data<float>()).data()));
     else
-        require(ops::cpu::expert_prefill(require(values.data<float>()).data(), T, batches, hidden_, intermediate,
+        require(ops::cpu::expert_prefill(require(values.data<float>()).data(), T, batches, hidden_size(), intermediate,
                                          gate_cap_, up_cap_, require(result.data<float>()).data()));
     return context_->cast(result, DType::BF16);
 }
@@ -1713,7 +1711,7 @@ auto Inkling2Impl::moe_per_expert(std::int32_t layer, const Tensor& input, const
     const auto row_weights = require(Tensor::from_host({count}, std::span<const float>(routes.scales), device()));
     const auto indices =
         T == 1 ? Tensor{} : require(Tensor::from_host({count}, std::span<const std::int32_t>(routes.tokens), device()));
-    auto output = T == 1 ? Tensor{} : require(Tensor::zeros({1, T, hidden_}, DType::F32, device()));
+    auto output = T == 1 ? Tensor{} : require(Tensor::zeros({1, T, hidden_size()}, DType::F32, device()));
     const auto native = [](const ExpertWeight& weight) {
         return weight.values.dtype() == DType::E4M3 || weight.scales.dtype() == DType::E4M3 ||
                weight.scales.dtype() == DType::U8;
@@ -1742,15 +1740,16 @@ auto Inkling2Impl::moe_per_expert(std::int32_t layer, const Tensor& input, const
         offset += n;
         if (T == 1) {
             if (!output.defined())
-                output = context.reshape(projected, {1, 1, hidden_});
+                output = context.reshape(projected, {1, 1, hidden_size()});
             else
-                context.add_(output, context.reshape(projected, {1, 1, hidden_}));
+                context.add_(output, context.reshape(projected, {1, 1, hidden_size()}));
             continue;
         }
-        const auto sum = context.add(context.gather(output, index, 1), context.reshape(projected, {1, n, hidden_}));
+        const auto sum =
+            context.add(context.gather(output, index, 1), context.reshape(projected, {1, n, hidden_size()}));
         context.scatter_unique_(output, sum, index);
     }
-    return context.cast(context.reshape(output, {T, hidden_}), DType::BF16);
+    return context.cast(context.reshape(output, {T, hidden_size()}), DType::BF16);
 }
 
 auto Inkling2Impl::visit(std::int32_t layer, Stream stream, Inkling2Visit& cache, const Tensor& positions,
@@ -1802,30 +1801,30 @@ auto Inkling2Impl::embed(const Tensor& ids) -> Tensor {
     auto& context = *context_;
     if (embed_q4_.values.defined()) {
         if (!embed_q4_.values.is_host_accessible()) {
-            const auto embedded = context.embedding(ids, embed_q4_.values, embed_q4_.scales, hidden_, 4, 1.F);
-            return require(embedded.reshape({static_cast<std::int64_t>(ids.size(0)), hidden_}));
+            const auto embedded = context.embedding(ids, embed_q4_.values, embed_q4_.scales, hidden_size(), 4, 1.F);
+            return require(embedded.reshape({static_cast<std::int64_t>(ids.size(0)), hidden_size()}));
         }
         const auto host_ids = ids.is_host_accessible() ? ids : require(ids.to(tensor::Device::cpu()));
         const auto indices = require(host_ids.data<std::int32_t>());
         const auto T = static_cast<std::int64_t>(indices.size());
         const auto vocab = static_cast<std::size_t>(embed_q4_.values.size(0));
-        const auto half_cols = static_cast<std::size_t>(hidden_ / 2);
+        const auto half_cols = static_cast<std::size_t>(hidden_size() / 2);
         const auto group = static_cast<std::size_t>(embed_q4_.group_size);
         const auto group_bytes = group / 2;
-        const auto groups = static_cast<std::size_t>(hidden_) / group;
+        const auto groups = static_cast<std::size_t>(hidden_size()) / group;
         const auto* packed = require(embed_q4_.values.data<std::uint8_t>()).data();
         const bool f16_scales = embed_q4_.scales.dtype() == DType::F16;
         const auto scale_bytes = require(std::as_const(embed_q4_.scales).host_bytes());
         const auto* scales_f16 = reinterpret_cast<const std::uint16_t*>(scale_bytes.data());
         const auto* scales_f32 = reinterpret_cast<const float*>(scale_bytes.data());
-        std::vector<float> decoded(static_cast<std::size_t>(T * hidden_));
+        std::vector<float> decoded(static_cast<std::size_t>(T * hidden_size()));
         for (std::size_t i = 0; i < indices.size(); ++i) {
             const auto id = indices[i];
             if (id < 0 || static_cast<std::size_t>(id) >= vocab)
                 throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Inkling-2 embedding index outside the vocabulary"});
             const auto* src_row = packed + static_cast<std::size_t>(id) * half_cols;
             const auto sc_off = static_cast<std::size_t>(id) * groups;
-            float* dst_row = decoded.data() + i * static_cast<std::size_t>(hidden_);
+            float* dst_row = decoded.data() + i * static_cast<std::size_t>(hidden_size());
             for (std::size_t g = 0; g < groups; ++g) {
                 const float scale = f16_scales ? fp16_to_fp32(scales_f16[sc_off + g]) : scales_f32[sc_off + g];
                 const auto* g_bytes = src_row + g * group_bytes;
@@ -1839,7 +1838,7 @@ auto Inkling2Impl::embed(const Tensor& ids) -> Tensor {
                 }
             }
         }
-        return context.cast(require(Tensor::from_host({T, hidden_}, std::span<const float>(decoded), device())),
+        return context.cast(require(Tensor::from_host({T, hidden_size()}, std::span<const float>(decoded), device())),
                             DType::BF16);
     }
     const auto& embedding = runtime_.embed;
@@ -1848,7 +1847,7 @@ auto Inkling2Impl::embed(const Tensor& ids) -> Tensor {
     if (!embed_staging_.defined() || embed_staging_.dtype() != embedding.dtype() ||
         embed_staging_.device() != device() || static_cast<std::int64_t>(embed_staging_.size(0)) < T) {
         const auto alloc_rows = std::max<std::int64_t>(T, static_cast<std::int64_t>(MAX_STEP_TOKENS));
-        embed_staging_ = require(Tensor::empty({alloc_rows, hidden_}, embedding.dtype(), device()));
+        embed_staging_ = require(Tensor::empty({alloc_rows, hidden_size()}, embedding.dtype(), device()));
     }
     auto rows = static_cast<std::int64_t>(embed_staging_.size(0)) == T ? embed_staging_
                                                                        : require(embed_staging_.narrow(0, 0, T));
@@ -1874,7 +1873,7 @@ auto Inkling2Impl::execute_step(const Tensor& ids, const Tensor& positions, cons
     auto embedded = embed(ids);
     if (embedded.dtype() != DType::BF16) embedded = context.cast(embedded, DType::BF16);
     auto normed = context.rms_norm(embedded, runtime_.embed_norm, EPSILON);
-    apply_embedding_spans(context, normed, images, position, hidden_, 0);
+    apply_embedding_spans(context, normed, images, position, hidden_size(), 0);
     Stream stream{{}, std::move(normed)};
     const bool collect_taps = draft_head_ && draft_state && !draft_state->draft_keys.empty();
     std::vector<Tensor> taps;
@@ -1921,8 +1920,8 @@ auto Inkling2Impl::execute_step(const Tensor& ids, const Tensor& positions, cons
     const auto mix_rows = keep_all_rows ? T : 1;
     if (!keep_all_rows && T > 1)
         for (auto& source : sources.span()) source = context.slice(source, 0, T - 1, 1);
-    const auto mixed =
-        context.reshape(context.residual_mix(sources.span(), runtime_.output_query, EPSILON), {mix_rows, hidden_});
+    const auto mixed = context.reshape(context.residual_mix(sources.span(), runtime_.output_query, EPSILON),
+                                       {mix_rows, hidden_size()});
     auto normalized = context.rms_norm(mixed, runtime_.final_norm, EPSILON, DType::BF16);
     if (collect_taps) {
         taps.push_back(normalized);
@@ -1937,10 +1936,10 @@ auto Inkling2Impl::execute_step(const Tensor& ids, const Tensor& positions, cons
     logits = context.multiply(context.tanh(context.multiply(logits, runtime_.inverse_logit_cap)), runtime_.logit_cap);
     Tensor trimmed;
     if (rows == 1) {
-        trimmed = require(
-            require(require(logits.reshape({padded_vocabulary_})).narrow(0, 0, vocabulary_)).reshape({1, vocabulary_}));
+        trimmed = require(require(require(logits.reshape({padded_vocabulary_})).narrow(0, 0, vocabulary_size()))
+                              .reshape({1, vocabulary_size()}));
     } else {
-        trimmed = context.slice(logits, 1, 0, vocabulary_);
+        trimmed = context.slice(logits, 1, 0, vocabulary_size());
     }
     if (select) return context.greedy_token(trimmed, *select);
     return trimmed;
@@ -1959,7 +1958,7 @@ auto Inkling2Impl::run_forward(const Tensor& ids, const Tensor& positions, const
     if ((T == 1 || replay_prefill) && !draft_head_ &&
         (!embed_q4_.values.defined() || !embed_q4_.values.is_host_accessible()) &&
         device().kind != tensor::DeviceKind::CPU && !stacked_experts_.empty() && context.replay_enabled() &&
-        !needs_image_step(state, static_cast<std::size_t>(T), hidden_, device())) {
+        !needs_image_step(state, static_cast<std::size_t>(T), hidden_size(), device())) {
         // Ring caches add the local write slot as a step input, after ids, positions, conv_slot (and tail_slots for
         // T > 1). Each visit passes its caches, plus their scales when INT8, so every request binds to the graph.
         const bool ring = local_positions.defined();
@@ -2226,8 +2225,9 @@ auto Inkling2Impl::select_batch_tokens(std::span<const std::int32_t> tokens,
                     return std::unexpected(
                         Error{ErrorCode::INVALID_ARGUMENT, "batched requests must not alias mutable caches"});
         }
-        if (std::ranges::any_of(
-                states, [&](const Inkling2State* state) { return needs_image_step(*state, 1, hidden_, device()); }))
+        if (std::ranges::any_of(states, [&](const Inkling2State* state) {
+                return needs_image_step(*state, 1, hidden_size(), device());
+            }))
             return CausalLanguageModel::select_batch_tokens(tokens, base_states);
 
         auto& context = *context_;

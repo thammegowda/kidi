@@ -7,8 +7,10 @@
 #include <fstream>
 #include <optional>
 #include <random>
+#include <span>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "kidi/checkpoint/weights.h"
 #include "kidi/tensor/tensor.h"
@@ -195,6 +197,52 @@ TEST(TransformerTest, UnboundLinearRejects) {
     auto scratch_tensor = ops::require(tensor::Tensor::from_host({1, 4}, std::span<const float>(scratch_input)));
     layers::Linear unbound(4, 3);
     EXPECT_THROW(unbound->forward(scratch_context, scratch_tensor), ops::Failure);
+}
+
+TEST(TransformerTest, VisionAttentionSupportsUnevenSegments) {
+    using namespace kidi;
+    const ModuleScope scope(tensor::DType::F32, true, tensor::Device::cpu());
+    layers::VisionAttention attention(4, 1);
+    auto state = attention->state_dict();
+    auto qkv = ops::require(state.at("qkv.weight").data<float>());
+    auto projection = ops::require(state.at("proj.weight").data<float>());
+    for (std::size_t row = 0; row < 12; ++row) qkv[row * 4 + row % 4] = 1.F;
+    for (std::size_t row = 0; row < 4; ++row) projection[row * 4 + row] = 1.F;
+    const std::array<float, 20> values{1, 2, 3, 4, 2, 0, 1, 5, 4, 3, 2, 1, 0, 2, 5, 3, 1, 4, 0, 2};
+    auto input = ops::require(tensor::Tensor::from_host({1, 5, 4}, std::span<const float>(values)));
+    auto cosine = ops::require(tensor::Tensor::zeros({1, 5, 1, 2}, tensor::DType::F32));
+    auto sine = ops::require(tensor::Tensor::zeros({1, 5, 1, 2}, tensor::DType::F32));
+    auto cos = ops::require(cosine.data<float>());
+    std::fill(cos.begin(), cos.end(), 1.F);
+    ops::Context context;
+    const std::array<std::int64_t, 3> uneven{0, 2, 5};
+    auto actual = attention->forward_segments(context, input, cosine, sine, uneven);
+    auto first = attention->forward(context, context.slice(input, 1, 0, 2), context.slice(cosine, 1, 0, 2),
+                                    context.slice(sine, 1, 0, 2));
+    auto second = attention->forward(context, context.slice(input, 1, 2, 3), context.slice(cosine, 1, 2, 3),
+                                     context.slice(sine, 1, 2, 3));
+    auto expected = context.concat(std::array{first, second}, 1);
+    const std::array<std::int64_t, 3> equal{0, 2, 4};
+    auto short_input = context.slice(input, 1, 0, 4), short_cos = context.slice(cosine, 1, 0, 4),
+         short_sin = context.slice(sine, 1, 0, 4);
+    auto equal_explicit = attention->forward_segments(context, short_input, short_cos, short_sin, equal);
+    auto equal_count = attention->forward(context, short_input, short_cos, short_sin, 2);
+    context.synchronize();
+    const auto actual_values = ops::require(actual.data<float>()),
+               expected_values = ops::require(expected.data<float>());
+    ASSERT_EQ(actual_values.size(), expected_values.size());
+    for (std::size_t index = 0; index < actual_values.size(); ++index)
+        EXPECT_NEAR(actual_values[index], expected_values[index], TOLERANCE);
+    const auto explicit_values = ops::require(equal_explicit.data<float>()),
+               counted_values = ops::require(equal_count.data<float>());
+    ASSERT_EQ(explicit_values.size(), counted_values.size());
+    for (std::size_t index = 0; index < explicit_values.size(); ++index)
+        EXPECT_NEAR(explicit_values[index], counted_values[index], TOLERANCE);
+    EXPECT_THROW(attention->forward_segments(context, input, cosine, sine, std::array<std::int64_t, 3>{0, 3, 2}),
+                 ops::Failure);
+    EXPECT_THROW(attention->forward_segments(context, input, cosine, sine, std::array<std::int64_t, 2>{0, 2}),
+                 ops::Failure);
+    EXPECT_THROW(attention->forward(context, input, cosine, sine, 2), ops::Failure);
 }
 
 class ModulesTest : public ::testing::Test {

@@ -136,6 +136,15 @@ TEST_F(TokenizerFileTest, FormatsChat) {
     EXPECT_FALSE(chat->format_chat(nlohmann::ordered_json::array()));
     EXPECT_FALSE(chat->format_chat(simple, {{"messages", "reserved"}}));
     EXPECT_FALSE(chat->format_chat(nlohmann::ordered_json::parse(R"([{"content":"missing role"}])")));
+
+    std::ofstream(directory / "chat_template.jinja") << "{% if flag is sameas false %}false{% endif %}"
+                                                        "{% if flag is not sameas true %}!true{% endif %}"
+                                                        "{{ 'is sameas false' }}";
+    auto strict = kidi::text::Tokenizer::load(plain_path);
+    ASSERT_TRUE(strict.has_value()) << strict.error().message;
+    const auto sameas = strict->format_chat(simple, {{"flag", false}});
+    ASSERT_TRUE(sameas.has_value()) << sameas.error().message;
+    EXPECT_EQ(*sameas, "false!trueis sameas false");
 }
 
 TEST_F(TokenizerFileTest, FormatsNamedTemplates) {

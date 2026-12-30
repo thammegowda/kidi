@@ -514,7 +514,7 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         if (!config["model"]["unpadded_vocab_size"] && tokenizer.vocabulary_size() < model_vocabulary)
             config["model"]["unpadded_vocab_size"] = tokenizer.vocabulary_size();
         auto model = require(model::create_model_as<model::CausalLanguageModel>(
-            config["model"], {.device = device, .parameter_dtype = dtype}));
+            config["model"], {.device = device, .parameter_dtype = dtype, .vision_config = config["vision"]}));
         if (auto valid_precision = model->validate_precision(options.precision); !valid_precision)
             return std::unexpected(std::move(valid_precision.error()));
         if (options.prompt_lookup && !model->supports_prompt_lookup())
@@ -556,17 +556,6 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         if (!lm_head_index.empty()) {
             if (auto lm = model->configure_lm_head(lm_head_index); !lm) return std::unexpected(std::move(lm.error()));
         }
-        std::shared_ptr<model::VisionModel> vision;
-        if (const auto* descriptor = model::find_vision(config)) {
-            const core::MemoryScope memory("load:vision");
-            const auto vision_dtype = dtype == tensor::DType::BF16 ? tensor::DType::BF16 : tensor::DType::F32;
-            const ModuleScope construction(vision_dtype, false, device);
-            vision = require(descriptor->create(config));
-            if (vision->output_dim() != model->hidden_size())
-                throw ops::Failure({ErrorCode::INVALID_MANIFEST, "vision output does not match the text model"});
-            require(vision->set_checkpoint(weights));
-            vision->set_precision(runtime_precision(options.precision, device));
-        }
         std::unique_ptr<DraftBackend> drafter;
         if (!options.assistant_model.empty()) {
             drafter = require(DraftBackend::load(options.assistant_model, config["model"], device));
@@ -584,7 +573,6 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
                           .warmup_token_id = warmup,
                           .precision = options.precision,
                           .kv_cache_precision = options.kv_cache_precision});
-        result.vision_ = std::move(vision);
         result.drafter_ = std::move(drafter);
         result.draft_tokens_ = result.drafter_ ? options.draft_tokens : 0;
         return result;
@@ -710,7 +698,6 @@ auto Generator::release_workspaces() -> Result<void> {
         retired_.clear();
         reusable_states_.clear();
         reserved_cache_tokens_ = 0;
-        if (vision_) vision_->release_workspaces();
         return {};
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
@@ -724,7 +711,6 @@ auto Generator::trim_workspaces() -> Result<void> {
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "drain generation requests before trimming workspaces"});
         model_->trim_workspaces();
         if (drafter_) drafter_->release_workspaces();
-        if (vision_) vision_->release_workspaces();
         return {};
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
@@ -1028,7 +1014,16 @@ auto Generator::configure_serving(ServingOptions options) -> Result<void> {
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, error.what()});
     }
 }
-auto Generator::vision_supported() const -> bool { return model::find_vision(config_) != nullptr; }
+auto Generator::vision_supported() const -> bool { return model_->vision_enabled(); }
+
+auto image_token_spec(const YAML::Node& config) -> text::MultimodalTokenSpec {
+    const auto tokens = config["vision"]["tokenizer"];
+    if (!tokens || !tokens["placeholder"] || !tokens["placeholder"].IsScalar() ||
+        tokens["placeholder"].as<std::string>().empty())
+        throw ops::Failure({ErrorCode::INVALID_MANIFEST, "vision checkpoint lacks tokenizer placeholder metadata"});
+    return {tokens["placeholder"].as<std::string>(), tokens["prefix"].as<std::string>(""),
+            tokens["suffix"].as<std::string>("")};
+}
 
 auto Generator::check_image_request(const GenerationOptions& options) const -> void {
     if (!vision_supported())
@@ -1088,13 +1083,9 @@ auto Generator::add_image(std::string encoded, const GenerationOptions& options,
         embeddings = cached->embeddings;
         grid = cached->grid;
     } else {
-        if (!vision_) throw ops::Failure({ErrorCode::UNSUPPORTED, "this model does not have a loaded vision encoder"});
         if (options.on_image_progress) options.on_image_progress("Encoding images");
         const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size());
-        auto span = vision_->encode_image(bytes, {options.image_tokens, options.image_max_pixels});
-        if (vision_->device().profile().host || vision_->device().kind == tensor::DeviceKind::A_GPU)
-            vision_->release_workspaces();
-        auto encoded_span = require(std::move(span));
+        auto encoded_span = require(model_->encode_image(bytes, {options.image_tokens, options.image_max_pixels}));
         embeddings = require(encoded_span.embeddings.to(model_->device()));
         grid = encoded_span.grid;
         stored = std::make_shared<const std::string>(std::move(encoded));
@@ -1106,59 +1097,24 @@ auto Generator::add_image(std::string encoded, const GenerationOptions& options,
     return count;
 }
 
-auto Generator::expand_image_tokens(const std::string& prompt, std::span<const std::size_t> counts) const
-    -> std::string {
-    if (counts.empty()) return prompt;
-    const auto& vision = *model::find_vision(config_);
-    const std::string placeholder(vision.placeholder);
-    std::string expanded;
-    std::size_t start = 0;
-    for (const auto count : counts) {
-        const auto found = prompt.find(placeholder, start);
-        if (found == std::string::npos)
-            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "the chat template dropped an image placeholder"});
-        expanded.append(prompt, start, found - start).append(vision.prefix);
-        for (std::size_t index = 0; index < count; ++index) expanded += placeholder;
-        expanded.append(vision.suffix);
-        start = found + placeholder.size();
-    }
-    if (prompt.find(placeholder, start) != std::string::npos)
-        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "extra image placeholders"});
-    return expanded.append(prompt, start);
-}
-
 auto Generator::enqueue_with_images(const std::string& prompt, GenerationOptions options, ImageBatch batch)
     -> std::uint64_t {
     std::vector<model::EmbeddingSpan> positions;
     std::vector<ImageSpanKey> tags;
-    if (!batch.images.empty()) {
-        const auto ids = require(tokenizer_.encode(prompt));
-        const auto image_token = tokenizer_.token_id(model::find_vision(config_)->placeholder);
-        if (!image_token) throw ops::Failure({ErrorCode::INVALID_MANIFEST, "tokenizer lacks the image placeholder"});
-        std::size_t image_index = 0;
-        for (std::size_t position = 0; position < ids.size();) {
-            if (ids[position] != *image_token) {
-                ++position;
-                continue;
-            }
-            if (image_index >= batch.images.size())
-                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "extra image placeholders"});
-            const auto& image = batch.images[image_index++];
-            const auto& embeddings = image.embeddings;
-            const auto count = embeddings.size(1);
-            if (count > ids.size() - position ||
-                !std::ranges::all_of(std::span(ids).subspan(position, count),
-                                     [&](auto token) { return token == *image_token; }))
-                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "image token count mismatch"});
-            positions.push_back({position, embeddings, image.grid});
-            tags.push_back({position, count, image.encoded, image.tokens, image.max_pixels});
-            position += count;
-        }
-        if (image_index != batch.images.size())
-            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "missing image placeholders"});
-    }
     options.raw_prompt = true;
-    const auto id = require(enqueue(prompt, options));
+    if (batch.images.empty()) return require(enqueue(prompt, std::move(options)));
+    const auto started = Clock::now();
+    std::vector<std::size_t> counts;
+    counts.reserve(batch.images.size());
+    for (const auto& image : batch.images) counts.push_back(image.embeddings.size(1));
+    auto encoded = require(tokenizer_.encode_multimodal(prompt, image_token_spec(config_), counts));
+    for (std::size_t index = 0; index < batch.images.size(); ++index) {
+        const auto& image = batch.images[index];
+        const auto& span = encoded.spans[index];
+        positions.push_back({span.position, image.embeddings, image.grid});
+        tags.push_back({span.position, span.length, image.encoded, image.tokens, image.max_pixels});
+    }
+    const auto id = require(enqueue_tokens(std::move(encoded.ids), options, started));
     waiting_.back().images = std::move(positions);
     waiting_.back().image_tags = std::move(tags);
     images_ = std::move(batch.images);
@@ -1188,12 +1144,11 @@ auto Generator::enqueue_chat(const nlohmann::ordered_json& messages, GenerationO
                              const nlohmann::ordered_json& template_args) -> Result<std::uint64_t> {
     try {
         ImageBatch batch;
-        std::vector<std::size_t> counts;
         const auto expanded = expand_image_parts(messages, [&](std::string encoded) {
             check_image_request(options);
-            counts.push_back(add_image(std::move(encoded), options, batch));
+            add_image(std::move(encoded), options, batch);
         });
-        auto prompt = expand_image_tokens(require(format_text_chat(tokenizer_, expanded, template_args)), counts);
+        auto prompt = require(format_text_chat(tokenizer_, expanded, template_args));
         return enqueue_with_images(prompt, std::move(options), std::move(batch));
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
@@ -1202,24 +1157,22 @@ auto Generator::enqueue_chat(const nlohmann::ordered_json& messages, GenerationO
     }
 }
 
-auto Generator::chat_prompt_tokens(const nlohmann::ordered_json& messages,
-                                   const nlohmann::ordered_json& template_args) const -> Result<std::size_t> {
+auto Generator::chat_prompt_tokens(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& template_args,
+                                   GenerationOptions options) const -> Result<std::size_t> {
     try {
-        // Counts each image at the default token budget without encoding it, under the same limits as generation.
+        // Counts each image without encoding it, under the same limits as generation.
         std::size_t count = 0, total_bytes = 0;
         std::vector<std::size_t> counts;
         const auto expanded = expand_image_parts(messages, [&](const std::string& encoded) {
-            check_image_request(GenerationOptions{});
+            check_image_request(options);
             check_image_limits(encoded, count++, total_bytes);
             total_bytes += encoded.size();
             const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size());
-            const GenerationOptions defaults;
-            counts.push_back(require(model::find_vision(config_)->tokens(
-                config_["vision"], bytes, {defaults.image_tokens, defaults.image_max_pixels})));
+            counts.push_back(require(model_->image_tokens(bytes, {options.image_tokens, options.image_max_pixels})));
         });
-        return require(tokenizer_.encode(
-                           expand_image_tokens(require(format_text_chat(tokenizer_, expanded, template_args)), counts)))
-            .size();
+        const auto prompt = require(format_text_chat(tokenizer_, expanded, template_args));
+        if (counts.empty()) return require(tokenizer_.encode(prompt)).size();
+        return require(tokenizer_.encode_multimodal(prompt, image_token_spec(config_), counts)).ids.size();
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
     } catch (const std::exception& error) {
@@ -1261,18 +1214,29 @@ auto Generator::fit_context_size(std::size_t memory_bytes) -> Result<std::size_t
 
 auto Generator::enqueue(std::string_view prompt, GenerationOptions options) -> Result<std::uint64_t> {
     try {
+        const auto started = Clock::now();
+        const auto serialized = options.raw_prompt ? std::string(prompt) : user_prompt(prompt);
+        auto tokens = require(tokenizer_.encode(serialized));
+        return enqueue_tokens(std::move(tokens), std::move(options), started);
+    } catch (const ops::Failure& error) {
+        return std::unexpected(error.error());
+    } catch (const std::exception& error) {
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, error.what()});
+    }
+}
+
+auto Generator::enqueue_tokens(std::vector<std::int32_t> tokens, GenerationOptions options,
+                               std::chrono::steady_clock::time_point started) -> Result<std::uint64_t> {
+    try {
         options.prefill_chunk_size = model_->prefill_chunk_size(options.prefill_chunk_size);
         if (!serving_ || serving_failed_ || pending_requests() >= serving_->maximum_requests ||
             next_request_id_ == std::numeric_limits<std::uint64_t>::max())
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "serving queue is unavailable or full"});
-        const auto started = Clock::now();
         auto maximum = options.maximum_new_tokens ? options.maximum_new_tokens
                                                   : config_["decode"]["maximum_new_tokens"].as<std::size_t>();
         auto capacity = require(context_capacity(options));
         if (!maximum || !options.prefill_chunk_size)
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "request exceeds serving context budget"});
-        const auto serialized = options.raw_prompt ? std::string(prompt) : user_prompt(prompt);
-        auto tokens = require(tokenizer_.encode(serialized));
         if (options.maximum_prompt_tokens && tokens.size() > options.maximum_prompt_tokens)
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "prompt exceeds the configured input-token limit"});
         if (tokens.empty() || tokens.size() >= capacity)

@@ -46,7 +46,7 @@ auto load(const std::filesystem::path& directory, bool npu) -> kidi::model::Gemm
     if (npu) accelerator.emplace(require(kidi::runtime::npu_step_compiler()));
     const kidi::ModuleScope construction(parameter.dtype(), false, kidi::tensor::Device::cpu());
     auto model = require(kidi::model::Gemma4Impl::create(config["model"]));
-    require(model->set_checkpoint(weights, 0, 128, true));
+    require(model->set_checkpoint(weights, {.packed_prefill = true}));
     return model;
 }
 

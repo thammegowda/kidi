@@ -1,3 +1,4 @@
+#include "kidi/inference/generator.h"
 #include "kidi/model/qwen3_5.h"
 #include "kidi/model/qwen3_5_vision.h"
 #include "kidi/tensor/backend.h"
@@ -7,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <string>
@@ -288,6 +290,7 @@ protected:
     auto encode() -> kidi::model::EmbeddingSpan {
         const kidi::ModuleScope scope(kidi::tensor::DType::F32, false, kidi::tensor::Device::cpu());
         auto vision = kidi::model::Qwen3_5Vision(config["vision_config"]);
+        EXPECT_EQ(vision->output_dim(), config["text_config"]["hidden_size"].as<std::int32_t>());
         require(vision->set_checkpoint(*weights));
         auto span = require(vision->encode_image(image, {SOFT_TOKENS}));
         span.position = image_start;
@@ -391,6 +394,91 @@ TEST_F(Qwen3_5VisionTest, ImagePromptLogitsMatchReference) {
         EXPECT_LT(max_difference(logits, std::span(expected).subspan(token * vocabulary, vocabulary)), 1e-2F)
             << "token " << token;
     }
+}
+
+TEST_F(Qwen3_5VisionTest, GeneratorUsesTokenizerSpansAndRequestTokenBudget) {
+    const auto root = std::filesystem::temp_directory_path() / "kidi-qwen-generator-vision";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    const std::filesystem::path fixture(KIDI_QWEN3_5_VISION_FIXTURE);
+    std::filesystem::copy_file(fixture / "config.json", root / "config.json");
+    std::filesystem::copy_file(fixture / "model.safetensors", root / "model.safetensors");
+    nlohmann::ordered_json vocabulary;
+    for (int token = 0; token < 26; ++token) vocabulary["t" + std::to_string(token)] = token;
+    std::ofstream(root / "tokenizer.json") << nlohmann::ordered_json{
+        {"model", {{"type", "WordLevel"}, {"unk_token", "t0"}, {"vocab", vocabulary}}},
+        {"pre_tokenizer", {{"type", "WhitespaceSplit"}}},
+        {"added_tokens",
+         nlohmann::ordered_json::array({{{"id", 26}, {"content", "<|image_pad|>"}, {"special", true}},
+                                        {{"id", 27}, {"content", "<|video_pad|>"}, {"special", true}},
+                                        {{"id", 28}, {"content", "<|vision_start|>"}, {"special", true}},
+                                        {{"id", 29}, {"content", "<|vision_end|>"}, {"special", true}}})}};
+    std::ofstream(root / "tokenizer_config.json") << R"({"eos_token":"t25"})";
+    std::ofstream(root / "chat_template.jinja")
+        << "{% for m in messages %}{% for p in m.content %}"
+           "{% if p.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>"
+           "{% else %}{{ p.text }}{% endif %}{% endfor %}{% endfor %}";
+    auto generator = require(kidi::inference::Generator::load(root, kidi::tensor::Device::cpu()));
+    EXPECT_TRUE(generator.vision_supported());
+    require(generator.configure_serving({1, 4, 16, 2}));
+    constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string base64;
+    for (std::size_t index = 0; index < image.size(); index += 3) {
+        const std::uint32_t value = (static_cast<std::uint32_t>(image[index]) << 16) |
+                                    (index + 1 < image.size() ? static_cast<std::uint32_t>(image[index + 1]) << 8 : 0) |
+                                    (index + 2 < image.size() ? static_cast<std::uint32_t>(image[index + 2]) : 0);
+        base64.push_back(alphabet[(value >> 18) & 63]);
+        base64.push_back(alphabet[(value >> 12) & 63]);
+        base64.push_back(index + 1 < image.size() ? alphabet[(value >> 6) & 63] : '=');
+        base64.push_back(index + 2 < image.size() ? alphabet[value & 63] : '=');
+    }
+    const auto messages = nlohmann::ordered_json::array(
+        {{{"role", "user"},
+          {"content", nlohmann::ordered_json::array(
+                          {{{"type", "text"}, {"text", "t2"}},
+                           {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64," + base64}}}},
+                           {{"type", "text"}, {"text", "t3"}}})}}});
+    kidi::inference::GenerationOptions options{.maximum_new_tokens = 1, .context_size = 16, .image_tokens = 2};
+    EXPECT_EQ(require(generator.chat_prompt_tokens(messages, {}, options)), 6U);
+    options.image_tokens = 1;
+    EXPECT_EQ(require(generator.chat_prompt_tokens(messages, {}, options)), 5U);
+    options.image_tokens = 2;
+    require(generator.enqueue_chat(messages, options));
+    bool completed = false;
+    while (generator.pending_requests())
+        for (auto& event : require(generator.step()).events)
+            if (event.completed) {
+                EXPECT_EQ(event.completed->generation.token_ids.size(), 1U);
+                completed = true;
+            }
+    EXPECT_TRUE(completed);
+
+    auto text_only = YAML::Clone(config);
+    text_only["vision_config"] = YAML::Node(YAML::NodeType::Null);
+    std::ofstream(root / "config.json") << YAML::Dump(text_only);
+    auto text_generator = require(kidi::inference::Generator::load(root, kidi::tensor::Device::cpu()));
+    EXPECT_FALSE(text_generator.vision_supported());
+    EXPECT_FALSE(text_generator.chat_prompt_tokens(messages, {}, options));
+
+    auto invalid = YAML::Clone(config);
+    invalid["vision_config"].remove("out_hidden_size");
+    std::ofstream(root / "config.json") << YAML::Dump(invalid);
+    auto invalid_generator = kidi::inference::Generator::load(root, kidi::tensor::Device::cpu());
+    EXPECT_FALSE(invalid_generator);
+    if (!invalid_generator) EXPECT_EQ(invalid_generator.error().code, kidi::ErrorCode::INVALID_MANIFEST);
+
+    const auto original_weights = require(kidi::checkpoint::Weights::load(fixture / "model.safetensors"));
+    kidi::StateDict text_weights;
+    for (const auto& name : original_weights.names())
+        if (!name.starts_with("model.visual.")) text_weights.emplace(name, require(original_weights.tensor(name)));
+    require(kidi::checkpoint::Weights::save(root / "text.safetensors", text_weights));
+    auto missing = YAML::Clone(config);
+    missing["weights_file"] = "text.safetensors";
+    std::ofstream(root / "config.json") << YAML::Dump(missing);
+    auto missing_generator = kidi::inference::Generator::load(root, kidi::tensor::Device::cpu());
+    EXPECT_FALSE(missing_generator);
+    if (!missing_generator) EXPECT_EQ(missing_generator.error().code, kidi::ErrorCode::INVALID_ARGUMENT);
+    std::filesystem::remove_all(root);
 }
 
 // Optional parity against a real checkpoint: KIDI_QWEN3_5_CHECKPOINT (directory) and KIDI_QWEN3_5_REFERENCE

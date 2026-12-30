@@ -26,7 +26,6 @@ public:
 
     auto state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> override;
     auto set_checkpoint(const checkpoint::Weights& weights) -> Result<void> override;
-    auto output_dim() const noexcept -> std::int32_t override;
     auto release_workspaces() -> void override;
     auto encode_image(std::span<const std::uint8_t> encoded, const ImageRequest& request)
         -> Result<EmbeddingSpan> override;

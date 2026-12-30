@@ -116,6 +116,7 @@ rope_parameters: {rope_theta: 10000}
     const auto weights = require(checkpoint::Weights::load(file));
     const ModuleScope scope(tensor::DType::F32, false, tensor::Device::cpu());
     const auto model = model::Gemma4Vision(config, 20, true);
+    EXPECT_EQ(model->output_dim(), 20);
     require(model->set_checkpoint(weights));
     for (const auto& [name, value] : model->state_dict())
         EXPECT_EQ(value.dtype(), state.at("model." + name).dtype())
@@ -142,6 +143,8 @@ TEST(Gemma4ImageTest, PreparesPatches) {
         EXPECT_EQ(image->patch_rows % 3, 0);
         ASSERT_EQ(image->patches.size(), static_cast<std::size_t>(image->patch_columns * image->patch_rows * 768));
         EXPECT_LE(image->patch_rows * image->patch_columns / 9, 70);
+        EXPECT_EQ(kidi::ops::require(kidi::image::gemma4_image_tokens(bytes, 70)),
+                  static_cast<std::size_t>(image->patch_rows * image->patch_columns / 9));
         EXPECT_EQ(image->patch_rows, 33);
         EXPECT_EQ(image->patch_columns, 15);
         for (std::size_t index = 0; index < image->patches.size(); ++index)
@@ -195,6 +198,8 @@ TEST(Gemma4ImageTest, ResizesToPixelBudget) {
         ASSERT_TRUE(resized.has_value()) << resized.error().message;
         EXPECT_LE(resized->patches.size() / 3, limit);
         const auto tokens = resized->patch_rows * resized->patch_columns / 9;
+        EXPECT_EQ(kidi::ops::require(kidi::image::gemma4_image_tokens(original, 1120, limit)),
+                  static_cast<std::size_t>(tokens));
         const auto expected_budget = limit >= 2'580'480 ? 1120 : limit >= 645'120 ? 280 : limit >= 322'560 ? 140 : 70;
         EXPECT_LE(tokens, expected_budget);
         EXPECT_GE(tokens, expected_budget / 2);

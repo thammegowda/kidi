@@ -364,7 +364,7 @@ auto load_gemma(const std::filesystem::path& directory, const YAML::Node& config
     const kidi::ModuleScope construction(parameter.dtype(), false, device);
     auto model = require(kidi::model::Gemma4Impl::create(config));
     const auto* packed = std::getenv("KIDI_DIAG_PACKED_PREFILL");
-    require(model->set_checkpoint(weights, 0, 128, !packed || std::string_view(packed) != "0"));
+    require(model->set_checkpoint(weights, {.packed_prefill = !packed || std::string_view(packed) != "0"}));
     (void)directory;
     return model;
 }

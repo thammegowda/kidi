@@ -115,17 +115,16 @@ auto parameter_quant_bits(const YAML::Node& config, std::string_view name) -> st
 struct Gemma4Impl::State {
     ops::Context context;
     tensor::DType parameter_dtype;
-    std::int32_t hidden, per_layer_width, layer_count, shared_begin, maximum_position, window;
+    std::int32_t hidden, per_layer_width, layer_count, shared_begin, window;
     std::int32_t heads, key_heads;
     std::array<std::int32_t, 2> head_width;
     std::array<float, 2> theta, rotary_fraction;
     float cap;
     YAML::Node construction_config;
     bool qat;
-    core::KVCachePrecision kv_cache_precision = core::KVCachePrecision::AUTO;
     std::int32_t weight_bits = 0;
     bool packed_prefill = false;
-    std::int32_t vocabulary, per_layer_vocabulary;
+    std::int32_t per_layer_vocabulary;
     std::vector<std::size_t> cache_layer;
     std::vector<int> kind;
     layers::TokenEmbedding tokens, per_layer_tokens;
@@ -144,7 +143,6 @@ struct Gemma4Impl::State {
           per_layer_width(config["hidden_size_per_layer_input"].as<int>()),
           layer_count(config["num_hidden_layers"].as<int>()),
           shared_begin(layer_count - config["num_kv_shared_layers"].as<int>()),
-          maximum_position(config["max_position_embeddings"].as<int>()),
           window(config["sliding_window"].as<int>()),
           heads(config["num_attention_heads"].as<int>()),
           key_heads(config["num_key_value_heads"].as<int>()),
@@ -152,7 +150,6 @@ struct Gemma4Impl::State {
           cap(config["final_logit_softcapping"].as<float>()),
           construction_config(YAML::Clone(config)),
           qat(static_cast<bool>(config["quantization_config"])),
-          vocabulary(config["vocab_size"].as<int>()),
           per_layer_vocabulary(config["vocab_size_per_layer_input"].as<int>()),
           tokens(embedding(config["vocab_size"].as<int>(), hidden, std::sqrt(static_cast<float>(hidden)),
                            quant_bits(config, "model.language_model.embed_tokens"), embedding_groups(config, hidden))),
@@ -277,7 +274,11 @@ auto Gemma4Impl::validate_config(const YAML::Node& config) -> Result<void> {
         return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, error.what()});
     }
 }
-Gemma4Impl::Gemma4Impl(const YAML::Node& config) {
+Gemma4Impl::Gemma4Impl(const YAML::Node& config)
+    : CausalLanguageModel({.hidden_size = config["hidden_size"].as<std::int32_t>(),
+                           .vocabulary_size = config["vocab_size"].as<std::int32_t>(),
+                           .max_positions = config["max_position_embeddings"].as<std::size_t>(),
+                           .state_recycling = true}) {
     require(validate_config(config));
     impl_ = std::make_unique<State>(config);
     register_module("embed_tokens", impl_->tokens);
@@ -308,12 +309,6 @@ auto Gemma4State::cache_bytes() const noexcept -> std::size_t {
 auto Gemma4State::attach_embeddings(std::vector<EmbeddingSpan> spans) -> Result<void> {
     images = std::move(spans);
     return {};
-}
-
-auto Gemma4Impl::hidden_size() const noexcept -> std::int32_t { return impl_->hidden; }
-auto Gemma4Impl::vocabulary_size() const noexcept -> std::int32_t { return impl_->vocabulary; }
-auto Gemma4Impl::max_positions() const noexcept -> std::size_t {
-    return static_cast<std::size_t>(impl_->maximum_position);
 }
 
 auto Gemma4Impl::state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> {
@@ -349,10 +344,7 @@ auto Gemma4Impl::state_mapping_specs() const -> std::vector<checkpoint::StateMap
          .op = StateMappingOp::IDENTICAL});
     return specs;
 }
-auto Gemma4Impl::set_checkpoint(const checkpoint::Weights& weights) -> Result<void> {
-    return set_checkpoint(weights, RuntimeQuantization{});
-}
-auto Gemma4Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization) -> Result<void> {
+auto Gemma4Impl::load_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization) -> Result<void> {
     try {
         const auto weight_bits = quantization.weight_bits;
         const auto group_size = quantization.group_size;
@@ -511,11 +503,8 @@ auto Gemma4Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQuant
         return std::unexpected(error.error());
     }
 }
-auto Gemma4Impl::set_precision(core::InferencePrecision precision) noexcept -> void {
+auto Gemma4Impl::set_model_precision(core::InferencePrecision precision) noexcept -> void {
     impl_->context.set_precision(precision);
-}
-auto Gemma4Impl::set_kv_cache_precision(core::KVCachePrecision precision) noexcept -> void {
-    impl_->kv_cache_precision = precision;
 }
 auto Gemma4Impl::configure_lm_head(const std::filesystem::path& path) -> Result<void> {
     try {
@@ -539,10 +528,10 @@ auto Gemma4Impl::kv_cache_dtype(std::size_t capacity) const -> Result<DType> {
                                 impl_->shared_begin > 0;
     for (int index = 0; byte_cache_supported && index < impl_->shared_begin; ++index)
         byte_cache_supported = impl_->layers->at(static_cast<std::size_t>(index))->has_cache_scales();
-    if (const auto requested = core::cache_dtype(impl_->kv_cache_precision)) {
+    if (const auto requested = core::cache_dtype(kv_cache_precision())) {
         if (*requested == DType::I8 ? !byte_cache_supported : !profile.accepts_cache(activation, *requested))
             return std::unexpected(Error{ErrorCode::UNSUPPORTED,
-                                         "KV-cache precision " + std::string(core::to_string(impl_->kv_cache_precision)) +
+                                         "KV-cache precision " + std::string(core::to_string(kv_cache_precision())) +
                                              " is unsupported by this model or backend"});
         return *requested;
     }
@@ -555,7 +544,7 @@ auto Gemma4Impl::kv_cache_dtype(std::size_t capacity) const -> Result<DType> {
 }
 auto Gemma4Impl::create_state(std::size_t capacity) -> Result<std::unique_ptr<LanguageModelState>> {
     try {
-        if (!capacity || capacity > static_cast<std::size_t>(impl_->maximum_position))
+        if (!capacity || capacity > max_positions())
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Gemma 4 cache capacity"});
         auto result = std::make_unique<Gemma4State>();
         result->capacity = capacity;
@@ -606,8 +595,7 @@ auto Gemma4Impl::configure_state(LanguageModelState& state, bool full_attention_
 auto Gemma4Impl::rewind(LanguageModelState& state, std::size_t position) -> Result<void> {
     try {
         auto* gemma_state = dynamic_cast<Gemma4State*>(&state);
-        if (!gemma_state || !gemma_state->capacity ||
-            gemma_state->capacity > static_cast<std::size_t>(impl_->maximum_position) ||
+        if (!gemma_state || !gemma_state->capacity || gemma_state->capacity > max_positions() ||
             gemma_state->position > gemma_state->capacity || position > gemma_state->position ||
             gemma_state->layers.size() != static_cast<std::size_t>(impl_->shared_begin))
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Gemma 4 cache rewind"});
@@ -758,7 +746,7 @@ auto Gemma4Impl::embed(std::span<const std::int32_t> tokens, std::span<const Emb
     }
     auto hidden = impl_->tokens->forward(context, tokens);
     auto token_inputs = impl_->per_layer_tokens->forward(context, tokens);
-    apply_embedding_spans(context, hidden, images, position, impl_->hidden, 1, DType::F32);
+    apply_embedding_spans(context, hidden, images, position, hidden_size(), 1, DType::F32);
     auto projection = context.multiply(impl_->per_layer_projection->forward(context, hidden), impl_->projection_scale);
     projection = context.reshape(projection, {1, length, impl_->layer_count, impl_->per_layer_width});
     auto per_layer = context.multiply(
@@ -1069,7 +1057,7 @@ auto Gemma4Impl::project(std::span<const std::int32_t> tokens, Gemma4State& stat
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Gemma 4 input or cache state"});
         if (!all_logits && token_count > 1 && batch_states.empty() && last_token_prefill()) {
             for (auto token : tokens)
-                if (token < 0 || token >= impl_->vocabulary || token >= impl_->per_layer_vocabulary)
+                if (token < 0 || token >= vocabulary_size() || token >= impl_->per_layer_vocabulary)
                     throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "embedding token outside vocabulary"});
             require(prefill_impl(tokens.first(token_count - 1), state));
             return project(tokens.last(1), state, false, select, {}, output_hidden);
@@ -1160,11 +1148,11 @@ auto Gemma4Impl::preparation_ns() const noexcept -> std::uint64_t { return impl_
 auto Gemma4Impl::configure_cache(const std::filesystem::path& directory, const std::filesystem::path& source) -> void {
     impl_->context.configure_cache(directory, source);
 }
-auto Gemma4Impl::release_workspaces() -> void {
+auto Gemma4Impl::release_model_workspaces() -> void {
     impl_->context.release_workspaces();
     impl_->lm_head->release_workspaces();
 }
-auto Gemma4Impl::trim_workspaces() -> void {
+auto Gemma4Impl::trim_model_workspaces() -> void {
     impl_->context.synchronize();
     impl_->context.clear_replays();
     impl_->context.trim_workspaces();

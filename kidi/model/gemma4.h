@@ -37,22 +37,9 @@ public:
     static auto validate_config(const YAML::Node& config) -> Result<void>;
     static auto create(const YAML::Node& config) -> Result<Gemma4>;
     auto state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> override;
-    auto set_checkpoint(const checkpoint::Weights& weights) -> Result<void> override;
-    auto set_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization) -> Result<void> override;
-    auto set_checkpoint(const checkpoint::Weights& weights, std::int32_t weight_bits, std::int32_t group_size = 128,
-                        bool packed_prefill = false) -> Result<void> {
-        return set_checkpoint(weights,
-                              {.weight_bits = weight_bits, .group_size = group_size, .packed_prefill = packed_prefill});
-    }
 
-    auto hidden_size() const noexcept -> std::int32_t override;
-    auto vocabulary_size() const noexcept -> std::int32_t override;
-    auto max_positions() const noexcept -> std::size_t override;
-    auto supports_state_recycling() const noexcept -> bool override { return true; }
     auto supports_assistant_model() const noexcept -> bool override { return true; }
     auto configure_cache(const std::filesystem::path& directory, const std::filesystem::path& source) -> void override;
-    auto set_precision(core::InferencePrecision precision) noexcept -> void override;
-    auto set_kv_cache_precision(core::KVCachePrecision precision) noexcept -> void override;
     auto kv_cache_dtype(std::size_t capacity) const -> Result<tensor::DType> override;
     auto configure_lm_head(const std::filesystem::path& index) -> Result<void> override;
     auto create_state(std::size_t capacity) -> Result<std::unique_ptr<LanguageModelState>> override;
@@ -72,8 +59,6 @@ public:
     auto select_batch_tokens(std::span<const std::int32_t> tokens, std::span<LanguageModelState* const> states)
         -> Result<tensor::Tensor> override;
     auto preparation_ns() const noexcept -> std::uint64_t override;
-    auto release_workspaces() -> void override;
-    auto trim_workspaces() -> void override;
     auto accelerator() const -> std::string_view override;
     auto prefill_chunk_size(std::size_t requested) const -> std::size_t override;
     auto last_token_prefill() const -> bool override;
@@ -84,6 +69,10 @@ private:
     friend class Gemma4AssistantImpl;
     struct State;
     struct Attention;
+    auto load_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization) -> Result<void> override;
+    auto set_model_precision(core::InferencePrecision precision) noexcept -> void override;
+    auto release_model_workspaces() -> void override;
+    auto trim_model_workspaces() -> void override;
     auto assistant_embedding(ops::Context& context, std::int32_t token) const -> tensor::Tensor;
     auto assistant_cache(Gemma4State& state, int type) const -> layers::KeyValue&;
     auto assistant_positions(int type, std::size_t position) -> std::array<tensor::Tensor, 2>;

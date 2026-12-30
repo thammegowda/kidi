@@ -149,6 +149,16 @@ auto Tokenizer::format_chat(const nlohmann::ordered_json& messages, const nlohma
     return std::move(*result);
 }
 
+auto Tokenizer::encode_multimodal(std::string_view rendered, const MultimodalTokenSpec& spec,
+                                  std::span<const std::size_t> counts) const -> Result<MultimodalEncoding> {
+    auto encoded = impl_->value.encode_multimodal(rendered, {spec.placeholder, spec.prefix, spec.suffix}, counts);
+    if (!encoded) return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, encoded.error().message()});
+    MultimodalEncoding result{std::move(encoded->ids), {}};
+    result.spans.reserve(encoded->spans.size());
+    for (const auto& span : encoded->spans) result.spans.push_back({span.position, span.length});
+    return result;
+}
+
 auto Tokenizer::format_template(std::string_view name, const TemplateArguments& arguments) const
     -> Result<std::string> {
     nlohmann::json values = nlohmann::json::object();

@@ -101,21 +101,23 @@ auto Qwen3_5Impl::validate_config(const YAML::Node& config) -> Result<void> {
 }
 
 Qwen3_5Impl::Qwen3_5Impl(const YAML::Node& config)
-    : hidden_(config["hidden_size"].as<std::int32_t>()),
-      vocabulary_(config["unpadded_vocab_size"].as<std::int32_t>(config["vocab_size"].as<std::int32_t>())),
+    : CausalLanguageModel(
+          {.hidden_size = config["hidden_size"].as<std::int32_t>(),
+           .vocabulary_size = config["unpadded_vocab_size"].as<std::int32_t>(config["vocab_size"].as<std::int32_t>()),
+           .max_positions = config["max_position_embeddings"].as<std::size_t>(),
+           .state_recycling = true}),
       padded_vocabulary_(config["vocab_size"].as<std::int32_t>()),
       layer_count_(config["num_hidden_layers"].as<std::int32_t>()),
       key_value_heads_(config["num_key_value_heads"].as<std::int32_t>()),
       head_width_(config["head_dim"].as<std::int32_t>()),
       rotary_width_(shape_of(config).rotary_width),
-      max_positions_(config["max_position_embeddings"].as<std::size_t>()),
       rope_theta_(config["rope_parameters"]["rope_theta"].as<float>()),
       mrope_(mrope_of(config, rotary_width_)),
       shape_(shape_of(config)),
       parameter_dtype_(module_dtype),
-      tokens_(padded_vocabulary_, hidden_, 1.F),
-      norm_(hidden_, shape_.common.epsilon),
-      lm_head_(hidden_, vocabulary_, true, false),
+      tokens_(padded_vocabulary_, hidden_size(), 1.F),
+      norm_(hidden_size(), shape_.common.epsilon),
+      lm_head_(hidden_size(), vocabulary_size(), true, false),
       context_(std::make_unique<ops::Context>(device())) {
     for (std::int32_t layer = 0; layer < layer_count_; ++layer)
         blocks_->push_back(layers::Qwen3_5Block(shape_, linear_layer(config, layer)));
@@ -154,11 +156,8 @@ auto Qwen3_5Impl::state_mapping_specs() const -> std::vector<checkpoint::StateMa
     return mappings;
 }
 
-auto Qwen3_5Impl::set_checkpoint(const checkpoint::Weights& weights) -> Result<void> {
-    return set_checkpoint(weights, RuntimeQuantization{});
-}
-
-auto Qwen3_5Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization) -> Result<void> {
+auto Qwen3_5Impl::load_checkpoint(const checkpoint::Weights& weights,
+                                  RuntimeQuantization quantization) -> Result<void> {
     try {
         const auto bits = quantization.weight_bits;
         if ((bits != 0 && bits != 4 && bits != 8) || quantization.group_size <= 0)
@@ -178,10 +177,10 @@ auto Qwen3_5Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQuan
                 throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Qwen3.5 checkpoint has no token embeddings"});
             head = found->second;
         }
-        if (head.dimensions() != 2 || head.size(0) < static_cast<std::size_t>(vocabulary_) ||
-            head.size(1) != static_cast<std::size_t>(hidden_) || head.dtype() != parameter_dtype_)
+        if (head.dimensions() != 2 || head.size(0) < static_cast<std::size_t>(vocabulary_size()) ||
+            head.size(1) != static_cast<std::size_t>(hidden_size()) || head.dtype() != parameter_dtype_)
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Qwen3.5 output head does not match the model"});
-        state.insert_or_assign("lm_head.weight", require(head.narrow(0, 0, vocabulary_)));
+        state.insert_or_assign("lm_head.weight", require(head.narrow(0, 0, vocabulary_size())));
         for (auto& [name, value] : state) {
             if (!zero_centered_norm(name)) continue;
             if (value.dtype() != DType::F32)
@@ -238,25 +237,25 @@ auto Qwen3_5Impl::set_checkpoint(const checkpoint::Weights& weights, RuntimeQuan
 }
 
 auto Qwen3_5Impl::kv_cache_dtype(std::size_t capacity) const -> Result<tensor::DType> {
-    if (!capacity || capacity > max_positions_)
+    if (!capacity || capacity > max_positions())
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 cache capacity"});
     const bool int8_supported =
         (device().kind == tensor::DeviceKind::A_GPU || device().kind == tensor::DeviceKind::CPU) && head_width_ <= 256;
     const auto activation = context_->activation_dtype();
     const bool bf16_supported = device().profile().accepts_cache(activation, DType::BF16);
-    if (kv_cache_precision_ == core::KVCachePrecision::INT8) {
+    if (kv_cache_precision() == core::KVCachePrecision::INT8) {
         if (!int8_supported)
             return std::unexpected(
                 Error{ErrorCode::UNSUPPORTED, "Qwen3.5 INT8 KV cache requires CPU or Metal with head_dim <= 256"});
         return DType::I8;
     }
-    if (kv_cache_precision_ == core::KVCachePrecision::BF16) {
+    if (kv_cache_precision() == core::KVCachePrecision::BF16) {
         if (!bf16_supported)
             return std::unexpected(
                 Error{ErrorCode::UNSUPPORTED, "Qwen3.5 BF16 KV cache is unsupported on this backend"});
         return DType::BF16;
     }
-    if (kv_cache_precision_ != core::KVCachePrecision::AUTO)
+    if (kv_cache_precision() != core::KVCachePrecision::AUTO)
         return std::unexpected(
             Error{ErrorCode::UNSUPPORTED, "Qwen3.5 KV cache requires INT8 or BF16; FP32 is disabled"});
     if (int8_supported) return DType::I8;
@@ -266,7 +265,7 @@ auto Qwen3_5Impl::kv_cache_dtype(std::size_t capacity) const -> Result<tensor::D
 
 auto Qwen3_5Impl::create_state(std::size_t capacity) -> Result<std::unique_ptr<LanguageModelState>> {
     try {
-        if (!capacity || capacity > max_positions_)
+        if (!capacity || capacity > max_positions())
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 cache capacity"});
         auto state = std::make_unique<Qwen3_5State>();
         state->capacity = capacity;
@@ -317,7 +316,7 @@ auto Qwen3_5Impl::linear_states(Qwen3_5State& state) const -> std::vector<Tensor
 
 auto Qwen3_5Impl::grow_state(LanguageModelState& state, std::size_t capacity) -> Result<void> {
     auto* qwen = dynamic_cast<Qwen3_5State*>(&state);
-    if (!qwen || !capacity || qwen->position > qwen->capacity || capacity > max_positions_)
+    if (!qwen || !capacity || qwen->position > qwen->capacity || capacity > max_positions())
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Qwen3.5 cache growth"});
     if (capacity <= qwen->capacity) return {};
     try {
@@ -443,7 +442,7 @@ auto Qwen3_5Impl::run(std::span<const std::int32_t> tokens, Qwen3_5State& state,
     const layers::Qwen3_5Step step{state.position, &rotary.cosine, &rotary.sine, &positions};
 
     auto values = tokens_->forward(context, tokens);
-    apply_embedding_spans(context, values, state.images, state.position, hidden_);
+    apply_embedding_spans(context, values, state.images, state.position, hidden_size());
     for (std::size_t layer = 0; layer < state.layers.size(); ++layer)
         values = blocks_->at(layer)->forward(context, std::move(values), state.layers[layer], step);
     state.position += count;

@@ -42,16 +42,7 @@ public:
     static auto create(const YAML::Node& config) -> Result<Qwen3_5>;
 
     auto state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> override;
-    auto set_checkpoint(const checkpoint::Weights& weights) -> Result<void> override;
-    auto set_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization) -> Result<void> override;
-    auto hidden_size() const noexcept -> std::int32_t override { return hidden_; }
-    auto vocabulary_size() const noexcept -> std::int32_t override { return vocabulary_; }
-    auto max_positions() const noexcept -> std::size_t override { return max_positions_; }
-    auto set_kv_cache_precision(core::KVCachePrecision precision) noexcept -> void override {
-        kv_cache_precision_ = precision;
-    }
     auto kv_cache_dtype(std::size_t capacity) const -> Result<tensor::DType> override;
-    auto supports_state_recycling() const noexcept -> bool override { return true; }
     auto create_state(std::size_t capacity) -> Result<std::unique_ptr<LanguageModelState>> override;
     auto grow_state(LanguageModelState& state, std::size_t capacity) -> Result<void> override;
     auto rewind(LanguageModelState& state, std::size_t position) -> Result<void> override;
@@ -63,13 +54,13 @@ public:
                  tensor::Tensor* hidden = nullptr) -> Result<tensor::Tensor> override;
 
 private:
+    auto load_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization) -> Result<void> override;
     auto run(std::span<const std::int32_t> tokens, Qwen3_5State& state, bool head, bool all_logits,
              tensor::Tensor* hidden) -> tensor::Tensor;
     auto linear_states(Qwen3_5State& state) const -> std::vector<tensor::Tensor*>;
 
-    std::int32_t hidden_, vocabulary_, padded_vocabulary_, layer_count_, key_value_heads_, head_width_;
+    std::int32_t padded_vocabulary_, layer_count_, key_value_heads_, head_width_;
     std::int32_t rotary_width_;
-    std::size_t max_positions_;
     float rope_theta_;
     QwenMRope mrope_;
     layers::Qwen3_5Shape shape_;
@@ -79,7 +70,6 @@ private:
     layers::RmsNorm norm_;
     layers::Linear lm_head_;
     std::unique_ptr<ops::Context> context_;
-    core::KVCachePrecision kv_cache_precision_ = core::KVCachePrecision::AUTO;
 };
 
 } // namespace kidi::model

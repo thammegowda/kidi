@@ -3,6 +3,8 @@
 #include <bit>
 #include <cmath>
 #include <algorithm>
+#include <limits>
+#include <vector>
 
 namespace kidi::layers {
 using ops::require;
@@ -183,6 +185,8 @@ auto DecoderBlockImpl::forward(ops::Context& context, const Tensor& input, const
 }
 VisionAttentionImpl::VisionAttentionImpl(std::int32_t hidden, std::int32_t heads)
     : hidden_(hidden), heads_(heads), qkv_(hidden, 3 * hidden, true, true), proj_(hidden, hidden, true, true) {
+    if (hidden <= 0 || heads <= 0 || hidden % heads || (hidden / heads) % 2)
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid vision attention dimensions"});
     register_module("qkv", qkv_);
     register_module("proj", proj_);
 }
@@ -191,6 +195,30 @@ auto VisionAttentionImpl::forward(ops::Context& context, const Tensor& input, co
                                   std::int64_t segments) const -> Tensor {
     // Bounds CPU attention scores to rows x segment length per head.
     constexpr std::int64_t ROWS = 256;
+    if (input.dimensions() != 3 || input.size(1) <= 0 || segments <= 0 || input.size(1) % segments)
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid vision attention segment count"});
+    const auto length = static_cast<std::int64_t>(input.size(1));
+    std::vector<std::int64_t> boundaries;
+    boundaries.reserve(static_cast<std::size_t>(segments) + 1);
+    for (std::int64_t index = 0; index <= segments; ++index) boundaries.push_back(index * (length / segments));
+    return run(context, input, cosine, sine, boundaries, ROWS);
+}
+
+auto VisionAttentionImpl::forward_segments(ops::Context& context, const Tensor& input, const Tensor& cosine,
+                                           const Tensor& sine,
+                                           std::span<const std::int64_t> boundaries) const -> Tensor {
+    // Spatial windows run whole; the equal-segment API retains its CPU row bound.
+    return run(context, input, cosine, sine, boundaries, std::numeric_limits<std::int64_t>::max());
+}
+
+auto VisionAttentionImpl::run(ops::Context& context, const Tensor& input, const Tensor& cosine, const Tensor& sine,
+                              std::span<const std::int64_t> boundaries, std::int64_t rows) const -> Tensor {
+    if (input.dimensions() != 3 || input.size(0) != 1 || input.size(2) != hidden_ || boundaries.size() < 2 ||
+        boundaries.front() != 0 || boundaries.back() != static_cast<std::int64_t>(input.size(1)))
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid vision attention boundaries"});
+    for (std::size_t index = 1; index < boundaries.size(); ++index)
+        if (boundaries[index] <= boundaries[index - 1])
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "vision attention boundaries must increase"});
     const auto length = static_cast<std::int64_t>(input.size(1));
     const auto width = hidden_ / heads_;
     const auto packed = qkv_->forward(context, input);
@@ -201,15 +229,17 @@ auto VisionAttentionImpl::forward(ops::Context& context, const Tensor& input, co
     };
     const auto query = rotate(0), key = rotate(1);
     const auto value = context.slice(packed, 2, 2 * hidden_, hidden_);
-    const auto segment = length / segments;
     const auto scale = 1.F / std::sqrt(static_cast<float>(width));
-    const auto mask = require(Tensor::zeros({1, 1, 1, segment}, tensor::DType::F32, context.device()));
-    auto attended = require(Tensor::empty({1, length, hidden_}, tensor::DType::F32, context.device()));
-    for (std::int64_t start = 0; start < length; start += segment) {
+    Tensor mask;
+    auto attended = require(Tensor::empty({1, length, hidden_}, query.dtype(), context.device()));
+    for (std::size_t index = 1; index < boundaries.size(); ++index) {
+        const auto start = boundaries[index - 1], segment = boundaries[index] - start;
+        if (!mask.defined() || mask.size(3) != segment)
+            mask = require(Tensor::zeros({1, 1, 1, segment}, tensor::DType::F32, context.device()));
         const auto segment_key = context.slice(key, 1, start, segment);
         const auto segment_value = context.slice(value, 1, start, segment);
-        for (std::int64_t row = 0; row < segment; row += ROWS) {
-            const auto count = std::min(ROWS, segment - row);
+        for (std::int64_t row = 0; row < segment; row += rows) {
+            const auto count = std::min(rows, segment - row);
             context.copy_slice_(
                 attended,
                 context.grouped_query_attention(context.slice(query, 1, start + row, count), segment_key, segment_value,

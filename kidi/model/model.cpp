@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "kidi/checkpoint/ggml/dequantize.h"
+#include "kidi/core/memory.h"
 #include "kidi/ops/context.h"
 
 namespace kidi::model {
@@ -193,6 +194,105 @@ auto LanguageModel::forward_token(std::span<const std::int32_t> tokens, Language
     if (!values || values->empty() || (*values)[0] < 0)
         return std::unexpected(Error{ErrorCode::RUNTIME, "invalid selected token score"});
     return (*values)[0];
+}
+
+auto CausalLanguageModel::load_checkpoint(const checkpoint::Weights& weights,
+                                          RuntimeQuantization quantization) -> Result<void> {
+    if (quantization.weight_bits)
+        return std::unexpected(Error{ErrorCode::UNSUPPORTED, "model does not support load-time weight packing"});
+    return Model::set_checkpoint(weights);
+}
+
+auto CausalLanguageModel::configure_vision(const YAML::Node& vision_config, const YAML::Node& model_config,
+                                           const VisionDescriptor& descriptor,
+                                           tensor::DType parameter_dtype) -> Result<void> {
+    try {
+        if (!vision_config.IsMap())
+            return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "vision config must be a mapping"});
+        if (!descriptor.validate_config || !descriptor.create || !descriptor.tokens)
+            return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "incomplete vision descriptor"});
+        if (auto valid = descriptor.validate_config(vision_config); !valid) return valid;
+        auto config = YAML::Clone(vision_config);
+        const core::ModuleScope scope(parameter_dtype == tensor::DType::BF16 ? tensor::DType::BF16 : tensor::DType::F32,
+                                      false, device());
+        auto vision = descriptor.create(config, model_config);
+        if (!vision) return std::unexpected(vision.error());
+        if (!*vision || (*vision)->output_dim() != hidden_size())
+            return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "vision output does not match the text model"});
+        vision_config_ = std::move(config);
+        vision_descriptor_ = descriptor;
+        vision_ = std::move(*vision);
+        vision_loaded_ = false;
+        vision_->set_precision(vision_precision_);
+        return {};
+    } catch (const ops::Failure& error) {
+        return std::unexpected(error.error());
+    } catch (const std::exception& error) {
+        return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, error.what()});
+    }
+}
+
+auto CausalLanguageModel::set_checkpoint(const checkpoint::Weights& weights,
+                                         RuntimeQuantization quantization) -> Result<void> {
+    if (vision_) vision_loaded_ = false;
+    if (auto loaded = load_checkpoint(weights, quantization); !loaded) return loaded;
+    if (vision_) {
+        const core::MemoryScope memory("load:vision");
+        if (auto loaded = vision_->set_checkpoint(weights); !loaded) return loaded;
+        set_vision_precision(quantization.precision);
+        vision_loaded_ = true;
+    }
+    return {};
+}
+
+auto CausalLanguageModel::set_precision(core::InferencePrecision precision) noexcept -> void {
+    set_model_precision(precision);
+    set_vision_precision(precision);
+}
+
+auto CausalLanguageModel::set_vision_precision(core::InferencePrecision precision) -> void {
+    if (vision_precision_ == precision) return;
+    vision_precision_ = precision;
+    if (vision_) vision_->set_precision(precision);
+}
+
+auto CausalLanguageModel::image_tokens(std::span<const std::uint8_t> encoded,
+                                       const VisionModel::ImageRequest& request) const -> Result<std::size_t> {
+    if (!vision_descriptor_)
+        return std::unexpected(Error{ErrorCode::UNSUPPORTED, "this checkpoint has no supported vision tower"});
+    try {
+        return vision_descriptor_->tokens(vision_config_, encoded, request);
+    } catch (const ops::Failure& error) {
+        return std::unexpected(error.error());
+    } catch (const std::exception& error) {
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, error.what()});
+    }
+}
+
+auto CausalLanguageModel::encode_image(std::span<const std::uint8_t> encoded,
+                                       const VisionModel::ImageRequest& request) -> Result<EmbeddingSpan> {
+    if (!vision_ || !vision_loaded_)
+        return std::unexpected(Error{ErrorCode::UNSUPPORTED, "this model does not have a loaded vision encoder"});
+    try {
+        auto result = vision_->encode_image(encoded, request);
+        if (vision_->device().profile().host || vision_->device().kind == tensor::DeviceKind::A_GPU)
+            vision_->release_workspaces();
+        return result;
+    } catch (const ops::Failure& error) {
+        return std::unexpected(error.error());
+    } catch (const std::exception& error) {
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, error.what()});
+    }
+}
+
+auto CausalLanguageModel::release_workspaces() -> void {
+    release_model_workspaces();
+    if (vision_) vision_->release_workspaces();
+}
+
+auto CausalLanguageModel::trim_workspaces() -> void {
+    trim_model_workspaces();
+    if (vision_) vision_->release_workspaces();
 }
 
 auto CausalLanguageModel::fork_state(const LanguageModelState&, std::size_t, std::size_t)

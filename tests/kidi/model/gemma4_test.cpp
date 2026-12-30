@@ -1124,11 +1124,11 @@ TEST_P(Gemma4RefTest, Requantization) {
         SCOPED_TRACE(tensor::to_string(device));
         const ModuleScope construction(tensor::DType::F32, false, device);
         auto model = create_model(*fixture);
-        ASSERT_FALSE(model->set_checkpoint(checkpoint, 4, 3));
+        ASSERT_FALSE(model->set_checkpoint(checkpoint, {.weight_bits = 4, .group_size = 3}));
         require(model->set_checkpoint(checkpoint));
         if (fixture->config["quantization_config"]) {
-            ASSERT_FALSE(model->set_checkpoint(checkpoint, 8, 4));
-            require(model->set_checkpoint(checkpoint, 0, 128, true));
+            ASSERT_FALSE(model->set_checkpoint(checkpoint, {.weight_bits = 8, .group_size = 4}));
+            require(model->set_checkpoint(checkpoint, {.packed_prefill = true}));
             auto packed_state = require(model->create_state(8));
             const auto packed_output = require(model->forward(tokens, *packed_state, true));
             const auto packed_values = require(packed_output.data<float>());
@@ -1139,7 +1139,7 @@ TEST_P(Gemma4RefTest, Requantization) {
                     << "at " << index;
             }
         } else {
-            require(model->set_checkpoint(checkpoint, 8, 4));
+            require(model->set_checkpoint(checkpoint, {.weight_bits = 8, .group_size = 4}));
             auto quantized_state = require(model->create_state(8));
             const auto quantized = require(model->forward(tokens.first(1), *quantized_state));
             const auto quantized_values = require(quantized.data<float>());
@@ -1341,7 +1341,7 @@ TEST(Gemma4Test, QuantizedTokenPrefill) {
     for (const auto bits : {4, 8}) {
         SCOPED_TRACE(bits);
         auto quantized = require(model::Gemma4Impl::create(fixture->config));
-        require(quantized->set_checkpoint(*fixture->checkpoint, bits, 2));
+        require(quantized->set_checkpoint(*fixture->checkpoint, {.weight_bits = bits, .group_size = 2}));
         ASSERT_TRUE(quantized->last_token_prefill());
         auto quantized_state = require(quantized->create_state(8));
         const auto first = require(quantized->forward_token(tokens.first(2), *quantized_state));

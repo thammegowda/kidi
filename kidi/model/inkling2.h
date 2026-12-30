@@ -74,17 +74,10 @@ public:
     static auto int8_preparation(const YAML::Node& config) -> Result<checkpoint::Preparation>;
     static auto vq_preparation(const YAML::Node& config) -> Result<checkpoint::Preparation>;
 
-    auto set_checkpoint(const checkpoint::Weights& weights) -> Result<void> override;
-    auto set_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization) -> Result<void> override;
-    auto hidden_size() const noexcept -> std::int32_t override { return hidden_; }
-    auto vocabulary_size() const noexcept -> std::int32_t override { return vocabulary_; }
-    auto max_positions() const noexcept -> std::size_t override { return max_positions_; }
     auto validate_precision(core::InferencePrecision) const -> Result<void> override { return {}; }
-    auto set_kv_cache_precision(core::KVCachePrecision precision) noexcept -> void override {
-        kv_cache_precision_ = precision;
-    }
     auto kv_cache_dtype(std::size_t) const -> Result<tensor::DType> override {
-        if (kv_cache_precision_ == core::KVCachePrecision::VQ3D || kv_cache_precision_ == core::KVCachePrecision::VQ4D) {
+        if (kv_cache_precision() == core::KVCachePrecision::VQ3D ||
+            kv_cache_precision() == core::KVCachePrecision::VQ4D) {
             if ((device().kind != tensor::DeviceKind::CUDA && device().kind != tensor::DeviceKind::A_GPU) ||
                 head_width_ != 128)
                 return std::unexpected(
@@ -92,17 +85,14 @@ public:
             return tensor::DType::U8;
         }
         if (device().kind == tensor::DeviceKind::CPU) return tensor::DType::I8;
-        if (kv_cache_precision_ == core::KVCachePrecision::INT8) return tensor::DType::I8;
-        if (kv_cache_precision_ == core::KVCachePrecision::FP32)
+        if (kv_cache_precision() == core::KVCachePrecision::INT8) return tensor::DType::I8;
+        if (kv_cache_precision() == core::KVCachePrecision::FP32)
             return std::unexpected(
                 Error{ErrorCode::UNSUPPORTED, "Inkling-2 GPU KV caches support BF16, INT8, VQ3D, or VQ4D"});
         return tensor::DType::BF16;
     }
     auto preparation_ns() const noexcept -> std::uint64_t override;
-    auto release_workspaces() -> void override;
-    auto trim_workspaces() -> void override;
     auto accelerator() const -> std::string_view override;
-    auto supports_state_recycling() const noexcept -> bool override { return true; }
     auto supports_prompt_lookup() const noexcept -> bool override { return true; }
     auto supports_self_draft() const noexcept -> bool override { return device().kind == tensor::DeviceKind::A_GPU; }
     auto load_draft_head(const std::filesystem::path& directory) -> Result<void> override;
@@ -127,6 +117,9 @@ public:
         -> Result<tensor::Tensor> override;
 
 private:
+    auto load_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization) -> Result<void> override;
+    auto release_model_workspaces() -> void override;
+    auto trim_model_workspaces() -> void override;
     static auto int8_checkpoint(const YAML::Node& config, const checkpoint::Weights& weights) -> Result<StateDict>;
     static auto vq_checkpoint(const YAML::Node& config, const checkpoint::Weights& weights) -> Result<StateDict>;
     auto load_prepared_checkpoint(const checkpoint::Weights& weights) -> Result<void>;
@@ -250,10 +243,9 @@ private:
     auto schedule() const -> std::vector<std::int32_t>;
     auto cache_capacities(std::size_t capacity) const -> std::pair<std::size_t, std::size_t>;
 
-    std::int32_t hidden_, layers_, heads_, key_heads_, head_width_, vocabulary_, padded_vocabulary_;
+    std::int32_t layers_, heads_, key_heads_, head_width_, padded_vocabulary_;
     std::int32_t experts_, experts_per_token_, intermediate_, block_, window_, relative_extent_;
     std::int32_t core_start_, core_end_, passes_;
-    std::size_t max_positions_;
     float route_scale_, gate_cap_, up_cap_, logit_cap_, qk_clip_, relative_clip_, log_alpha_, log_floor_;
     std::vector<std::int32_t> local_layers_;
     std::map<std::string, tensor::Tensor, std::less<>> weights_;
@@ -274,7 +266,6 @@ private:
     ModelWeights runtime_;
     std::vector<LayerWeights> layer_weights_;
     tensor::Tensor embed_staging_;
-    core::KVCachePrecision kv_cache_precision_ = core::KVCachePrecision::AUTO;
     std::unique_ptr<ops::Context> context_;
     Inkling2State::StepInputs batch_step_;
     /// Host U64 [visits, batch] pointer tables per cache kind (key, value, four conv rings, INT8 scales).

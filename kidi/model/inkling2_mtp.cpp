@@ -86,7 +86,7 @@ auto Inkling2Impl::load_draft_head(const std::filesystem::path& directory) -> Re
             return std::unexpected(Error{ErrorCode::IO, "no Inkling-2 mtp.safetensors near " + directory.string()});
         const auto config = YAML::LoadFile((root / "config.json").string())["mtp_config"];
         if (!config || config["markov_head_type"].as<std::string>("") != "rnn_hidden" ||
-            config["hidden_size"].as<std::int32_t>() != hidden_ ||
+            config["hidden_size"].as<std::int32_t>() != hidden_size() ||
             config["block_size"].as<std::size_t>() != DRAFT_BLOCK || config["q_bias"].as<bool>(false) ||
             config["o_bias"].as<bool>(false))
             return std::unexpected(Error{ErrorCode::UNSUPPORTED, "unsupported Inkling-2 mtp_config"});
@@ -151,7 +151,7 @@ auto Inkling2Impl::load_draft_head(const std::filesystem::path& directory) -> Re
             }
         }
 
-        const auto hidden = static_cast<std::int64_t>(hidden_);
+        const auto hidden = static_cast<std::int64_t>(hidden_size());
         const auto block = static_cast<std::int64_t>(DRAFT_BLOCK);
         head->markov_norm = vector("markov_head.dflare_norm.weight");
         head->final_norm = vector("norm.weight");
@@ -329,7 +329,7 @@ auto Inkling2Impl::self_draft(LanguageModelState& base, std::int32_t last_token,
             P + DRAFT_BLOCK > state.draft_keys.front().size(1))
             return std::unexpected(
                 Error{ErrorCode::INVALID_ARGUMENT, "Inkling-2 MTP draft needs the last target step"});
-        if (last_token < 0 || last_token >= vocabulary_)
+        if (last_token < 0 || last_token >= vocabulary_size())
             return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "Inkling-2 MTP anchor outside the vocabulary"});
         const auto count = static_cast<std::int64_t>(std::min(limit, DRAFT_BLOCK - 1));
         if (!count) return {};
@@ -390,11 +390,11 @@ auto Inkling2Impl::self_draft(LanguageModelState& base, std::int32_t last_token,
         const auto markov_context = context.add(packed_linear(context, rows, head.markov_hidden), f_rnn);
         const auto tokens =
             context.markov_draft(markov_context, base_logits, head.fold_bias, head.fold.values, head.fold.scales,
-                                 head.recurrent, head.markov_table, staged[0], vocabulary_);
+                                 head.recurrent, head.markov_table, staged[0], vocabulary_size());
         context.synchronize();
         const auto tokens_host = require(tokens.to(tensor::Device::cpu()));
         for (const auto id : require(tokens_host.data<std::int32_t>())) {
-            if (id < 0 || id >= vocabulary_)
+            if (id < 0 || id >= vocabulary_size())
                 return std::unexpected(Error{ErrorCode::RUNTIME, "Inkling-2 MTP drafted an invalid token"});
             drafts.push_back(id);
         }

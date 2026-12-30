@@ -155,7 +155,7 @@ auto bilinear_taps(std::int32_t index, std::int32_t size, std::int32_t side)
 } // namespace
 
 struct Inkling2VisionImpl::State {
-    std::int32_t hidden, heads, patch, merge, side, projection, output;
+    std::int32_t hidden, heads, patch, merge, side, projection;
     float theta;
     ops::Context context{module_device};
     layers::Linear patch_embedding;
@@ -164,14 +164,13 @@ struct Inkling2VisionImpl::State {
     ModuleList<EncoderLayerImpl> layers;
     layers::Linear proj_in, proj_out;
 
-    explicit State(const YAML::Node& config)
+    State(const YAML::Node& config, std::int32_t output)
         : hidden(get(config, "hidden_size")),
           heads(get(config, "num_attention_heads")),
           patch(get(config, "native_patch_size")),
           merge(get(config, "adapter_merge_size")),
           side(get(config, "posemb_grid_size")),
           projection(get(config, "projection_hidden_dim")),
-          output(get(config, "text_hidden_size")),
           theta(config["rope_parameters"] ? config["rope_parameters"]["rope_theta"].as<float>(10000.F) : 10000.F),
           patch_embedding(3 * patch * patch, hidden, true, false),
           embeddings(side * side, hidden),
@@ -202,9 +201,10 @@ auto Inkling2VisionImpl::validate_config(const YAML::Node& config) -> Result<voi
     }
 }
 
-Inkling2VisionImpl::Inkling2VisionImpl(const YAML::Node& config) {
+Inkling2VisionImpl::Inkling2VisionImpl(const YAML::Node& config)
+    : VisionModel(config.IsMap() ? config["text_hidden_size"].as<std::int32_t>(0) : 0) {
     if (auto valid = validate_config(config); !valid) throw ops::Failure(valid.error());
-    impl_ = std::make_unique<State>(config);
+    impl_ = std::make_unique<State>(config, output_dim());
     config_ = YAML::Clone(config);
     register_module("patch_embedding", impl_->patch_embedding);
     register_module("embeddings", impl_->embeddings);
@@ -215,7 +215,6 @@ Inkling2VisionImpl::Inkling2VisionImpl(const YAML::Node& config) {
 }
 Inkling2VisionImpl::~Inkling2VisionImpl() = default;
 
-auto Inkling2VisionImpl::output_dim() const noexcept -> std::int32_t { return impl_->output; }
 auto Inkling2VisionImpl::release_workspaces() -> void { impl_->context.release_workspaces(); }
 
 auto Inkling2VisionImpl::state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> {

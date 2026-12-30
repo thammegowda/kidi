@@ -30,7 +30,7 @@ struct GenerationOptions {
     float temperature = 0, top_p = 1;
     std::size_t top_k = 0;
     std::optional<std::uint64_t> seed = std::nullopt;
-    /// Soft-token budget per image (Gemma 4: exact budget; Qwen3.5: caps resized pixels at image_tokens * 32^2;
+    /// Soft-token budget per image (Gemma 4: rounded to whole 48px blocks; Qwen3.5: caps pixels at image_tokens * 32^2;
     /// Inkling-2: downscales images above image_tokens 40x40 blocks).
     std::int32_t image_tokens = model::VisionModel::DEFAULT_IMAGE_TOKENS;
     std::size_t image_max_pixels = image::MAX_RESIZED_PIXELS;
@@ -150,8 +150,8 @@ public:
                       const nlohmann::ordered_json& template_args = nlohmann::ordered_json::object())
         -> Result<std::uint64_t>;
     auto chat_prompt_tokens(const nlohmann::ordered_json& messages,
-                            const nlohmann::ordered_json& template_args = nlohmann::ordered_json::object()) const
-        -> Result<std::size_t>;
+                            const nlohmann::ordered_json& template_args = nlohmann::ordered_json::object(),
+                            GenerationOptions options = {}) const -> Result<std::size_t>;
     auto context_capacity(GenerationOptions options = {}) const -> Result<std::size_t>;
     /// Largest context, up to the model limit, whose KV cache fits in `memory_bytes`; a multiple of 1024 tokens.
     auto fit_context_size(std::size_t memory_bytes) -> Result<std::size_t>;
@@ -194,7 +194,6 @@ private:
     std::shared_ptr<model::CausalLanguageModel> model_;
     std::unique_ptr<DraftBackend> drafter_;
     std::size_t draft_tokens_ = 0;
-    std::shared_ptr<model::VisionModel> vision_;
     struct CachedImage {
         std::shared_ptr<const std::string> encoded;
         tensor::Tensor embeddings;
@@ -209,9 +208,9 @@ private:
     auto check_image_request(const GenerationOptions& options) const -> void;
     // Encodes one image (or reuses its cached embeddings) and returns its soft-token count.
     auto add_image(std::string encoded, const GenerationOptions& options, ImageBatch& batch) -> std::size_t;
-    // Expands the k-th image placeholder the chat template rendered into `counts[k]` soft-token placeholders.
-    auto expand_image_tokens(const std::string& prompt, std::span<const std::size_t> counts) const -> std::string;
     auto enqueue_with_images(const std::string& prompt, GenerationOptions options, ImageBatch batch) -> std::uint64_t;
+    auto enqueue_tokens(std::vector<std::int32_t> tokens, GenerationOptions options,
+                        std::chrono::steady_clock::time_point started) -> Result<std::uint64_t>;
     GeneratorOptions options_;
     bool prefill_warmed_ = false;
     struct PrefixEntry {

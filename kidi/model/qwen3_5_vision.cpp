@@ -121,7 +121,7 @@ auto bilinear_taps(std::int32_t index, std::int32_t size, std::int32_t side)
 } // namespace
 
 struct Qwen3_5VisionImpl::State {
-    std::int32_t hidden, heads, channels, patch, temporal, merge, side, output;
+    std::int32_t hidden, heads, channels, patch, temporal, merge, side;
     float theta;
     ops::Context context{module_device};
     PatchEmbed patch_embed;
@@ -129,7 +129,7 @@ struct Qwen3_5VisionImpl::State {
     ModuleList<VisionBlockImpl> blocks;
     PatchMerger merger;
 
-    explicit State(const YAML::Node& config)
+    State(const YAML::Node& config, std::int32_t output)
         : hidden(get(config, "hidden_size")),
           heads(get(config, "num_heads")),
           channels(config["in_channels"].as<std::int32_t>(3)),
@@ -137,7 +137,6 @@ struct Qwen3_5VisionImpl::State {
           temporal(get(config, "temporal_patch_size")),
           merge(get(config, "spatial_merge_size")),
           side(static_cast<std::int32_t>(std::lround(std::sqrt(get(config, "num_position_embeddings"))))),
-          output(get(config, "out_hidden_size")),
           theta(config["rope_parameters"] ? config["rope_parameters"]["rope_theta"].as<float>(10000.F) : 10000.F),
           patch_embed(hidden, channels, temporal, patch),
           positions(get(config, "num_position_embeddings"), hidden),
@@ -168,9 +167,10 @@ auto Qwen3_5VisionImpl::validate_config(const YAML::Node& config) -> Result<void
     }
 }
 
-Qwen3_5VisionImpl::Qwen3_5VisionImpl(const YAML::Node& config) {
+Qwen3_5VisionImpl::Qwen3_5VisionImpl(const YAML::Node& config)
+    : VisionModel(config.IsMap() ? config["out_hidden_size"].as<std::int32_t>(0) : 0) {
     if (auto valid = validate_config(config); !valid) throw ops::Failure(valid.error());
-    impl_ = std::make_unique<State>(config);
+    impl_ = std::make_unique<State>(config, output_dim());
     config_ = YAML::Clone(config);
     register_module("patch_embed", impl_->patch_embed);
     register_module("pos_embed", impl_->positions);
@@ -179,7 +179,6 @@ Qwen3_5VisionImpl::Qwen3_5VisionImpl(const YAML::Node& config) {
 }
 Qwen3_5VisionImpl::~Qwen3_5VisionImpl() = default;
 
-auto Qwen3_5VisionImpl::output_dim() const noexcept -> std::int32_t { return impl_->output; }
 auto Qwen3_5VisionImpl::release_workspaces() -> void { impl_->context.release_workspaces(); }
 
 auto Qwen3_5VisionImpl::state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> {

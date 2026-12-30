@@ -21,19 +21,7 @@ enum class Task {
 struct CreateOptions {
     tensor::Device device = tensor::Device::cpu();
     std::optional<tensor::DType> parameter_dtype;
-};
-
-/// Image input of a multimodal language model. As in the HF processors, the chat template renders one `placeholder`
-/// token per image, which generation expands to `prefix + placeholder x tokens + suffix`; the vision tower's soft
-/// tokens replace the placeholder embeddings.
-struct VisionDescriptor {
-    std::string_view placeholder, prefix, suffix;
-    auto (*validate_config)(const YAML::Node& vision_config) -> Result<void>;
-    /// `config` is the full generator config (`model`, `vision`, ...).
-    auto (*create)(const YAML::Node& config) -> Result<std::shared_ptr<VisionModel>>;
-    /// Soft tokens an encoded image expands to, without running the tower.
-    auto (*tokens)(const YAML::Node& vision_config, std::span<const std::uint8_t> encoded,
-                   const VisionModel::ImageRequest& request) -> Result<std::size_t>;
+    YAML::Node vision_config;
 };
 
 struct Descriptor {
@@ -51,8 +39,6 @@ auto find_model(std::string_view type) -> const Descriptor*;
 auto supports_task(std::string_view type, Task task) -> bool;
 auto validate_model_config(const YAML::Node& config) -> Result<void>;
 auto create_model(const YAML::Node& config, CreateOptions options = {}) -> Result<std::shared_ptr<Model>>;
-/// The vision descriptor when the generator config has a `vision` section its model type supports, else null.
-auto find_vision(const YAML::Node& config) -> const VisionDescriptor*;
 
 template <typename TaskInterface>
 auto create_model_as(const YAML::Node& config, CreateOptions options = {}) -> Result<std::shared_ptr<TaskInterface>> {

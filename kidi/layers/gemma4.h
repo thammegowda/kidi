@@ -43,6 +43,8 @@ public:
     /// pass the embedded rows in as step inputs instead of recording the lookup.
     auto external() const -> bool;
     auto set_unsigned_packed(bool unsigned_packed) noexcept -> void { unsigned_packed_ = unsigned_packed; }
+    auto set_packed_weights(Tensor values, Tensor scales, std::int32_t bits) -> void;
+    auto clear_packed_weights() -> void { packed_bits_ = 0; }
 
 private:
     Tensor weight_;

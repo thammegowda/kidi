@@ -2,8 +2,8 @@
 """WMT25 evaluation harness for Kidi quantization experiments.
 
 Subcommands:
-  prepare-prompts  Build deterministic 1,121-item JSONL with per-item max_tokens.
-  generate         Run kidi generate (--max-active 1), verify alignment, compute chrF2.
+  prepare-prompts  Build deterministic 1,121-item JSONL (or balanced per-direction subset) with per-item max_tokens.
+  generate         Run kidi generate, verify alignment, compute chrF2.
   analyze          Run 100k doc-clustered paired bootstrap (PCG64, seed 20261208) and print table.
 """
 
@@ -86,9 +86,19 @@ def load_wmt25_items() -> list[dict[str, Any]]:
 def cmd_prepare_prompts(args: argparse.Namespace) -> int:
     from tokenizers import Tokenizer
 
+    if args.limit_per_direction < 0 or (args.muse and args.inkling2):
+        raise ValueError("limit must be nonnegative and Muse/Inkling modes are mutually exclusive")
     tok_path = args.model_dir / "tokenizer.json"
     tok = Tokenizer.from_file(str(tok_path))
     items = load_wmt25_items()
+    if args.limit_per_direction:
+        selected = []
+        for direction, *_ in DIRECTIONS:
+            group = [item for item in items if item["direction"] == direction]
+            count = min(args.limit_per_direction, len(group))
+            indices = [i * (len(group) - 1) // (count - 1) if count > 1 else 0 for i in range(count)]
+            selected.extend(group[index] for index in indices)
+        items = selected
     args.out.parent.mkdir(parents=True, exist_ok=True)
 
     with args.out.open("w", encoding="utf-8") as f:
@@ -113,12 +123,15 @@ def cmd_prepare_prompts(args: argparse.Namespace) -> int:
             }
             if args.inkling2:
                 req["template_args"] = {"reasoning_effort": "none"}
+            if args.muse:
+                req["template_args"] = {"reasoning_effort": "low", "assistant_prefix": " to=user<|message|>"}
             f.write(json.dumps(req, ensure_ascii=False) + "\n")
 
     meta_path = args.out.with_suffix(".meta.json")
     meta = {
         "count": len(items),
         "tokenizer": str(tok_path),
+        "limit_per_direction": args.limit_per_direction,
         "prompts_sha256": hashlib.sha256(args.out.read_bytes()).hexdigest(),
     }
     meta_path.write_text(json.dumps(meta, indent=2) + "\n")
@@ -135,7 +148,10 @@ def cmd_generate(args: argparse.Namespace) -> int:
     for line in args.prompts.read_text(encoding="utf-8").splitlines():
         if line.strip():
             r = json.loads(line)
+            assert r["id"] not in prompts_by_id, f"Duplicate prompt ID: {r['id']}"
             prompts_by_id[r["id"]] = r
+    assert prompts_by_id and set(prompts_by_id) <= set(by_id), "prompts contain unknown WMT25 IDs"
+    items = [it for it in items if it["id"] in prompts_by_id]
 
     out_dir = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -164,6 +180,8 @@ def cmd_generate(args: argparse.Namespace) -> int:
         "-o",
         str(raw_out),
     ]
+    if args.context_size:
+        cmd.extend(["--context-size", str(args.context_size)])
     print(f"[generate] {args.system}: running {' '.join(cmd)}", flush=True)
     t0 = time.time()
     subprocess.run(cmd, check=True)
@@ -193,7 +211,10 @@ def cmd_generate(args: argparse.Namespace) -> int:
             cleaned = raw_text
             if "<|content_text|>" in cleaned:
                 cleaned = cleaned.split("<|content_text|>")[-1]
-            cleaned = cleaned.replace("<|end_message|>", "").replace("<|content_model_end_sampling|>", "")
+            if " to=user<|message|>" in cleaned:
+                cleaned = cleaned.split(" to=user<|message|>")[-1]
+            for token in ("<|end_message|>", "<|content_model_end_sampling|>", "<|eot|>", "<|eom|>"):
+                cleaned = cleaned.replace(token, "")
             hyp_text = cleaned.replace("\n", " ").strip()
             gen_tokens = len(r.get("token_ids", []))
             max_tok = prompts_by_id[rid]["max_tokens"]
@@ -435,6 +456,8 @@ def main() -> int:
     p_prep.add_argument("--model-dir", type=pathlib.Path, required=True)
     p_prep.add_argument("--out", type=pathlib.Path, required=True)
     p_prep.add_argument("--inkling2", action="store_true")
+    p_prep.add_argument("--muse", action="store_true")
+    p_prep.add_argument("--limit-per-direction", type=int, default=0)
 
     p_gen = sub.add_parser("generate")
     p_gen.add_argument("--system", required=True)
@@ -446,6 +469,7 @@ def main() -> int:
     p_gen.add_argument("--threads", type=int, default=4)
     p_gen.add_argument("--max-active", type=int, default=16)
     p_gen.add_argument("--cache-tokens", type=int, default=65536)
+    p_gen.add_argument("--context-size", type=int, default=0)
 
     p_ana = sub.add_parser("analyze")
     p_ana.add_argument("--runs-dir", type=pathlib.Path, required=True)

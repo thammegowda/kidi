@@ -101,6 +101,7 @@ TEST_F(Inkling2VisionTest, TokenLimitDownscales) {
 TEST_F(Inkling2VisionTest, FeaturesMatchReference) {
     const kidi::ModuleScope scope(kidi::tensor::DType::F32, false, kidi::tensor::Device::cpu());
     auto vision = kidi::model::Inkling2Vision(config);
+    EXPECT_EQ(vision->output_dim(), config["text_hidden_size"].as<std::int32_t>());
     require(vision->set_checkpoint(*weights));
     const auto span = require(vision->encode_image(image, {}));
     EXPECT_EQ(span.grid, (std::array<std::int32_t, 3>{1, grid[1], grid[2]}));

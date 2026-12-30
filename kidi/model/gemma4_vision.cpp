@@ -290,20 +290,19 @@ public:
 
 struct Gemma4VisionImpl::State {
     ops::Context context{module_device, true};
-    int hidden, text_width, heads, head_width, positions;
+    int hidden, heads, head_width, positions;
     float theta;
     core::InferencePrecision precision = core::InferencePrecision::CHECKPOINT;
     VisionTower tower;
     VisionProjection projection;
     State(const YAML::Node& config, int output_width, bool quantized)
         : hidden(config["hidden_size"].as<int>()),
-          text_width(output_width),
           heads(config["num_attention_heads"].as<int>()),
           head_width(config["head_dim"].as<int>()),
           positions(config["position_embedding_size"].as<int>()),
           theta(config["rope_parameters"]["rope_theta"].as<float>()),
           tower(config, quantized),
-          projection(hidden, text_width, config["rms_norm_eps"].as<float>()) {
+          projection(hidden, output_width, config["rms_norm_eps"].as<float>()) {
         if (const auto region_layers = context.device().profile().region_layers; region_layers)
             context.set_replay_capacity(std::max<std::size_t>(
                 1, (config["num_hidden_layers"].as<std::size_t>() + region_layers - 1) / region_layers));
@@ -323,14 +322,14 @@ auto Gemma4VisionImpl::validate_config(const YAML::Node& config) -> Result<void>
     }
 }
 
-Gemma4VisionImpl::Gemma4VisionImpl(const YAML::Node& config, std::int32_t text_width, bool quantized) {
+Gemma4VisionImpl::Gemma4VisionImpl(const YAML::Node& config, std::int32_t text_width, bool quantized)
+    : VisionModel(text_width) {
     if (auto valid = validate_config(config); !valid) throw ops::Failure(valid.error());
     impl_ = std::make_unique<State>(config, text_width, quantized);
     register_module("vision_tower", impl_->tower);
     register_module("embed_vision", impl_->projection);
 }
 Gemma4VisionImpl::~Gemma4VisionImpl() = default;
-auto Gemma4VisionImpl::output_dim() const noexcept -> std::int32_t { return impl_->text_width; }
 auto Gemma4VisionImpl::set_precision(core::InferencePrecision precision) noexcept -> void {
     impl_->precision = precision;
     impl_->context.set_precision(precision);
@@ -371,7 +370,8 @@ auto Gemma4VisionImpl::state_mapping_specs() const -> std::vector<checkpoint::St
 
 auto Gemma4VisionImpl::encode_image(std::span<const std::uint8_t> encoded, const ImageRequest& request)
     -> Result<EmbeddingSpan> {
-    const auto pixels = image::prepare_gemma4(encoded, request.tokens, request.max_pixels);
+    const auto pixels = image::prepare_gemma4(encoded, request.tokens,
+                                              request.max_pixels ? request.max_pixels : image::MAX_RESIZED_PIXELS);
     if (!pixels) return std::unexpected(pixels.error());
     auto embeddings = forward(*pixels);
     if (!embeddings) return std::unexpected(std::move(embeddings.error()));
