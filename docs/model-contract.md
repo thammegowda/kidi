@@ -85,6 +85,10 @@ projections and the output head at runtime. Q8 reads raw projections in bounded 
 and also packs token embeddings; it does not retain the full fused BF16 checkpoint in host memory. To create a
 persistent W8A16 checkpoint for vLLM, run `tools/converters/muse_glimmer_int8.py SOURCE DESTINATION --device cuda:0`.
 Images use the perception tower and projector; video input is not exposed by Kidi's current generation interface.
+Its chat template advertises `<atem:function_calls>` tool calls; Kidi parses them into OpenAI `tool_calls`.
+Assistant response parsing uses a fixed streaming core and explicit format registry in `kidi/text/tool/`;
+new wire formats register in `formats.cpp` and add their source to CMake without changing `parse_assistant_response`
+or `AssistantResponseStream`.
 
 For Qwen3.5 CPU inference, `--precision q8` or `--precision q4` quantizes projections and the output head
 in memory at load time, using the configured worker pool. These explicit low-bit modes use packed operators

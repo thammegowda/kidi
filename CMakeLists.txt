@@ -163,6 +163,12 @@ add_library(kidi
     kidi/text/sentence.cpp
     kidi/text/tokenizer.cpp
     kidi/text/response.cpp
+    kidi/text/tool/formats.cpp
+    kidi/text/tool/payload.cpp
+    kidi/text/tool/inkling.cpp
+    kidi/text/tool/chatml.cpp
+    kidi/text/tool/gemma.cpp
+    kidi/text/tool/muse.cpp
 )
 add_library(kidi::kidi ALIAS kidi)
 
