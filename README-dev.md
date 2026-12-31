@@ -730,7 +730,7 @@ not promises for other devices or proof of quality equivalence across quantizers
 
 ### Inkling 2 core benchmark
 
-The opt-in [model test](tests/kidi/model/inkling2_test.cpp) benchmarks native
+The opt-in [model test](kidi/model/inkling2/tests/model_test.cpp) benchmarks native
 checkpoint weights directly, without a server, chat template, or UI:
 
 ```bash

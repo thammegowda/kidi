@@ -1,7 +1,7 @@
 #include "kidi/ops/context.h"
 #include "kidi/checkpoint/config.h"
 #include "kidi/inference/generator.h"
-#include "kidi/model/gemma4.h"
+#include "kidi/model/gemma4/model.h"
 #include "kidi/tensor/backend.h"
 #include "kidi/text/tokenizer.h"
 

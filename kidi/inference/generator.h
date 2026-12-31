@@ -3,7 +3,7 @@
 
 #include "kidi/checkpoint/config.h"
 #include "kidi/core/precision.h"
-#include "kidi/image/gemma4.h"
+#include "kidi/model/gemma4/image.h"
 #include "kidi/inference/decoder.h"
 #include "kidi/model/model.h"
 #include "kidi/text/tokenizer.h"

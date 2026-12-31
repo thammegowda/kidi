@@ -1,4 +1,4 @@
-#include "kidi/model/inkling2.h"
+#include "kidi/model/inkling2/model.h"
 #include "kidi/model/registry.h"
 #include "kidi/ops/context.h"
 #include "metal/quantized_linear.h"

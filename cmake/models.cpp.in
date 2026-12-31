@@ -1,0 +1,14 @@
+// Generated from the kidi/model/*/ folders by cmake/models.cmake.
+#include "kidi/model/registry.h"
+
+namespace kidi::model {
+
+@KIDI_MODEL_DECLARATIONS@
+auto collect_descriptors() -> std::vector<Descriptor> {
+    std::vector<Descriptor> result;
+    for (const auto descriptors : {@KIDI_MODEL_CALLS@})
+        result.insert(result.end(), descriptors.begin(), descriptors.end());
+    return result;
+}
+
+} // namespace kidi::model

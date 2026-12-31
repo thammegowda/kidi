@@ -5,7 +5,7 @@
 #include "kidi/checkpoint/hub.h"
 #include "kidi/checkpoint/weights.h"
 #include "kidi/core/files.h"
-#include "kidi/model/gemma4.h"
+#include "kidi/model/gemma4/model.h"
 #include "kidi/runtime/ynn/graph.h"
 #include "kidi/search/hnsw.h"
 #if defined(KIDI_HAS_CUDA)

@@ -8,7 +8,7 @@
 
 #include "kidi/audio/whisper.h"
 #include "kidi/checkpoint/config.h"
-#include "kidi/model/whisper.h"
+#include "kidi/model/whisper/model.h"
 
 namespace {
 using kidi::ops::require;

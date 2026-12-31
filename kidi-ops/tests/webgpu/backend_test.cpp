@@ -1,7 +1,7 @@
 #include "kidi/tensor/web_gpu.h"
 #include "kidi/ops/context.h"
-#include "kidi/model/gemma4.h"
-#include "kidi/model/gemma4_vision.h"
+#include "kidi/model/gemma4/model.h"
+#include "kidi/model/gemma4/vision.h"
 #include "kidi/checkpoint/config.h"
 #include "kidi/text/tokenizer.h"
 #include <emscripten.h>

@@ -7,7 +7,7 @@
 #include "kidi/checkpoint/config.h"
 #include "kidi/core/module.h"
 #include "kidi/graph/compiler.h"
-#include "kidi/model/gemma4.h"
+#include "kidi/model/gemma4/model.h"
 #include "kidi/ops/context.h"
 #include "kidi/runtime/operator.h"
 #include "kidi/text/tokenizer.h"

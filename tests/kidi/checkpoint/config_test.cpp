@@ -14,8 +14,8 @@
 
 #include "kidi/checkpoint/config.h"
 #include "kidi/checkpoint/prepare.h"
-#include "kidi/model/whisper.h"
-#include "kidi/model/gemma4.h"
+#include "kidi/model/whisper/model.h"
+#include "kidi/model/gemma4/model.h"
 
 namespace {
 auto write(const std::filesystem::path& path, std::string_view content = {}) -> void { std::ofstream(path) << content; }

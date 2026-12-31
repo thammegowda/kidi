@@ -110,9 +110,6 @@ add_library(kidi
     kidi/graph/compiler.cpp
     kidi/graph/graph.cpp
     kidi/graph/session.cpp
-    kidi/image/gemma4.cpp
-    kidi/image/qwen3_5.cpp
-    kidi/image/inkling2.cpp
     kidi/image/resize.cpp
     kidi/inference/decoder.cpp
     kidi/inference/generator.cpp
@@ -122,30 +119,12 @@ add_library(kidi
     kidi/layers/position_encoding.cpp
     kidi/layers/audio.cpp
     kidi/layers/decoder.cpp
-    kidi/layers/gemma4.cpp
-    kidi/layers/higgs_audio.cpp
     kidi/layers/linear.cpp
-    kidi/layers/qwen3.cpp
-    kidi/layers/qwen3_5.cpp
     kidi/layers/transformer.cpp
-    kidi/layers/whisper.cpp
     kidi/log/log.cpp
     kidi/model/decoder.cpp
-    kidi/model/gemma4.cpp
-    kidi/model/gemma4_assistant.cpp
-    kidi/model/gemma4_vision.cpp
-    kidi/model/inkling2.cpp
-    kidi/model/kokoro.cpp
     kidi/model/model.cpp
-    kidi/model/omnivoice.cpp
-    kidi/model/inkling2_mtp.cpp
-    kidi/model/qwen3.cpp
-    kidi/model/qwen3_5.cpp
-    kidi/model/inkling2_vision.cpp
-    kidi/model/qwen3_5_vision.cpp
     kidi/model/registry.cpp
-    kidi/model/transformer.cpp
-    kidi/model/whisper.cpp
     kidi/ops/context.cpp
     kidi/ops/cpu_kernels.cpp
     kidi/ops/quantization.cpp
@@ -170,6 +149,7 @@ add_library(kidi
     kidi/text/tool/gemma.cpp
 )
 add_library(kidi::kidi ALIAS kidi)
+include(cmake/models.cmake)
 
 # Cross-process file locks and atomic file replacement, shared by the engine and kidi-agent.
 add_library(kidi_files STATIC kidi/core/files.cpp)

@@ -8,7 +8,7 @@
 #include "kidi/checkpoint/config.h"
 #include "kidi/checkpoint/prepare.h"
 #include "kidi/model/registry.h"
-#include "kidi/model/whisper.h"
+#include "kidi/model/whisper/model.h"
 
 namespace kidi::inference {
 using ops::require;

@@ -10,7 +10,7 @@
 
 #include "kidi/checkpoint/package.h"
 #include "kidi/model/registry.h"
-#include "kidi/model/transformer.h"
+#include "kidi/model/rtg_transformer/model.h"
 #include "kidi/inference/translator.h"
 
 namespace {

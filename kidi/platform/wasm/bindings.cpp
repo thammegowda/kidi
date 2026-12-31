@@ -4,7 +4,7 @@
 #include "kidi/inference/generator.h"
 #include "kidi/inference/synthesizer.h"
 #include "kidi/inference/transcriber.h"
-#include "kidi/model/omnivoice.h"
+#include "kidi/model/omnivoice/model.h"
 #include "kidi/checkpoint/config.h"
 #include "kidi/runtime/ynn/graph.h"
 #include "kidi/tensor/external.h"

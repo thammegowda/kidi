@@ -1,7 +1,7 @@
 #include "kidi/inference/translator.h"
 #include "kidi/inference/decoder.h"
 #include "kidi/model/registry.h"
-#include "kidi/model/transformer.h"
+#include "kidi/model/rtg_transformer/model.h"
 
 #include <algorithm>
 #include <array>

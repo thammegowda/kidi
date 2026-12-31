@@ -7,8 +7,8 @@
 #include <sstream>
 
 #include "kidi/checkpoint/config.h"
-#include "kidi/model/kokoro.h"
-#include "kidi/model/omnivoice.h"
+#include "kidi/model/kokoro/model.h"
+#include "kidi/model/omnivoice/model.h"
 #include "kidi/model/registry.h"
 #include "kidi/ops/context.h"
 #include "kidi/runtime/operator.h"

@@ -3,9 +3,9 @@
 #include "kidi/inference/generator.h"
 #include <cstring>
 #include "kidi/core/memory.h"
-#include "kidi/image/gemma4.h"
-#include "kidi/model/gemma4_assistant.h"
-#include "kidi/model/inkling2.h"
+#include "kidi/model/gemma4/image.h"
+#include "kidi/model/gemma4/assistant.h"
+#include "kidi/model/inkling2/model.h"
 #include "kidi/model/registry.h"
 #include "kidi/runtime/operator.h"
 #include "kidi/tensor/backend.h"
