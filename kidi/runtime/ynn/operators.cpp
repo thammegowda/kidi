@@ -3367,6 +3367,11 @@ public:
             return std::make_unique<GatherOp>(spec, inputs, arena_);
         if (spec.operation == Operation::CONCAT && inputs.size() > 0 && !spec.attributes.empty())
             return std::make_unique<ConcatOp>(spec, inputs, arena_);
+        if (spec.operation == Operation::PACKED_LINEAR &&
+            !::ynn::is_symmetric_linear_supported(static_cast<std::int32_t>(spec.attributes[0])))
+            throw ops::Failure({ErrorCode::UNSUPPORTED,
+                                "quantized models need a CPU with AVX-512 (x86) or dot-product (ARM) instructions, "
+                                "which this one lacks"});
         if (spec.operation == Operation::PACKED_LINEAR)
             throw ops::Failure({ErrorCode::UNSUPPORTED,
                                 "CPU packed linear: unsupported precision or group size (affine INT4: group 16 for "

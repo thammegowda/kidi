@@ -1553,25 +1553,31 @@ TEST_F(CudaOpsTest, ProjectionPaths) {
             for (const int bits : {0, 2, 4, 8}) {
                 if (bits && width % (8 / bits)) continue;
                 std::vector<std::uint8_t> weights(COLUMNS * width / (bits ? 8 / bits : 1), 0);
+                std::vector<std::int8_t> unpacked(COLUMNS * width);
                 for (std::size_t index = 0; index < COLUMNS * width; ++index) {
                     if (!bits)
                         weights[index] = static_cast<std::uint8_t>(static_cast<int>(index * 11 % 255) - 127);
                     else {
-                        const auto value =
-                            static_cast<unsigned int>(static_cast<int>(index * 7 % (1 << bits)) - (1 << (bits - 1))) &
-                            ((1 << bits) - 1);
+                        unpacked[index] =
+                            static_cast<std::int8_t>(static_cast<int>(index * 7 % (1 << bits)) - (1 << (bits - 1)));
+                        const auto value = static_cast<unsigned int>(unpacked[index]) & ((1 << bits) - 1);
                         weights[index / (8 / bits)] |= value << (index % (8 / bits) * bits);
                     }
                 }
                 const auto weight =
                     require(Tensor::from_bytes({COLUMNS, width / (bits ? 8 / bits : 1)}, bits ? DType::U8 : DType::I8,
                                                std::as_bytes(std::span(weights))));
+                const auto unpacked_weight =
+                    require(Tensor::from_host({COLUMNS, width}, std::span<const std::int8_t>(unpacked)));
+                const auto no_bias = require(Tensor::zeros({COLUMNS}, DType::F32));
                 for (const float input_scale : {0.F, 0.125F}) {
                     if (!bits && input_scale) continue;
                     const float output_scale = input_scale ? 0.0625F : 0.F;
+                    // For tiny dynamic projections only quantized_linear rounds activations on CPU, as CUDA does.
                     const auto expected =
-                        bits ? cpu.packed_linear(host, weight, scale, bits, width, input_scale, output_scale)
-                             : cpu.quantized_linear(host, weight, scale, bias, true);
+                        !bits         ? cpu.quantized_linear(host, weight, scale, bias, true)
+                        : input_scale ? cpu.packed_linear(host, weight, scale, bits, width, input_scale, output_scale)
+                                      : cpu.quantized_linear(host, unpacked_weight, scale, no_bias, true);
                     for (int repetition = 0; repetition < 2; ++repetition) {
                         const auto actual = require(
                             (bits ? cuda.packed_linear(input, weight, scale, bits, width, input_scale, output_scale)
@@ -1584,7 +1590,7 @@ TEST_F(CudaOpsTest, ProjectionPaths) {
                                 << "projection mismatch width=" << width << " rows=" << rows << " bits=" << bits
                                 << " input_scale=" << input_scale << " index=" << index;
                             ASSERT_NEAR(actual_values[index], expected_values[index],
-                                        1e-4F + (bits ? 0.F : 1e-6F * std::abs(expected_values[index])))
+                                        1e-4F + 1e-6F * std::abs(expected_values[index]))
                                 << "projection mismatch width=" << width << " rows=" << rows << " bits=" << bits
                                 << " input_scale=" << input_scale << " index=" << index;
                         }
