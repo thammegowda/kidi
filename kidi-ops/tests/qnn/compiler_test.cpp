@@ -68,7 +68,7 @@ TEST(QnnCompilerTest, ReplayMatchesEager) {
     };
     const std::array inputs{input};
     auto eager = step(inputs);
-    constexpr std::string_view key = "gemma4_decode:1:1:512:0:logits";
+    constexpr std::string_view key = "decode:1:1:512:0:logits";
     (void)context.replay(key, inputs, step);
     (void)context.replay(key, inputs, step);
     auto accelerated = context.replay(key, inputs, step);

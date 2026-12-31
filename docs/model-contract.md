@@ -91,7 +91,8 @@ package that keeps the source tensor names:
 
 Embeddings and vision stay in their source precision, matching vLLM's W8A16 convention. The weights to quantize come
 from the model's `state_mapping_specs()`, so a model needs no export code. To load an exported package, a model calls
-`Model::exported_format` and `Model::load_packed_linears` from its `load_checkpoint`; Qwen3.5 does so today. Pass the
+`Model::exported_format`, `prepare_packed_checkpoint` and `load_packed_linears` from its `load_checkpoint`;
+Gemma 4 (except QAT packages, which are already quantized) and Qwen3.5 do so. Pass the
 exported directory or Hub ID directly; Kidi does not guess a sibling checkpoint name. Models that override
 `supports_weight_format` also accept `--precision q4-asym` and `--precision nvfp4` on a full-precision checkpoint.
 

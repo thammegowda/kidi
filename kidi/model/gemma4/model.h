@@ -38,6 +38,7 @@ public:
     static auto create(const YAML::Node& config) -> Result<Gemma4>;
     auto state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> override;
 
+    auto supports_weight_format(ops::WeightFormat format) const noexcept -> bool override;
     auto supports_assistant_model() const noexcept -> bool override { return true; }
     auto configure_cache(const std::filesystem::path& directory, const std::filesystem::path& source) -> void override;
     auto kv_cache_dtype(std::size_t capacity) const -> Result<tensor::DType> override;

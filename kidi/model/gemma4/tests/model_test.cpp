@@ -1,3 +1,4 @@
+#include "kidi/checkpoint/quantization.h"
 #include "kidi/graph/compiler.h"
 #include "kidi/model/gemma4/model.h"
 #include "kidi/checkpoint/safetensors/mapped.h"
@@ -18,7 +19,12 @@
 #include <utility>
 #include <string>
 
+#include <random>
+
+#include <unistd.h>
+
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 namespace {
 /// A step compiler that declines every step, so accelerator-shaped steps (captured prefill chunks) replay on CPU.
@@ -75,7 +81,7 @@ void check_captured_prefill(const YAML::Node& config, const kidi::checkpoint::We
     const auto compiled = [&](std::string_view prefix) {
         return std::ranges::any_of(compiler->keys, [&](const std::string& key) { return key.starts_with(prefix); });
     };
-    EXPECT_TRUE(compiled("gemma4_prefill:16:") && compiled("gemma4_decode:1:"))
+    EXPECT_TRUE(compiled("prefill:16:") && compiled("decode:1:"))
         << "expected captured prefill and decode steps; compiled: " << ::testing::PrintToString(compiler->keys);
 }
 
@@ -131,7 +137,7 @@ void check_image_prefill_rebinding(const YAML::Node& config, const kidi::checkpo
     ASSERT_TRUE(distinct) << "distinct image embeddings produced identical caches";
     EXPECT_TRUE(std::ranges::any_of(
         compiler->keys,
-        [](const std::string& key) { return key.starts_with("gemma4_prefill:16:") && key.ends_with(":images"); }))
+        [](const std::string& key) { return key.starts_with("prefill:16:") && key.ends_with(":images"); }))
         << "expected a captured image prefill step; compiled: " << ::testing::PrintToString(compiler->keys);
 }
 
@@ -1392,6 +1398,83 @@ TEST(Gemma4Test, QatRejectsOtherWeightFormats) {
         EXPECT_EQ(loaded.error().code, ErrorCode::UNSUPPORTED) << loaded.error().message;
     }
     std::filesystem::remove_all(directory);
+}
+
+// Random weights at widths every format can pack; the reference fixture is too narrow. Fused names load unchanged.
+auto expect_exports_match_runtime_packing(kidi::tensor::Device device) -> void {
+    using namespace kidi;
+    using ops::require;
+    const auto root = std::filesystem::temp_directory_path() / ("kidi-gemma4-export-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root / "source");
+    auto document = nlohmann::json::parse(std::ifstream(fixture_directory("gemma4") / "config.json"));
+    for (const auto& [name, value] :
+         {std::pair{"hidden_size", 32}, std::pair{"intermediate_size", 48}, std::pair{"head_dim", 16},
+          std::pair{"global_head_dim", 32}, std::pair{"hidden_size_per_layer_input", 16}})
+        document[name] = value;
+    std::ofstream(root / "source/config.json") << document;
+    const auto config = YAML::LoadFile((root / "source/config.json").string());
+    const ModuleScope construction(tensor::DType::F32, !device.profile().host, device);
+    auto model = require(model::Gemma4Impl::create(config));
+    StateDict state;
+    std::mt19937 random(7);
+    for (const auto& [name, spec] : model->parameter_specs()) {
+        if (!spec.alias.empty()) continue;
+        std::size_t count = 1;
+        for (const auto extent : spec.shape) count *= static_cast<std::size_t>(extent);
+        std::uniform_real_distribution<float> uniform(-0.3F, 0.3F);
+        std::vector<float> values(count);
+        for (auto& value : values) value = name.contains("proj") || name.contains("embed") ? uniform(random) : 1.F;
+        state.emplace(name, require(tensor::Tensor::from_host(spec.shape, std::span<const float>(values))));
+    }
+    require(checkpoint::Weights::save(root / "source/model.safetensors", state));
+    const auto weights = require(checkpoint::Weights::load(root / "source/model.safetensors"));
+    const auto targets = require(model->quantization_targets(weights));
+    EXPECT_FALSE(std::ranges::any_of(targets, [](const auto& name) { return name.contains("embed_tokens"); }));
+    const std::array<std::int32_t, 5> tokens{1, 5, 3, 9, 2};
+    const auto run = [&] {
+        auto cache = require(model->create_state(8));
+        return copy_tensor_values<float>(require(model->forward(tokens, *cache, true)));
+    };
+    const auto expect_near = [](const std::vector<float>& actual, const std::vector<float>& expected, float tolerance) {
+        ASSERT_EQ(actual.size(), expected.size());
+        for (std::size_t index = 0; index < actual.size(); ++index)
+            ASSERT_LE(std::abs(actual[index] - expected[index]), tolerance) << "at " << index;
+    };
+    require(model->set_checkpoint(weights));
+    const auto reference = run();
+    for (const auto format : {ops::WeightFormat::Q8, ops::WeightFormat::Q4_ASYM, ops::WeightFormat::NVFP4}) {
+        SCOPED_TRACE(std::string(to_string(format)));
+        const auto destination = root / to_string(format);
+        require(checkpoint::export_quantized(root / "source", destination, weights, targets,
+                                             {.format = format, .group_size = 16}));
+        require(model->set_checkpoint(weights, {.group_size = 16, .format = format}));
+        const auto runtime = run();
+        const auto exported_config = YAML::LoadFile((destination / "config.json").string());
+        auto exported = require(model::Gemma4Impl::create(exported_config));
+        require(exported->set_checkpoint(
+            require(checkpoint::Weights::load(destination / "model.safetensors.index.json")), {.group_size = 16}));
+        std::swap(model, exported);
+        expect_near(run(), runtime, 1e-3F);
+        std::swap(model, exported);
+        if (format == ops::WeightFormat::Q8) {
+            require(model->set_checkpoint(weights, {.weight_bits = 8, .group_size = 16, .packed_prefill = true}));
+            expect_near(runtime, run(), 1e-3F);
+        }
+        EXPECT_NE(runtime, reference);
+    }
+    require(model->set_checkpoint(weights));
+    expect_near(run(), reference, 1e-5F);
+    std::filesystem::remove_all(root);
+}
+
+TEST(Gemma4Test, ExportedCheckpointsMatchRuntimePacking) {
+    expect_exports_match_runtime_packing(kidi::tensor::Device::cpu());
+}
+
+TEST(Gemma4Test, CudaExportedCheckpointsMatchRuntimePacking) {
+    if (!executes(kidi::tensor::Device::cuda())) GTEST_SKIP() << "CUDA execution is unavailable";
+    expect_exports_match_runtime_packing(kidi::tensor::Device::cuda());
 }
 
 TEST(Gemma4Test, Q8PrecisionPacksWeightsAtLoad) {

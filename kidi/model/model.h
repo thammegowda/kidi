@@ -84,17 +84,20 @@ protected:
     /// another.
     auto exported_format(const checkpoint::Weights& weights, const RuntimeQuantization& quantization)
         -> Result<std::optional<ops::WeightFormat>>;
+    /// Mapped parameters other than linear weights, checked for completeness. Pass them to `set_state` without copying,
+    /// then call `load_packed_linears`; that order matters when the head is tied to the embedding.
+    auto prepare_packed_checkpoint(const checkpoint::Weights& weights) -> Result<StateDict>;
     /// Streams every linear layer in from an exported checkpoint, or packs a full-precision one, as `format`.
-    /// Returns the remaining parameters, mapped and complete, for the model to adjust and pass to `set_state`.
     /// An `lm_head` missing from the checkpoint is tied to `embed_tokens`; its padded vocabulary rows are dropped.
     auto load_packed_linears(ops::Context& context, const checkpoint::Weights& weights, ops::WeightFormat format,
-                             std::int32_t group_size) -> Result<StateDict>;
+                             std::int32_t group_size) -> Result<void>;
     /// Returns linear layers to full-precision storage before a checkpoint is reloaded.
     auto clear_packed_linears() -> void;
 
 private:
-    /// Checkpoint sources of each linear layer's fused weight, by module name.
-    auto linear_sources(const checkpoint::Weights& weights) -> std::map<std::string, std::vector<std::string>>;
+    /// Checkpoint sources of each linear layer's fused weight, by module name. A tied head has none unless `tied`.
+    auto linear_sources(const checkpoint::Weights& weights, bool tied = false)
+        -> std::map<std::string, std::vector<std::string>>;
 };
 
 /// Modality-agnostic soft-token span (from a VisionModel or AudioEncoder) spliced at `position` during prefill.

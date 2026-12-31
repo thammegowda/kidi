@@ -140,6 +140,8 @@ public:
     /// temporaries and per-call operator arguments. Replay may rebind inputs of the same shape and dtype. Outputs
     /// belong to the captured step and are overwritten by the next call with the same key. Backends without replay,
     /// or `KIDI_REPLAY=0`, run `step` eagerly on every call. Trusted operator-only steps may disable validation.
+    /// Keys starting with `prefill:` or `decode:` mark whole transformer steps: the NPU compiler lowers only those, and
+    /// CUDA runs `prefill:` steps eagerly. Other keys should start with a prefix of their own.
     auto replay(std::string_view key, std::span<const Tensor> inputs, const Step& step, bool validate_structure = true)
         -> std::span<const Tensor>;
     auto replay_enabled() const noexcept -> bool;

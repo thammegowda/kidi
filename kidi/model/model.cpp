@@ -19,6 +19,8 @@
 namespace kidi::model {
 namespace {
 
+constexpr std::string_view HEAD = "lm_head";
+
 auto expand_to_float32(const tensor::Tensor& value) -> Result<tensor::Tensor> {
     if (!value.is_host_accessible()) {
         try {
@@ -134,14 +136,16 @@ auto Model::map_checkpoint(const checkpoint::Weights& weights) const -> Result<c
     return weights.mapped(specs);
 }
 
-auto Model::linear_sources(const checkpoint::Weights& weights) -> std::map<std::string, std::vector<std::string>> {
+auto Model::linear_sources(const checkpoint::Weights& weights, bool tied)
+    -> std::map<std::string, std::vector<std::string>> {
     const auto names = checkpoint::logical_weight_names(weights);
-    auto traced = checkpoint::trace_state_mappings(names, state_mapping_specs());
+    const auto traced = checkpoint::trace_state_mappings(names, state_mapping_specs());
     std::map<std::string, std::vector<std::string>> sources;
     visit_modules([&](const std::string& name, core::Module& module) {
         if (!dynamic_cast<layers::LinearImpl*>(&module)) return;
-        if (const auto found = traced.find(name + ".weight"); found != traced.end() && !found->second.empty())
-            sources.emplace(name, std::move(found->second));
+        auto found = traced.find(name + ".weight");
+        if (tied && found == traced.end() && name == HEAD) found = traced.find("embed_tokens.weight");
+        if (found != traced.end() && !found->second.empty()) sources.emplace(name, found->second);
     });
     return sources;
 }
@@ -178,66 +182,64 @@ auto Model::exported_format(const checkpoint::Weights& weights, const RuntimeQua
     return format;
 }
 
-auto Model::load_packed_linears(ops::Context& context, const checkpoint::Weights& weights, ops::WeightFormat format,
-                                std::int32_t group_size) -> Result<StateDict> {
+auto Model::prepare_packed_checkpoint(const checkpoint::Weights& weights) -> Result<StateDict> {
     try {
-        constexpr std::string_view head = "lm_head", embedding = "embed_tokens.weight";
-        const auto specs = parameter_specs();
-        const auto linears = linear_sources(weights);
         std::vector<std::string> stored;
-        for (const auto& [name, sources] : linears)
+        for (const auto& [name, sources] : linear_sources(weights))
             for (const auto& source : sources)
                 for (auto& part : checkpoint::weight_storage_names(source)) stored.push_back(std::move(part));
-        auto state = ops::require(prepare_checkpoint(weights.without(stored)));
+        auto state = prepare_checkpoint(weights.without(stored));
+        if (!state) return state;
+        const auto linears = linear_sources(weights, true);
+        for (const auto& [name, spec] : parameter_specs()) {
+            const bool linear = name.ends_with(".weight") && linears.contains(name.substr(0, name.size() - 7));
+            if (spec.alias.empty() && !linear && !state->contains(name))
+                return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "missing parameter: " + name});
+        }
+        return state;
+    } catch (const std::exception& error) {
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, error.what()});
+    }
+}
 
+auto Model::load_packed_linears(ops::Context& context, const checkpoint::Weights& weights, ops::WeightFormat format,
+                                std::int32_t group_size) -> Result<void> {
+    try {
+        const auto specs = parameter_specs();
+        const auto linears = linear_sources(weights, true);
         const auto rows_of = [&](const std::string& source) {
             return checkpoint::is_packed_weight(weights, source)
                        ? ops::require(checkpoint::packed_weight_shape(weights, source)).front()
                        : static_cast<std::int64_t>(ops::require(weights.tensor(source)).size(0));
         };
-        std::set<std::string> loaded;
         visit_modules([&](const std::string& name, core::Module& module) {
             auto* linear = dynamic_cast<layers::LinearImpl*>(&module);
-            if (!linear) return;
-            const auto weight = name + ".weight";
-            const auto slot = specs.find(weight);
-            if (slot == specs.end()) return;
-            auto found = linears.find(name);
-            std::vector<std::string> sources;
-            if (found != linears.end()) {
-                sources = found->second;
-            } else if (name == head) {
-                const auto names = checkpoint::logical_weight_names(weights);
-                const auto traced = checkpoint::trace_state_mappings(names, state_mapping_specs());
-                if (const auto tied = traced.find(std::string(embedding)); tied != traced.end()) sources = tied->second;
-            }
-            if (sources.empty()) return;
-            const auto rows = slot->second.shape[0], width = slot->second.shape[1];
-            const auto available = name == head && sources.size() == 1 ? std::max(rows, rows_of(sources[0])) : rows;
+            const auto found = linears.find(name);
+            if (!linear || found == linears.end()) return;
+            const auto& sources = found->second;
+            const auto& shape = specs.at(name + ".weight").shape;
+            const auto rows = shape[0], width = shape[1];
+            const auto stored = name == HEAD && sources.size() == 1 ? std::max(rows, rows_of(sources[0])) : rows;
             const auto trim = [&](tensor::Tensor& value) {
-                if (value.defined() && available != rows) value = ops::require(value.narrow(0, 0, rows));
+                if (value.defined() && stored != rows) value = ops::require(value.narrow(0, 0, rows));
             };
             if (format == ops::WeightFormat::NVFP4) {
                 auto blocks = ops::require(checkpoint::load_block_scaled_linear(context, weights, sources));
-                if (available != rows) {
+                if (stored != rows) {
                     trim(blocks.front().values);
                     trim(blocks.front().scales);
                 }
                 linear->set_block_scaled_weights(std::move(blocks));
-            } else {
-                auto packed = ops::require(
-                    checkpoint::load_packed_linear(context, weights, sources, available, width, format,
-                                                   std::gcd(group_size, static_cast<std::int32_t>(width))));
-                for (auto* value : {&packed.values, &packed.scales, &packed.zeros}) trim(*value);
-                linear->set_packed_weights(std::move(packed.values), std::move(packed.scales), packed.bits,
-                                           packed.group_size, std::move(packed.zeros));
+                return;
             }
-            loaded.insert(weight);
+            auto packed =
+                ops::require(checkpoint::load_packed_linear(context, weights, sources, stored, width, format,
+                                                            std::gcd(group_size, static_cast<std::int32_t>(width))));
+            for (auto* value : {&packed.values, &packed.scales, &packed.zeros}) trim(*value);
+            linear->set_packed_weights(std::move(packed.values), std::move(packed.scales), packed.bits,
+                                       packed.group_size, std::move(packed.zeros));
         });
-        for (const auto& [name, spec] : specs)
-            if (spec.alias.empty() && !loaded.contains(name) && !state.contains(name))
-                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "missing parameter: " + name});
-        return state;
+        return {};
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
     } catch (const std::exception& error) {

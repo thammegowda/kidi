@@ -1,3 +1,4 @@
+#include "kidi/checkpoint/config.h"
 #include "kidi/graph/compiler.h"
 #include "kidi/model/gemma4/model.h"
 #include "kidi/ops/quantization.h"
@@ -56,8 +57,8 @@ auto use_structured_mask(const ops::Context& context) -> bool {
     return context.supports_causal_positions() && context.precision() != core::InferencePrecision::QAT_FP32;
 }
 auto quant_bits(const YAML::Node& config, const std::string& name) -> std::int32_t {
+    if (!checkpoint::native_qat(config)) return 0;
     const auto quantization = config["quantization_config"];
-    if (!quantization) return 0;
     for (const auto& item : quantization["modules_to_not_convert"])
         if (name.find(item.as<std::string>()) != std::string::npos) return 0;
     auto bits = quantization["num_bits"].as<int>();
@@ -70,8 +71,8 @@ auto quant_bits(const YAML::Node& config, const std::string& name) -> std::int32
     return bits;
 }
 auto quant_group_size(const YAML::Node& config, const std::string& name) -> std::int32_t {
+    if (!checkpoint::native_qat(config)) return 0;
     const auto quantization = config["quantization_config"];
-    if (!quantization) return 0;
     for (const auto& item : quantization["modules_to_not_convert"])
         if (name.find(item.as<std::string>()) != std::string::npos) return 0;
     auto group_size = quantization["group_size"].as<int>(0);
@@ -84,7 +85,7 @@ auto quant_group_size(const YAML::Node& config, const std::string& name) -> std:
 }
 auto embedding_groups(const YAML::Node& config, std::int32_t width) -> std::int32_t {
     const auto quantization = config["quantization_config"];
-    if (!quantization || !quantization["embedding_group_size"]) return 1;
+    if (!checkpoint::native_qat(config) || !quantization["embedding_group_size"]) return 1;
     const auto group_size = quantization["embedding_group_size"].as<std::int32_t>(0);
     return group_size > 0 && width % group_size == 0 ? width / group_size : 1;
 }
@@ -136,8 +137,8 @@ struct Gemma4Impl::State {
     std::string npu_prefill_key, npu_decode_key;
 
     explicit State(const YAML::Node& config)
-        : context(module_device, false, std::nullopt, config["quantization_config"] ? DType::F32 : module_dtype),
-          parameter_dtype(config["quantization_config"] ? DType::F32 : module_dtype),
+        : context(module_device, false, std::nullopt, checkpoint::native_qat(config) ? DType::F32 : module_dtype),
+          parameter_dtype(checkpoint::native_qat(config) ? DType::F32 : module_dtype),
           hidden(config["hidden_size"].as<int>()),
           per_layer_width(config["hidden_size_per_layer_input"].as<int>()),
           layer_count(config["num_hidden_layers"].as<int>()),
@@ -148,7 +149,7 @@ struct Gemma4Impl::State {
           head_width{config["head_dim"].as<int>(), config["global_head_dim"].as<int>()},
           cap(config["final_logit_softcapping"].as<float>()),
           construction_config(YAML::Clone(config)),
-          qat(static_cast<bool>(config["quantization_config"])),
+          qat(checkpoint::native_qat(config)),
           per_layer_vocabulary(config["vocab_size_per_layer_input"].as<int>()),
           tokens(embedding(config["vocab_size"].as<int>(), hidden, std::sqrt(static_cast<float>(hidden)),
                            quant_bits(config, "model.language_model.embed_tokens"), embedding_groups(config, hidden))),
@@ -217,14 +218,16 @@ struct Gemma4Impl::State {
 
 auto Gemma4Impl::validate_config(const YAML::Node& config) -> Result<void> {
     try {
-        if (const auto q = config["quantization_config"];
-            q && !q.IsNull() &&
-            (!q.IsMap() || q["quant_method"].as<std::string>() != "gemma" || !q["quantize_embeddings"].as<bool>()))
-            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "unsupported QAT checkpoint format"});
+        const bool qat = checkpoint::native_qat(config);
+        if (const auto q = config["quantization_config"]; q && !q.IsNull()) {
+            const bool exported = q.IsMap() && q["quant_method"].as<std::string>("") == "compressed-tensors";
+            if (!exported && (!qat || !q["quantize_embeddings"].as<bool>()))
+                return std::unexpected(Error{ErrorCode::UNSUPPORTED, "unsupported quantized checkpoint format"});
+        }
         if (config["type"].as<std::string>() != "gemma4" || config["enable_moe_block"].as<bool>() ||
             config["attention_bias"].as<bool>() || config["attention_k_eq_v"].as<bool>() ||
             config["hidden_activation"].as<std::string>() != "gelu_pytorch_tanh" ||
-            (!config["tie_word_embeddings"].as<bool>() && !config["quantization_config"]))
+            (!config["tie_word_embeddings"].as<bool>() && !qat))
             return std::unexpected(Error{ErrorCode::UNSUPPORTED, "unsupported Gemma 4 text architecture"});
         for (const auto* name :
              {"hidden_size", "hidden_size_per_layer_input", "num_hidden_layers", "intermediate_size",
@@ -354,6 +357,23 @@ auto Gemma4Impl::load_checkpoint(const checkpoint::Weights& weights, RuntimeQuan
         if (impl_->qat && weight_bits)
             throw ops::Failure(
                 {ErrorCode::INVALID_ARGUMENT, "QAT checkpoint precision is trained; do not override weight bits"});
+
+        if (!impl_->qat) {
+            clear_packed_linears();
+            const auto exported = require(exported_format(weights, quantization));
+            if (exported || quantization.format) {
+                const auto format = exported ? *exported : *quantization.format;
+                impl_->context.synchronize();
+                require(set_state(require(prepare_packed_checkpoint(weights)), false));
+                const ops::StepCompilerScope compiler(impl_->context.step_compiler());
+                impl_->context = ops::Context(device(), true, std::nullopt, impl_->parameter_dtype);
+                require(load_packed_linears(impl_->context, weights, format, group_size));
+                impl_->weight_bits = format == ops::WeightFormat::Q8 ? 8 : 4;
+                impl_->packed_prefill = true;
+                impl_->lm_head_zero = Tensor{};
+                return {};
+            }
+        }
 
         StateDict extras;
         auto state = require(prepare_checkpoint(weights, &extras));
@@ -502,6 +522,7 @@ auto Gemma4Impl::load_checkpoint(const checkpoint::Weights& weights, RuntimeQuan
         return std::unexpected(error.error());
     }
 }
+auto Gemma4Impl::supports_weight_format(ops::WeightFormat) const noexcept -> bool { return !impl_->qat; }
 auto Gemma4Impl::set_model_precision(core::InferencePrecision precision) noexcept -> void {
     impl_->context.set_precision(precision);
 }
@@ -674,7 +695,7 @@ auto Gemma4Impl::forward_device_token(const Tensor& token, LanguageModelState& s
                 {ErrorCode::UNSUPPORTED, "this backend cannot chain token tensors without a host await"});
         auto& context = impl_->context;
         if (!gemma_state->profile_started) {
-            context.profile_phase("gemma4_request");
+            context.profile_phase("request");
             gemma_state->profile_started = true;
         }
         context.profile_phase("decode_body");
@@ -832,7 +853,7 @@ auto Gemma4Impl::can_decode_step(const Gemma4State& state) const -> bool {
 auto Gemma4Impl::decode_step(const Tensor& token, Gemma4State& state, bool select, ops::TokenOutput output,
                              Tensor* output_hidden) -> Tensor {
     if (state.prefilling && state.images.empty() && !impl_->context.accelerator().empty())
-        impl_->context.clear_replays("gemma4_prefill:");
+        impl_->context.clear_replays("prefill:");
     return captured_step(token, state, state.step, false, select, output, output_hidden);
 }
 
@@ -893,8 +914,8 @@ auto Gemma4Impl::captured_step(const Tensor& tokens, Gemma4State& state, Gemma4S
             context, std::span(reinterpret_cast<const std::int32_t*>(ids.data()), tokens.numel())));
     }
     const auto key =
-        std::string(prefill ? "gemma4_prefill:" : "gemma4_decode:") + std::to_string(length) + ':' +
-        std::to_string(state.capacity) + ':' + std::to_string(extent) + ':' + std::to_string(key_starts[0]) + ':' +
+        std::string(prefill ? "prefill:" : "decode:") + std::to_string(length) + ':' + std::to_string(state.capacity) +
+        ':' + std::to_string(extent) + ':' + std::to_string(key_starts[0]) + ':' +
         std::to_string(static_cast<int>(state.layers.front().key.dtype())) + (image_rows ? ":images" : "") +
         (prefill  ? ""
          : select ? ":token"
@@ -908,7 +929,7 @@ auto Gemma4Impl::captured_step(const Tensor& tokens, Gemma4State& state, Gemma4S
         // duplicate HTP weights.
         auto& previous = prefill ? impl_->npu_prefill_key : impl_->npu_decode_key;
         if (previous != key) {
-            context.clear_replays(prefill ? "gemma4_prefill:" : "gemma4_decode:");
+            context.clear_replays(prefill ? "prefill:" : "decode:");
             previous = key;
         }
     }
@@ -984,7 +1005,7 @@ auto Gemma4Impl::prefill_impl(std::span<const std::int32_t> tokens, Gemma4State&
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Gemma 4 input or cache state"});
         auto& context = impl_->context;
         if (!state.profile_started) {
-            context.profile_phase("gemma4_request");
+            context.profile_phase("request");
             state.profile_started = true;
         }
         // With an accelerator, power-of-two chunks run as captured steps; other lengths (prompt tails) stay eager
@@ -1061,7 +1082,7 @@ auto Gemma4Impl::project(std::span<const std::int32_t> tokens, Gemma4State& stat
         }
         auto& context = impl_->context;
         if (!state.profile_started) {
-            context.profile_phase("gemma4_request");
+            context.profile_phase("request");
             state.profile_started = true;
         }
         if (batch_states.empty() &&

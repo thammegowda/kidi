@@ -755,7 +755,7 @@ auto Context::synchronize() -> void {
 }
 auto Context::profile_phase(std::string_view phase) -> void {
     if (!impl_->profile_requested) return;
-    if (phase == "encoder" || phase == "gemma4_request") impl_->profiling = ++impl_->requests > impl_->skip_requests;
+    if (phase == "encoder" || phase == "request") impl_->profiling = ++impl_->requests > impl_->skip_requests;
     impl_->phase = phase;
 }
 auto Context::preparation_ns() const noexcept -> std::uint64_t { return impl_->preparation; }

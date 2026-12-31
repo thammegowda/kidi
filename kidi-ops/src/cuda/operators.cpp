@@ -946,7 +946,7 @@ public:
     auto name() const -> std::string_view override { return "cuda-graph"; }
     auto captures_prefill() const -> bool override { return false; }
     auto compile(const graph::Graph& source, std::string_view key) -> std::unique_ptr<graph::Executable> override {
-        if (source.nodes().empty() || key.starts_with("gemma4_prefill:") ||
+        if (source.nodes().empty() || key.starts_with("prefill:") ||
             std::ranges::any_of(source.inputs(), [&](const auto& input) { return input.device() != device_; }))
             return nullptr;
         std::erase_if(projection_weights_, [](const auto& entry) { return entry.second.expired(); });

@@ -168,10 +168,11 @@ auto Qwen3_5Impl::load_checkpoint(const checkpoint::Weights& weights, RuntimeQua
         const auto exported = require(exported_format(weights, quantization));
         if (exported || quantization.format) {
             auto context = std::make_unique<ops::Context>(device(), true, std::nullopt, parameter_dtype_);
-            auto state = require(load_packed_linears(*context, weights, exported ? *exported : *quantization.format,
-                                                     quantization.group_size));
+            auto state = require(prepare_packed_checkpoint(weights));
             center_norms(state);
             require(set_state(state, false));
+            require(load_packed_linears(*context, weights, exported ? *exported : *quantization.format,
+                                        quantization.group_size));
             context_ = std::move(context);
             return {};
         }
