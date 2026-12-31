@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <numeric>
+#include <optional>
 
 namespace kidi::model {
 using ops::require;
@@ -247,56 +248,15 @@ auto MuseGlimmerImpl::load_checkpoint(const checkpoint::Weights& weights,
                 return checkpoint::is_packed_weight(weights, target);
             }))
             throw ops::Failure({ErrorCode::UNSUPPORTED, "unsupported packed checkpoint format"});
-        const auto format = checkpoint_format.value_or(quantization.format.value_or(ops::WeightFormat::Q8));
         if (checkpoint_format && quantization.format && *checkpoint_format != *quantization.format)
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "checkpoint and requested quantization formats differ"});
         if ((quantization.weight_bits != 0 && quantization.weight_bits != 4 && quantization.weight_bits != 8) ||
-            quantization.group_size <= 0 || (checkpoint_format && quantization.weight_bits == 4 &&
-                                             *checkpoint_format == ops::WeightFormat::Q8))
+            quantization.group_size <= 0 ||
+            (checkpoint_format && quantization.weight_bits == 4 && *checkpoint_format == ops::WeightFormat::Q8))
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Muse Glimmer runtime quantization"});
+        const auto format = checkpoint_format.value_or(quantization.format.value_or(ops::WeightFormat::Q8));
         if (checkpoint_format || quantization.weight_bits == 8 || quantization.format) {
-            const auto specs = parameter_specs();
-            for (const auto& [name, slot] : specs) {
-                if (name == "embed_tokens.weight") {
-                    if (checkpoint_format || format != ops::WeightFormat::Q8) {
-                        impl_->tokens->clear_packed_weights();
-                        const auto raw = require(checkpoint::resolve_weight_name(
-                            weights, "model.language_model.embed_tokens.weight"));
-                        require(set_state({{name, require(weights.tensor(raw))}}, false));
-                    } else {
-                        const std::array<std::string, 1> sources{require(checkpoint::resolve_weight_name(
-                            weights, "model.language_model.embed_tokens.weight"))};
-                        auto packed = require(checkpoint::load_packed_linear(
-                            impl_->context, weights, sources, slot.shape[0], slot.shape[1], ops::WeightFormat::Q8));
-                        impl_->tokens->set_packed_weights(std::move(packed.values), std::move(packed.scales), 8);
-                    }
-                } else if (name.ends_with("layernorm.weight") || name == "norm.weight") {
-                    const auto raw = require(checkpoint::resolve_weight_name(weights, "model.language_model." + name));
-                    auto value = require(weights.float32_tensor(raw));
-                    if (name.ends_with("layernorm.weight")) value = centered_norm_weight(std::move(value), name);
-                    require(set_state({{name, std::move(value)}}, false));
-                }
-            }
-            visit_modules([&](const std::string& name, core::Module& module) {
-                auto* linear = dynamic_cast<layers::LinearImpl*>(&module);
-                if (!linear) return;
-                const auto found = specs.find(name + ".weight");
-                if (found == specs.end()) return;
-                const auto sources = linear_weight_sources(name, weights);
-                if (format == ops::WeightFormat::NVFP4) {
-                    linear->set_block_scaled_weights(require(checkpoint::load_block_scaled_linear(
-                        impl_->context, weights, sources)));
-                    return;
-                }
-                const auto group =
-                    format == ops::WeightFormat::Q4_ASYM
-                        ? std::gcd(quantization.group_size, static_cast<std::int32_t>(found->second.shape[1]))
-                        : 128;
-                auto packed = require(checkpoint::load_packed_linear(
-                    impl_->context, weights, sources, found->second.shape[0], found->second.shape[1], format, group));
-                linear->set_packed_weights(std::move(packed.values), std::move(packed.scales), packed.bits,
-                                           packed.group_size, std::move(packed.zeros));
-            });
+            load_packed_checkpoint(weights, quantization, format, checkpoint_format.has_value());
             return {};
         }
         impl_->tokens->clear_packed_weights();
@@ -349,6 +309,50 @@ auto MuseGlimmerImpl::load_checkpoint(const checkpoint::Weights& weights,
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
     }
+}
+
+auto MuseGlimmerImpl::load_packed_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization,
+                                             ops::WeightFormat format, bool portable) -> void {
+    const auto specs = parameter_specs();
+    constexpr auto embedding = "embed_tokens.weight";
+    const auto& slot = specs.at(embedding);
+    const auto embedding_name =
+        require(checkpoint::resolve_weight_name(weights, "model.language_model.embed_tokens.weight"));
+    if (portable || format != ops::WeightFormat::Q8) {
+        impl_->tokens->clear_packed_weights();
+        require(set_state({{embedding, require(weights.tensor(embedding_name))}}, false));
+    } else {
+        const std::array<std::string, 1> sources{embedding_name};
+        auto packed = require(checkpoint::load_packed_linear(impl_->context, weights, sources, slot.shape[0],
+                                                             slot.shape[1], ops::WeightFormat::Q8));
+        impl_->tokens->set_packed_weights(std::move(packed.values), std::move(packed.scales), 8);
+    }
+    for (const auto& [name, parameter] : specs) {
+        if (!name.ends_with("layernorm.weight") && name != "norm.weight") continue;
+        const auto raw = require(checkpoint::resolve_weight_name(weights, "model.language_model." + name));
+        auto value = require(weights.float32_tensor(raw));
+        if (name.ends_with("layernorm.weight")) value = centered_norm_weight(std::move(value), name);
+        require(set_state({{name, std::move(value)}}, false));
+    }
+    visit_modules([&](const std::string& name, core::Module& module) {
+        auto* linear = dynamic_cast<layers::LinearImpl*>(&module);
+        if (!linear) return;
+        const auto found = specs.find(name + ".weight");
+        if (found == specs.end()) return;
+        const auto sources = linear_weight_sources(name, weights);
+        if (format == ops::WeightFormat::NVFP4) {
+            linear->set_block_scaled_weights(
+                require(checkpoint::load_block_scaled_linear(impl_->context, weights, sources)));
+            return;
+        }
+        const auto group = format == ops::WeightFormat::Q4_ASYM
+                               ? std::gcd(quantization.group_size, static_cast<std::int32_t>(found->second.shape[1]))
+                               : 128;
+        auto packed = require(checkpoint::load_packed_linear(impl_->context, weights, sources, found->second.shape[0],
+                                                             found->second.shape[1], format, group));
+        linear->set_packed_weights(std::move(packed.values), std::move(packed.scales), packed.bits, packed.group_size,
+                                   std::move(packed.zeros));
+    });
 }
 
 auto MuseGlimmerImpl::create_state(std::size_t capacity) -> Result<std::unique_ptr<LanguageModelState>> {

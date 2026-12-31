@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -142,32 +143,24 @@ auto linear_weight_sources(std::string_view name, const checkpoint::Weights& wei
     const auto split = name.find_last_of('.');
     const auto parent = split == std::string_view::npos ? std::string{} : std::string(name.substr(0, split + 1));
     const auto leaf = split == std::string_view::npos ? name : name.substr(split + 1);
-    const auto component = [&](std::string_view projection) {
+    const auto component = [&](std::string_view projection, std::string_view submodule = "self_attn.") {
         auto found = resolve(parent + std::string(projection) + ".weight");
-        if (found.empty() && !parent.ends_with("self_attn.") && !parent.ends_with("mlp."))
-            found = resolve(parent + "self_attn." + std::string(projection) + ".weight");
+        if (found.empty() && !parent.ends_with(submodule) && (submodule == "mlp." || !parent.ends_with("mlp.")))
+            found = resolve(parent + std::string(submodule) + std::string(projection) + ".weight");
         return found;
     };
-    if (leaf == "qkv_proj") {
+    const auto components = [&](std::initializer_list<std::string_view> projections,
+                                std::string_view submodule = "self_attn.") -> std::vector<std::string> {
         std::vector<std::string> sources;
-        for (const auto projection : {"q_proj", "k_proj", "v_proj"}) {
-            auto found = component(projection);
+        for (const auto projection : projections) {
+            auto found = component(projection, submodule);
             if (found.empty()) return {};
             sources.push_back(std::move(found));
         }
         return sources;
-    }
-    if (leaf == "gate_up_proj") {
-        std::vector<std::string> sources;
-        for (const auto projection : {"gate_proj", "up_proj"}) {
-            auto found = resolve(parent + std::string(projection) + ".weight");
-            if (found.empty() && !parent.ends_with("mlp."))
-                found = resolve(parent + "mlp." + std::string(projection) + ".weight");
-            if (found.empty()) return {};
-            sources.push_back(std::move(found));
-        }
-        return sources;
-    }
+    };
+    if (leaf == "qkv_proj") return components({"q_proj", "k_proj", "v_proj"});
+    if (leaf == "gate_up_proj") return components({"gate_proj", "up_proj"}, "mlp.");
     auto found = resolve(std::string(name) + ".weight");
     if (found.empty() && (leaf == "gate_proj" || leaf == "o_proj")) found = component(leaf);
     return found.empty() ? std::vector<std::string>{} : std::vector<std::string>{std::move(found)};

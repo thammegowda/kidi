@@ -547,7 +547,7 @@ TEST(FusedCpuTest, FastInt8PackingMatchesGeneric) {
     EXPECT_FALSE(ops::pack_rows_int8(make_tensor({ROWS, WIDTH}, data)));
 }
 
-TEST(FusedCpuTest, PackCheckpointExpertsToInt8) {
+TEST(FusedCpuTest, PackCheckpointExpertsToInt8AndVq) {
     using ops::require;
     using tensor::DType;
     using tensor::Tensor;
@@ -571,6 +571,7 @@ TEST(FusedCpuTest, PackCheckpointExpertsToInt8) {
         const std::array<float, 2> factors{0.5F, 2.F};
         const auto global = nvfp4 ? make_tensor({EXPERTS}, factors) : Tensor{};
         for (const bool interleaved : {false, true}) {
+            std::vector<float> expanded(EXPERTS * ROWS * WIDTH);
             const auto packed = context.pack_experts(values, scales, global, interleaved);
             ASSERT_EQ(packed.bits, 8);
             ASSERT_EQ(packed.group_size, WIDTH);
@@ -589,7 +590,16 @@ TEST(FusedCpuTest, PackCheckpointExpertsToInt8) {
                         const auto step = steps[expert * ROWS + row];
                         const auto code = std::bit_cast<std::int8_t>(codes[(expert * ROWS + row) * WIDTH + column]);
                         EXPECT_NEAR(code * step, expected, step * 0.501F);
+                        expanded[(expert * ROWS + row) * WIDTH + column] = expected;
                     }
+            for (const auto format : {ops::BlockScaledFormat::VQ3D, ops::BlockScaledFormat::VQ4D}) {
+                const auto actual = require(ops::pack_vq_expert_weights(values, scales, global, interleaved, format));
+                const auto reference =
+                    require(ops::pack_vq_weight(make_tensor({EXPERTS, ROWS, WIDTH}, expanded), format));
+                EXPECT_EQ(require(actual.values.copy_to_host()), require(reference.values.copy_to_host()));
+                EXPECT_EQ(require(actual.scales.copy_to_host()), require(reference.scales.copy_to_host()));
+                EXPECT_EQ(require(actual.global.copy_to_host()), require(reference.global.copy_to_host()));
+            }
         }
         if (nvfp4) EXPECT_THROW(context.pack_experts(values, scales, {}, true), ops::Failure);
         bytes[0] = std::byte{0x7F};

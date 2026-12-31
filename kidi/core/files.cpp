@@ -53,6 +53,21 @@ template <class Call> auto retry(Call call) -> int {
 
 } // namespace
 
+auto create_temporary_directory(const std::filesystem::path& parent, std::string_view prefix)
+    -> Result<std::filesystem::path> {
+    if (parent.empty() || prefix.empty() || std::filesystem::path(prefix).has_parent_path())
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid temporary directory parent or prefix"});
+    std::random_device random;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const auto path = parent / (std::string(prefix) + std::to_string(random()));
+        std::error_code error;
+        if (std::filesystem::create_directory(path, error)) return path;
+        if (error && error != std::errc::file_exists)
+            return io_error("cannot create temporary directory " + path.string() + ": " + error.message());
+    }
+    return io_error("cannot allocate a unique temporary directory under " + parent.string());
+}
+
 auto LockFile::open(const std::filesystem::path& path, bool create) -> Result<LockFile> {
 #if defined(_WIN32)
     const auto handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,

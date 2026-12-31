@@ -76,26 +76,26 @@ auto qwen_projection_mappings(bool quantized) -> std::vector<checkpoint::StateMa
 }
 
 namespace {
-auto checked_extent(std::size_t start, std::size_t length, std::size_t columns) -> std::int64_t {
-    const auto maximum = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
-    if (!length || !columns || start > maximum || length > maximum - start || length > maximum / columns ||
-        length * columns > std::numeric_limits<std::size_t>::max() / sizeof(float))
-        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Qwen attention table dimensions"});
-    return static_cast<std::int64_t>(start + length);
-}
-} // namespace
-
-auto qwen_rotary_tables(float theta, std::int32_t width, std::size_t start, std::size_t length, tensor::Device device)
-    -> QwenRotaryTables {
+auto checked_rotary(float theta, std::int32_t width, std::size_t start, std::size_t length) -> std::int32_t {
     if (!std::isfinite(theta) || theta <= 0 || width <= 0 || width % 2)
         throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Qwen rotary dimensions"});
+    const auto half = width / 2;
+    const auto maximum = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
+    if (!length || start > maximum || length > maximum - start || length > maximum / half ||
+        length * half > std::numeric_limits<std::size_t>::max() / sizeof(float))
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Qwen attention table dimensions"});
+    return half;
+}
+
+template <typename Position>
+auto rotary_tables(float theta, std::int32_t width, std::size_t length, tensor::Device device, Position position)
+    -> QwenRotaryTables {
     const auto half = static_cast<std::size_t>(width / 2);
-    checked_extent(start, length, half);
     std::vector<float> cosine(length * half), sine(length * half);
     for (std::size_t index = 0; index < half; ++index) {
         const auto frequency = std::pow(static_cast<double>(theta), -2.0 * static_cast<double>(index) / width);
         for (std::size_t row = 0; row < length; ++row) {
-            const auto angle = static_cast<double>(start + row) * frequency;
+            const auto angle = static_cast<double>(position(row, index)) * frequency;
             cosine[row * half + index] = static_cast<float>(std::cos(angle));
             sine[row * half + index] = static_cast<float>(std::sin(angle));
         }
@@ -103,6 +103,13 @@ auto qwen_rotary_tables(float theta, std::int32_t width, std::size_t start, std:
     const std::vector<std::int64_t> shape{1, static_cast<std::int64_t>(length), 1, static_cast<std::int64_t>(half)};
     return {require(Tensor::from_host(shape, std::span<const float>(cosine), device)),
             require(Tensor::from_host(shape, std::span<const float>(sine), device))};
+}
+} // namespace
+
+auto qwen_rotary_tables(float theta, std::int32_t width, std::size_t start, std::size_t length, tensor::Device device)
+    -> QwenRotaryTables {
+    checked_rotary(theta, width, start, length);
+    return rotary_tables(theta, width, length, device, [start](std::size_t row, std::size_t) { return start + row; });
 }
 
 auto qwen_mrope_positions(std::span<const EmbeddingSpan> spans, std::size_t start, std::size_t count)
@@ -146,32 +153,22 @@ auto qwen_mrope_positions(std::span<const EmbeddingSpan> spans, std::size_t star
 
 auto qwen_mrope_tables(float theta, std::int32_t width, const QwenMRope& mrope, std::span<const QwenPosition> positions,
                        tensor::Device device) -> QwenRotaryTables {
-    const auto half = width / 2;
-    if (!std::isfinite(theta) || theta <= 0 || width <= 0 || width % 2 || positions.empty() ||
-        mrope.section[0] + mrope.section[1] + mrope.section[2] != half)
+    if (positions.empty()) throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Qwen M-RoPE dimensions"});
+    const auto half = checked_rotary(theta, width, 0, positions.size());
+    if (std::ranges::any_of(mrope.section, [](auto section) { return section < 0; }) || mrope.section[0] > half ||
+        mrope.section[1] > half - mrope.section[0] || mrope.section[2] != half - mrope.section[0] - mrope.section[1])
         throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Qwen M-RoPE dimensions"});
-    std::vector<std::size_t> axes(static_cast<std::size_t>(half));
-    for (std::int32_t index = 0; index < half; ++index) {
+    const auto axis = [&](std::size_t index) -> std::size_t {
         if (mrope.interleaved)
-            axes[index] = index % 3 == 1 && index < 3 * mrope.section[1]   ? 1
-                          : index % 3 == 2 && index < 3 * mrope.section[2] ? 2
-                                                                           : 0;
-        else
-            axes[index] = index < mrope.section[0] ? 0 : index < mrope.section[0] + mrope.section[1] ? 1 : 2;
-    }
-    const auto length = positions.size();
-    std::vector<float> cosine(length * half), sine(length * half);
-    for (std::int32_t index = 0; index < half; ++index) {
-        const auto frequency = std::pow(static_cast<double>(theta), -2.0 * static_cast<double>(index) / width);
-        for (std::size_t row = 0; row < length; ++row) {
-            const auto angle = static_cast<double>(positions[row][axes[index]]) * frequency;
-            cosine[row * half + index] = static_cast<float>(std::cos(angle));
-            sine[row * half + index] = static_cast<float>(std::sin(angle));
-        }
-    }
-    const std::vector<std::int64_t> shape{1, static_cast<std::int64_t>(length), 1, half};
-    return {require(Tensor::from_host(shape, std::span<const float>(cosine), device)),
-            require(Tensor::from_host(shape, std::span<const float>(sine), device))};
+            return index % 3 == 1 && index < 3U * mrope.section[1]   ? 1
+                   : index % 3 == 2 && index < 3U * mrope.section[2] ? 2
+                                                                     : 0;
+        return index < static_cast<std::size_t>(mrope.section[0])                      ? 0
+               : index < static_cast<std::size_t>(mrope.section[0] + mrope.section[1]) ? 1
+                                                                                       : 2;
+    };
+    return rotary_tables(theta, width, positions.size(), device,
+                         [&](std::size_t row, std::size_t index) { return positions[row][axis(index)]; });
 }
 
 } // namespace kidi::model

@@ -91,6 +91,30 @@ TEST(QwenUtilsTest, RotaryUsesSliceWidthAndPositionOffset) {
     EXPECT_THROW(kidi::model::qwen_rotary_tables(10000.F, 3, 0, 2, kidi::tensor::Device::cpu()), kidi::ops::Failure);
 }
 
+TEST(QwenUtilsTest, MropeUsesIndependentAxesAndMatchesOrdinaryRotary) {
+    const std::array<kidi::model::QwenPosition, 1> positions{{{2, 5, 9}}};
+    const auto ordinary = kidi::model::qwen_rotary_tables(10000.F, 6, 2, 1, kidi::tensor::Device::cpu());
+    const auto diagonal = kidi::model::qwen_mrope_tables(10000.F, 6, {{1, 1, 1}, true},
+                                                         std::array<kidi::model::QwenPosition, 1>{{{2, 2, 2}}},
+                                                         kidi::tensor::Device::cpu());
+    EXPECT_EQ(kidi::ops::require(ordinary.cosine.copy_to_host()), kidi::ops::require(diagonal.cosine.copy_to_host()));
+    EXPECT_EQ(kidi::ops::require(ordinary.sine.copy_to_host()), kidi::ops::require(diagonal.sine.copy_to_host()));
+    for (const bool interleaved : {false, true}) {
+        const auto tables = kidi::model::qwen_mrope_tables(10000.F, 12, {{4, 1, 1}, interleaved}, positions,
+                                                           kidi::tensor::Device::cpu());
+        const auto cosine = kidi::ops::require(tables.cosine.data<float>());
+        const auto sine = kidi::ops::require(tables.sine.data<float>());
+        for (std::size_t index = 0; index < 6; ++index) {
+            const auto axis = interleaved ? (index == 1 ? 1 : index == 2 ? 2 : 0) : (index < 4 ? 0 : index - 3);
+            const auto angle = positions[0][axis] * std::pow(10000.F, -static_cast<float>(index) / 6.F);
+            EXPECT_NEAR(cosine[index], std::cos(angle), 1e-6F);
+            EXPECT_NEAR(sine[index], std::sin(angle), 1e-6F);
+        }
+    }
+    EXPECT_THROW(kidi::model::qwen_mrope_tables(10000.F, 6, {{-1, 2, 2}, true}, positions, kidi::tensor::Device::cpu()),
+                 kidi::ops::Failure);
+}
+
 TEST_F(Qwen3Test, FiniteAndMaskInvariant) {
     ASSERT_TRUE(output.dimensions() == 3 && output.size(0) == 1 && output.size(1) == 2 && output.size(2) == 4)
         << "Qwen3 output shape is invalid";

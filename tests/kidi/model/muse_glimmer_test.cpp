@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -222,6 +223,18 @@ TEST_F(MuseGlimmerTest, PortableQ8CheckpointLoadsExplicitly) {
     EXPECT_TRUE(generator.vision_supported());
     auto explicit_variant = require(kidi::inference::Generator::load(variant, kidi::inference::ModelLoadOptions{}));
     EXPECT_TRUE(explicit_variant.vision_supported());
+    const std::array<std::string, 2> invalid{projection, "zzz.weight"};
+    EXPECT_FALSE(kidi::checkpoint::export_quantized(directory, variant, source, invalid,
+                                                    {.rows = 1, .shard_bytes = 8192, .force = true}));
+    EXPECT_TRUE(std::filesystem::exists(variant / "config.json"));
+    for (const auto& entry : std::filesystem::directory_iterator(root))
+        EXPECT_FALSE(entry.path().filename().string().starts_with(".kidi-export-"));
+    const auto copy = root / "copy";
+    require(kidi::checkpoint::export_quantized(variant, copy, weights, targets, {.shard_bytes = 8192}));
+    const auto copied = require(kidi::checkpoint::Weights::load(copy / "model.safetensors.index.json"));
+    EXPECT_EQ(
+        require(require(weights.tensor(projection.substr(0, projection.size() - 7) + ".weight_packed")).copy_to_host()),
+        require(require(copied.tensor(projection.substr(0, projection.size() - 7) + ".weight_packed")).copy_to_host()));
     std::filesystem::remove_all(root);
 }
 
@@ -246,6 +259,34 @@ TEST_F(MuseGlimmerTest, PortableQ4AsymmetricExportMatchesRuntime) {
     auto portable = require(model->create_state(16));
     EXPECT_LT(difference(values<float>(require(model->forward(tokens, *portable, true))), expected), 1e-3F);
     std::filesystem::remove_all(destination);
+}
+
+TEST(MuseGlimmerExportTest, AffinePackingPreservesPartialWordsAcrossRowChunks) {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto root = std::filesystem::temp_directory_path() / ("muse-q4-tail-" + std::to_string(stamp));
+    std::filesystem::create_directories(root);
+    const std::array<float, 18> data{1, -2, 3, 4, -5, 6, 7, -8, 9, -1, 2, -3, 4, 5, -6, 7, 8, -9};
+    const auto raw = require(Tensor::from_host({3, 6}, std::span<const float>(data)));
+    require(kidi::checkpoint::Weights::save(root / "model.safetensors", {{"linear.weight", raw}}));
+    {
+        std::ofstream(root / "config.json") << "{}";
+    }
+    const auto source = require(kidi::checkpoint::Weights::load(root / "model.safetensors"));
+    const std::array<std::string, 1> targets{"linear.weight"};
+    const auto destination = root / "export";
+    require(kidi::checkpoint::export_quantized(
+        root, destination, source, targets, {.format = kidi::ops::WeightFormat::Q4_ASYM, .group_size = 2, .rows = 1}));
+    const auto weights = require(kidi::checkpoint::Weights::load(destination / "model.safetensors.index.json"));
+    const auto actual = require(require(weights.tensor("linear.weight_packed")).copy_to_host());
+    const auto runtime = require(kidi::ops::pack_asymmetric_int4(raw, 2));
+    const auto expected = require(runtime.values.copy_to_host());
+    ASSERT_EQ(actual.size(), 12U);
+    for (std::size_t row = 0; row < 3; ++row) {
+        for (std::size_t byte = 0; byte < 3; ++byte)
+            EXPECT_EQ(actual[row * 4 + byte], expected[row * 3 + byte] ^ std::byte{0x88});
+        EXPECT_EQ(actual[row * 4 + 3], std::byte{0});
+    }
+    std::filesystem::remove_all(root);
 }
 
 TEST_F(MuseGlimmerTest, Nvfp4ExporterUsesStandardTensors) {

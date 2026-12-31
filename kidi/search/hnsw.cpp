@@ -1,4 +1,5 @@
 #include "kidi/search/hnsw.h"
+#include "kidi/core/files.h"
 #include "kidi/runtime/ynn/graph.h"
 #include <algorithm>
 #include <array>
@@ -10,7 +11,6 @@
 #include <limits>
 #include <mutex>
 #include <optional>
-#include <random>
 #include <type_traits>
 #include <utility>
 #include <zlib.h>
@@ -124,18 +124,11 @@ auto save_atomic_file(const std::filesystem::path& path, std::span<const std::by
     if (bytes.size() > static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()))
         return std::unexpected(Error{ErrorCode::IO, "HNSW output exceeds stream size limits"});
     StagingFile staging;
-    std::random_device random;
-    for (int attempt = 0; attempt < 16 && staging.directory.empty(); ++attempt) {
-        const auto directory = destination.parent_path() / (".kidi-hnsw-" + std::to_string(random()));
-        error.clear();
-        if (std::filesystem::create_directory(directory, error)) {
-            staging.directory = directory;
-        } else if (error && error != std::errc::file_exists) {
-            return std::unexpected(Error{ErrorCode::IO, "cannot create HNSW staging directory: " + error.message()});
-        }
-    }
-    if (staging.directory.empty())
-        return std::unexpected(Error{ErrorCode::IO, "cannot allocate a unique HNSW staging directory"});
+    auto directory = core::create_temporary_directory(destination.parent_path(), ".kidi-hnsw-");
+    if (!directory)
+        return std::unexpected(
+            Error{ErrorCode::IO, "cannot create HNSW staging directory: " + directory.error().message});
+    staging.directory = std::move(*directory);
     std::ofstream output(staging.file(), std::ios::binary | std::ios::trunc);
     if (!output) return std::unexpected(Error{ErrorCode::IO, "cannot create staged HNSW index"});
     output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));

@@ -59,4 +59,8 @@ auto write_atomic(const std::filesystem::path& path, std::string_view text) -> R
 auto write_atomic(const std::filesystem::path& path,
                   const std::function<std::optional<std::string>(std::string current)>& change) -> Result<void>;
 
+// Creates a unique directory directly under `parent`; the caller owns its cleanup and publication policy.
+auto create_temporary_directory(const std::filesystem::path& parent, std::string_view prefix)
+    -> Result<std::filesystem::path>;
+
 } // namespace kidi::core

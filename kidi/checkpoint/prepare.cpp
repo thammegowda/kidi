@@ -7,7 +7,6 @@
 #include <iostream>
 #include <mutex>
 #include <numeric>
-#include <random>
 #include <nlohmann/json.hpp>
 
 #include "kidi/core/files.h"
@@ -100,12 +99,11 @@ auto prepare(const std::filesystem::path& path, PreparationHook customize) -> Re
         const auto converted_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         log::info("writing {} checkpoint cache ({} MiB, converted in {}): {}", policy.format,
                   (bytes + (1ULL << 20) - 1) >> 20, format_seconds(converted_s), destination.string());
-        std::random_device random;
-        for (int attempt = 0; attempt < 8 && temporary.empty(); ++attempt) {
-            auto candidate = root / (".kidi-checkpoint-" + std::to_string(random()));
-            if (std::filesystem::create_directory(candidate)) temporary = std::move(candidate);
-        }
-        if (temporary.empty()) throw ops::Failure({ErrorCode::RUNTIME, "cannot create checkpoint staging directory"});
+        auto staging = core::create_temporary_directory(root, ".kidi-checkpoint-");
+        if (!staging)
+            throw ops::Failure(
+                {ErrorCode::RUNTIME, "cannot create checkpoint staging directory: " + staging.error().message});
+        temporary = std::move(*staging);
         require(Weights::save(temporary / "model.safetensors", checkpoint));
         for (const auto& name : policy.files) std::filesystem::copy_file(root / name, temporary / name);
         auto metadata = nlohmann::json{{"format", policy.format},

@@ -4,6 +4,7 @@
 #include "kidi/checkpoint/config.h"
 #include "kidi/checkpoint/hub.h"
 #include "kidi/checkpoint/weights.h"
+#include "kidi/core/files.h"
 #include "kidi/model/gemma4.h"
 #include "kidi/runtime/ynn/graph.h"
 #include "kidi/search/hnsw.h"
@@ -15,7 +16,6 @@
 #include <cstdlib>
 #include <fstream>
 #include <optional>
-#include <random>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -35,15 +35,11 @@ namespace {
 class TemporaryDirectory {
 public:
     TemporaryDirectory() {
-        std::random_device random;
-        for (int attempt = 0; attempt < 16; ++attempt) {
-            const auto candidate = std::filesystem::temp_directory_path() / (".kidi-cuvs-" + std::to_string(random()));
-            if (std::filesystem::create_directory(candidate)) {
-                path_ = candidate;
-                return;
-            }
-        }
-        throw ops::Failure({ErrorCode::IO, "cannot create a unique cuVS export directory"});
+        auto path = core::create_temporary_directory(std::filesystem::temp_directory_path(), ".kidi-cuvs-");
+        if (!path)
+            throw ops::Failure(
+                {ErrorCode::IO, "cannot create a unique cuVS export directory: " + path.error().message});
+        path_ = std::move(*path);
     }
     ~TemporaryDirectory() {
         std::error_code error;

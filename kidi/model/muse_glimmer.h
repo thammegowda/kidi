@@ -42,6 +42,8 @@ public:
 private:
     struct State;
     auto load_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization) -> Result<void> override;
+    auto load_packed_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization,
+                                ops::WeightFormat format, bool portable) -> void;
     auto release_model_workspaces() -> void override;
     auto run(std::span<const std::int32_t> tokens, MuseGlimmerState& state, bool head, bool all_logits,
              tensor::Tensor* hidden) -> tensor::Tensor;

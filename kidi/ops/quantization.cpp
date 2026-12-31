@@ -76,6 +76,82 @@ auto e2m1_code(float value) -> std::uint8_t {
     }
     return best | (std::signbit(value) ? 8U : 0U);
 }
+
+auto pack_code(std::span<std::uint8_t> packed, std::size_t position, std::int32_t bits, int code) -> void {
+    const auto per_byte = static_cast<std::size_t>(8 / bits);
+    packed[position / per_byte] |=
+        static_cast<std::uint8_t>((code & ((1 << bits) - 1)) << ((position % per_byte) * bits));
+}
+
+struct ExpertSource {
+    std::int64_t experts = 0, rows = 0, width = 0, block = 0;
+    bool nvfp4, interleaved;
+    std::span<const std::byte> source, blocks;
+    std::span<const float> globals;
+    std::array<float, 256> decoded{}, block_scales{};
+
+    ExpertSource(const tensor::Tensor& values, const tensor::Tensor& scales, const tensor::Tensor& global,
+                 bool interleaved)
+        : nvfp4(values.dtype() == tensor::DType::U8), interleaved(interleaved) {
+        using tensor::DType;
+        if (values.dimensions() != 3 || scales.dimensions() != 3 || !values.is_contiguous() ||
+            !scales.is_contiguous() || (!nvfp4 && values.dtype() != DType::E4M3) || !values.size(0) ||
+            !values.size(1) || !values.size(2) || scales.size(0) != values.size(0) ||
+            scales.size(1) != values.size(1) ||
+            (scales.dtype() != DType::U8 && !(nvfp4 && scales.dtype() == DType::E4M3)) ||
+            (interleaved && values.size(1) % 2))
+            throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid expert weight format or dimensions"});
+        experts = static_cast<std::int64_t>(values.size(0));
+        rows = static_cast<std::int64_t>(values.size(1));
+        width = static_cast<std::int64_t>(values.size(2)) * (nvfp4 ? 2 : 1);
+        block = nvfp4 ? 16 : 32;
+        if (width > INT32_MAX || width % block || scales.size(2) != static_cast<std::size_t>(width / block) ||
+            (nvfp4 && (!global.defined() || global.dtype() != DType::F32 || global.dimensions() != 1 ||
+                       global.numel() != values.size(0))) ||
+            (!nvfp4 && global.defined()))
+            throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid expert block scales or global scales"});
+        source = require(values.host_bytes());
+        blocks = require(scales.host_bytes());
+        if (nvfp4) {
+            globals = require(global.data<float>());
+            if (std::ranges::any_of(globals, [](float value) { return !std::isfinite(value); }))
+                throw Failure({ErrorCode::INVALID_ARGUMENT, "non-finite expert global scale"});
+        }
+        for (std::size_t byte = 0; byte < decoded.size(); ++byte) {
+            decoded[byte] = decode_e4m3(static_cast<std::uint8_t>(byte));
+            block_scales[byte] = nvfp4 ? decoded[byte]
+                                       : (byte == 255 ? std::numeric_limits<float>::quiet_NaN()
+                                                      : std::ldexp(1.F, static_cast<int>(byte) - 127));
+        }
+    }
+
+    auto row(std::int64_t expert, std::int64_t index, std::span<float> destination) const -> void {
+        const auto source_row = interleaved ? (index % (rows / 2)) * 2 + index / (rows / 2) : index;
+        const auto base = (expert * rows + source_row) * width;
+        for (std::int64_t column = 0; column < width; column += block) {
+            const auto scale = block_scales[std::to_integer<std::uint8_t>(blocks[(base + column) / block])];
+            const auto effective = nvfp4 ? scale * globals[expert] : scale;
+            for (std::int64_t channel = 0; channel < block; ++channel) {
+                const auto c = column + channel;
+                const auto byte = std::to_integer<std::uint8_t>(source[(base + c) / (nvfp4 ? 2 : 1)]);
+                destination[c] = nvfp4 ? E2M1[c % 2 ? byte >> 4 : byte & 15] * effective : decoded[byte] * effective;
+            }
+        }
+    }
+};
+
+template <typename Callback>
+auto for_vq_chunks(std::size_t experts, std::size_t rows, Callback callback) -> void {
+    const auto row_chunk = rows % 64 == 0 ? 64U : 32U;
+    const auto chunks_per_expert = (rows + row_chunk - 1) / row_chunk;
+    require(runtime::ynn::parallel_ranges(experts * chunks_per_expert, 1, [&](std::size_t begin, std::size_t end) {
+        std::vector<float> slice;
+        for (auto chunk = begin; chunk < end; ++chunk) {
+            const auto first = (chunk % chunks_per_expert) * row_chunk;
+            callback(chunk / chunks_per_expert, first, std::min(rows, first + row_chunk), slice);
+        }
+    }));
+}
 } // namespace
 
 auto pack_asymmetric_int4(const tensor::Tensor& weight, std::int32_t group_size) -> Result<PackedWeight> {
@@ -134,7 +210,7 @@ auto pack_asymmetric_int4(const tensor::Tensor& weight, std::int32_t group_size)
                             std::clamp(std::round(group[static_cast<std::size_t>(column)] / best_scale + best_zero),
                                        0.F, 15.F));
                         const auto position = row * width + g * group_size + column;
-                        codes[position / 2] |= static_cast<std::uint8_t>((code ^ 8U) << ((position % 2) * 4));
+                        pack_code(codes, position, 4, code ^ 8U);
                     }
                 }
             }
@@ -243,33 +319,8 @@ auto pack_expert_weights(const tensor::Tensor& values, const tensor::Tensor& sca
     using tensor::DType;
     using tensor::Tensor;
     try {
-        const bool nvfp4 = values.dtype() == DType::U8;
-        if (values.dimensions() != 3 || scales.dimensions() != 3 || !values.is_contiguous() ||
-            !scales.is_contiguous() || (!nvfp4 && values.dtype() != DType::E4M3) || !values.size(0) ||
-            !values.size(1) || !values.size(2) || scales.size(0) != values.size(0) ||
-            scales.size(1) != values.size(1) ||
-            (scales.dtype() != DType::U8 && !(nvfp4 && scales.dtype() == DType::E4M3)) ||
-            (interleaved && values.size(1) % 2))
-            throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid expert weight format or dimensions"});
-        const auto experts = static_cast<std::int64_t>(values.size(0));
-        const auto rows = static_cast<std::int64_t>(values.size(1));
-        const auto width = static_cast<std::int64_t>(values.size(2)) * (nvfp4 ? 2 : 1);
-        const auto block = nvfp4 ? 16 : 32;
-        if (width > INT32_MAX || width % block || scales.size(2) != width / block ||
-            (nvfp4 && (!global.defined() || global.dtype() != DType::F32 || global.dimensions() != 1 ||
-                       global.numel() != values.size(0))) ||
-            (!nvfp4 && global.defined()))
-            throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid expert block scales or global scales"});
-        const auto source = require(values.host_bytes());
-        const auto blocks = require(scales.host_bytes());
-        const auto globals = nvfp4 ? require(global.data<float>()) : std::span<float>{};
-        std::array<float, 256> decoded{}, block_scales{};
-        for (std::size_t byte = 0; byte < decoded.size(); ++byte) {
-            decoded[byte] = decode_e4m3(static_cast<std::uint8_t>(byte));
-            block_scales[byte] = nvfp4 ? decoded[byte]
-                                       : (byte == 255 ? std::numeric_limits<float>::quiet_NaN()
-                                                      : std::ldexp(1.F, static_cast<int>(byte) - 127));
-        }
+        const ExpertSource source(values, scales, global, interleaved);
+        const auto experts = source.experts, rows = source.rows, width = source.width;
         auto packed = require(Tensor::empty({experts, rows, width}, DType::U8));
         auto row_scales = require(Tensor::empty({experts, rows, 1}, DType::F32));
         const auto target = require(packed.data<std::uint8_t>());
@@ -278,20 +329,7 @@ auto pack_expert_weights(const tensor::Tensor& values, const tensor::Tensor& sca
             std::vector<float> expanded(static_cast<std::size_t>(width));
             for (auto item = begin; item < end; ++item) {
                 const auto expert = item / rows;
-                const auto row = item % rows;
-                if (nvfp4 && !std::isfinite(globals[expert]))
-                    throw Failure({ErrorCode::INVALID_ARGUMENT, "non-finite expert global scale"});
-                const auto source_row = interleaved ? (row % (rows / 2)) * 2 + row / (rows / 2) : row;
-                const auto base = (expert * rows + source_row) * width;
-                for (std::int64_t column = 0; column < width; column += block) {
-                    const auto scale = block_scales[std::to_integer<std::uint8_t>(blocks[(base + column) / block])];
-                    for (std::int64_t channel = 0; channel < block; ++channel) {
-                        const auto c = column + channel;
-                        const auto byte = std::to_integer<std::uint8_t>(source[(base + c) / (nvfp4 ? 2 : 1)]);
-                        expanded[c] = nvfp4 ? E2M1[c % 2 ? byte >> 4 : byte & 15] * scale * globals[expert]
-                                            : decoded[byte] * scale;
-                    }
-                }
+                source.row(expert, item % rows, expanded);
                 if (!cpu::pack_int8_rows({expanded.data(), cpu::Rows::Storage::F32, width}, 1,
                                          target.data() + item * width, steps.data() + item))
                     throw Failure({ErrorCode::INVALID_ARGUMENT, "non-finite weight or quantization scale underflow"});
@@ -413,8 +451,7 @@ auto pack_weight(const tensor::Tensor& weight, std::int32_t bits, std::int32_t g
                         for (std::int32_t channel = 0; channel < group_size; ++channel) {
                             const auto offset = begin + channel;
                             const float value = bits == 4 ? buf[static_cast<std::size_t>(channel)] : read(offset);
-                            packed[offset / (8 / bits)] |= (quantize(value, scale) & ((1 << bits) - 1))
-                                                           << ((offset % (8 / bits)) * bits);
+                            pack_code(packed, offset, bits, quantize(value, scale));
                         }
                     }
             }));
@@ -485,23 +522,8 @@ auto pack_vq_expert_weights(const tensor::Tensor& values, const tensor::Tensor& 
     try {
         const std::int32_t dim = vq_dim(format);
         if (!dim) throw Failure({ErrorCode::INVALID_ARGUMENT, "pack_vq_expert_weights requires VQ3D or VQ4D format"});
-        const bool nvfp4 = values.dtype() == DType::U8;
-        if (values.dimensions() != 3 || scales.dimensions() != 3 || !values.is_contiguous() ||
-            !scales.is_contiguous() || (!nvfp4 && values.dtype() != DType::E4M3) || !values.size(0) ||
-            !values.size(1) || !values.size(2) || scales.size(0) != values.size(0) ||
-            scales.size(1) != values.size(1) ||
-            (scales.dtype() != DType::U8 && !(nvfp4 && scales.dtype() == DType::E4M3)) ||
-            (interleaved && values.size(1) % 2))
-            throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid expert weight format or dimensions"});
-        const auto experts = static_cast<std::int64_t>(values.size(0));
-        const auto rows = static_cast<std::int64_t>(values.size(1));
-        const auto width = static_cast<std::int64_t>(values.size(2)) * (nvfp4 ? 2 : 1);
-        const auto block = nvfp4 ? 16 : 32;
-        if (width > INT32_MAX || width % block || scales.size(2) != width / block ||
-            (nvfp4 && (!global.defined() || global.dtype() != DType::F32 || global.dimensions() != 1 ||
-                       global.numel() != values.size(0))) ||
-            (!nvfp4 && global.defined()))
-            throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid expert block scales or global scales"});
+        const ExpertSource source(values, scales, global, interleaved);
+        const auto experts = source.experts, rows = source.rows, width = source.width;
 
         const auto group = static_cast<std::int32_t>(ynn::vq_group_size(dim));
         const auto k_pad = static_cast<std::int64_t>(ynn::vq_padded_cols(dim, static_cast<std::size_t>(width)));
@@ -511,59 +533,21 @@ auto pack_vq_expert_weights(const tensor::Tensor& values, const tensor::Tensor& 
         auto out_scales = require(Tensor::empty({experts, rows, n_groups}, DType::U8));
         auto out_global = require(Tensor::empty({experts, rows}, DType::F32));
 
-        const auto source = require(values.host_bytes());
-        const auto blocks = require(scales.host_bytes());
-        const auto globals = nvfp4 ? require(global.data<float>()) : std::span<float>{};
         const auto dst_vals = require(out_values.data<std::uint8_t>());
         const auto dst_scales = require(out_scales.data<std::uint8_t>());
         const auto dst_global = require(out_global.data<float>());
 
-        std::array<float, 256> decoded{}, block_scales{};
-        for (std::size_t byte = 0; byte < decoded.size(); ++byte) {
-            decoded[byte] = decode_e4m3(static_cast<std::uint8_t>(byte));
-            block_scales[byte] = nvfp4 ? decoded[byte]
-                                       : (byte == 255 ? std::numeric_limits<float>::quiet_NaN()
-                                                      : std::ldexp(1.F, static_cast<int>(byte) - 127));
-        }
-
-        // Decode 64-row chunks to F32 and pack them directly, without expanding the whole bank.
-        const auto row_chunk = static_cast<std::size_t>(rows % 64 == 0 ? 64 : 32);
-        const auto chunks_per_expert = (static_cast<std::size_t>(rows) + row_chunk - 1) / row_chunk;
-        require(runtime::ynn::parallel_ranges(
-            static_cast<std::size_t>(experts) * chunks_per_expert, 1, [&](std::size_t c_begin, std::size_t c_end) {
-                std::vector<float> f32_slice;
-                for (std::size_t c = c_begin; c < c_end; ++c) {
-                    const auto expert = c / chunks_per_expert;
-                    const auto r_begin = (c % chunks_per_expert) * row_chunk;
-                    const auto r_end = std::min(static_cast<std::size_t>(rows), r_begin + row_chunk);
-                    if (nvfp4 && !std::isfinite(globals[expert]))
-                        throw Failure({ErrorCode::INVALID_ARGUMENT, "non-finite expert global scale"});
-                    f32_slice.resize((r_end - r_begin) * static_cast<std::size_t>(width));
-                    for (std::size_t lr = 0; lr < r_end - r_begin; ++lr) {
-                        const auto row = static_cast<std::int64_t>(r_begin + lr);
-                        const auto source_row = interleaved ? (row % (rows / 2)) * 2 + row / (rows / 2) : row;
-                        const auto base = (static_cast<std::int64_t>(expert) * rows + source_row) * width;
-                        float* dst_row = f32_slice.data() + lr * static_cast<std::size_t>(width);
-                        for (std::int64_t column = 0; column < width; column += block) {
-                            const auto scale =
-                                block_scales[std::to_integer<std::uint8_t>(blocks[(base + column) / block])];
-                            const float eff_scale = nvfp4 ? scale * globals[expert] : scale;
-                            for (std::int64_t channel = 0; channel < block; ++channel) {
-                                const auto col = column + channel;
-                                const auto byte = std::to_integer<std::uint8_t>(source[(base + col) / (nvfp4 ? 2 : 1)]);
-                                dst_row[col] = nvfp4 ? E2M1[col % 2 ? byte >> 4 : byte & 15] * eff_scale
-                                                     : decoded[byte] * eff_scale;
-                            }
-                        }
-                    }
-                    const auto first_row = expert * static_cast<std::size_t>(rows);
-                    ynn::vq_pack_row_block_f32(dim, static_cast<std::size_t>(rows), static_cast<std::size_t>(width),
-                                               r_begin, r_end, f32_slice.data(),
-                                               dst_vals.data() + first_row * static_cast<std::size_t>(row_codes),
-                                               dst_scales.data() + first_row * static_cast<std::size_t>(n_groups),
-                                               dst_global.data() + first_row);
-                }
-            }));
+        // Decode chunks to F32 and pack them directly, without expanding the whole bank.
+        for_vq_chunks(experts, rows, [&](std::size_t expert, std::size_t begin, std::size_t end, auto& slice) {
+            slice.resize((end - begin) * static_cast<std::size_t>(width));
+            for (std::size_t row = 0; row < end - begin; ++row)
+                source.row(expert, begin + row, std::span(slice).subspan(row * static_cast<std::size_t>(width), width));
+            const auto first_row = expert * static_cast<std::size_t>(rows);
+            ynn::vq_pack_row_block_f32(dim, static_cast<std::size_t>(rows), static_cast<std::size_t>(width), begin, end,
+                                       slice.data(), dst_vals.data() + first_row * static_cast<std::size_t>(row_codes),
+                                       dst_scales.data() + first_row * static_cast<std::size_t>(n_groups),
+                                       dst_global.data() + first_row);
+        });
         return BlockScaledWeight{format,
                                  std::move(out_values),
                                  std::move(out_scales),
@@ -607,37 +591,27 @@ auto pack_vq_weight(const tensor::Tensor& weight, BlockScaledFormat format) -> R
         const auto dst_vals = require(values.data<std::uint8_t>());
         const auto dst_scales = require(scales.data<std::uint8_t>());
         const auto dst_global = require(global.data<float>());
-        const auto row_chunk = static_cast<std::size_t>(rows % 64 == 0 ? 64 : 32);
-        const auto chunks_per_expert = (static_cast<std::size_t>(rows) + row_chunk - 1) / row_chunk;
-        require(runtime::ynn::parallel_ranges(
-            static_cast<std::size_t>(experts) * chunks_per_expert, 1, [&](std::size_t c_begin, std::size_t c_end) {
-                std::vector<float> f32_slice;
-                for (std::size_t c = c_begin; c < c_end; ++c) {
-                    const auto expert = c / chunks_per_expert;
-                    const auto r_begin = (c % chunks_per_expert) * row_chunk;
-                    const auto r_end = std::min(static_cast<std::size_t>(rows), r_begin + row_chunk);
-                    const auto first_row = expert * static_cast<std::size_t>(rows);
-                    const auto elem_offset = (first_row + r_begin) * static_cast<std::size_t>(cols);
-                    const auto count = (r_end - r_begin) * static_cast<std::size_t>(cols);
-                    const float* f32_ptr = nullptr;
-                    if (weight.dtype() == DType::F32) {
-                        f32_ptr = reinterpret_cast<const float*>(src_bytes.data()) + elem_offset;
-                    } else {
-                        f32_slice.resize(count);
-                        const auto* raw16 = reinterpret_cast<const std::uint16_t*>(src_bytes.data()) + elem_offset;
-                        for (std::size_t i = 0; i < count; ++i)
-                            f32_slice[i] = weight.dtype() == DType::BF16
-                                               ? std::bit_cast<float>(static_cast<std::uint32_t>(raw16[i]) << 16)
-                                               : checkpoint::ggml::detail::fp16_to_fp32(raw16[i]);
-                        f32_ptr = f32_slice.data();
-                    }
-                    ynn::vq_pack_row_block_f32(dim, static_cast<std::size_t>(rows), static_cast<std::size_t>(cols),
-                                               r_begin, r_end, f32_ptr,
-                                               dst_vals.data() + first_row * static_cast<std::size_t>(row_codes),
-                                               dst_scales.data() + first_row * static_cast<std::size_t>(n_groups),
-                                               dst_global.data() + first_row);
-                }
-            }));
+        for_vq_chunks(experts, rows, [&](std::size_t expert, std::size_t begin, std::size_t end, auto& slice) {
+            const auto first_row = expert * static_cast<std::size_t>(rows);
+            const auto elem_offset = (first_row + begin) * static_cast<std::size_t>(cols);
+            const auto count = (end - begin) * static_cast<std::size_t>(cols);
+            const float* data = nullptr;
+            if (weight.dtype() == DType::F32) {
+                data = reinterpret_cast<const float*>(src_bytes.data()) + elem_offset;
+            } else {
+                slice.resize(count);
+                const auto* raw16 = reinterpret_cast<const std::uint16_t*>(src_bytes.data()) + elem_offset;
+                for (std::size_t i = 0; i < count; ++i)
+                    slice[i] = weight.dtype() == DType::BF16
+                                   ? std::bit_cast<float>(static_cast<std::uint32_t>(raw16[i]) << 16)
+                                   : checkpoint::ggml::detail::fp16_to_fp32(raw16[i]);
+                data = slice.data();
+            }
+            ynn::vq_pack_row_block_f32(dim, static_cast<std::size_t>(rows), static_cast<std::size_t>(cols), begin, end,
+                                       data, dst_vals.data() + first_row * static_cast<std::size_t>(row_codes),
+                                       dst_scales.data() + first_row * static_cast<std::size_t>(n_groups),
+                                       dst_global.data() + first_row);
+        });
         return BlockScaledWeight{format,
                                  std::move(values),
                                  std::move(scales),

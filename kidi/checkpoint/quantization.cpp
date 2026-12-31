@@ -7,7 +7,6 @@
 #include <fstream>
 #include <limits>
 #include <map>
-#include <random>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -17,6 +16,7 @@
 #include <emmintrin.h>
 #endif
 
+#include "kidi/core/files.h"
 #include "kidi/log/log.h"
 #include "kidi/ops/context.h"
 #if defined(KIDI_HAS_CUDA)
@@ -44,14 +44,11 @@ auto packed_format(const Weights& weights, const std::string& base) -> std::opti
     if (packed.dtype() == DType::U8) return ops::WeightFormat::NVFP4;
     if (packed.dtype() == DType::I32) {
         if (weights.contains(base + ".weight_zero_point")) return ops::WeightFormat::Q4_ASYM;
-        if (weights.contains(base + ".weight_shape")) {
-            const auto shape = packed_shape(weights, base);
-            if (shape[1] % 4 == 0 && packed.dimensions() == 2 &&
-                packed.size(1) == static_cast<std::size_t>(shape[1] / 4))
-                return ops::WeightFormat::Q8;
-            return std::nullopt;
-        }
-        return std::nullopt;
+        if (!weights.contains(base + ".weight_shape")) return std::nullopt;
+        const auto shape = packed_shape(weights, base);
+        return shape[1] % 4 == 0 && packed.dimensions() == 2 && packed.size(1) == static_cast<std::size_t>(shape[1] / 4)
+                   ? std::optional{ops::WeightFormat::Q8}
+                   : std::nullopt;
     }
     throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "unsupported packed checkpoint dtype: " + base});
 }
@@ -76,69 +73,85 @@ auto packed_scales(const Weights& weights, const std::string& base, std::int64_t
     return scales.dimensions() == 1 ? require(scales.reshape({rows, 1})) : scales;
 }
 
-auto offset_bytes(std::span<const std::byte> source, std::span<std::byte> destination) -> void {
-    if (source.size() != destination.size() || source.size() % 4)
+struct PackedInt8Source {
+    Tensor values, scales;
+    std::int64_t width;
+
+    auto slice(std::int64_t start, std::int64_t rows) const -> std::pair<Tensor, Tensor> {
+        return {require(values.narrow(0, start, rows)), require(scales.narrow(0, start, rows))};
+    }
+};
+
+auto packed_int8_source(const Weights& weights, const std::string& base, std::int64_t start, std::int64_t rows)
+    -> PackedInt8Source {
+    const auto shape = packed_shape(weights, base);
+    if (shape[1] % 4 || shape[1] > INT32_MAX || start < 0 || rows <= 0 || start > shape[0] || rows > shape[0] - start)
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "packed INT8 row slice is out of bounds: " + base});
+    auto packed = require(weights.tensor(base + ".weight_packed"));
+    auto scales = packed_scales(weights, base, shape[0]);
+    if (packed.dtype() != DType::I32 || packed.dimensions() != 2 ||
+        packed.size(0) != static_cast<std::size_t>(shape[0]) ||
+        packed.size(1) != static_cast<std::size_t>(shape[1] / 4))
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid packed INT8 weight: " + base});
+    return {std::move(packed), std::move(scales), shape[1]};
+}
+
+auto offset_bytes(std::span<const std::byte> source, std::span<std::byte> destination, std::uint8_t mask = 0x80)
+    -> void {
+    if (source.size() != destination.size() || (mask == 0x80 && source.size() % 4))
         throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid packed INT8 byte range"});
     std::size_t index = 0;
 #if defined(__SSE2__)
-    const auto mask = _mm_set1_epi8(static_cast<char>(0x80));
+    const auto vector_mask = _mm_set1_epi8(static_cast<char>(mask));
     for (; index + 16 <= source.size(); index += 16) {
         const auto value = _mm_loadu_si128(reinterpret_cast<const __m128i*>(source.data() + index));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(destination.data() + index), _mm_xor_si128(value, mask));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(destination.data() + index), _mm_xor_si128(value, vector_mask));
     }
 #endif
-    for (; index < source.size(); index += 4) {
-        std::uint32_t value;
-        std::memcpy(&value, source.data() + index, sizeof(value));
-        value ^= 0x80808080U;
-        std::memcpy(destination.data() + index, &value, sizeof(value));
+    for (; index < source.size(); ++index) destination[index] = source[index] ^ std::byte(mask);
+}
+
+auto copy_at(std::span<std::byte> destination, std::size_t offset, std::span<const std::byte> source) -> void {
+    if (offset > destination.size() || source.size() > destination.size() - offset)
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "checkpoint row copy is out of bounds"});
+    std::memcpy(destination.data() + offset, source.data(), source.size());
+}
+
+template <typename Callback>
+auto for_checkpoint_rows(const Tensor& raw, std::int64_t chunk, Callback callback) -> void {
+    if (chunk <= 0) throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid checkpoint chunk size"});
+    const auto rows = static_cast<std::int64_t>(raw.size(0));
+    for (std::int64_t start = 0; start < rows;) {
+        const auto length = std::min(chunk, rows - start);
+        callback(start, length);
+        start += length;
     }
 }
 
-auto pack_checkpoint_rows(ops::Context& context, const Tensor& raw, std::int64_t chunk) -> std::pair<Tensor, Tensor> {
+auto pack_checkpoint_rows(ops::Context& context, const Tensor& raw, std::int64_t chunk, ops::WeightFormat format,
+                          std::int32_t group = 0) -> std::tuple<Tensor, Tensor, Tensor> {
     const auto rows = static_cast<std::int64_t>(raw.size(0)), width = static_cast<std::int64_t>(raw.size(1));
     if (width > std::numeric_limits<std::int32_t>::max())
         throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "INT8 checkpoint projection is too wide"});
-    auto packed = require(Tensor::empty({rows, width / 4}, DType::I32));
-    auto scales = require(Tensor::empty({rows, 1}, DType::F32));
-    auto output = require(packed.host_bytes());
-    auto factors = require(scales.data<float>());
-    for (std::int64_t start = 0; start < rows; start += chunk) {
-        const auto length = std::min(chunk, rows - start);
-        auto part = context.pack_weight_format(require(raw.narrow(0, start, length)), ops::WeightFormat::Q8)
-                        .packed.value();
-        const auto codes = require(part.values.copy_to_host());
-        const auto steps = require(part.scales.copy_to_host());
-        offset_bytes(codes, output.subspan(static_cast<std::size_t>(start * width), codes.size()));
-        std::memcpy(factors.data() + start, steps.data(), steps.size());
-    }
-    return {std::move(packed), std::move(scales)};
-}
-
-auto pack_asymmetric_checkpoint_rows(ops::Context& context, const Tensor& raw, std::int64_t chunk, std::int32_t group)
-    -> std::tuple<Tensor, Tensor, Tensor> {
-    const auto rows = static_cast<std::int64_t>(raw.size(0)), width = static_cast<std::int64_t>(raw.size(1));
-    const auto groups = width / group;
-    auto packed = require(Tensor::zeros({rows, (width + 7) / 8}, DType::I32));
+    const bool q8 = format == ops::WeightFormat::Q8;
+    const auto groups = q8 ? 1 : width / group;
+    const auto stride = q8 ? width : (width + 7) / 8 * 4;
+    auto packed =
+        require(q8 ? Tensor::empty({rows, stride / 4}, DType::I32) : Tensor::zeros({rows, stride / 4}, DType::I32));
     auto scales = require(Tensor::empty({rows, groups}, DType::F32));
-    auto zeros = require(Tensor::zeros({(rows + 7) / 8, groups}, DType::I32));
+    auto zeros = q8 ? Tensor{} : require(Tensor::zeros({(rows + 7) / 8, groups}, DType::I32));
     auto output = require(packed.host_bytes());
     auto factors = require(scales.host_bytes());
-    auto points = require(zeros.host_bytes());
-    for (std::int64_t start = 0; start < rows; start += chunk) {
-        const auto length = std::min(chunk, rows - start);
-        auto part = context.pack_weight_format(require(raw.narrow(0, start, length)),
-                                               ops::WeightFormat::Q4_ASYM, group).packed.value();
+    auto points = q8 ? std::span<std::byte>{} : require(zeros.host_bytes());
+    for_checkpoint_rows(raw, chunk, [&](std::int64_t start, std::int64_t length) {
+        auto part = context.pack_weight_format(require(raw.narrow(0, start, length)), format, group).packed.value();
         const auto codes = require(part.values.copy_to_host());
         const auto steps = require(part.scales.copy_to_host());
+        const auto offset = static_cast<std::size_t>(start * stride);
+        offset_bytes(codes, output.subspan(offset, codes.size()), q8 ? 0x80 : 0x88);
+        copy_at(factors, static_cast<std::size_t>(start * groups * sizeof(float)), steps);
+        if (q8) return;
         const auto zp = require(part.zeros.copy_to_host());
-        const auto* source = reinterpret_cast<const std::uint8_t*>(codes.data());
-        auto* destination = reinterpret_cast<std::uint32_t*>(output.data() + start * ((width + 7) / 8) * 4);
-        for (std::size_t index = 0; index < codes.size(); ++index) {
-            const auto byte = static_cast<std::uint8_t>(source[index] ^ 0x88U);
-            destination[index / 4] |= static_cast<std::uint32_t>(byte) << ((index % 4) * 8);
-        }
-        std::memcpy(factors.data() + start * groups * sizeof(float), steps.data(), steps.size());
         const auto* zero_values = reinterpret_cast<const float*>(zp.data());
         const auto* scale_values = reinterpret_cast<const float*>(steps.data());
         auto* packed_zeros = reinterpret_cast<std::uint32_t*>(points.data());
@@ -149,37 +162,27 @@ auto pack_asymmetric_checkpoint_rows(ops::Context& context, const Tensor& raw, s
                     std::round(8.F - zero_values[row * groups + g] / scale_values[row * groups + g]));
                 packed_zeros[(position / 8) * groups + g] |= zero << ((position % 8) * 4);
             }
-    }
+    });
     return {std::move(packed), std::move(scales), std::move(zeros)};
 }
 
-auto pack_nvfp4_checkpoint_rows(ops::Context& context, const Tensor& raw, std::int64_t chunk) -> ops::BlockScaledWeight {
+auto pack_nvfp4_checkpoint_rows(ops::Context& context, const Tensor& raw, std::int64_t chunk)
+    -> std::tuple<Tensor, Tensor, Tensor> {
     const auto rows = static_cast<std::int64_t>(raw.size(0)), width = static_cast<std::int64_t>(raw.size(1));
     const auto global = require(ops::nvfp4_global_scale(raw));
     auto values = require(Tensor::empty({rows, width / 2}, DType::U8));
     auto scales = require(Tensor::empty({rows, width / 16}, DType::E4M3));
     auto output = require(values.host_bytes());
     auto factors = require(scales.host_bytes());
-    for (std::int64_t start = 0; start < rows; start += chunk) {
-        const auto length = std::min(chunk, rows - start);
+    for_checkpoint_rows(raw, chunk, [&](std::int64_t start, std::int64_t length) {
         auto part = context.pack_weight_format(require(raw.narrow(0, start, length)),
                                                ops::WeightFormat::NVFP4, 16, global).block.value();
         const auto codes = require(part.values.copy_to_host());
         const auto steps = require(part.scales.copy_to_host());
-        std::memcpy(output.data() + start * (width / 2), codes.data(), codes.size());
-        std::memcpy(factors.data() + start * (width / 16), steps.data(), steps.size());
-    }
-    return {ops::BlockScaledFormat::NVFP4, std::move(values), std::move(scales),
-            require(Tensor::from_host({}, std::span<const float>(&global, 1))), 16};
-}
-
-auto temporary_directory(const std::filesystem::path& parent) -> std::filesystem::path {
-    std::random_device random;
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        const auto path = parent / (".kidi-export-" + std::to_string(random()));
-        if (std::filesystem::create_directory(path)) return path;
-    }
-    throw ops::Failure({ErrorCode::IO, "cannot create checkpoint export staging directory"});
+        copy_at(output, static_cast<std::size_t>(start * (width / 2)), codes);
+        copy_at(factors, static_cast<std::size_t>(start * (width / 16)), steps);
+    });
+    return {std::move(values), std::move(scales), require(Tensor::from_host({}, std::span<const float>(&global, 1)))};
 }
 
 auto shard_name(std::size_t shard) -> std::string {
@@ -192,6 +195,77 @@ auto write_staged(const std::filesystem::path& path, const std::string& text) ->
     stream << text;
     stream.close();
     if (!stream) throw ops::Failure({ErrorCode::IO, "cannot write staged checkpoint file: " + path.string()});
+}
+
+constexpr std::array<std::string_view, 5> PACKED_SUFFIXES{".weight_packed", ".weight_scale", ".weight_shape",
+                                                          ".weight_zero_point", ".weight_global_scale"};
+
+template <typename Add>
+auto export_weight(ops::Context& context, const Weights& weights, const std::string& name, ExportOptions options,
+                   std::set<std::string>& consumed, Add add) -> void {
+    const auto base = base_name(name);
+    consumed.insert(base + ".weight");
+    for (const auto suffix : PACKED_SUFFIXES) consumed.insert(base + std::string(suffix));
+    if (const auto existing = packed_format(weights, base)) {
+        if (*existing != options.format)
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "cannot re-encode a different packed format: " + name});
+        for (const auto suffix : PACKED_SUFFIXES)
+            if (weights.contains(base + std::string(suffix)))
+                add(base + std::string(suffix), require(weights.tensor(base + std::string(suffix))));
+        return;
+    }
+    auto raw = require(weights.tensor(name));
+    if (raw.dimensions() != 2 || !raw.size(0) || !raw.size(1) ||
+        (raw.dtype() != DType::F32 && raw.dtype() != DType::BF16 && raw.dtype() != DType::F16))
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid quantized export weight: " + name});
+    const auto width = static_cast<std::int64_t>(raw.size(1));
+    const std::array<std::int64_t, 2> shape{static_cast<std::int64_t>(raw.size(0)), width};
+    const bool q8 = options.format == ops::WeightFormat::Q8, nvfp4 = options.format == ops::WeightFormat::NVFP4;
+    const auto group = q8 ? 4 : nvfp4 ? 16 : options.group_size;
+    if (width % group)
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, q8      ? "INT8 packing requires width divisible by 4"
+                                                         : nvfp4 ? "NVFP4 requires width divisible by 16"
+                                                                 : "asymmetric INT4 group must divide weight width"});
+    auto [values, scales, extra] = nvfp4 ? pack_nvfp4_checkpoint_rows(context, raw, options.rows)
+                                         : pack_checkpoint_rows(context, raw, options.rows, options.format, group);
+    add(base + ".weight_packed", std::move(values));
+    add(base + ".weight_scale", std::move(scales));
+    if (nvfp4) {
+        add(base + ".weight_global_scale", std::move(extra));
+    } else {
+        if (!q8) add(base + ".weight_zero_point", std::move(extra));
+        add(base + ".weight_shape", require(Tensor::from_host({2}, std::span<const std::int64_t>(shape))));
+    }
+    raw.release_pages(false);
+}
+
+auto export_config(const std::filesystem::path& source, const std::filesystem::path& temporary, ExportOptions options)
+    -> void {
+    nlohmann::json document;
+    std::ifstream config_stream(source / "config.json");
+    config_stream >> document;
+    if (!config_stream || !document.is_object())
+        throw ops::Failure({ErrorCode::INVALID_MANIFEST, "cannot read export config.json"});
+    nlohmann::json weight_config{{"num_bits", options.format == ops::WeightFormat::Q8 ? 8 : 4},
+                                 {"type", options.format == ops::WeightFormat::NVFP4 ? "float" : "int"},
+                                 {"symmetric", options.format != ops::WeightFormat::Q4_ASYM},
+                                 {"strategy", options.format == ops::WeightFormat::Q8 ? "channel" : "group"},
+                                 {"dynamic", false}};
+    if (options.format != ops::WeightFormat::Q8)
+        weight_config["group_size"] = options.format == ops::WeightFormat::NVFP4 ? 16 : options.group_size;
+    if (options.format == ops::WeightFormat::NVFP4) weight_config["scale_dtype"] = "float8_e4m3fn";
+    document["quantization_config"] = {
+        {"quant_method", "compressed-tensors"},
+        {"format", options.format == ops::WeightFormat::NVFP4 ? "nvfp4-pack-quantized" : "pack-quantized"},
+        {"quantization_status", "frozen"},
+        {"config_groups",
+         {{"group_0",
+           {{"targets", {"Linear", "ParallelLMHead"}},
+            {"weights", weight_config},
+            {"input_activations", nullptr},
+            {"output_activations", nullptr}}}}},
+        {"ignore", nlohmann::json::array()}};
+    write_staged(temporary / "config.json", document.dump(2) + "\n");
 }
 
 auto publish(const std::filesystem::path& temporary, const std::filesystem::path& destination, bool force) -> void {
@@ -233,10 +307,7 @@ auto packed_weight_format(const Weights& weights, std::string_view weight) -> st
 
 auto packed_weight_shape(const Weights& weights, std::string_view weight) -> Result<std::vector<std::int64_t>> {
     try {
-        auto shape = packed_shape(weights, base_name(weight));
-        if (packed_weight_format(weights, weight) == ops::WeightFormat::Q8 && shape[1] % 4)
-            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid packed INT8 weight width"});
-        return shape;
+        return packed_shape(weights, base_name(weight));
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
     }
@@ -246,23 +317,14 @@ auto packed_int8_rows(const Weights& weights, std::string_view weight, std::int6
     -> Result<ops::PackedWeight> {
     try {
         const auto base = base_name(weight);
-        const auto shape = packed_shape(weights, base);
-        if (shape[1] % 4 || start < 0 || rows <= 0 || start > shape[0] || rows > shape[0] - start)
-            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "packed INT8 row slice is out of bounds: " + base});
-        auto packed = require(weights.tensor(base + ".weight_packed"));
-        auto scales = packed_scales(weights, base, shape[0]);
-        if (packed.dtype() != DType::I32 || packed.dimensions() != 2 ||
-            packed.size(0) != static_cast<std::size_t>(shape[0]) ||
-            packed.size(1) != static_cast<std::size_t>(shape[1] / 4))
-            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid packed INT8 weight: " + base});
-        auto chunk = require(packed.narrow(0, start, rows));
+        const auto source = packed_int8_source(weights, base, start, rows);
+        auto [chunk, factors] = source.slice(start, rows);
         const auto bytes = require(std::as_const(chunk).host_bytes());
-        auto values = require(Tensor::empty({rows, shape[1]}, DType::U8));
+        auto values = require(Tensor::empty({rows, source.width}, DType::U8));
         auto output = require(values.host_bytes());
         offset_bytes(bytes, output);
         chunk.release_pages(false);
-        return ops::PackedWeight{std::move(values), require(scales.narrow(0, start, rows)), {}, 8,
-                                 static_cast<std::int32_t>(shape[1])};
+        return ops::PackedWeight{std::move(values), std::move(factors), {}, 8, static_cast<std::int32_t>(source.width)};
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
     }
@@ -430,22 +492,15 @@ auto copy_packed_int8_rows(const Weights& weights, std::string_view weight, std:
                            Tensor& values, Tensor& scales, std::int64_t offset, ops::Context& context) -> Result<void> {
     try {
         const auto base = base_name(weight);
-        const auto shape = packed_shape(weights, base);
-        if (shape[1] % 4 || start < 0 || rows <= 0 || start > shape[0] || rows > shape[0] - start || offset < 0 ||
+        const auto source = packed_int8_source(weights, base, start, rows);
+        if (values.dimensions() != 2 || scales.dimensions() != 2 || offset < 0 ||
             offset > static_cast<std::int64_t>(values.size(0)) ||
             rows > static_cast<std::int64_t>(values.size(0)) - offset ||
-            values.size(1) != static_cast<std::size_t>(shape[1]) || values.dtype() != DType::U8 ||
+            values.size(1) != static_cast<std::size_t>(source.width) || values.dtype() != DType::U8 ||
             scales.size(0) != values.size(0) || scales.size(1) != 1 || scales.dtype() != DType::F32 ||
             values.device() != context.device() || scales.device() != context.device())
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid packed INT8 destination: " + base});
-        auto packed = require(weights.tensor(base + ".weight_packed"));
-        if (packed.dtype() != DType::I32 || packed.dimensions() != 2 ||
-            packed.size(0) != static_cast<std::size_t>(shape[0]) ||
-            packed.size(1) != static_cast<std::size_t>(shape[1] / 4))
-            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid packed INT8 weight: " + base});
-        auto factors = packed_scales(weights, base, shape[0]);
-        auto chunk = require(packed.narrow(0, start, rows));
-        auto scale_chunk = require(factors.narrow(0, start, rows));
+        auto [chunk, scale_chunk] = source.slice(start, rows);
         const auto bytes = require(std::as_const(chunk).host_bytes());
         const auto scale_bytes = require(std::as_const(scale_chunk).host_bytes());
 #if defined(KIDI_HAS_CUDA)
@@ -453,15 +508,15 @@ auto copy_packed_int8_rows(const Weights& weights, std::string_view weight, std:
             const auto address = context.device_address(values);
             if (!address)
                 throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "CUDA packed INT8 destination has no address"});
-            kidi::cuda::copy_offset_int8(reinterpret_cast<void*>(address + offset * shape[1]), bytes.data(),
+            kidi::cuda::copy_offset_int8(reinterpret_cast<void*>(address + offset * source.width), bytes.data(),
                                          bytes.size(), context.device().index);
         } else
 #endif
         {
-            auto decoded = require(Tensor::empty({rows, shape[1]}, DType::U8));
+            auto decoded = require(Tensor::empty({rows, source.width}, DType::U8));
             offset_bytes(bytes, require(decoded.host_bytes()));
             require(values.copy_from_host(require(std::as_const(decoded).host_bytes()),
-                                          static_cast<std::size_t>(offset * shape[1])));
+                                          static_cast<std::size_t>(offset * source.width)));
         }
         require(scales.copy_from_host(scale_bytes, static_cast<std::size_t>(offset * sizeof(float))));
         chunk.release_pages(false);
@@ -490,15 +545,21 @@ auto export_quantized(const std::filesystem::path& source_input, const std::file
         std::filesystem::create_directories(parent);
         if (std::filesystem::exists(destination) && !options.force)
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "export destination exists; use --force to replace it"});
-        temporary = temporary_directory(parent);
+        auto staging = core::create_temporary_directory(parent, ".kidi-export-");
+        if (!staging)
+            throw ops::Failure(
+                {ErrorCode::IO, "cannot create checkpoint export staging directory: " + staging.error().message});
+        temporary = std::move(*staging);
         std::set<std::string> selected(targets.begin(), targets.end()), consumed;
         StateDict pending;
         std::map<std::string, std::string> index;
         std::size_t shard = 0, pending_bytes = 0;
+        std::uint64_t total = 0;
         const auto flush = [&] {
             if (pending.empty()) return;
             const auto filename = shard_name(++shard);
             require(Weights::save(temporary / filename, pending));
+            total += std::filesystem::file_size(temporary / filename);
             for (const auto& [name, value] : pending) {
                 index.emplace(name, filename);
                 value.release_pages(false);
@@ -513,85 +574,17 @@ auto export_quantized(const std::filesystem::path& source_input, const std::file
             pending.emplace(std::move(name), std::move(value));
         };
         ops::Context context(options.device);
-        for (const auto& name : selected) {
-            const auto base = base_name(name);
-            for (const auto& suffix : {".weight", ".weight_packed", ".weight_scale", ".weight_shape",
-                                       ".weight_zero_point", ".weight_global_scale"})
-                consumed.insert(base + suffix);
-            if (const auto existing = packed_format(weights, base)) {
-                if (*existing != options.format)
-                    throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "cannot re-encode a different packed format: " + name});
-                for (const auto& suffix : {".weight_packed", ".weight_scale", ".weight_shape",
-                                           ".weight_zero_point", ".weight_global_scale"})
-                    if (weights.contains(base + suffix)) add(base + suffix, require(weights.tensor(base + suffix)));
-                continue;
-            }
-            auto raw = require(weights.tensor(name));
-            if (raw.dimensions() != 2 || !raw.size(0) || !raw.size(1) ||
-                (raw.dtype() != DType::F32 && raw.dtype() != DType::BF16 && raw.dtype() != DType::F16))
-                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid quantized export weight: " + name});
-            const auto width = static_cast<std::int64_t>(raw.size(1));
-            const std::array<std::int64_t, 2> shape{static_cast<std::int64_t>(raw.size(0)), width};
-            if (options.format == ops::WeightFormat::Q8) {
-                if (width % 4) throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "INT8 packing requires width divisible by 4"});
-                auto [values, scales] = pack_checkpoint_rows(context, raw, options.rows);
-                add(base + ".weight_packed", std::move(values));
-                add(base + ".weight_scale", std::move(scales));
-            } else if (options.format == ops::WeightFormat::Q4_ASYM) {
-                if (width % options.group_size)
-                    throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "asymmetric INT4 group must divide weight width"});
-                auto [values, scales, zeros] = pack_asymmetric_checkpoint_rows(context, raw, options.rows, options.group_size);
-                add(base + ".weight_packed", std::move(values));
-                add(base + ".weight_scale", std::move(scales));
-                add(base + ".weight_zero_point", std::move(zeros));
-            } else {
-                if (width % 16)
-                    throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "NVFP4 requires width divisible by 16"});
-                auto packed = pack_nvfp4_checkpoint_rows(context, raw, options.rows);
-                add(base + ".weight_packed", std::move(packed.values));
-                add(base + ".weight_scale", std::move(packed.scales));
-                add(base + ".weight_global_scale", std::move(packed.global));
-            }
-            if (options.format != ops::WeightFormat::NVFP4)
-                add(base + ".weight_shape", require(Tensor::from_host({2}, std::span<const std::int64_t>(shape))));
-            raw.release_pages(false);
-        }
+        for (const auto& name : selected) export_weight(context, weights, name, options, consumed, add);
         for (const auto& name : weights.names())
             if (!consumed.contains(name)) add(name, require(weights.tensor(name)));
         flush();
-        nlohmann::json document;
-        std::ifstream config_stream(source / "config.json");
-        config_stream >> document;
-        if (!config_stream || !document.is_object())
-            throw ops::Failure({ErrorCode::INVALID_MANIFEST, "cannot read export config.json"});
-        nlohmann::json weight_config{{"num_bits", options.format == ops::WeightFormat::Q8 ? 8 : 4},
-                                     {"type", options.format == ops::WeightFormat::NVFP4 ? "float" : "int"},
-                                     {"symmetric", options.format != ops::WeightFormat::Q4_ASYM},
-                                     {"strategy", options.format == ops::WeightFormat::Q8 ? "channel" : "group"},
-                                     {"dynamic", false}};
-        if (options.format != ops::WeightFormat::Q8)
-            weight_config["group_size"] = options.format == ops::WeightFormat::NVFP4 ? 16 : options.group_size;
-        if (options.format == ops::WeightFormat::NVFP4) weight_config["scale_dtype"] = "float8_e4m3fn";
-        document["quantization_config"] = {
-            {"quant_method", "compressed-tensors"},
-            {"format", options.format == ops::WeightFormat::NVFP4 ? "nvfp4-pack-quantized" : "pack-quantized"},
-            {"quantization_status", "frozen"},
-            {"config_groups", {{"group_0", {{"targets", {"Linear", "ParallelLMHead"}},
-                                             {"weights", weight_config},
-                                             {"input_activations", nullptr}, {"output_activations", nullptr}}}}},
-            {"ignore", nlohmann::json::array()}};
-        write_staged(temporary / "config.json", document.dump(2) + "\n");
+        export_config(source, temporary, options);
         for (const auto& entry : std::filesystem::directory_iterator(source)) {
             const auto name = entry.path().filename().string();
             if (!entry.is_regular_file() || name == "config.json" || name == "quantization.json" ||
                 name.ends_with(".safetensors") || name.ends_with(".safetensors.index.json"))
                 continue;
             std::filesystem::copy_file(entry.path(), temporary / name);
-        }
-        std::uint64_t total = 0;
-        for (std::size_t item = 1; item <= shard; ++item) {
-            const auto filename = shard_name(item);
-            total += std::filesystem::file_size(temporary / filename);
         }
         const nlohmann::json manifest{{"metadata", {{"total_size", total}}}, {"weight_map", index}};
         write_staged(temporary / "model.safetensors.index.json", manifest.dump(2) + "\n");
