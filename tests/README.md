@@ -116,7 +116,11 @@ and assertions; some binaries contain multiple closely related suites.
 | `rtg_int8_precision` | 2 | INT8 precision: [INT8](kidi/layers/int8_precision_test.cpp) |
 | `qwen3` | 5 | Qwen model behavior: [Qwen](../kidi/model/omnivoice/tests/qwen3_test.cpp) |
 
-The remaining four entries are `GpuPool`, `kidi_agent_managed`,
+Tests of one model live beside it in `kidi/model/<name>/tests/` and are found by CMake, including each model's package
+metadata (`<name>_package`) and response format (`<name>_tool_format`). Shared tests use Gemma 4 as their only sample
+model. `ModelBoundaries` fails when code outside a model's folder includes it.
+
+The remaining baseline entries are `GpuPool`, `kidi_agent_managed`,
 `MultiGpu.cuda`, and `MultiGpu.ops_cuda`. Python, browser, RTG integration,
 CPU Inkling, Metal and Vulkan coverage depends on the selected Make target,
 platform and build options; it is not removed by this inventory.
