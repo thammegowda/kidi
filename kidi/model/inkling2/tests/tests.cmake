@@ -12,3 +12,5 @@ endif()
 kidi_add_test(kidi_inkling2_vision_test ${CMAKE_CURRENT_LIST_DIR}/vision_test.cpp)
 target_compile_definitions(kidi_inkling2_vision_test
                            PRIVATE KIDI_INKLING2_VISION_FIXTURE="${CMAKE_CURRENT_LIST_DIR}/data/vision")
+kidi_add_test(kidi_inkling2_package_test ${CMAKE_CURRENT_LIST_DIR}/package_test.cpp)
+kidi_add_test(kidi_inkling2_tool_format_test ${CMAKE_CURRENT_LIST_DIR}/tool_format_test.cpp)

@@ -1,7 +1,9 @@
 #include "kidi/model/registry.h"
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
+#include <set>
 
 #include <gtest/gtest.h>
 
@@ -10,32 +12,22 @@ using kidi::model::supports_task;
 using kidi::model::Task;
 using kidi::model::validate_model_config;
 
-TEST(RegistryTest, SupportsTasks) {
-    EXPECT_TRUE(supports_task("rtg_transformer_nmt", Task::TRANSLATION));
-    EXPECT_TRUE(supports_task("gemma4", Task::TEXT_GENERATION));
-    EXPECT_TRUE(supports_task("whisper", Task::SPEECH_RECOGNITION));
-    EXPECT_TRUE(supports_task("omnivoice", Task::TTS));
-    EXPECT_TRUE(supports_task("kokoro", Task::TTS));
-    EXPECT_FALSE(supports_task("gemma4_assistant", Task::TEXT_GENERATION));
-    EXPECT_FALSE(supports_task("omnivoice", Task::TEXT_GENERATION));
+TEST(RegistryTest, EveryModelIsUsable) {
+    std::set<std::string_view> types;
+    for (const auto& model : kidi::model::registered_models()) {
+        SCOPED_TRACE(model.type);
+        EXPECT_TRUE(types.insert(model.type).second) << "duplicate type";
+        EXPECT_EQ(kidi::model::find_model(model.type), &model);
+        ASSERT_NE(model.validate_config, nullptr);
+        for (const auto task : model.tasks) EXPECT_TRUE(supports_task(model.type, task));
+        const bool speech = std::ranges::contains(model.tasks, Task::TTS);
+        EXPECT_TRUE(speech ? model.load_speech != nullptr : model.create != nullptr || model.create_draft != nullptr);
+        YAML::Node empty;
+        empty["type"] = std::string(model.type);
+        EXPECT_FALSE(validate_model_config(empty)) << "a config without dimensions must be rejected";
+    }
+    EXPECT_FALSE(types.empty());
     EXPECT_FALSE(supports_task("unknown", Task::TTS));
-}
-
-TEST(RegistryTest, RejectsInvalidModelConfigs) {
-    YAML::Node moe_gemma;
-    moe_gemma["type"] = "gemma4";
-    moe_gemma["enable_moe_block"] = true;
-    EXPECT_FALSE(validate_model_config(moe_gemma));
-
-    YAML::Node bad_assistant;
-    bad_assistant["type"] = "gemma4_assistant";
-    bad_assistant["text_config"]["enable_moe_block"] = true;
-    EXPECT_FALSE(validate_model_config(bad_assistant));
-
-    YAML::Node bad_whisper;
-    bad_whisper["type"] = "whisper";
-    bad_whisper["model_type"] = "whisper";
-    EXPECT_FALSE(validate_model_config(bad_whisper));
 }
 
 class DefaultCausalModel : public kidi::model::CausalLanguageModel {

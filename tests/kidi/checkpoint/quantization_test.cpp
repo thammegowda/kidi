@@ -144,7 +144,8 @@ TEST_F(QuantizedExportTest, Nvfp4UsesStandardTensors) {
 }
 
 TEST_F(QuantizedExportTest, PreparedExportKeepsPackageLayout) {
-    std::ofstream(root / "source/config.json", std::ios::trunc) << R"({"model_type": "inkling2_loop"})";
+    std::ofstream(root / "source/config.json", std::ios::trunc)
+        << R"({"model_type": "gemma4", "weights_file": "model-00001-of-00001.safetensors"})";
     std::ofstream(root / "source/tokenizer.json") << "{}";
     std::ofstream(root / "source/notes.txt") << "kept";
     std::filesystem::remove(root / "source/model.safetensors");
