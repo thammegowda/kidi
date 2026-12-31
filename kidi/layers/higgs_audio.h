@@ -3,7 +3,7 @@
 #include <vector>
 
 #include "kidi/layers/audio.h"
-#include "kidi/layers/gemma4.h"
+#include "kidi/layers/decoder.h"
 
 namespace kidi::layers {
 

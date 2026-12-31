@@ -69,7 +69,7 @@ The one-argument form selects checkpoint precision. KV-cache precision selection
 which storage dtypes it supports.
 
 Qwen3 and Qwen3.5 share dimension parsing/validation, projection mapping rules, and device-targeted rotary
-tables through `model/qwen_utils.h`, with common layer dimensions in `layers/qwen3.h`. Their attention and
+tables through `model/decoder.h`, with common layer dimensions in `layers/decoder.h`. Their attention and
 request lifecycles remain separate: Qwen3 is an INT8 backbone with bidirectional/segmented attention;
 Qwen3.5 is a causal decoder with KV and recurrent state. Qwen3.5 runs text on CPU, CUDA and Metal and images on
 CPU; video input is a follow-up goal, not a permanent restriction. The Qwen3.5-4B

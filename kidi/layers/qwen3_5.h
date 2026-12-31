@@ -1,11 +1,11 @@
 #pragma once
 
-#include "kidi/layers/qwen3.h"
+#include "kidi/layers/decoder.h"
 
 namespace kidi::layers {
 
 struct Qwen3_5Shape {
-    QwenShape common;
+    DecoderShape common;
     std::int32_t rotary_width;
     std::int32_t linear_key_heads;
     std::int32_t linear_value_heads;

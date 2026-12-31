@@ -1,5 +1,5 @@
 #include "kidi/ops/context.h"
-#include "kidi/layers/gemma4.h"
+#include "kidi/layers/decoder.h"
 #include "kidi/layers/audio.h"
 #include "cuda/runtime.h"
 #include "runtime/backend.h"

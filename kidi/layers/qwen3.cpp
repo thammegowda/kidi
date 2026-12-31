@@ -10,7 +10,7 @@ auto reshape_heads(ops::Context& context, const Tensor& input, std::int32_t head
         input, {static_cast<std::int64_t>(input.size(0)), static_cast<std::int64_t>(input.size(1)), heads, width});
 }
 
-Qwen3AttentionImpl::Qwen3AttentionImpl(Qwen3Shape shape)
+Qwen3AttentionImpl::Qwen3AttentionImpl(DecoderShape shape)
     : qkv_(shape.hidden, (shape.heads + 2 * shape.key_value_heads) * shape.head_width, true, false, shape.packed_bits),
       output_(shape.heads * shape.head_width, shape.hidden, true, false, shape.packed_bits),
       query_norm_(shape.head_width, shape.epsilon, true, true),
@@ -97,7 +97,7 @@ auto Qwen3AttentionImpl::forward(ops::Context& context, const Tensor& input,
     return output_->forward(context, context.concat(attended, 1));
 }
 
-Qwen3BlockImpl::Qwen3BlockImpl(Qwen3Shape shape)
+Qwen3BlockImpl::Qwen3BlockImpl(DecoderShape shape)
     : attention_(shape),
       feed_forward_(shape.hidden, shape.intermediate, shape.packed_bits, GatedActivation::SILU),
       input_norm_(shape.hidden, shape.epsilon, true, true),

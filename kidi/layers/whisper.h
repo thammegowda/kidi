@@ -2,7 +2,7 @@
 
 #include <functional>
 
-#include "kidi/layers/gemma4.h"
+#include "kidi/layers/decoder.h"
 #include "kidi/layers/transformer.h"
 
 namespace kidi::layers {

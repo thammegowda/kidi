@@ -121,6 +121,7 @@ add_library(kidi
     kidi/inference/translator.cpp
     kidi/layers/position_encoding.cpp
     kidi/layers/audio.cpp
+    kidi/layers/decoder.cpp
     kidi/layers/gemma4.cpp
     kidi/layers/higgs_audio.cpp
     kidi/layers/linear.cpp
@@ -129,6 +130,7 @@ add_library(kidi
     kidi/layers/transformer.cpp
     kidi/layers/whisper.cpp
     kidi/log/log.cpp
+    kidi/model/decoder.cpp
     kidi/model/gemma4.cpp
     kidi/model/gemma4_assistant.cpp
     kidi/model/gemma4_vision.cpp
@@ -141,7 +143,6 @@ add_library(kidi
     kidi/model/qwen3_5.cpp
     kidi/model/inkling2_vision.cpp
     kidi/model/qwen3_5_vision.cpp
-    kidi/model/qwen_utils.cpp
     kidi/model/registry.cpp
     kidi/model/transformer.cpp
     kidi/model/whisper.cpp

@@ -5,7 +5,7 @@
 
 #include <yaml-cpp/yaml.h>
 
-#include "kidi/layers/gemma4.h"
+#include "kidi/layers/decoder.h"
 #include "kidi/layers/qwen3.h"
 #include "kidi/model/model.h"
 

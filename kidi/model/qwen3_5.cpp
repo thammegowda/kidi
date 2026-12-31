@@ -1,5 +1,5 @@
 #include "kidi/model/qwen3_5.h"
-#include "kidi/model/qwen_utils.h"
+#include "kidi/model/decoder.h"
 #include "kidi/ops/quantization.h"
 
 #include <algorithm>
@@ -18,7 +18,7 @@ auto shape_of(const YAML::Node& config) -> layers::Qwen3_5Shape {
     const auto head_width = config["head_dim"].as<std::int32_t>();
     const auto factor = config["rope_parameters"]["partial_rotary_factor"].as<float>(1.F);
     return {
-        .common = qwen_shape(config),
+        .common = decoder_shape(config),
         .rotary_width = static_cast<std::int32_t>(std::lround(static_cast<float>(head_width) * factor)),
         .linear_key_heads = config["linear_num_key_heads"].as<std::int32_t>(),
         .linear_value_heads = config["linear_num_value_heads"].as<std::int32_t>(),
@@ -32,7 +32,7 @@ auto linear_layer(const YAML::Node& config, std::int32_t layer) -> bool {
     return config["layer_types"][static_cast<std::size_t>(layer)].as<std::string>() == "linear_attention";
 }
 
-auto mrope_of(const YAML::Node& config, std::int32_t rotary_width) -> QwenMRope {
+auto mrope_of(const YAML::Node& config, std::int32_t rotary_width) -> MRope {
     const auto parameters = config["rope_parameters"];
     if (!parameters["mrope_section"]) return {{rotary_width / 2, 0, 0}, false};
     const auto section = parameters["mrope_section"].as<std::vector<std::int32_t>>();
@@ -71,7 +71,7 @@ auto Qwen3_5Impl::validate_config(const YAML::Node& config) -> Result<void> {
         if (!config.IsMap() || config["hidden_act"].as<std::string>() != "silu" ||
             !config["attn_output_gate"].as<bool>(true) || config["attention_bias"].as<bool>(false))
             return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "expected a gated SiLU Qwen3.5 configuration"});
-        if (auto valid = validate_qwen_config(config); !valid) return valid;
+        if (auto valid = validate_decoder_config(config); !valid) return valid;
         const auto shape = shape_of(config);
         const auto vocabulary = config["vocab_size"].as<std::int32_t>();
         const auto unpadded = config["unpadded_vocab_size"].as<std::int32_t>(vocabulary);
@@ -148,7 +148,7 @@ auto Qwen3_5Impl::state_mapping_specs() const -> std::vector<checkpoint::StateMa
          .destination = "layers.$1.linear_attn.in_proj.weight"},
         {.sources = {R"(^layers\.(\d+)\.linear_attn\.conv1d\.weight$)"}, .destination = "layers.$1.linear_attn.conv1d"},
     };
-    const auto projections = qwen_projection_mappings(false);
+    const auto projections = fused_projection_mappings(false);
     mappings.insert(mappings.end(), projections.begin(), projections.end());
     return mappings;
 }
@@ -428,9 +428,9 @@ auto Qwen3_5Impl::run(std::span<const std::int32_t> tokens, Qwen3_5State& state,
     auto& context = *context_;
     const auto length = static_cast<std::int64_t>(count);
     const auto rotary = state.images.empty()
-                            ? qwen_rotary_tables(rope_theta_, rotary_width_, state.position, count, device())
-                            : qwen_mrope_tables(rope_theta_, rotary_width_, mrope_,
-                                                qwen_mrope_positions(state.images, state.position, count), device());
+                            ? rotary_tables(rope_theta_, rotary_width_, state.position, count, device())
+                            : mrope_tables(rope_theta_, rotary_width_, mrope_,
+                                           mrope_positions(state.images, state.position, count), device());
     std::vector<std::int32_t> indices(count);
     std::iota(indices.begin(), indices.end(), static_cast<std::int32_t>(state.position));
     const auto positions = require(Tensor::from_host({length}, std::span<const std::int32_t>(indices), device()));

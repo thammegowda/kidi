@@ -1,5 +1,5 @@
 #include "kidi/model/gemma4_vision.h"
-#include "kidi/layers/gemma4.h"
+#include "kidi/layers/decoder.h"
 #include "kidi/runtime/parity_math.h"
 
 #include <algorithm>

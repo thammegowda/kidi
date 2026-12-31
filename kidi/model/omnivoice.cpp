@@ -25,7 +25,7 @@ namespace {
 
 constexpr std::size_t BATCH_GUIDANCE_MIN_TOKENS = 128;
 
-auto decoder_shape(const YAML::Node& config) -> layers::HiggsDecoderShape {
+auto higgs_shape(const YAML::Node& config) -> layers::HiggsDecoderShape {
     const auto codec = config["codec_config"];
     return {
         .codebooks = config["num_audio_codebook"].as<std::int32_t>(),
@@ -43,7 +43,7 @@ auto codec_device(tensor::Device device) -> tensor::Device {
 }
 auto decoder_module(const YAML::Node& config, tensor::Device device) -> layers::HiggsDecoder {
     const ModuleScope scope(codec_device(device));
-    return layers::HiggsDecoder(decoder_shape(config));
+    return layers::HiggsDecoder(higgs_shape(config));
 }
 
 auto clean_text(std::string_view text) -> std::string {

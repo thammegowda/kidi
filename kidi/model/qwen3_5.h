@@ -7,7 +7,7 @@
 
 #include "kidi/layers/qwen3_5.h"
 #include "kidi/model/model.h"
-#include "kidi/model/qwen_utils.h"
+#include "kidi/model/decoder.h"
 
 namespace kidi::model {
 
@@ -63,7 +63,7 @@ private:
     std::int32_t padded_vocabulary_, layer_count_, key_value_heads_, head_width_;
     std::int32_t rotary_width_;
     float rope_theta_;
-    QwenMRope mrope_;
+    MRope mrope_;
     layers::Qwen3_5Shape shape_;
     tensor::DType parameter_dtype_;
     layers::TokenEmbedding tokens_;

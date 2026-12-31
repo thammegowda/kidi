@@ -1,5 +1,5 @@
 #include "kidi/model/qwen3.h"
-#include "kidi/model/qwen_utils.h"
+#include "kidi/model/decoder.h"
 
 #include <iterator>
 #include <numeric>
@@ -40,7 +40,7 @@ auto Qwen3Impl::validate_config(const YAML::Node& config) -> Result<void> {
         if (!config.IsMap() || config["model_type"].as<std::string>() != "qwen3" ||
             config["hidden_act"].as<std::string>() != "silu")
             return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "expected a Qwen3 SiLU configuration"});
-        if (auto valid = validate_qwen_config(config); !valid) return valid;
+        if (auto valid = validate_decoder_config(config); !valid) return valid;
         const auto head_width = config["head_dim"].as<std::int32_t>();
         const auto maximum = config["max_position_embeddings"].as<std::int32_t>();
         const auto packed_bits =
@@ -73,7 +73,7 @@ Qwen3Impl::Qwen3Impl(const YAML::Node& config)
     if (module_dtype != tensor::DType::I8 ||
         !device().profile().supports(tensor::TransformerSupport::QUANTIZED))
         throw ops::Failure({ErrorCode::UNSUPPORTED, "Qwen3 requires INT8 parameters and quantized projection support"});
-    auto shape = qwen_shape(config);
+    auto shape = decoder_shape(config);
     shape.packed_bits =
         config["activation_quantization"] ? config["activation_quantization"]["packed_bits"].as<std::int32_t>() : 0;
     for (std::int32_t index = 0; index < layers_; ++index) blocks_->push_back(layers::Qwen3Block(shape));
@@ -99,7 +99,7 @@ auto Qwen3Impl::state_mapping_specs() const -> std::vector<checkpoint::StateMapp
     std::vector<StateMappingSpec> mappings{
         {.sources = {R"(^model\.(.+)$)"}, .destination = "$1"},
     };
-    const auto projections = qwen_projection_mappings(true);
+    const auto projections = fused_projection_mappings(true);
     mappings.insert(mappings.end(), projections.begin(), projections.end());
     return mappings;
 }
@@ -118,7 +118,7 @@ auto Qwen3Impl::prepare_attention(std::size_t length) const -> const AttentionSt
     constexpr std::size_t CAPACITY = 4;
     if (attention_.size() >= CAPACITY)
         attention_.erase(std::ranges::min_element(attention_, {}, [](const auto& item) { return item.second.used; }));
-    auto rotary = qwen_rotary_tables(rope_theta_, head_width_, 0, length, device());
+    auto rotary = rotary_tables(rope_theta_, head_width_, 0, length, device());
     AttentionState state{
         .cosine = std::move(rotary.cosine),
         .sine = std::move(rotary.sine),

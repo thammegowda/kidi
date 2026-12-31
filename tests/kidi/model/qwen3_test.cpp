@@ -1,5 +1,5 @@
 #include "kidi/model/qwen3.h"
-#include "kidi/model/qwen_utils.h"
+#include "kidi/model/decoder.h"
 
 #include <cmath>
 #include <filesystem>
@@ -77,7 +77,7 @@ TEST_F(Qwen3Test, FusesProjections) {
 }
 
 TEST(QwenUtilsTest, RotaryUsesSliceWidthAndPositionOffset) {
-    const auto tables = kidi::model::qwen_rotary_tables(10000.F, 4, 3, 2, kidi::tensor::Device::cpu());
+    const auto tables = kidi::model::rotary_tables(10000.F, 4, 3, 2, kidi::tensor::Device::cpu());
     EXPECT_TRUE(std::ranges::equal(tables.cosine.shape(), std::array<std::int64_t, 4>{1, 2, 1, 2}));
     const auto cosine = kidi::ops::require(tables.cosine.data<float>());
     const auto sine = kidi::ops::require(tables.sine.data<float>());
@@ -88,20 +88,20 @@ TEST(QwenUtilsTest, RotaryUsesSliceWidthAndPositionOffset) {
         EXPECT_NEAR(cosine[row * 2 + 1], std::cos(position * 0.01F), 1e-6F);
         EXPECT_NEAR(sine[row * 2 + 1], std::sin(position * 0.01F), 1e-6F);
     }
-    EXPECT_THROW(kidi::model::qwen_rotary_tables(10000.F, 3, 0, 2, kidi::tensor::Device::cpu()), kidi::ops::Failure);
+    EXPECT_THROW(kidi::model::rotary_tables(10000.F, 3, 0, 2, kidi::tensor::Device::cpu()), kidi::ops::Failure);
 }
 
 TEST(QwenUtilsTest, MropeUsesIndependentAxesAndMatchesOrdinaryRotary) {
-    const std::array<kidi::model::QwenPosition, 1> positions{{{2, 5, 9}}};
-    const auto ordinary = kidi::model::qwen_rotary_tables(10000.F, 6, 2, 1, kidi::tensor::Device::cpu());
-    const auto diagonal = kidi::model::qwen_mrope_tables(10000.F, 6, {{1, 1, 1}, true},
-                                                         std::array<kidi::model::QwenPosition, 1>{{{2, 2, 2}}},
-                                                         kidi::tensor::Device::cpu());
+    const std::array<kidi::model::AxisPosition, 1> positions{{{2, 5, 9}}};
+    const auto ordinary = kidi::model::rotary_tables(10000.F, 6, 2, 1, kidi::tensor::Device::cpu());
+    const auto diagonal =
+        kidi::model::mrope_tables(10000.F, 6, {{1, 1, 1}, true}, std::array<kidi::model::AxisPosition, 1>{{{2, 2, 2}}},
+                                  kidi::tensor::Device::cpu());
     EXPECT_EQ(kidi::ops::require(ordinary.cosine.copy_to_host()), kidi::ops::require(diagonal.cosine.copy_to_host()));
     EXPECT_EQ(kidi::ops::require(ordinary.sine.copy_to_host()), kidi::ops::require(diagonal.sine.copy_to_host()));
     for (const bool interleaved : {false, true}) {
-        const auto tables = kidi::model::qwen_mrope_tables(10000.F, 12, {{4, 1, 1}, interleaved}, positions,
-                                                           kidi::tensor::Device::cpu());
+        const auto tables =
+            kidi::model::mrope_tables(10000.F, 12, {{4, 1, 1}, interleaved}, positions, kidi::tensor::Device::cpu());
         const auto cosine = kidi::ops::require(tables.cosine.data<float>());
         const auto sine = kidi::ops::require(tables.sine.data<float>());
         for (std::size_t index = 0; index < 6; ++index) {
@@ -111,7 +111,7 @@ TEST(QwenUtilsTest, MropeUsesIndependentAxesAndMatchesOrdinaryRotary) {
             EXPECT_NEAR(sine[index], std::sin(angle), 1e-6F);
         }
     }
-    EXPECT_THROW(kidi::model::qwen_mrope_tables(10000.F, 6, {{-1, 2, 2}, true}, positions, kidi::tensor::Device::cpu()),
+    EXPECT_THROW(kidi::model::mrope_tables(10000.F, 6, {{-1, 2, 2}, true}, positions, kidi::tensor::Device::cpu()),
                  kidi::ops::Failure);
 }
 

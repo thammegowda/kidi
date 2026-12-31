@@ -1,4 +1,4 @@
-#include "kidi/model/qwen_utils.h"
+#include "kidi/model/decoder.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,7 +11,7 @@ namespace kidi::model {
 using ops::require;
 using tensor::Tensor;
 
-auto qwen_shape(const YAML::Node& config) -> layers::QwenShape {
+auto decoder_shape(const YAML::Node& config) -> layers::DecoderShape {
     return {
         .hidden = config["hidden_size"].as<std::int32_t>(),
         .intermediate = config["intermediate_size"].as<std::int32_t>(),
@@ -22,16 +22,16 @@ auto qwen_shape(const YAML::Node& config) -> layers::QwenShape {
     };
 }
 
-auto validate_qwen_config(const YAML::Node& config) -> Result<void> {
+auto validate_decoder_config(const YAML::Node& config) -> Result<void> {
     try {
-        const auto shape = qwen_shape(config);
+        const auto shape = decoder_shape(config);
         const auto theta = config["rope_parameters"]["rope_theta"].as<float>();
         if (config["vocab_size"].as<std::int32_t>() <= 0 || config["num_hidden_layers"].as<std::int32_t>() <= 0 ||
             config["max_position_embeddings"].as<std::int64_t>() <= 0 || shape.hidden <= 0 || shape.intermediate <= 0 ||
             shape.heads <= 0 || shape.key_value_heads <= 0 || shape.heads % shape.key_value_heads ||
             shape.head_width <= 0 || !std::isfinite(shape.epsilon) || shape.epsilon <= 0 || !std::isfinite(theta) ||
             theta <= 0)
-            return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "invalid Qwen dimensions"});
+            return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "invalid decoder dimensions"});
         return {};
     } catch (const std::exception& error) {
         return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, error.what()});
@@ -49,7 +49,7 @@ auto centered_norm_weight(tensor::Tensor value, std::string_view name) -> tensor
                                              std::span<const float>(shifted), value.device()));
 }
 
-auto qwen_projection_mappings(bool quantized) -> std::vector<checkpoint::StateMappingSpec> {
+auto fused_projection_mappings(bool quantized) -> std::vector<checkpoint::StateMappingSpec> {
     using checkpoint::StateMappingOp;
     const std::string attention_suffix = quantized ? "(weight|scale|weight_scale|bias)" : "(weight)";
     const std::string mlp_suffix = quantized ? "(weight|scale|weight_scale)" : "(weight)";
@@ -78,18 +78,18 @@ auto qwen_projection_mappings(bool quantized) -> std::vector<checkpoint::StateMa
 namespace {
 auto checked_rotary(float theta, std::int32_t width, std::size_t start, std::size_t length) -> std::int32_t {
     if (!std::isfinite(theta) || theta <= 0 || width <= 0 || width % 2)
-        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Qwen rotary dimensions"});
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid rotary dimensions"});
     const auto half = width / 2;
     const auto maximum = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
     if (!length || start > maximum || length > maximum - start || length > maximum / half ||
         length * half > std::numeric_limits<std::size_t>::max() / sizeof(float))
-        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Qwen attention table dimensions"});
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid attention table dimensions"});
     return half;
 }
 
 template <typename Position>
-auto rotary_tables(float theta, std::int32_t width, std::size_t length, tensor::Device device, Position position)
-    -> QwenRotaryTables {
+auto build_rotary_tables(float theta, std::int32_t width, std::size_t length, tensor::Device device, Position position)
+    -> RotaryTables {
     const auto half = static_cast<std::size_t>(width / 2);
     std::vector<float> cosine(length * half), sine(length * half);
     for (std::size_t index = 0; index < half; ++index) {
@@ -106,14 +106,15 @@ auto rotary_tables(float theta, std::int32_t width, std::size_t length, tensor::
 }
 } // namespace
 
-auto qwen_rotary_tables(float theta, std::int32_t width, std::size_t start, std::size_t length, tensor::Device device)
-    -> QwenRotaryTables {
+auto rotary_tables(float theta, std::int32_t width, std::size_t start, std::size_t length, tensor::Device device)
+    -> RotaryTables {
     checked_rotary(theta, width, start, length);
-    return rotary_tables(theta, width, length, device, [start](std::size_t row, std::size_t) { return start + row; });
+    return build_rotary_tables(theta, width, length, device,
+                               [start](std::size_t row, std::size_t) { return start + row; });
 }
 
-auto qwen_mrope_positions(std::span<const EmbeddingSpan> spans, std::size_t start, std::size_t count)
-    -> std::vector<QwenPosition> {
+auto mrope_positions(std::span<const EmbeddingSpan> spans, std::size_t start, std::size_t count)
+    -> std::vector<AxisPosition> {
     std::vector<const EmbeddingSpan*> ordered;
     for (const auto& span : spans) {
         const auto [time, height, width] = span.grid;
@@ -124,7 +125,7 @@ auto qwen_mrope_positions(std::span<const EmbeddingSpan> spans, std::size_t star
         ordered.push_back(&span);
     }
     std::ranges::sort(ordered, {}, &EmbeddingSpan::position);
-    std::vector<QwenPosition> positions;
+    std::vector<AxisPosition> positions;
     positions.reserve(count);
     for (auto row = start; row < start + count; ++row) {
         std::int64_t offset = 0;
@@ -151,13 +152,13 @@ auto qwen_mrope_positions(std::span<const EmbeddingSpan> spans, std::size_t star
     return positions;
 }
 
-auto qwen_mrope_tables(float theta, std::int32_t width, const QwenMRope& mrope, std::span<const QwenPosition> positions,
-                       tensor::Device device) -> QwenRotaryTables {
-    if (positions.empty()) throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Qwen M-RoPE dimensions"});
+auto mrope_tables(float theta, std::int32_t width, const MRope& mrope, std::span<const AxisPosition> positions,
+                  tensor::Device device) -> RotaryTables {
+    if (positions.empty()) throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid M-RoPE dimensions"});
     const auto half = checked_rotary(theta, width, 0, positions.size());
     if (std::ranges::any_of(mrope.section, [](auto section) { return section < 0; }) || mrope.section[0] > half ||
         mrope.section[1] > half - mrope.section[0] || mrope.section[2] != half - mrope.section[0] - mrope.section[1])
-        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Qwen M-RoPE dimensions"});
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid M-RoPE dimensions"});
     const auto axis = [&](std::size_t index) -> std::size_t {
         if (mrope.interleaved)
             return index % 3 == 1 && index < 3U * mrope.section[1]   ? 1
@@ -167,8 +168,8 @@ auto qwen_mrope_tables(float theta, std::int32_t width, const QwenMRope& mrope, 
                : index < static_cast<std::size_t>(mrope.section[0] + mrope.section[1]) ? 1
                                                                                        : 2;
     };
-    return rotary_tables(theta, width, positions.size(), device,
-                         [&](std::size_t row, std::size_t index) { return positions[row][axis(index)]; });
+    return build_rotary_tables(theta, width, positions.size(), device,
+                               [&](std::size_t row, std::size_t index) { return positions[row][axis(index)]; });
 }
 
 } // namespace kidi::model
