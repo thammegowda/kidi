@@ -89,6 +89,18 @@ auto normalize_for_slot(std::string_view name, tensor::Tensor value, const core:
 
 } // namespace
 
+auto current_error() -> Error {
+    try {
+        throw;
+    } catch (const ops::Failure& error) {
+        return error.error();
+    } catch (const YAML::Exception& error) {
+        return {ErrorCode::INVALID_MANIFEST, error.what()};
+    } catch (const std::exception& error) {
+        return {ErrorCode::RUNTIME, error.what()};
+    }
+}
+
 auto zero_embedding_tokens(std::span<const std::int32_t> tokens, std::span<const EmbeddingSpan> spans,
                            std::size_t position, std::int32_t placeholder) -> std::vector<std::int32_t> {
     std::vector<std::int32_t> result(tokens.begin(), tokens.end());
@@ -340,7 +352,7 @@ auto CausalLanguageModel::configure_vision(const YAML::Node& vision_config, cons
     try {
         if (!vision_config.IsMap())
             return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "vision config must be a mapping"});
-        if (!descriptor.validate_config || !descriptor.create || !descriptor.tokens)
+        if (!descriptor.validate_config || !descriptor.create || !descriptor.image_tokens)
             return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "incomplete vision descriptor"});
         if (auto valid = descriptor.validate_config(vision_config); !valid) return valid;
         auto config = YAML::Clone(vision_config);
@@ -392,7 +404,7 @@ auto CausalLanguageModel::image_tokens(std::span<const std::uint8_t> encoded,
     if (!vision_descriptor_)
         return std::unexpected(Error{ErrorCode::UNSUPPORTED, "this checkpoint has no supported vision tower"});
     try {
-        return vision_descriptor_->tokens(vision_config_, encoded, request);
+        return vision_descriptor_->image_tokens(vision_config_, encoded, request);
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
     } catch (const std::exception& error) {

@@ -293,15 +293,6 @@ Gemma4Impl::Gemma4Impl(const YAML::Node& config)
     if (!impl_->qat) tie_parameter("lm_head.weight", "embed_tokens.weight");
 }
 Gemma4Impl::~Gemma4Impl() = default;
-auto Gemma4Impl::create(const YAML::Node& config) -> Result<Gemma4> {
-    try {
-        return Gemma4(config);
-    } catch (const ops::Failure& error) {
-        return std::unexpected(error.error());
-    } catch (const std::exception& error) {
-        return std::unexpected(Error{ErrorCode::RUNTIME, error.what()});
-    }
-}
 auto Gemma4State::cache_bytes() const noexcept -> std::size_t {
     std::size_t bytes = 0;
     for (const auto& layer : layers) bytes += layer.key.nbytes() + layer.value.nbytes();

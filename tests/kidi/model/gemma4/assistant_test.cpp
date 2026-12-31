@@ -37,7 +37,7 @@ void check_reference(const std::filesystem::path& target_directory, const std::f
     const auto tokens = require(reference.tensor("tokens"));
     const auto input = require(tokens.data<std::int32_t>());
     const ModuleScope construction(tensor::DType::F32, false, tensor::Device::cpu());
-    auto target = require(model::Gemma4Impl::create(config));
+    auto target = require(model::create<model::Gemma4Impl>(config));
     require(target->set_checkpoint(require(checkpoint::Weights::load(target_directory / "model.safetensors"))));
     auto state_ptr = require(target->create_state(16));
     auto& state = static_cast<model::Gemma4State&>(*state_ptr);
@@ -50,7 +50,7 @@ void check_reference(const std::filesystem::path& target_directory, const std::f
         caches.push_back(require(layer.key.copy_to_host()));
         caches.push_back(require(layer.value.copy_to_host()));
     }
-    auto assistant = require(model::Gemma4AssistantImpl::create(assistant_config, config));
+    auto assistant = require(model::create<model::Gemma4AssistantImpl>(assistant_config, config));
     require(assistant->set_checkpoint(require(checkpoint::Weights::load(directory / "model.safetensors"))));
     for (const bool ordered : {true, false}) {
         SCOPED_TRACE(ordered ? "ordered" : "dense");
@@ -58,7 +58,7 @@ void check_reference(const std::filesystem::path& target_directory, const std::f
         if (!ordered) {
             auto dense = YAML::Clone(assistant_config);
             dense["use_ordered_embeddings"] = false;
-            current = require(model::Gemma4AssistantImpl::create(dense, config));
+            current = require(model::create<model::Gemma4AssistantImpl>(dense, config));
             auto weights = assistant->state_dict();
             std::erase_if(weights, [](const auto& entry) { return entry.first.starts_with("masked_embedding."); });
             require(current->set_state(weights));
@@ -86,10 +86,10 @@ void check_reference(const std::filesystem::path& target_directory, const std::f
             ASSERT_EQ(require(tensor->copy_to_host()), caches[index++]) << "target cache " << index - 1 << " changed";
     auto invalid = YAML::Clone(assistant_config);
     invalid["centroid_intermediate_top_k"] = 5;
-    EXPECT_FALSE(model::Gemma4AssistantImpl::create(invalid, config)) << "centroid_intermediate_top_k";
+    EXPECT_FALSE(model::create<model::Gemma4AssistantImpl>(invalid, config)) << "centroid_intermediate_top_k";
     invalid = YAML::Clone(assistant_config);
     invalid["backbone_hidden_size"] = 9;
-    EXPECT_FALSE(model::Gemma4AssistantImpl::create(invalid, config)) << "backbone_hidden_size";
+    EXPECT_FALSE(model::create<model::Gemma4AssistantImpl>(invalid, config)) << "backbone_hidden_size";
     auto empty_ptr = require(target->create_state(16));
     auto& empty = static_cast<model::Gemma4State&>(*empty_ptr);
     EXPECT_FALSE(assistant->forward(*target, row(target_hidden, 0), 2, empty));
@@ -185,7 +185,7 @@ void check_generation(const std::filesystem::path& fixture, const std::filesyste
     ASSERT_FALSE(speculative.generate_batch(std::array<std::string, 1>{"alpha"}));
     if (!qat) {
         const ModuleScope construction(tensor::DType::F32, false, tensor::Device::cpu());
-        auto target = require(model::Gemma4Impl::create(config));
+        auto target = require(model::create<model::Gemma4Impl>(config));
         require(target->set_checkpoint(require(checkpoint::Weights::load(directory / "model.safetensors"))));
         const auto weights = target->state_dict().at("embed_tokens.weight");
         auto index = require(search::HnswIndex::build(weights, {.m = 4,

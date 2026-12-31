@@ -35,7 +35,6 @@ public:
     explicit Gemma4Impl(const YAML::Node& config);
     ~Gemma4Impl() override;
     static auto validate_config(const YAML::Node& config) -> Result<void>;
-    static auto create(const YAML::Node& config) -> Result<Gemma4>;
     auto state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> override;
 
     auto supports_weight_format(ops::WeightFormat format) const noexcept -> bool override;

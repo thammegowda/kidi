@@ -53,9 +53,9 @@ void check_captured_prefill(const YAML::Node& config, const kidi::checkpoint::We
     std::optional<kidi::model::Gemma4> captured;
     {
         const kidi::ops::StepCompilerScope scope(compiler);
-        captured = require(kidi::model::Gemma4Impl::create(extended));
+        captured = require(kidi::model::create<kidi::model::Gemma4Impl>(extended));
     }
-    auto eager = require(kidi::model::Gemma4Impl::create(extended));
+    auto eager = require(kidi::model::create<kidi::model::Gemma4Impl>(extended));
     require((*captured)->set_checkpoint(checkpoint));
     require(eager->set_checkpoint(checkpoint));
     ASSERT_EQ((*captured)->accelerator(), "declining") << "step compiler was not attached to the captured model";
@@ -97,9 +97,9 @@ void check_image_prefill_rebinding(const YAML::Node& config, const kidi::checkpo
     std::optional<kidi::model::Gemma4> captured;
     {
         const kidi::ops::StepCompilerScope scope(compiler);
-        captured = require(kidi::model::Gemma4Impl::create(extended));
+        captured = require(kidi::model::create<kidi::model::Gemma4Impl>(extended));
     }
-    auto eager = require(kidi::model::Gemma4Impl::create(extended));
+    auto eager = require(kidi::model::create<kidi::model::Gemma4Impl>(extended));
     require((*captured)->set_checkpoint(checkpoint));
     require(eager->set_checkpoint(checkpoint));
     const auto hidden = extended["hidden_size"].as<std::int64_t>();
@@ -111,7 +111,7 @@ void check_image_prefill_rebinding(const YAML::Node& config, const kidi::checkpo
     };
     std::array<std::int32_t, 16> sequence{};
     for (std::size_t index = 0; index < sequence.size(); ++index) sequence[index] = tokens[index % tokens.size()];
-    const auto run = [&](kidi::model::Gemma4& model, float offset) {
+    const auto run = [&](const kidi::model::Gemma4& model, float offset) {
         auto state = require(model->create_state(128));
         require(state->attach_embeddings({{3, embeddings(offset)}}));
         require(model->prefill(sequence, *state));
@@ -426,7 +426,7 @@ void check_async_serving(const YAML::Node& config) {
     StateDict state;
     {
         const ModuleScope construction(tensor::DType::F32, true, tensor::Device::cpu());
-        auto skeleton = require(model::Gemma4Impl::create(model_config));
+        auto skeleton = require(model::create<model::Gemma4Impl>(model_config));
         ops::Context context;
         bool embedding = false, gate = false, projection = false;
         for (const auto& [name, parameter] : skeleton->state_dict()) {
@@ -567,7 +567,7 @@ void check_async_serving(const YAML::Node& config) {
     std::filesystem::remove_all(directory);
 }
 
-void check_hnsw_head(kidi::model::Gemma4& network, const kidi::tensor::Tensor& weights,
+void check_hnsw_head(const kidi::model::Gemma4& network, const kidi::tensor::Tensor& weights,
                      std::span<const std::int32_t> tokens) {
     using namespace kidi;
     using ops::require;
@@ -639,7 +639,7 @@ void check_cuda_cache_precision(const YAML::Node& config, const kidi::checkpoint
     using ops::require;
     const auto device = tensor::Device::cuda();
     const ModuleScope construction(tensor::DType::F32, false, device);
-    auto network = require(model::Gemma4Impl::create(config));
+    auto network = require(model::create<model::Gemma4Impl>(config));
     require(network->set_checkpoint(checkpoint));
     network->set_kv_cache_precision(core::KVCachePrecision::FP32);
     auto reference = require(network->create_state(8));
@@ -683,7 +683,7 @@ void check_bfloat_model(const YAML::Node& config, const kidi::checkpoint::Weight
     StateDict state;
     {
         const ModuleScope construction(tensor::DType::F32, false, tensor::Device::cpu());
-        auto source = require(model::Gemma4Impl::create(config));
+        auto source = require(model::create<model::Gemma4Impl>(config));
         require(source->set_checkpoint(checkpoint));
         ops::Context context(tensor::Device::cpu());
         for (const auto& [name, value] : source->state_dict())
@@ -692,12 +692,12 @@ void check_bfloat_model(const YAML::Node& config, const kidi::checkpoint::Weight
     model::Gemma4 reference{nullptr}, actual{nullptr};
     {
         const ModuleScope construction(tensor::DType::BF16, false, tensor::Device::cpu());
-        reference = require(model::Gemma4Impl::create(config));
+        reference = require(model::create<model::Gemma4Impl>(config));
         require(reference->set_state(state));
     }
     {
         const ModuleScope construction(tensor::DType::BF16, false, tensor::Device::cuda());
-        actual = require(model::Gemma4Impl::create(config));
+        actual = require(model::create<model::Gemma4Impl>(config));
         require(actual->set_state(state));
     }
     ASSERT_NO_FATAL_FAILURE(check_hnsw_head(actual, state.at("embed_tokens.weight"), tokens));
@@ -720,7 +720,7 @@ void check_bfloat_model(const YAML::Node& config, const kidi::checkpoint::Weight
     model::Gemma4 extended{nullptr};
     {
         const ModuleScope construction(tensor::DType::BF16, false, tensor::Device::cuda());
-        extended = require(model::Gemma4Impl::create(extended_config));
+        extended = require(model::create<model::Gemma4Impl>(extended_config));
         require(extended->set_state(state));
     }
     std::vector<std::int32_t> sequence(258);
@@ -776,7 +776,7 @@ auto load_fixture(std::string_view name) -> std::unique_ptr<Fixture> {
 
 auto create_model(const Fixture& fixture) -> kidi::model::Gemma4 {
     using kidi::ops::require;
-    auto model = require(kidi::model::Gemma4Impl::create(fixture.config));
+    auto model = require(kidi::model::create<kidi::model::Gemma4Impl>(fixture.config));
     require(model->set_checkpoint(*fixture.checkpoint));
     return model;
 }
@@ -824,7 +824,7 @@ INSTANTIATE_TEST_SUITE_P(, Gemma4RefTest, ::testing::Values("text", "qat"),
 TEST_P(Gemma4RefTest, MissingHeadDim) {
     auto invalid_config = YAML::Clone(fixture->config);
     invalid_config.remove("global_head_dim");
-    EXPECT_FALSE(kidi::model::Gemma4Impl::create(invalid_config))
+    EXPECT_FALSE(kidi::model::create<kidi::model::Gemma4Impl>(invalid_config))
         << "Gemma accepted a configuration without global_head_dim";
 }
 
@@ -984,7 +984,7 @@ TEST_P(Gemma4RefTest, ReplayedDecode) {
         const ModuleScope construction(tensor::DType::F32, false, device);
         auto model = create_model(*fixture);
         // Replayed decode steps match eagerly executed steps bit for bit.
-        auto eager_model = require(model::Gemma4Impl::create(fixture->config));
+        auto eager_model = require(model::create<model::Gemma4Impl>(fixture->config));
         {
             const ops::EagerScope eager;
             require(eager_model->set_checkpoint(*fixture->checkpoint));
@@ -1180,7 +1180,7 @@ TEST_P(Gemma4RefTest, LongPrefill) {
             const auto capacity = ((length + 127) / 128) * 128;
             auto extended_config = YAML::Clone(fixture->config);
             extended_config["max_position_embeddings"] = capacity;
-            auto extended = require(model::Gemma4Impl::create(extended_config));
+            auto extended = require(model::create<model::Gemma4Impl>(extended_config));
             require(extended->set_checkpoint(*fixture->checkpoint));
             std::vector<std::int32_t> sequence(length);
             for (std::size_t index = 0; index < sequence.size(); ++index)
@@ -1286,7 +1286,7 @@ TEST(Gemma4Test, QatRejectsZeroScales) {
         "model.language_model.layers.2.self_attn.kv_proj.weight",
         ops::require(sentinel_checkpoint.tensor("model.language_model.layers.0.self_attn.k_proj.weight"))));
     const ModuleScope construction(tensor::DType::F32, false, tensor::Device::cpu());
-    auto sentinel_model = ops::require(model::Gemma4Impl::create(config));
+    auto sentinel_model = ops::require(model::create<model::Gemma4Impl>(config));
     ops::require(sentinel_model->set_checkpoint(sentinel_checkpoint));
     auto state_ptr = ops::require(sentinel_model->create_state(config["max_position_embeddings"].as<std::size_t>()));
     const auto& state = static_cast<const model::Gemma4State&>(*state_ptr);
@@ -1333,7 +1333,7 @@ TEST(Gemma4Test, HnswHeadMatchesDense) {
     for (const auto& [name, value] : model->state_dict())
         bfloat.emplace(name, value.dimensions() == 2 ? context.cast(value, tensor::DType::BF16) : value);
     const ModuleScope bfloat_scope(tensor::DType::BF16, false, tensor::Device::cpu());
-    auto bfloat_model = require(model::Gemma4Impl::create(fixture->config));
+    auto bfloat_model = require(model::create<model::Gemma4Impl>(fixture->config));
     require(bfloat_model->set_state(bfloat));
     SCOPED_TRACE("BF16");
     check_hnsw_head(bfloat_model, bfloat.at("embed_tokens.weight"), fixture->tokens);
@@ -1347,7 +1347,7 @@ TEST(Gemma4Test, QuantizedTokenPrefill) {
     const ModuleScope construction(tensor::DType::F32, false, tensor::Device::cpu());
     for (const auto bits : {4, 8}) {
         SCOPED_TRACE(bits);
-        auto quantized = require(model::Gemma4Impl::create(fixture->config));
+        auto quantized = require(model::create<model::Gemma4Impl>(fixture->config));
         require(quantized->set_checkpoint(*fixture->checkpoint, {.weight_bits = bits, .group_size = 2}));
         ASSERT_TRUE(quantized->last_token_prefill());
         auto quantized_state = require(quantized->create_state(8));
@@ -1416,7 +1416,7 @@ auto expect_exports_match_runtime_packing(kidi::tensor::Device device) -> void {
     std::ofstream(root / "source/config.json") << document;
     const auto config = YAML::LoadFile((root / "source/config.json").string());
     const ModuleScope construction(tensor::DType::F32, !device.profile().host, device);
-    auto model = require(model::Gemma4Impl::create(config));
+    auto model = require(model::create<model::Gemma4Impl>(config));
     StateDict state;
     std::mt19937 random(7);
     for (const auto& [name, spec] : model->parameter_specs()) {
@@ -1452,7 +1452,7 @@ auto expect_exports_match_runtime_packing(kidi::tensor::Device device) -> void {
         require(model->set_checkpoint(weights, {.group_size = 16, .format = format}));
         const auto runtime = run();
         const auto exported_config = YAML::LoadFile((destination / "config.json").string());
-        auto exported = require(model::Gemma4Impl::create(exported_config));
+        auto exported = require(model::create<model::Gemma4Impl>(exported_config));
         require(exported->set_checkpoint(
             require(checkpoint::Weights::load(destination / "model.safetensors.index.json")), {.group_size = 16}));
         std::swap(model, exported);

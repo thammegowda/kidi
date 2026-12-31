@@ -261,7 +261,7 @@ log_scaling_n_floor: 0
     add("middle_cycle_cross_pass_kv_queries", floats({1, WIDTH}, zeros));
 
     const ModuleScope scope(DType::F32, false, tensor::Device::cpu());
-    auto text = require(model::Inkling2Impl::create(text_config));
+    auto text = require(model::create<model::Inkling2Impl>(text_config));
     require(text->set_checkpoint(*weights));
     const std::array<std::int32_t, 4> tokens{0, 0, 0, 0};
     std::vector<float> image_rows(2 * WIDTH);

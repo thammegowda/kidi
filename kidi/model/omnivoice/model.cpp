@@ -272,18 +272,6 @@ OmniVoiceImpl::OmniVoiceImpl(const YAML::Node& config) {
 
 OmniVoiceImpl::~OmniVoiceImpl() = default;
 
-auto OmniVoiceImpl::create(const YAML::Node& config) -> Result<OmniVoice> {
-    auto valid = validate_config(config);
-    if (!valid) return std::unexpected(std::move(valid.error()));
-    try {
-        return OmniVoice(config);
-    } catch (const ops::Failure& error) {
-        return std::unexpected(error.error());
-    } catch (const std::exception& error) {
-        return std::unexpected(Error{ErrorCode::RUNTIME, error.what()});
-    }
-}
-
 auto OmniVoiceImpl::load(YAML::Node package, tensor::Device device) -> Result<OmniVoice> {
     try {
         if (!device.profile().supports(tensor::TransformerSupport::QUANTIZED))
@@ -292,7 +280,7 @@ auto OmniVoiceImpl::load(YAML::Node package, tensor::Device device) -> Result<Om
                                                        {{"synthesis", package["template_file"].as<std::string>()}}));
         auto weights = require(checkpoint::Weights::load(package["weights_file"].as<std::string>()));
         const ModuleScope construction(tensor::DType::I8, false, device);
-        auto model = require(create(package["model"]));
+        auto model = require(create<OmniVoiceImpl>(package["model"]));
         require(model->set_checkpoint(weights));
         if (tokenizer.vocabulary_size() != static_cast<std::size_t>(model->impl_->llm->vocabulary_size()))
             throw ops::Failure({ErrorCode::INVALID_MANIFEST, "OmniVoice tokenizer vocabulary mismatch"});

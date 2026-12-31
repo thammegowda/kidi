@@ -10,7 +10,7 @@ constexpr std::array DESCRIPTORS{
         .tasks = TRANSLATION_TASKS,
         .kind = ModelKind::SEQ2SEQ_LM,
         .validate_config = TransformerImpl::validate_config,
-        .create = construct_model<Transformer, TransformerImpl::create>,
+        .create = create<TransformerImpl, Model>,
         .parameter_dtype = TransformerImpl::checkpoint_dtype,
     },
 };

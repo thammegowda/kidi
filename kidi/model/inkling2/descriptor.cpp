@@ -1,4 +1,3 @@
-#include "kidi/model/inkling2/image.h"
 #include "kidi/model/inkling2/model.h"
 #include "kidi/model/inkling2/tool_format.h"
 #include "kidi/model/inkling2/vision.h"
@@ -6,15 +5,6 @@
 
 namespace kidi::model {
 namespace {
-
-constexpr VisionDescriptor VISION{
-    Inkling2VisionImpl::validate_config,
-    construct_vision<[](const YAML::Node& vision, const YAML::Node&) -> std::shared_ptr<VisionModel> {
-        return Inkling2Vision(vision).ptr();
-    }>,
-    [](const YAML::Node& config, std::span<const std::uint8_t> encoded, const VisionModel::ImageRequest& request) {
-        return image::inkling2_image_tokens(encoded, inkling2_image_options(config, request));
-    }};
 
 /// VQ experts, and INT8 projections for the CPU, are converted once and cached beside the checkpoint.
 auto preparation(const YAML::Node& config, const PreparationRequest& request) -> Result<checkpoint::PreparationHook> {
@@ -35,8 +25,8 @@ constexpr std::array DESCRIPTORS{
         .tasks = GENERATION_TASKS,
         .kind = ModelKind::CAUSAL_LM,
         .validate_config = Inkling2Impl::validate_config,
-        .create = construct_model<Inkling2, Inkling2Impl::create>,
-        .vision = &VISION,
+        .create = create<Inkling2Impl, Model>,
+        .vision = &VISION<Inkling2VisionImpl>,
         .preparation = preparation,
         .tool_format = inkling2_tool_format,
     },

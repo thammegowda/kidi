@@ -312,6 +312,11 @@ auto inkling2_image_options(const YAML::Node& config, const VisionModel::ImageRe
             .max_pixels = request.max_pixels ? request.max_pixels : image::MAX_RESIZED_PIXELS};
 }
 
+auto Inkling2VisionImpl::image_tokens(const YAML::Node& config, std::span<const std::uint8_t> encoded,
+                                      const ImageRequest& request) -> Result<std::size_t> {
+    return image::inkling2_image_tokens(encoded, inkling2_image_options(config, request));
+}
+
 auto Inkling2VisionImpl::encode_image(std::span<const std::uint8_t> encoded, const ImageRequest& request)
     -> Result<EmbeddingSpan> {
     const auto pixels = image::prepare_inkling2(encoded, inkling2_image_options(config_, request));

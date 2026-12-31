@@ -39,7 +39,6 @@ public:
     auto decode_reference(std::span<const std::int32_t> tokens) -> Result<audio::Waveform> override;
 
 private:
-    static auto create(const YAML::Node& config) -> Result<OmniVoice>;
     auto decode(const tensor::Tensor& tokens, bool normalize = false) -> Result<std::vector<float>>;
     auto target_length(std::string_view text, const inference::SynthesisOptions& options) const -> std::size_t;
     using Session = inference::CoroutineSession<inference::Synthesis, inference::SynthesisSession>;

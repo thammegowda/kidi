@@ -362,7 +362,7 @@ auto load_gemma(const std::filesystem::path& directory, const YAML::Node& config
         require(weights.tensor(config["quantization_config"] ? "model.language_model.norm.weight"
                                                              : "model.language_model.embed_tokens.weight"));
     const kidi::ModuleScope construction(parameter.dtype(), false, device);
-    auto model = require(kidi::model::Gemma4Impl::create(config));
+    auto model = require(kidi::model::create<kidi::model::Gemma4Impl>(config));
     const auto* packed = std::getenv("KIDI_DIAG_PACKED_PREFILL");
     require(model->set_checkpoint(weights, {.packed_prefill = !packed || std::string_view(packed) != "0"}));
     (void)directory;

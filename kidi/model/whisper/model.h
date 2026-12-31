@@ -31,7 +31,6 @@ public:
     explicit WhisperImpl(const YAML::Node& config);
     ~WhisperImpl() override;
     static auto validate_config(const YAML::Node& config) -> Result<void>;
-    static auto create(const YAML::Node& config) -> Result<Whisper>;
     auto state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> override;
     auto set_checkpoint(const checkpoint::Weights& weights) -> Result<void> override;
     static auto int8_preparation(const YAML::Node& config) -> Result<checkpoint::Preparation>;

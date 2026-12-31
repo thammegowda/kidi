@@ -23,6 +23,9 @@ public:
     explicit Inkling2VisionImpl(const YAML::Node& config);
     ~Inkling2VisionImpl() override;
     static auto validate_config(const YAML::Node& config) -> Result<void>;
+    /// Soft tokens `encode_image` would return for an image.
+    static auto image_tokens(const YAML::Node& config, std::span<const std::uint8_t> encoded,
+                             const ImageRequest& request) -> Result<std::size_t>;
 
     auto state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> override;
     auto set_checkpoint(const checkpoint::Weights& weights) -> Result<void> override;

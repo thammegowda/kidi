@@ -1,4 +1,5 @@
 #include "kidi/model/gemma4/vision.h"
+#include "kidi/checkpoint/config.h"
 #include "kidi/layers/decoder.h"
 #include "kidi/runtime/parity_math.h"
 
@@ -329,6 +330,8 @@ Gemma4VisionImpl::Gemma4VisionImpl(const YAML::Node& config, std::int32_t text_w
     register_module("vision_tower", impl_->tower);
     register_module("embed_vision", impl_->projection);
 }
+Gemma4VisionImpl::Gemma4VisionImpl(const YAML::Node& config, const YAML::Node& model_config)
+    : Gemma4VisionImpl(config, model_config["hidden_size"].as<std::int32_t>(), checkpoint::native_qat(model_config)) {}
 Gemma4VisionImpl::~Gemma4VisionImpl() = default;
 auto Gemma4VisionImpl::set_precision(core::InferencePrecision precision) noexcept -> void {
     impl_->precision = precision;
@@ -367,6 +370,12 @@ auto Gemma4VisionImpl::state_mapping_specs() const -> std::vector<checkpoint::St
          .destination = "vision_tower.encoder.layers.$1.self_attn.kv_proj.$2",
          .op = StateMappingOp::IDENTICAL},
     };
+}
+
+auto Gemma4VisionImpl::image_tokens(const YAML::Node&, std::span<const std::uint8_t> encoded,
+                                    const ImageRequest& request) -> Result<std::size_t> {
+    return image::gemma4_image_tokens(encoded, request.tokens,
+                                      request.max_pixels ? request.max_pixels : image::MAX_RESIZED_PIXELS);
 }
 
 auto Gemma4VisionImpl::encode_image(std::span<const std::uint8_t> encoded, const ImageRequest& request)

@@ -204,6 +204,11 @@ auto qwen3_5_image_options(const YAML::Node& config, const VisionModel::ImageReq
     return options;
 }
 
+auto Qwen3_5VisionImpl::image_tokens(const YAML::Node& config, std::span<const std::uint8_t> encoded,
+                                     const ImageRequest& request) -> Result<std::size_t> {
+    return image::qwen3_5_image_tokens(encoded, qwen3_5_image_options(config, request));
+}
+
 auto Qwen3_5VisionImpl::encode_image(std::span<const std::uint8_t> encoded, const ImageRequest& request)
     -> Result<EmbeddingSpan> {
     const auto pixels = image::prepare_qwen3_5(encoded, qwen3_5_image_options(config_, request));

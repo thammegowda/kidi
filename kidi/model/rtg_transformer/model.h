@@ -25,7 +25,6 @@ public:
     explicit TransformerImpl(const YAML::Node& config);
     ~TransformerImpl() override;
     static auto validate_config(const YAML::Node& config) -> Result<void>;
-    static auto create(const YAML::Node& config) -> Result<Transformer>;
     static auto checkpoint_dtype(const checkpoint::Weights& weights) -> Result<tensor::DType>;
     auto state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> override;
     auto hidden_size() const noexcept -> std::int32_t override;

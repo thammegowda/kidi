@@ -126,17 +126,6 @@ Qwen3_5Impl::Qwen3_5Impl(const YAML::Node& config)
     register_module("lm_head", lm_head_);
 }
 
-auto Qwen3_5Impl::create(const YAML::Node& config) -> Result<Qwen3_5> {
-    if (auto valid = validate_config(config); !valid) return std::unexpected(std::move(valid.error()));
-    try {
-        return Qwen3_5(config);
-    } catch (const ops::Failure& error) {
-        return std::unexpected(error.error());
-    } catch (const std::exception& error) {
-        return std::unexpected(Error{ErrorCode::RUNTIME, error.what()});
-    }
-}
-
 auto Qwen3_5Impl::state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> {
     using checkpoint::StateMappingOp;
     std::vector<checkpoint::StateMappingSpec> mappings{

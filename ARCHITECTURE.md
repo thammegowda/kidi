@@ -160,7 +160,7 @@ assigned separately after registration:
 ```cpp
 const auto dtype = ops::require(model::TransformerImpl::checkpoint_dtype(package.weights()));
 ModuleScope construction(dtype, false);
-auto model = ops::require(model::TransformerImpl::create(package.config()["model"]));
+auto model = ops::require(model::create<model::TransformerImpl>(package.config()["model"]));
 ops::require(model->set_checkpoint(package.weights()));
 ```
 

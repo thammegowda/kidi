@@ -337,13 +337,19 @@ sets a model apart, so runners, the CLI and backends never test for a model by n
 
 | Field | Purpose |
 |---|---|
-| `create`, `vision` | Construct the model and its optional vision tower |
-| `create_draft`, `load_speech` | Construct a draft model, or load a TTS package |
+| `create`, `vision` | Construct the model and its optional vision tower: `create<MyModelImpl, Model>`, `&VISION<MyVisionImpl>` |
+| `create_draft`, `load_speech` | Construct a draft model with `create<MyDraftImpl, DraftLanguageModel>`, or load a TTS package with `load_speech<MyModelImpl>` |
 | `parameter_dtype` | Dtype to construct with, when the checkpoint decides it |
 | `preparation` | Cached checkpoint conversion before loading, also used by `kidi export` |
 | `tool_format` | Response markup only this model writes |
 | `hnsw_weight` | Tensor `kidi index` builds an output-head graph from |
 | `npu_synthesis`, `prefers_cpu` | Device preferences |
+
+`create` in [model.h](../kidi/model/model.h) is the only factory: it calls the class's static `validate_config`, then its
+constructor, and returns exceptions as errors. A vision tower also needs a static `image_tokens`.
+
+Never pass a lambda or a file-local function as a template argument here: GCC 14 gives them the same symbol name in every
+`descriptor.cpp`, and the linker keeps one.
 
 If a new model needs behavior that none of these cover, add a field here rather than a name check in shared code.
 

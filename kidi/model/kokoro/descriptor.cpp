@@ -10,7 +10,7 @@ constexpr std::array DESCRIPTORS{
         .tasks = TTS_TASKS,
         .kind = ModelKind::SPEECH_SYNTHESIS,
         .validate_config = KokoroImpl::validate_config,
-        .load_speech = load_speech<static_cast<Result<Kokoro> (*)(YAML::Node, tensor::Device)>(KokoroImpl::load)>,
+        .load_speech = load_speech<KokoroImpl>,
         .prefers_cpu = true,
     },
 };

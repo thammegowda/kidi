@@ -66,7 +66,7 @@ protected:
         const std::filesystem::path directory(KIDI_QWEN3_5_FIXTURE);
         const auto config = YAML::LoadFile((directory / "config.json").string());
         const kidi::ModuleScope scope(kidi::tensor::DType::F32, false, kidi::tensor::Device::cpu());
-        model = require(kidi::model::Qwen3_5Impl::create(config));
+        model = require(kidi::model::create<kidi::model::Qwen3_5Impl>(config));
         require(model->set_checkpoint(require(kidi::checkpoint::Weights::load(directory / "model.safetensors"))));
         reference = load_reference(directory / "reference.safetensors");
         vocabulary = static_cast<std::size_t>(model->vocabulary_size());
@@ -163,7 +163,8 @@ auto available(kidi::tensor::Device device) -> bool {
 auto expect_device_matches_reference(kidi::tensor::Device device) -> void {
     const std::filesystem::path directory(KIDI_QWEN3_5_FIXTURE);
     const kidi::ModuleScope scope(kidi::tensor::DType::F32, true, device);
-    auto model = require(kidi::model::Qwen3_5Impl::create(YAML::LoadFile((directory / "config.json").string())));
+    auto model =
+        require(kidi::model::create<kidi::model::Qwen3_5Impl>(YAML::LoadFile((directory / "config.json").string())));
     require(model->set_checkpoint(require(kidi::checkpoint::Weights::load(directory / "model.safetensors"))));
     const auto reference = load_reference(directory / "reference.safetensors");
     const auto vocabulary = static_cast<std::size_t>(model->vocabulary_size());
@@ -231,7 +232,7 @@ auto expect_exports_match_runtime_packing(kidi::tensor::Device device) -> void {
         const auto config = YAML::LoadFile((root / "source/config.json").string());
         const auto weights = require(kidi::checkpoint::Weights::load(root / "source/model.safetensors"));
         const kidi::ModuleScope scope(kidi::tensor::DType::F32, !device.profile().host, device);
-        auto model = require(kidi::model::Qwen3_5Impl::create(config));
+        auto model = require(kidi::model::create<kidi::model::Qwen3_5Impl>(config));
         const auto targets = require(model->quantization_targets(weights));
         EXPECT_EQ(std::ranges::contains(targets, "lm_head.weight"), !tied);
         const auto run = [&] {
@@ -298,7 +299,8 @@ TEST(Qwen3_5MetalTest, PackedPrefillAndDecodeUseTheSameWeights) {
     if (!available(device)) GTEST_SKIP() << "Metal unavailable";
     const std::filesystem::path directory(KIDI_QWEN3_5_FIXTURE);
     const kidi::ModuleScope scope(kidi::tensor::DType::F32, true, device);
-    auto model = require(kidi::model::Qwen3_5Impl::create(YAML::LoadFile((directory / "config.json").string())));
+    auto model =
+        require(kidi::model::create<kidi::model::Qwen3_5Impl>(YAML::LoadFile((directory / "config.json").string())));
     const auto weights = require(kidi::checkpoint::Weights::load(directory / "model.safetensors"));
     const auto reference = load_reference(directory / "reference.safetensors");
     const auto vocabulary = static_cast<std::size_t>(model->vocabulary_size());
@@ -329,7 +331,8 @@ TEST(Qwen3_5MetalTest, GrowStateAndMultipleRewindPointsMatchReference) {
     if (!available(device)) GTEST_SKIP() << "Metal unavailable";
     const std::filesystem::path directory(KIDI_QWEN3_5_FIXTURE);
     const kidi::ModuleScope scope(kidi::tensor::DType::F32, true, device);
-    auto model = require(kidi::model::Qwen3_5Impl::create(YAML::LoadFile((directory / "config.json").string())));
+    auto model =
+        require(kidi::model::create<kidi::model::Qwen3_5Impl>(YAML::LoadFile((directory / "config.json").string())));
     require(model->set_checkpoint(require(kidi::checkpoint::Weights::load(directory / "model.safetensors"))));
     const auto reference = load_reference(directory / "reference.safetensors");
     const auto vocabulary = static_cast<std::size_t>(model->vocabulary_size());
@@ -360,7 +363,8 @@ TEST(Qwen3_5MetalTest, Int8KvCachePrefillGrowAndDecodeMatchReference) {
     if (!available(device)) GTEST_SKIP() << "Metal unavailable";
     const std::filesystem::path directory(KIDI_QWEN3_5_FIXTURE);
     const kidi::ModuleScope scope(kidi::tensor::DType::F32, true, device);
-    auto model = require(kidi::model::Qwen3_5Impl::create(YAML::LoadFile((directory / "config.json").string())));
+    auto model =
+        require(kidi::model::create<kidi::model::Qwen3_5Impl>(YAML::LoadFile((directory / "config.json").string())));
     require(model->set_checkpoint(require(kidi::checkpoint::Weights::load(directory / "model.safetensors"))));
     EXPECT_EQ(require(model->kv_cache_dtype(16)), kidi::tensor::DType::I8);
     model->set_kv_cache_precision(kidi::core::KVCachePrecision::FP32);
@@ -410,7 +414,7 @@ protected:
         const kidi::ModuleScope scope(kidi::tensor::DType::F32, false, kidi::tensor::Device::cpu());
         auto text = YAML::Clone(config["text_config"]);
         text["type"] = "qwen3_5";
-        auto model = require(kidi::model::Qwen3_5Impl::create(text));
+        auto model = require(kidi::model::create<kidi::model::Qwen3_5Impl>(text));
         require(model->set_checkpoint(*weights));
         return model;
     }
@@ -605,7 +609,7 @@ TEST(Qwen3_5CheckpointTest, MatchesReferenceLogits) {
     config["type"] = "qwen3_5";
     config["unpadded_vocab_size"] = reference.logits.size() / reference.tokens.size();
     const kidi::ModuleScope scope{kidi::tensor::DType::BF16, true, kidi::tensor::Device::cpu()};
-    auto model = require(kidi::model::Qwen3_5Impl::create(config));
+    auto model = require(kidi::model::create<kidi::model::Qwen3_5Impl>(config));
     const auto weights = require(kidi::checkpoint::Weights::load(directory / "model.safetensors.index.json"));
     require(model->set_checkpoint(weights));
     auto state = require(model->create_state(reference.tokens.size()));

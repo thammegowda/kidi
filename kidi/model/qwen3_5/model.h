@@ -39,7 +39,6 @@ class Qwen3_5Impl : public CausalLanguageModel {
 public:
     explicit Qwen3_5Impl(const YAML::Node& config);
     static auto validate_config(const YAML::Node& config) -> Result<void>;
-    static auto create(const YAML::Node& config) -> Result<Qwen3_5>;
 
     auto state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> override;
     auto kv_cache_dtype(std::size_t capacity) const -> Result<tensor::DType> override;

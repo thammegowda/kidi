@@ -10,7 +10,7 @@ constexpr std::array DESCRIPTORS{
         .tasks = TTS_TASKS,
         .kind = ModelKind::SPEECH_SYNTHESIS,
         .validate_config = OmniVoiceImpl::validate_config,
-        .load_speech = load_speech<OmniVoiceImpl::load>,
+        .load_speech = load_speech<OmniVoiceImpl>,
         .npu_synthesis = true,
     },
 };

@@ -31,7 +31,7 @@ constexpr std::array DESCRIPTORS{
         .tasks = RECOGNITION_TASKS,
         .kind = ModelKind::SPEECH_RECOGNITION_LM,
         .validate_config = WhisperImpl::validate_config,
-        .create = construct_model<Whisper, WhisperImpl::create>,
+        .create = create<WhisperImpl, Model>,
         .parameter_dtype = parameter_dtype,
         .preparation = preparation,
     },

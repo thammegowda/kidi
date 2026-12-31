@@ -88,7 +88,7 @@ void check(const std::filesystem::path& directory) {
     const auto config = YAML::LoadFile((directory / "config.json").string());
     const auto checkpoint = require(checkpoint::Weights::load(directory / "model.safetensors"));
     const ModuleScope construction(tensor::DType::F32, false, tensor::Device::cpu());
-    auto model = require(model::Gemma4Impl::create(config));
+    auto model = require(model::create<model::Gemma4Impl>(config));
     require(model->set_checkpoint(checkpoint));
     const std::array<std::int32_t, 3> prompt{2, 5, 7};
     auto prefix_ptr = require(model->create_state(16));
@@ -151,7 +151,7 @@ void check(const std::filesystem::path& directory) {
     ASSERT_FALSE(model->forward({}, prefix, true, &one_hidden));
     ASSERT_NO_FATAL_FAILURE(check_rounds(*model, prompt, config["vocab_size"].as<std::size_t>()));
     if (!config["quantization_config"]) {
-        auto packed = require(model::Gemma4Impl::create(config));
+        auto packed = require(model::create<model::Gemma4Impl>(config));
         require(packed->set_checkpoint(checkpoint, {.weight_bits = 4, .group_size = 4}));
         SCOPED_TRACE("packed");
         ASSERT_NO_FATAL_FAILURE(check_rounds(*packed, prompt, config["vocab_size"].as<std::size_t>()));

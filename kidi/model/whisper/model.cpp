@@ -100,16 +100,6 @@ WhisperImpl::WhisperImpl(const YAML::Node& config) {
 
 WhisperImpl::~WhisperImpl() = default;
 
-auto WhisperImpl::create(const YAML::Node& config) -> Result<Whisper> {
-    try {
-        return Whisper(config);
-    } catch (const ops::Failure& error) {
-        return std::unexpected(error.error());
-    } catch (const std::exception& error) {
-        return std::unexpected(Error{ErrorCode::RUNTIME, error.what()});
-    }
-}
-
 auto WhisperImpl::int8_preparation(const YAML::Node& config) -> Result<checkpoint::Preparation> {
     auto valid = validate_config(config["model"]);
     if (!valid) return std::unexpected(valid.error());
@@ -145,7 +135,7 @@ auto WhisperImpl::int8_preparation(const YAML::Node& config) -> Result<checkpoin
 auto WhisperImpl::int8_checkpoint(const YAML::Node& config, const checkpoint::Weights& weights) -> Result<StateDict> {
     try {
         const ModuleScope construction(DType::I8, false, tensor::Device::cpu());
-        auto model = require(create(config));
+        auto model = require(create<WhisperImpl>(config));
         require(model->set_checkpoint(weights));
         StateDict result;
         for (const auto& [name, value] : model->state_dict())

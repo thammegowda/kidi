@@ -14,8 +14,13 @@ public:
     using StageObserver = std::function<void(std::size_t, std::string_view, const tensor::Tensor&)>;
 
     Gemma4VisionImpl(const YAML::Node& config, std::int32_t text_width, bool quantized);
+    /// Projects to `model_config`'s hidden size, with its quantization.
+    Gemma4VisionImpl(const YAML::Node& config, const YAML::Node& model_config);
     ~Gemma4VisionImpl() override;
     static auto validate_config(const YAML::Node& config) -> Result<void>;
+    /// Soft tokens `encode_image` would return for an image.
+    static auto image_tokens(const YAML::Node& config, std::span<const std::uint8_t> encoded,
+                             const ImageRequest& request) -> Result<std::size_t>;
     auto state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> override;
     auto set_precision(core::InferencePrecision precision) noexcept -> void override;
     auto release_workspaces() -> void override;

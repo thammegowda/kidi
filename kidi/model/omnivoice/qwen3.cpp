@@ -90,18 +90,6 @@ Qwen3Impl::Qwen3Impl(const YAML::Node& config)
     register_module("norm", norm_);
 }
 
-auto Qwen3Impl::create(const YAML::Node& config) -> Result<Qwen3> {
-    auto valid = validate_config(config);
-    if (!valid) return std::unexpected(std::move(valid.error()));
-    try {
-        return Qwen3(config);
-    } catch (const ops::Failure& error) {
-        return std::unexpected(error.error());
-    } catch (const std::exception& error) {
-        return std::unexpected(Error{ErrorCode::RUNTIME, error.what()});
-    }
-}
-
 auto Qwen3Impl::state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> {
     using checkpoint::StateMappingSpec;
     std::vector<StateMappingSpec> mappings{

@@ -25,7 +25,7 @@ auto tiny_config() -> YAML::Node {
 class WhisperTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        auto created = kidi::model::WhisperImpl::create(config);
+        auto created = kidi::model::create<kidi::model::WhisperImpl>(config);
         ASSERT_TRUE(created.has_value()) << created.error().message;
         model.emplace(std::move(*created));
     }

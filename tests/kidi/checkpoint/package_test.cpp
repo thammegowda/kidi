@@ -108,7 +108,7 @@ TEST_F(PackageTest, ValidatesTransformerConfig) {
     ASSERT_TRUE(package.has_value()) << package.error().message;
     auto model_config = YAML::Clone(package->config()["model"]);
     ASSERT_TRUE(kidi::model::TransformerImpl::validate_config(model_config));
-    auto scratch = kidi::model::TransformerImpl::create(model_config);
+    auto scratch = kidi::model::create<kidi::model::TransformerImpl>(model_config);
     ASSERT_TRUE(scratch.has_value()) << scratch.error().message;
     const auto initialized = (*scratch)->state_dict();
     ASSERT_TRUE(initialized.contains("encoder.0.qkv.weight"));
@@ -121,7 +121,7 @@ TEST_F(PackageTest, ValidatesTransformerConfig) {
     for (const auto* key : {"type", "hidden_size", "source_pad_id"}) {
         auto invalid = YAML::Clone(model_config);
         invalid.remove(key);
-        auto result = kidi::model::TransformerImpl::create(invalid);
+        auto result = kidi::model::create<kidi::model::TransformerImpl>(invalid);
         ASSERT_FALSE(result) << key;
         EXPECT_EQ(result.error().code, kidi::ErrorCode::INVALID_MANIFEST) << key;
     }

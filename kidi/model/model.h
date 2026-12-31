@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -99,6 +100,25 @@ private:
     auto linear_sources(const checkpoint::Weights& weights, bool tied = false)
         -> std::map<std::string, std::vector<std::string>>;
 };
+
+/// Describes the exception being handled; call only from a `catch` block.
+auto current_error() -> Error;
+
+/// The one factory for models: validates `config`, then calls the constructor and returns what it throws as an error.
+/// `context` holds what else a constructor may want, such as the model that a vision tower or draft model serves.
+/// `Base` selects the returned pointer type, so that `create<Gemma4Impl, Model>` fits a descriptor.
+template <std::derived_from<Model> Implementation, typename Base = Implementation, typename... Context>
+auto create(const YAML::Node& config, const Context&... context) -> Result<std::shared_ptr<Base>> {
+    try {
+        if (const auto valid = Implementation::validate_config(config); !valid) return std::unexpected(valid.error());
+        if constexpr (std::constructible_from<Implementation, const YAML::Node&, const Context&...>)
+            return std::make_shared<Implementation>(config, context...);
+        else
+            return std::make_shared<Implementation>(config);
+    } catch (...) {
+        return std::unexpected(current_error());
+    }
+}
 
 /// Modality-agnostic soft-token span (from a VisionModel or AudioEncoder) spliced at `position` during prefill.
 struct EmbeddingSpan {
@@ -224,8 +244,16 @@ struct VisionDescriptor {
     auto (*create)(const YAML::Node& vision_config,
                    const YAML::Node& model_config) -> Result<std::shared_ptr<VisionModel>>;
     /// Soft tokens an encoded image expands to, without constructing or running the tower.
-    auto (*tokens)(const YAML::Node& vision_config, std::span<const std::uint8_t> encoded,
-                   const VisionModel::ImageRequest& request) -> Result<std::size_t>;
+    auto (*image_tokens)(const YAML::Node& vision_config, std::span<const std::uint8_t> encoded,
+                         const VisionModel::ImageRequest& request) -> Result<std::size_t>;
+};
+
+/// The descriptor of a vision tower class, from its constructor and static `validate_config` and `image_tokens`.
+template <std::derived_from<VisionModel> Tower>
+inline constexpr VisionDescriptor VISION{
+    .validate_config = Tower::validate_config,
+    .create = create<Tower, VisionModel>,
+    .image_tokens = Tower::image_tokens,
 };
 
 struct CausalModelConfig {

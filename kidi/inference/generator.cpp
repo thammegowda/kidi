@@ -5,6 +5,7 @@
 #include "kidi/core/memory.h"
 #include "kidi/image/resize.h"
 #include "kidi/model/registry.h"
+#include "kidi/ops/context.h"
 #include "kidi/runtime/operator.h"
 #include "kidi/tensor/backend.h"
 #include "kidi/checkpoint/config.h"

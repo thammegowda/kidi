@@ -89,13 +89,6 @@ TransformerImpl::TransformerImpl(const YAML::Node& config) {
     if (module_dtype != DType::I8) tie_parameter("generator.weight", "target_embedding.weight");
 }
 TransformerImpl::~TransformerImpl() = default;
-auto TransformerImpl::create(const YAML::Node& config) -> Result<Transformer> {
-    try {
-        return Transformer(config);
-    } catch (const ops::Failure& error) {
-        return std::unexpected(error.error());
-    }
-}
 auto TransformerImpl::checkpoint_dtype(const checkpoint::Weights& weights) -> Result<tensor::DType> {
     for (const auto* key : {"target_embedding.weight", "tgt_embed.0.lut.weight"}) {
         if (weights.contains(key)) {

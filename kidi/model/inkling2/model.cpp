@@ -273,18 +273,6 @@ auto Inkling2Impl::make_context() const -> std::unique_ptr<ops::Context> {
     return context;
 }
 
-auto Inkling2Impl::create(const YAML::Node& config) -> Result<Inkling2> {
-    auto valid = validate_config(config);
-    if (!valid) return std::unexpected(std::move(valid.error()));
-    try {
-        return Inkling2(config);
-    } catch (const ops::Failure& error) {
-        return std::unexpected(error.error());
-    } catch (const std::exception& error) {
-        return std::unexpected(Error{ErrorCode::RUNTIME, error.what()});
-    }
-}
-
 auto Inkling2Impl::local(std::int32_t layer) const -> bool { return std::ranges::contains(local_layers_, layer); }
 
 auto Inkling2Impl::schedule() const -> std::vector<std::int32_t> {
@@ -471,7 +459,7 @@ auto Inkling2Impl::vq_preparation(const YAML::Node& config) -> Result<checkpoint
 auto Inkling2Impl::vq_checkpoint(const YAML::Node& config, const checkpoint::Weights& weights) -> Result<StateDict> {
     try {
         const ModuleScope construction(DType::BF16, false, tensor::Device::cpu());
-        auto model = require(create(config));
+        auto model = require(create<Inkling2Impl>(config));
         require(model->set_checkpoint(weights, {.precision = core::InferencePrecision::VQ3D_COMPACT}));
         StateDict result;
         const std::array<std::int32_t, 1> version{3};
@@ -697,7 +685,7 @@ auto Inkling2Impl::load_prepared_vq_checkpoint(const checkpoint::Weights& weight
 auto Inkling2Impl::int8_checkpoint(const YAML::Node& config, const checkpoint::Weights& weights) -> Result<StateDict> {
     try {
         const ModuleScope construction(DType::BF16, false, tensor::Device::cpu());
-        auto model = require(create(config));
+        auto model = require(create<Inkling2Impl>(config));
         require(model->set_checkpoint(weights));
         StateDict result;
         result.emplace("kidi.cpu.version",

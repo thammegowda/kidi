@@ -5,6 +5,7 @@
 #include "kidi/inference/synthesizer.h"
 #include "kidi/inference/transcriber.h"
 #include "kidi/model/registry.h"
+#include "kidi/ops/context.h"
 #include "kidi/checkpoint/config.h"
 #include "kidi/runtime/ynn/graph.h"
 #include "kidi/tensor/external.h"

@@ -173,13 +173,6 @@ Gemma4AssistantImpl::Gemma4AssistantImpl(const YAML::Node& config, const YAML::N
     if (impl_->masked_embedding) register_module("masked_embedding", impl_->masked_embedding);
 }
 Gemma4AssistantImpl::~Gemma4AssistantImpl() = default;
-auto Gemma4AssistantImpl::create(const YAML::Node& config, const YAML::Node& target_config) -> Result<Gemma4Assistant> {
-    try {
-        return Gemma4Assistant(config, target_config);
-    } catch (const ops::Failure& error) {
-        return std::unexpected(error.error());
-    }
-}
 auto Gemma4AssistantImpl::state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> {
     using checkpoint::StateMappingOp;
     using checkpoint::StateMappingSpec;

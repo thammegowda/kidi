@@ -16,7 +16,6 @@ class Qwen3Impl : public Model {
 public:
     explicit Qwen3Impl(const YAML::Node& config);
     static auto validate_config(const YAML::Node& config) -> Result<void>;
-    static auto create(const YAML::Node& config) -> Result<Qwen3>;
     auto kind() const noexcept -> ModelKind override { return ModelKind::CAUSAL_LM; }
     auto state_mapping_specs() const -> std::vector<checkpoint::StateMappingSpec> override;
 

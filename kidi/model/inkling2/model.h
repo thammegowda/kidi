@@ -70,7 +70,6 @@ class Inkling2Impl : public CausalLanguageModel {
 public:
     explicit Inkling2Impl(const YAML::Node& config);
     static auto validate_config(const YAML::Node& config) -> Result<void>;
-    static auto create(const YAML::Node& config) -> Result<Inkling2>;
     static auto int8_preparation(const YAML::Node& config) -> Result<checkpoint::Preparation>;
     static auto vq_preparation(const YAML::Node& config) -> Result<checkpoint::Preparation>;
 
