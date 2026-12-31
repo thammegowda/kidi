@@ -142,13 +142,7 @@ TEST_F(FusedMetalTest, RoutingMixClipAndBlendMatchCpu) {
 TEST_F(FusedMetalTest, ShortConvolutionMatchesCpu) {
     constexpr std::int64_t WIDTH = 4, CHANNELS = 32, TOKENS = 5, RING = 6;
     const auto [weight, weight_gpu] = pair({WIDTH, CHANNELS});
-    const auto [padded, padded_gpu] = pair({TOKENS + WIDTH - 1, CHANNELS});
     const auto [taps, taps_gpu] = pair({TOKENS, 2 * WIDTH});
-    expect_close(gpu.short_convolution(padded_gpu, weight_gpu, {}, 0.5F),
-                 cpu.short_convolution(padded, weight, {}, 0.5F), 1e-5F);
-    expect_close(gpu.short_convolution(padded_gpu, weight_gpu, taps_gpu, 0.5F),
-                 cpu.short_convolution(padded, weight, taps, 0.5F), 1e-5F);
-
     const auto [input, input_gpu] = pair({TOKENS, CHANNELS});
     const auto [state, state_gpu] = pair({RING, CHANNELS});
     const std::array<std::int32_t, 1> slot_value{4};

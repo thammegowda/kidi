@@ -566,27 +566,24 @@ public:
         }
         if (fused)
             for (std::size_t index = 0; index < inputs.size(); ++index) {
-                const bool integer =
-                    (operation == Operation::SHORT_CONVOLUTION && spec.attributes.size() > 1 && index == 3) ||
-                    (operation == Operation::RELATIVE_ATTENTION && index == 6) ||
-                    (operation == Operation::QUANTIZE_CACHE && index == 1) || (dynamic_i8_attention && index == 3);
+                const bool integer = (operation == Operation::SHORT_CONVOLUTION && index == 3) ||
+                                     (operation == Operation::RELATIVE_ATTENTION && index == 6) ||
+                                     (operation == Operation::QUANTIZE_CACHE && index == 1) ||
+                                     (dynamic_i8_attention && index == 3);
                 const bool kv_cache =
                     (operation == Operation::RELATIVE_ATTENTION || dynamic_i8_attention) && (index == 1 || index == 2);
                 const bool qcache_dst = operation == Operation::QUANTIZE_CACHE && index == 2;
                 const bool kv_scale = (operation == Operation::RELATIVE_ATTENTION && (index == 7 || index == 8)) ||
                                       (operation == Operation::QUANTIZE_CACHE && index == 3);
                 const bool act_operand =
-                    bf16_capable &&
-                    ((operation == Operation::RESIDUAL_MIX && index + 1 < inputs.size()) ||
-                     (operation == Operation::SHORT_CONVOLUTION &&
-                      (index == 0 || (spec.attributes.size() > 1 && index == 1) ||
-                       (spec.attributes.size() == 1 && index == 2) || (spec.attributes.size() > 1 && index >= 4))) ||
-                     (operation == Operation::RELATIVE_ATTENTION &&
-                      (index == 0 || index == 3 || index == 4 || index == 5)) ||
-                     (operation == Operation::BLEND_EPILOGUE && index == 2) ||
-                     ((operation == Operation::ROUTE_EXPERTS || operation == Operation::L2_CLIP ||
-                       operation == Operation::QUANTIZE_CACHE) &&
-                      index == 0));
+                    bf16_capable && ((operation == Operation::RESIDUAL_MIX && index + 1 < inputs.size()) ||
+                                     (operation == Operation::SHORT_CONVOLUTION && (index <= 1 || index >= 4)) ||
+                                     (operation == Operation::RELATIVE_ATTENTION &&
+                                      (index == 0 || index == 3 || index == 4 || index == 5)) ||
+                                     (operation == Operation::BLEND_EPILOGUE && index == 2) ||
+                                     ((operation == Operation::ROUTE_EXPERTS || operation == Operation::L2_CLIP ||
+                                       operation == Operation::QUANTIZE_CACHE) &&
+                                      index == 0));
                 if (kv_cache) {
                     invalid(inputs[index].dtype() != DType::BF16 && inputs[index].dtype() != DType::I8 &&
                                 inputs[index].dtype() != DType::U8,
@@ -686,14 +683,6 @@ public:
                          static_cast<std::int64_t>(queries.size(1))};
                 break;
             }
-            case Operation::SHORT_CONVOLUTION:
-                if (spec.attributes.size() == 1) {
-                    invalid(input.dimensions() != 2 || inputs[1].dimensions() != 2 ||
-                                input.size(1) != inputs[1].size(1) || shape[0] < spec.attributes[0],
-                            "invalid Metal padded short convolution geometry");
-                    shape[0] -= spec.attributes[0] - 1;
-                }
-                break;
             case Operation::BLEND_PROLOGUE:
                 shape.back() *= 2;
                 break;

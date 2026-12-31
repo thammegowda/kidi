@@ -998,8 +998,7 @@ public:
                          node.operation != Operation::SHORT_CONVOLUTION &&
                          node.operation != Operation::QUANTIZE_CACHE) ||
                         (node.operation == Operation::ATTENTION && node.inputs()[0].size(1) != 1) ||
-                        (node.operation == Operation::SHORT_CONVOLUTION &&
-                         (node.attributes.size() < 2 || operand != 1)))
+                        (node.operation == Operation::SHORT_CONVOLUTION && operand != 1))
                         supported = false;
                 }
             }

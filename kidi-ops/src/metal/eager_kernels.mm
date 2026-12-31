@@ -262,29 +262,22 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
             break;
         }
         case Operation::SHORT_CONVOLUTION: {
-            // Padded form: {width}; ring form: {width, ring[, flags]} with input, state, weight, slot[, taps][,
-            // residual].
-            const bool padded = attributes.size() == 1;
+            if (attributes.size() != 2 && attributes.size() != 3)
+                return invalid("Metal short convolution requires ring geometry");
             const auto width = attributes[0];
             const auto channels = output.size(1);
-            std::uint32_t flags = padded ? 8U : 0U;
-            const tensor::Tensor* taps = nullptr;
-            const tensor::Tensor* residual = nullptr;
-            if (padded) {
-                if (inputs.size() == 3) taps = &inputs[2];
-            } else if (attributes.size() == 3) {
-                flags |= static_cast<std::uint32_t>(attributes[2]) & 7U;
-                if (flags & 1U) taps = &inputs[4];
-                if (flags & 2U) residual = &inputs[inputs.size() - 1];
-            } else if (inputs.size() == 5) {
-                taps = &inputs[4];
-            }
-            if (taps) flags |= 1U;
+            const auto ring_flags = attributes.size() == 3 ? attributes[2] : (inputs.size() == 5 ? 1 : 0);
+            const bool has_taps = (ring_flags & 1) != 0, has_residual = (ring_flags & 2) != 0;
+            if (width <= 0 || ring_flags < 0 || ring_flags > 7 || inputs.size() != 4U + has_taps + has_residual)
+                return invalid("invalid Metal ring short convolution operands");
+            const auto* taps = has_taps ? &inputs[4] : nullptr;
+            const auto* residual = has_residual ? &inputs.back() : nullptr;
+            auto flags = u32(ring_flags);
             if (residual && residual->dtype() == DType::BF16) flags |= 16U;
             const ConvolutionGeometry geometry{u32(output.numel()),
                                                u32(channels),
                                                u32(width),
-                                               u32(padded ? 1 : attributes[1]),
+                                               u32(attributes[1]),
                                                u32(taps ? taps->size(1) / width : 1),
                                                flags,
                                                epsilon};
@@ -293,8 +286,8 @@ auto encode_fused(CommandBatch& batch, Operation operation, std::span<const std:
             if (!in_bf16 && out_bf16)
                 return invalid("Metal short convolution requires matching F32 output for F32 input");
             kernel(in_bf16 ? (out_bf16 ? "short_convolution_bf16" : "short_convolution_bf16_f32") : "short_convolution",
-                   {inputs[0], padded ? inputs[0] : inputs[1], padded ? inputs[1] : inputs[2],
-                    padded ? inputs[0] : inputs[3], taps ? *taps : inputs[0], residual ? *residual : inputs[0], output},
+                   {inputs[0], inputs[1], inputs[2], inputs[3], taps ? *taps : inputs[0],
+                    residual ? *residual : inputs[0], output},
                    geometry);
             if (status)
                 [encoder dispatchThreads:MTLSizeMake(geometry.count, 1, 1)

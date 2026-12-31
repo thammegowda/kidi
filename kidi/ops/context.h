@@ -303,13 +303,11 @@ public:
     /// RMS-normalizes each [tokens, width] source and mixes them per token with softmax weights from the
     /// [queries, width] pseudo-queries; returns FP32 [queries, tokens, width].
     auto residual_mix(std::span<const Tensor> sources, const Tensor& queries, float epsilon) -> Tensor;
-    /// Causal depthwise convolution of `padded` [W - 1 + tokens, channels] with lag-0-first `weight` [W, channels]
-    /// plus optional per-token `taps` [tokens, groups * W]; returns (convolution + current input) * scale.
-    auto short_convolution(const Tensor& padded, const Tensor& weight, const Tensor& taps, float scale) -> Tensor;
-    /// Ring-buffered causal depthwise convolution of `input` [tokens, channels] reading prior rows from `state`
-    /// [ring, channels] starting before `slot` (I32 [1], index of row 0 mod `ring`), optionally adding `residual`
-    /// and updating `state[slot]` in place when `tokens == 1 && update_state`. On CUDA, a U64 [tokens] `state` table
-    /// of per-request BF16 [4, channels] rings with I32 [tokens] `slot` decodes one token per request in one launch.
+    /// Causal depthwise convolution of `input` [tokens, channels] with lag-0-first `weight` [W, channels] and
+    /// optional per-token `taps` [tokens, groups * W]. Prior rows come from `state` [ring, channels] before `slot`
+    /// (I32 [1], index of input row 0 in the ring). Returns (convolution + input) * scale, plus optional `residual`.
+    /// Updates `state[slot]` when `tokens == 1 && update_state`. On CUDA, a U64 [tokens] `state` table of per-request
+    /// BF16 [4, channels] rings with I32 [tokens] `slot` decodes one token per request in one launch.
     auto short_convolution(const Tensor& input, const Tensor& state, const Tensor& weight, const Tensor& taps,
                            const Tensor& slot, float scale, const Tensor& residual = {},
                            std::optional<tensor::DType> output_dtype = {}, bool update_state = false) -> Tensor;

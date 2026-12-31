@@ -1678,11 +1678,8 @@ TEST_F(CudaOpsTest, FusedOperations) {
                 fixed[t * C + c] = plain * scale;
                 dynamic[t * C + c] = tapped * scale;
             }
-        const auto input = upload({W - 1 + T, C}, padded), weights = upload({W, C}, weight);
-        EXPECT_TRUE(close(context.short_convolution(input, weights, {}, scale), fixed)) << "short_convolution fixed";
-        EXPECT_TRUE(close(context.short_convolution(input, weights, upload({T, G * W}, taps), scale), dynamic))
-            << "short_convolution dynamic taps";
-        // Ring-buffered state at slot 2 holds rows [?, 0, 1, 2] of padded -> slot 2 precedes row 0 of current input.
+        const auto weights = upload({W, C}, weight);
+        // The three rows before slot 2 contain the three history rows preceding the current input.
         std::vector<float> ring(W * C, 0.F);
         for (std::size_t lag = 1; lag < W; ++lag)
             for (std::size_t c = 0; c < C; ++c)

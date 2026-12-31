@@ -1595,43 +1595,6 @@ auto Context::residual_mix(std::span<const Tensor> sources, const Tensor& querie
     inputs.push_back(queries);
     return impl_->run({Operation::RESIDUAL_MIX, {}, tensor::DType::F32, epsilon}, inputs);
 }
-auto Context::short_convolution(const Tensor& padded, const Tensor& weight, const Tensor& taps, float scale) -> Tensor {
-    if (weight.dimensions() != 2 || !weight.size(0) || !weight.size(1) || !std::isfinite(scale))
-        throw Failure({ErrorCode::INVALID_ARGUMENT, "short convolution requires nonempty [width, channels] taps"});
-    if (device().kind == tensor::DeviceKind::CPU) {
-        const auto width = static_cast<std::int64_t>(weight.size(0));
-        const auto channels = static_cast<std::int64_t>(weight.size(1));
-        if (padded.dimensions() != 2 || padded.size(1) != channels || padded.size(0) < width)
-            throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid short convolution input shape"});
-        const auto rows = static_cast<std::int64_t>(padded.size(0)) - width + 1;
-        const auto input_values = cpu_floats(*this, padded);
-        const auto weight_values = cpu_floats(*this, weight);
-        const auto tap_values = taps.defined() ? cpu_floats(*this, taps) : HostFloats{};
-        std::int64_t groups = 1;
-        if (taps.defined()) {
-            if (taps.dimensions() != 2 || taps.size(0) != rows || !taps.size(1) || taps.size(1) % width ||
-                channels % (taps.size(1) / width))
-                throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid short convolution dynamic taps"});
-            groups = taps.size(1) / width;
-        }
-        std::vector<const float*> sources(static_cast<std::size_t>(rows * width));
-        for (std::int64_t token = 0; token < rows; ++token)
-            for (std::int64_t lag = 0; lag < width; ++lag)
-                sources[static_cast<std::size_t>(token * width + lag)] =
-                    input_values.data() + (token + width - 1 - lag) * channels;
-        return cpu_output(*this, {rows, channels}, padded.dtype(), [&](float* output) {
-            return cpu::short_convolution(sources.data(), input_values.data() + (width - 1) * channels,
-                                          weight_values.data(), taps.defined() ? tap_values.data() : nullptr, nullptr,
-                                          {rows, channels, width, groups, scale}, output);
-        });
-    }
-    if (device().kind != tensor::DeviceKind::CUDA && device().kind != tensor::DeviceKind::A_GPU)
-        throw Failure({ErrorCode::UNSUPPORTED, "short convolution requires CPU, CUDA or Metal"});
-    const std::array<std::int64_t, 1> attributes{static_cast<std::int64_t>(weight.size(0))};
-    if (taps.defined())
-        return impl_->run({Operation::SHORT_CONVOLUTION, attributes, padded.dtype(), scale}, {&padded, &weight, &taps});
-    return impl_->run({Operation::SHORT_CONVOLUTION, attributes, padded.dtype(), scale}, {&padded, &weight});
-}
 auto Context::short_convolution(const Tensor& input, const Tensor& state, const Tensor& weight, const Tensor& taps,
                                 const Tensor& slot, float scale, const Tensor& residual,
                                 std::optional<tensor::DType> output_dtype, bool update_state) -> Tensor {

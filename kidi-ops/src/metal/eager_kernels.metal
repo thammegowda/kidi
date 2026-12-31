@@ -567,7 +567,7 @@ kernel void residual_mix(device const uchar* s0 [[buffer(0)]], device const ucha
 }
 
 // Causal depthwise convolution with lag-0-first taps. Ring form reads earlier rows from `state [ring, channels]`
-// at slot-relative positions; the padded form (flag 8) reads the previous width - 1 rows from `input` itself.
+// at slot-relative positions.
 // Flags: 1 dynamic taps, 2 residual, 4 write the current input into the ring slot (one token only), 16 residual is BF16.
 template <typename In, typename Out>
 kernel void short_convolution_impl(device const In* input [[buffer(0)]], device In* state [[buffer(1)]],
@@ -579,18 +579,15 @@ kernel void short_convolution_impl(device const In* input [[buffer(0)]], device 
     const uint channels = geometry.channels, width = geometry.width;
     const uint token = index / channels, channel = index % channels;
     const uint group = channel / (channels / geometry.groups);
-    const bool padded = geometry.flags & 8u;
-    const int ring = int(geometry.ring), base = padded ? 0 : slot[0];
-    const In raw_current = input[(padded ? token + width - 1 : token) * channels + channel];
+    const int ring = int(geometry.ring), base = slot[0];
+    const In raw_current = input[token * channels + channel];
     const float current = float(raw_current);
     float sum = current;
     for (uint lag = 0; lag < width; ++lag) {
         float tap = weight[lag * channels + channel];
         if (geometry.flags & 1u) tap += float(taps[(token * geometry.groups + group) * width + lag]);
         float value;
-        if (padded)
-            value = float(input[(token + width - 1 - lag) * channels + channel]);
-        else if (int(token) - int(lag) >= 0)
+        if (token >= lag)
             value = float(input[(token - lag) * channels + channel]);
         else
             value = float(state[uint(((base + int(token) - int(lag)) % ring + ring) % ring) * channels + channel]);

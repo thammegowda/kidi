@@ -129,10 +129,11 @@ int minimum_inputs(const Descriptor& descriptor) {
         case Op::BLOCK_SCALED_LINEAR:
         case Op::EXPERT_LINEAR:
             return 3;
+        case Op::SHORT_CONVOLUTION:
+            return 4;
         case Op::SCATTER_KV:
             return 5;
         case Op::RESIDUAL_MIX:
-        case Op::SHORT_CONVOLUTION:
         case Op::DEQUANTIZE_EXPERTS:
         case Op::ROUTE_EXPERTS:
         case Op::BLEND_PROLOGUE:
@@ -343,55 +344,39 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
             break;
         }
         case Op::SHORT_CONVOLUTION: {
-            if (descriptor.attribute_count == 2 || descriptor.attribute_count == 3) {
-                const auto width = descriptor.attributes[0], ring = descriptor.attributes[1];
-                const auto flags = descriptor.attribute_count == 3 ? descriptor.attributes[2] : 0;
-                const bool has_taps = descriptor.attribute_count == 3 ? ((flags & 1) != 0) : (count == 5);
-                const bool has_residual = descriptor.attribute_count == 3 && ((flags & 2) != 0);
-                const bool update_state = descriptor.attribute_count == 3 && ((flags & 4) != 0);
-                const int expected_count = 4 + (has_taps ? 1 : 0) + (has_residual ? 1 : 0);
-                const auto& state = descriptor.inputs[1];
-                const auto& weight = descriptor.inputs[2];
-                const auto& slot = descriptor.inputs[3];
-                // A U64 state is a table of per-request [4, channels] BF16 rings updated in place (batched decode).
-                const bool batched = state.type == Type::U64;
-                const bool state_ok = batched ? (state.rank == 1 && state.shape[0] == input.shape[0] &&
-                                                 input.type == Type::BF16 && update_state && width == 4 && ring == 4 &&
-                                                 input.shape[1] % 8 == 0)
-                                              : (state.rank == 2 && state.shape[0] == ring &&
-                                                 state.shape[1] == input.shape[1] && state.type == input.type);
-                const bool slot_ok =
-                    slot.type == Type::I32 && slot.elements() == static_cast<std::size_t>(batched ? input.shape[0] : 1);
-                fail((descriptor.attribute_count == 2 && count != 4 && count != 5) ||
-                         (descriptor.attribute_count == 3 && (flags < 0 || flags > 7 || count != expected_count)) ||
-                         (update_state && !batched && (input.shape[0] != 1 || ring < width)) || width <= 0 ||
-                         ring < width - 1 || input.rank != 2 || !input.shape[0] || !state_ok || weight.rank != 2 ||
-                         weight.shape[0] != width || weight.shape[1] != input.shape[1] || !slot_ok ||
-                         (has_taps && (descriptor.inputs[4].rank != 2 ||
-                                       descriptor.inputs[4].shape[0] != input.shape[0] ||
-                                       descriptor.inputs[4].shape[1] % width ||
-                                       input.shape[1] % (descriptor.inputs[4].shape[1] / width))),
-                     "ring short convolution geometry");
-                if (has_residual) {
-                    const auto& residual = descriptor.inputs[count - 1];
-                    fail(residual.rank != 2 || residual.shape[0] != input.shape[0] ||
-                             residual.shape[1] != input.shape[1] ||
-                             (residual.type != Type::BF16 && residual.type != Type::F32),
-                         "ring short convolution residual");
-                }
-                if (requested_type == Type::F32 || requested_type == Type::BF16) output.type = requested_type;
-                break;
+            fail(descriptor.attribute_count != 2 && descriptor.attribute_count != 3,
+                 "short convolution requires ring geometry");
+            const auto width = descriptor.attributes[0], ring = descriptor.attributes[1];
+            const auto flags = descriptor.attribute_count == 3 ? descriptor.attributes[2] : (count == 5 ? 1 : 0);
+            const bool has_taps = (flags & 1) != 0, has_residual = (flags & 2) != 0, update_state = (flags & 4) != 0;
+            const int expected_count = 4 + has_taps + has_residual;
+            const auto& state = descriptor.inputs[1];
+            const auto& weight = descriptor.inputs[2];
+            const auto& slot = descriptor.inputs[3];
+            // A U64 state is a table of per-request [4, channels] BF16 rings updated in place (batched decode).
+            const bool batched = state.type == Type::U64;
+            const bool state_ok =
+                batched ? (state.rank == 1 && state.shape[0] == input.shape[0] && input.type == Type::BF16 &&
+                           update_state && width == 4 && ring == 4 && input.shape[1] % 8 == 0)
+                        : (state.rank == 2 && state.shape[0] == ring && state.shape[1] == input.shape[1] &&
+                           state.type == input.type);
+            const bool slot_ok =
+                slot.type == Type::I32 && slot.elements() == static_cast<std::size_t>(batched ? input.shape[0] : 1);
+            fail(flags < 0 || flags > 7 || count != expected_count ||
+                     (update_state && !batched && (input.shape[0] != 1 || ring < width)) || width <= 0 ||
+                     ring < width - 1 || input.rank != 2 || !input.shape[0] || !state_ok || weight.rank != 2 ||
+                     weight.shape[0] != width || weight.shape[1] != input.shape[1] || !slot_ok ||
+                     (has_taps && (descriptor.inputs[4].rank != 2 || descriptor.inputs[4].shape[0] != input.shape[0] ||
+                                   descriptor.inputs[4].shape[1] <= 0 || descriptor.inputs[4].shape[1] % width ||
+                                   input.shape[1] % (descriptor.inputs[4].shape[1] / width))),
+                 "ring short convolution geometry");
+            if (has_residual) {
+                const auto& residual = descriptor.inputs[count - 1];
+                fail(residual.rank != 2 || residual.shape[0] != input.shape[0] || residual.shape[1] != input.shape[1] ||
+                         (residual.type != Type::BF16 && residual.type != Type::F32),
+                     "ring short convolution residual");
             }
-            const auto width = descriptor.attribute_count == 1 ? descriptor.attributes[0] : 0;
-            const auto& weight = descriptor.inputs[1];
-            fail(count > 3 || width <= 0 || input.rank != 2 || input.shape[0] < width || weight.rank != 2 ||
-                     weight.shape[0] != width || weight.shape[1] != input.shape[1] ||
-                     (count == 3 && (descriptor.inputs[2].rank != 2 ||
-                                     descriptor.inputs[2].shape[0] != input.shape[0] - width + 1 ||
-                                     descriptor.inputs[2].shape[1] % width ||
-                                     input.shape[1] % (descriptor.inputs[2].shape[1] / width))),
-                 "short convolution geometry");
-            output.shape[0] = input.shape[0] - width + 1;
+            if (requested_type == Type::F32 || requested_type == Type::BF16) output.type = requested_type;
             break;
         }
         case Op::CAUSAL_CONVOLUTION: {
@@ -1523,7 +1508,7 @@ void Program::run(const Tensor* inputs, int count, void* output) {
     if (relocated && operation != Op::SCATTER && operation != Op::SCATTER_KV &&
         !(operation == Op::ATTENTION && descriptor.inputs[0].shape[1] == 1) &&
         operation != Op::RELATIVE_ATTENTION && operation != Op::QUANTIZE_CACHE &&
-        !(operation == Op::SHORT_CONVOLUTION && descriptor.attribute_count >= 2))
+        operation != Op::SHORT_CONVOLUTION)
         throw std::runtime_error("CUDA: relocated operands are only supported by scatter and single-query attention");
     if (operation == Op::CONV1D || operation == Op::SNAKE_CONV1D || operation == Op::SNAKE_QUANTIZED_LINEAR) {
         const bool convolution = operation != Op::SNAKE_QUANTIZED_LINEAR;

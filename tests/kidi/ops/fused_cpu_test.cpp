@@ -616,12 +616,8 @@ TEST(FusedCpuTest, RingConvolutionUpdatesAfterReadingHistory) {
     ops::Context context;
     const std::array<float, 8> filters{0.1F, 0.2F, -0.3F, 0.4F, 0.5F, -0.6F, 0.7F, 0.8F};
     const auto weight = make_tensor({WIDTH, CHANNELS}, filters);
-    std::vector<float> input(TOKENS * CHANNELS), padded((TOKENS + WIDTH - 1) * CHANNELS);
+    std::vector<float> input(TOKENS * CHANNELS);
     std::iota(input.begin(), input.end(), 1.F);
-    std::ranges::copy(input, padded.begin() + (WIDTH - 1) * CHANNELS);
-    const auto reference = context.short_convolution(
-        make_tensor({TOKENS + WIDTH - 1, CHANNELS}, padded), weight, {}, 0.5F);
-    const auto expected = require(reference.data<float>());
     auto state = require(Tensor::zeros({1, WIDTH, CHANNELS}, tensor::DType::F32));
     const auto ring = require(state.reshape({WIDTH, CHANNELS}));
     const auto values = make_tensor({TOKENS, CHANNELS}, input);
@@ -634,9 +630,13 @@ TEST(FusedCpuTest, RingConvolutionUpdatesAfterReadingHistory) {
         const auto row = require(values.narrow(0, token, 1));
         const auto output = context.short_convolution(row, ring, weight, {}, position, 0.5F, row, {}, true);
         const auto actual = require(output.data<float>());
-        for (std::int64_t channel = 0; channel < CHANNELS; ++channel)
-            EXPECT_NEAR(actual[channel], expected[token * CHANNELS + channel] + input[token * CHANNELS + channel],
-                        TOLERANCE);
+        for (std::int64_t channel = 0; channel < CHANNELS; ++channel) {
+            const auto current = input[token * CHANNELS + channel];
+            float sum = current;
+            for (std::int64_t lag = 0; lag < WIDTH; ++lag)
+                sum += filters[lag * CHANNELS + channel] * input[(token - lag) * CHANNELS + channel];
+            EXPECT_NEAR(actual[channel], sum * 0.5F + current, TOLERANCE);
+        }
     }
     const auto history = require(state.data<float>());
     for (std::int64_t token = 3; token < TOKENS; ++token)
@@ -658,17 +658,6 @@ TEST(FusedCpuTest, ResidualMix) {
     constexpr float normalized_half = 0.70710678F;
     for (std::size_t index = 0; index < 4; ++index)
         EXPECT_NEAR(mixed_values[index], normalized_half, TOLERANCE) << "residual mix values mismatch at " << index;
-}
-
-TEST(FusedCpuTest, ShortConvolution) {
-    ops::Context context;
-    const std::array<float, 3> padded_values{1.F, 2.F, 3.F};
-    const std::array<float, 2> filter_values{0.1F, 0.2F};
-    const auto convolution =
-        context.short_convolution(make_tensor({3, 1}, padded_values), make_tensor({2, 1}, filter_values), {}, 1.F);
-    const auto convolution_values = ops::require(convolution.data<float>());
-    EXPECT_NEAR(convolution_values[0], 2.4F, TOLERANCE) << "short convolution mismatch";
-    EXPECT_NEAR(convolution_values[1], 3.7F, TOLERANCE) << "short convolution mismatch";
 }
 
 TEST(FusedCpuTest, L2Clip) {
