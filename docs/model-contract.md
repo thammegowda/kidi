@@ -74,7 +74,7 @@ request lifecycles remain separate: Qwen3 is an INT8 backbone with bidirectional
 Qwen3.5 is a causal decoder with KV and recurrent state. Qwen3.5 runs text on CPU, CUDA and Metal and images on
 CPU; video input is a follow-up goal, not a permanent restriction. The Qwen3.5-4B
 checkpoint has a vision encoder but no native audio encoder. Image soft tokens use interleaved M-RoPE positions
-(`qwen_mrope_positions`/`qwen_mrope_tables`); a request's `image_tokens` (default 280) caps the resized image at
+(`mrope_positions`/`mrope_tables`); a request's `image_tokens` (default 280) caps the resized image at
 `image_tokens * 32 * 32` pixels, a tighter bound than Transformers' 16.7M-pixel default. The 65,536-pixel minimum
 is a target, but the token cap takes priority when the budget is small or rounding prevents satisfying both.
 
@@ -329,34 +329,23 @@ token budget is rounded to whole 48-pixel blocks; token counting returns the act
 
 ## 7. Model Registry ([registry.h](../kidi/model/registry.h))
 
-Every top-level model type in `config["model"]["type"]` is registered in `MODELS` with its `Task` list, `ModelKind`, `validate_config`, and factory:
+Each model lives in `kidi/model/<name>/` and its `descriptor.cpp` defines `<name>_descriptors()`. CMake finds those
+folders, compiles them and generates the registry table; nothing else lists models.
 
-```cpp
-namespace kidi::model {
+A `Descriptor` has four required fields: `type`, `tasks`, `kind` and `validate_config`. The optional ones state what
+sets a model apart, so runners, the CLI and backends never test for a model by name:
 
-struct CreateOptions {
-    tensor::Device device = tensor::Device::cpu();
-    std::optional<tensor::DType> parameter_dtype;
-    YAML::Node vision_config;
-};
+| Field | Purpose |
+|---|---|
+| `create`, `vision` | Construct the model and its optional vision tower |
+| `create_draft`, `load_speech` | Construct a draft model, or load a TTS package |
+| `parameter_dtype` | Dtype to construct with, when the checkpoint decides it |
+| `preparation` | Cached checkpoint conversion before loading, also used by `kidi export` |
+| `tool_format` | Response markup only this model writes |
+| `hnsw_weight` | Tensor `kidi index` builds an output-head graph from |
+| `npu_synthesis`, `prefers_cpu` | Device preferences |
 
-struct Descriptor {
-    std::string_view type;
-    std::span<const Task> tasks;
-    ModelKind kind;
-    auto (*validate_config)(const YAML::Node& config) -> Result<void>;
-    auto (*create)(const YAML::Node& config) -> Result<std::shared_ptr<Model>> = nullptr;
-    const VisionDescriptor* vision = nullptr;
-};
-
-auto validate_model_config(const YAML::Node& config) -> Result<void>;
-auto create_model(const YAML::Node& config, CreateOptions options = {}) -> Result<std::shared_ptr<Model>>;
-
-template <typename TaskInterface>
-auto create_model_as(const YAML::Node& config, CreateOptions options = {}) -> Result<std::shared_ptr<TaskInterface>>;
-
-} // namespace kidi::model
-```
+If a new model needs behavior that none of these cover, add a field here rather than a name check in shared code.
 
 Task runners validate configs, construct models through `create_model_as<TaskInterface>`, and load weights via `model->set_checkpoint(...)`:
 
@@ -369,10 +358,29 @@ require(model->set_checkpoint(weights));
 
 ---
 
-## 8. Checklist for Adding a New Model
+## 8. Adding or Removing a Model
 
-1. **Layers**: Build with fused projections (`qkv_proj` or `q_proj` + `kv_proj`, and `gate_up_proj`) in [layers/](../kidi/layers).
-2. **Model class**: Inherit the matching task base (`CausalLanguageModel`, `Seq2SeqModel`, `SpeechRecognitionModel`, `VisionModel`, `DraftLanguageModel`, or `SpeechSynthesisModel`) in [model/](../kidi/model).
-3. **Checkpoint mapping**: Override `state_mapping_specs() const` to map external checkpoint names and fuse split projections while passing pre-fused checkpoints through unchanged. Inherit `Model::set_checkpoint` unless custom quantization or parameter validation is needed.
-4. **Registration**: Register `validate_config` and `create` in [registry.cpp](../kidi/model/registry.cpp) and add `config.json` handling in [checkpoint/config.cpp](../kidi/checkpoint/config.cpp).
+To remove a model, delete `kidi/model/<name>/` and its line in
+[packages.jsonl](../kidi/checkpoint/packages.jsonl). To add one, create the folder and the line:
 
+| File | Contents |
+|---|---|
+| `descriptor.cpp` | `<name>_descriptors()`; required |
+| `model.h`, `model.cpp` | The model class, on the matching base in [model.h](../kidi/model/model.h) |
+| `layers.*`, `vision.*`, `image.*`, `tool_format.*` | Only when the model needs its own |
+| `tests/tests.cmake` | `kidi_add_test(...)` lines; fixtures go in `tests/data/` |
+
+1. **Reuse layers first.** Start from [layers/decoder.h](../kidi/layers/decoder.h) (norm, embedding, gated
+   feed-forward), [layers/linear.h](../kidi/layers/linear.h) and [model/decoder.h](../kidi/model/decoder.h) (rotary and
+   M-RoPE tables, projection fusion). They already reach the fused kernels. Fuse projections: `qkv_proj` (or `q_proj`
+   with `kv_proj`) and `gate_up_proj`.
+2. **Map the checkpoint** in `state_mapping_specs()`. Loading, `kidi export` and packed loading all derive from it.
+3. **Check it is fast before tuning it.** Profile one decode step with `--profile-ops` and look for a fallback kernel, a
+   host transfer, a transpose, or a step that is not captured (`--log-graph-captures` on CUDA).
+4. **Test** against reference logits: prefill, decode, rewind, and one exported format.
+
+Two rules keep this true, checked by the `ModelBoundaries` test: shared code never includes a model's folder, and one
+model never includes another's. Code that two models need moves to `kidi/layers` or `kidi/model`.
+
+Two models are not fully self-contained. `Transcriber` and `kidi/audio/whisper.*` implement Whisper's features and
+decoding loop, and the web UI and agent speech settings name OmniVoice.
