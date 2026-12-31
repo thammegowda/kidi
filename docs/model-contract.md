@@ -50,7 +50,6 @@ Every model directory (local or `<hub_cache>/<owner>/<repo>/`) stores `config.js
 |---|---|---|---|---|
 | `TEXT_GENERATION` | `gemma4` (HF `gemma4` or `gemma4_text`) | `Gemma4Impl` (+ optional `Gemma4VisionImpl`, `Gemma4AssistantImpl`) | `config.json`, `model.safetensors`, `tokenizer.json`, optional `lm_head.hnsw` | `kv_proj`, `gate_up_proj` (`q_proj` separate for QAT scales & shared KV) |
 | `TEXT_GENERATION` | `qwen3_5` (HF `qwen3_5` or `qwen3_5_text`) | `Qwen3_5Impl` (CPU, CUDA, Metal; hybrid Gated DeltaNet + gated full attention, M-RoPE) + optional `Qwen3_5VisionImpl` (images) | `config.json`, `model.safetensors` or `model.safetensors.index.json` + shards, `tokenizer.json`, `tokenizer_config.json` | `in_proj` (GDN qkv/z/b/a), `qkv_proj`, `gate_up_proj` |
-| `TEXT_GENERATION` | `muse_glimmer` (HF `muse_glimmer` or `muse_glimmer_text`) | `MuseGlimmerImpl` + optional `MuseGlimmerVisionImpl` (images) | `config.json`, `model.safetensors.index.json` + shards, `tokenizer.json`, `tokenizer_config.json` | `qkv_proj`, `gate_up_proj` |
 | *(Backbone LLM)* | `qwen3` | `Qwen3Impl` | Embedded under `llm_config` or standalone `config.json` + `model.safetensors` | `qkv_proj`, `gate_up_proj` |
 | `TRANSLATION` | `rtg_transformer_nmt` | `TransformerImpl` | `config.json`, `model.safetensors`, `tokenizer.src.json`, `tokenizer.tgt.json` | `qkv` (self-attn), `source` (`kv` cross-attn) |
 | `SPEECH_RECOGNITION` | `whisper` | `WhisperImpl` | `config.json`, `model.safetensors` (or GGML `.bin`), `tokenizer.json`, `preprocessor_config.json`, `generation_config.json` | `qkv_proj` (self-attn), `kv_proj` (cross-attn) |
@@ -79,21 +78,23 @@ checkpoint has a vision encoder but no native audio encoder. Image soft tokens u
 `image_tokens * 32 * 32` pixels, a tighter bound than Transformers' 16.7M-pixel default. The 65,536-pixel minimum
 is a target, but the token cap takes priority when the budget is small or rounding prevents satisfying both.
 
-Muse Glimmer 1.5 uses gated attention, scaleless Q/K RMS normalization, centered layer norms, and per-layer rotary
-theta (zero means NoPE). The BF16 checkpoint is loaded directly; `--precision q4` or `--precision q8` packs
-projections and the output head at runtime. Q8 reads raw projections in bounded 4096-row chunks, packs on CUDA,
-and also packs token embeddings; it does not retain the full fused BF16 checkpoint in host memory. Export portable
-row-wise Q8 with `kidi export -m MODEL -o DESTINATION --precision q8 --backend cuda:0`. It uses the same runtime
-packer and standard compressed-tensors `pack-quantized` safetensors: `weight_packed`, `weight_scale`, `weight_shape`.
-Embeddings and vision stay in their source precision, matching vLLM's W8A16 checkpoint convention. Pass the exported
-model directory or Hub ID directly to load it; Kidi does not guess a sibling checkpoint name.
-`kidi export` also supports `--precision q4-asym` (affine INT4 with MSE clipping and packed `weight_zero_point`)
-and `--precision nvfp4` (`nvfp4-pack-quantized`, E2M1 values, E4M3 group-16 scales, and F32 `weight_global_scale`).
-The same format packers are used by Muse inference when selected with `--precision q4-asym` or `--precision nvfp4`.
-`--kv-cache-precision int8` enables dynamic group-scaled INT8 KV caches on CPU, CUDA, and Metal, including
-sliding-window layers.
-Images use the perception tower and projector; video input is not exposed by Kidi's current generation interface.
-Its chat template advertises `<atem:function_calls>` tool calls; Kidi parses them into OpenAI `tool_calls`.
+### Quantized export
+
+`kidi export -m MODEL -o DESTINATION --precision FORMAT [--backend cuda:0]` writes a portable, sharded safetensors
+package that keeps the source tensor names:
+
+| Format | Stored tensors |
+|---|---|
+| `q8` | compressed-tensors `pack-quantized`: `weight_packed`, `weight_scale`, `weight_shape` |
+| `q4-asym` | affine INT4 with MSE clipping: the same tensors plus a packed `weight_zero_point` |
+| `nvfp4` | `nvfp4-pack-quantized`: E2M1 values, E4M3 group-16 scales, F32 `weight_global_scale` |
+
+Embeddings and vision stay in their source precision, matching vLLM's W8A16 convention. The weights to quantize come
+from the model's `state_mapping_specs()`, so a model needs no export code. To load an exported package, a model calls
+`Model::exported_format` and `Model::load_packed_linears` from its `load_checkpoint`; Qwen3.5 does so today. Pass the
+exported directory or Hub ID directly; Kidi does not guess a sibling checkpoint name. Models that override
+`supports_weight_format` also accept `--precision q4-asym` and `--precision nvfp4` on a full-precision checkpoint.
+
 Assistant response parsing uses a fixed streaming core and explicit format registry in `kidi/text/tool/`;
 new wire formats register in `formats.cpp` and add their source to CMake without changing `parse_assistant_response`
 or `AssistantResponseStream`.

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
@@ -33,6 +34,11 @@ struct StateMappingSpec {
 auto prefix_state_mappings(std::string_view source_prefix, std::string_view destination_prefix,
                            std::span<const StateMappingSpec> mappings) -> std::vector<StateMappingSpec>;
 
+/// Applies `mappings` to names only and returns each final name with the source tensors stacked along axis 0 to form
+/// it, in order. Names formed any other way (another axis, zero fill, paired equal tensors) have no sources.
+auto trace_state_mappings(std::span<const std::string> names, std::span<const StateMappingSpec> mappings)
+    -> std::map<std::string, std::vector<std::string>>;
+
 /// True for a Hugging Face `*.safetensors.index.json` shard index.
 auto is_shard_index(const std::filesystem::path& path) -> bool;
 /// Shard file names listed by a shard index's `weight_map`, relative to its directory, in sorted order.
@@ -55,6 +61,9 @@ public:
     /// Returns a view with declarative model state mappings (renaming, projection fusion, scalar checks, ignores)
     /// applied without copying untouched tensors.
     auto mapped(std::span<const StateMappingSpec> mappings) const -> Result<Weights>;
+
+    /// Returns a view that leaves out `names`; absent names are ignored.
+    auto without(std::span<const std::string> names) const -> Weights;
 
     /// Adds a tensor supplied by the embedder rather than the file, such as a table kept outside linear memory.
     auto add(std::string name, tensor::Tensor value) -> Result<void>;

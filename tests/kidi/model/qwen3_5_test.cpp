@@ -14,7 +14,10 @@
 #include <optional>
 #include <string>
 
+#include <unistd.h>
+
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 namespace {
 using kidi::ops::require;
@@ -96,23 +99,9 @@ TEST_F(Qwen3_5Test, GenericQuantizationTargetsUseCheckpointNames) {
     EXPECT_FALSE(targets.empty());
     EXPECT_TRUE(std::ranges::any_of(targets, [](const auto& name) { return name.ends_with(".q_proj.weight"); }));
     EXPECT_TRUE(std::ranges::any_of(targets, [](const auto& name) { return name.ends_with(".gate_proj.weight"); }));
+    EXPECT_TRUE(std::ranges::any_of(targets, [](const auto& name) { return name.ends_with(".in_proj_qkv.weight"); }));
+    EXPECT_FALSE(std::ranges::any_of(targets, [](const auto& name) { return name.contains("embed_tokens"); }));
     EXPECT_FALSE(std::ranges::any_of(targets, [](const auto& name) { return name.contains("vision"); }));
-}
-
-TEST_F(Qwen3_5Test, GenericQuantizationExportUsesPortableNames) {
-    const std::filesystem::path directory(KIDI_QWEN3_5_FIXTURE);
-    const auto destination = std::filesystem::temp_directory_path() /
-                             ("kidi-qwen-portable-" + std::to_string(::getpid()));
-    const auto weights = require(kidi::checkpoint::Weights::load(directory / "model.safetensors"));
-    const auto targets = require(model->quantization_targets(weights));
-    require(kidi::checkpoint::export_quantized(directory, destination, weights, targets, {.shard_bytes = 8192}));
-    const auto exported = require(kidi::checkpoint::Weights::load(destination / "model.safetensors.index.json"));
-    EXPECT_TRUE(
-        std::ranges::any_of(exported.names(), [](const auto& name) { return name.ends_with(".weight_packed"); }));
-    EXPECT_FALSE(std::ranges::any_of(exported.names(), [](const auto& name) { return name.starts_with("kidi."); }));
-    const auto config = YAML::LoadFile((destination / "config.json").string());
-    EXPECT_EQ(config["quantization_config"]["quant_method"].as<std::string>(), "compressed-tensors");
-    std::filesystem::remove_all(destination);
 }
 
 TEST_F(Qwen3_5Test, ChunkedPrefillMatchesReference) {
@@ -198,6 +187,100 @@ auto expect_device_matches_reference(kidi::tensor::Device device) -> void {
         }
         require(model->rewind(*state, PROMPT));
     }
+}
+
+// NVFP4 needs widths divisible by 16, so the fixture's feed-forward grows from 24 to 32 with zeros; outputs are
+// unchanged. An untied head also covers padded vocabulary rows.
+auto widened_checkpoint(const std::filesystem::path& root, bool tied) -> void {
+    using kidi::tensor::Tensor;
+    const std::filesystem::path fixture(KIDI_QWEN3_5_FIXTURE);
+    std::filesystem::create_directories(root);
+    auto config = nlohmann::json::parse(std::ifstream(fixture / "config.json"));
+    config["intermediate_size"] = 32;
+    config["tie_word_embeddings"] = tied;
+    std::ofstream(root / "config.json") << config;
+    auto state = require(require(kidi::checkpoint::Weights::load(fixture / "model.safetensors")).state_dict());
+    for (auto& [name, value] : state) {
+        if (!name.contains(".mlp.")) continue;
+        const auto rows = value.size(0), width = value.size(1);
+        const auto wide_rows = rows == 24 ? 32 : rows, wide_width = width == 24 ? 32 : width;
+        const auto data = values_of<float>(value);
+        std::vector<float> wide(wide_rows * wide_width);
+        for (std::size_t row = 0; row < rows; ++row)
+            std::copy_n(data.begin() + static_cast<std::ptrdiff_t>(row * width), width,
+                        wide.begin() + static_cast<std::ptrdiff_t>(row * wide_width));
+        value = require(Tensor::from_host({static_cast<std::int64_t>(wide_rows), static_cast<std::int64_t>(wide_width)},
+                                          std::span<const float>(wide)));
+    }
+    if (!tied) {
+        const auto embedding =
+            std::ranges::find_if(state, [](const auto& entry) { return entry.first.ends_with("embed_tokens.weight"); });
+        ASSERT_NE(embedding, state.end());
+        state.insert_or_assign("lm_head.weight", embedding->second);
+    }
+    require(kidi::checkpoint::Weights::save(root / "model.safetensors", state));
+}
+
+auto expect_exports_match_runtime_packing(kidi::tensor::Device device) -> void {
+    using kidi::ops::WeightFormat;
+    const auto root = std::filesystem::temp_directory_path() / ("kidi-qwen-export-" + std::to_string(::getpid()));
+    const auto reference = load_reference(std::filesystem::path(KIDI_QWEN3_5_FIXTURE) / "reference.safetensors");
+    for (const bool tied : {true, false}) {
+        std::filesystem::remove_all(root);
+        widened_checkpoint(root / "source", tied);
+        const auto config = YAML::LoadFile((root / "source/config.json").string());
+        const auto weights = require(kidi::checkpoint::Weights::load(root / "source/model.safetensors"));
+        const kidi::ModuleScope scope(kidi::tensor::DType::F32, !device.profile().host, device);
+        auto model = require(kidi::model::Qwen3_5Impl::create(config));
+        const auto targets = require(model->quantization_targets(weights));
+        EXPECT_EQ(std::ranges::contains(targets, "lm_head.weight"), !tied);
+        const auto run = [&] {
+            auto state = require(model->create_state(16));
+            return values_of<float>(require(model->forward(reference.tokens, *state, true)));
+        };
+        for (const auto format : {WeightFormat::Q8, WeightFormat::Q4_ASYM, WeightFormat::NVFP4}) {
+            SCOPED_TRACE(std::string(to_string(format)) + (tied ? " tied" : " untied"));
+            const auto destination = root / to_string(format);
+            require(kidi::checkpoint::export_quantized(root / "source", destination, weights, targets,
+                                                       {.format = format, .group_size = 8, .shard_bytes = 8192}));
+            const auto exported =
+                require(kidi::checkpoint::Weights::load(destination / "model.safetensors.index.json"));
+            require(model->set_checkpoint(weights, {.group_size = 8, .format = format}));
+            const auto runtime = run();
+            // This tiny random model amplifies rounding: 8-bit rounded weights in FP32 already move logits by 0.92.
+            if (format == WeightFormat::Q8) EXPECT_LT(max_difference(runtime, reference.logits), 1.2F);
+            require(model->set_checkpoint(exported, {.group_size = 8}));
+            const auto portable = run();
+            ASSERT_EQ(portable.size(), reference.logits.size());
+            EXPECT_LT(max_difference(portable, runtime), 1e-3F);
+            auto decoded = require(model->create_state(16));
+            for (std::size_t token = 0; token < reference.tokens.size(); ++token) {
+                const auto actual =
+                    values_of<float>(require(model->forward(std::span(reference.tokens).subspan(token, 1), *decoded)));
+                const auto width = static_cast<std::size_t>(model->vocabulary_size());
+                EXPECT_LT(max_difference(actual, std::span(portable).subspan(token * width, width)), 3e-2F) << token;
+            }
+            EXPECT_FALSE(model->set_checkpoint(
+                exported, {.format = format == WeightFormat::Q8 ? WeightFormat::NVFP4 : WeightFormat::Q8}));
+        }
+        require(model->set_checkpoint(weights));
+        EXPECT_LT(max_difference(run(), reference.logits), 1e-2F) << "packed weights survived a full-precision reload";
+    }
+    std::filesystem::remove_all(root);
+}
+
+TEST(Qwen3_5CpuTest, ExportedCheckpointsMatchRuntimePacking) {
+    expect_exports_match_runtime_packing(kidi::tensor::Device::cpu());
+}
+
+TEST(Qwen3_5CudaTest, ExportedCheckpointsMatchRuntimePacking) {
+    if (!available(kidi::tensor::Device::cuda())) GTEST_SKIP() << "CUDA unavailable";
+    expect_exports_match_runtime_packing(kidi::tensor::Device::cuda());
+}
+
+TEST(Qwen3_5MetalTest, ExportedCheckpointsMatchRuntimePacking) {
+    if (!available(kidi::tensor::Device::apple_gpu())) GTEST_SKIP() << "Metal unavailable";
+    expect_exports_match_runtime_packing(kidi::tensor::Device::apple_gpu());
 }
 
 TEST(Qwen3_5CudaTest, PrefillDecodeAndRewindMatchReference) {

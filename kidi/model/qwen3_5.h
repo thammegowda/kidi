@@ -52,6 +52,7 @@ public:
     auto prefill(std::span<const std::int32_t> tokens, LanguageModelState& state) -> Result<void> override;
     auto forward(std::span<const std::int32_t> tokens, LanguageModelState& state, bool all_logits = false,
                  tensor::Tensor* hidden = nullptr) -> Result<tensor::Tensor> override;
+    auto supports_weight_format(ops::WeightFormat) const noexcept -> bool override { return true; }
 
 private:
     auto load_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization) -> Result<void> override;

@@ -6,7 +6,7 @@
 namespace kidi::text::tool {
 
 auto formats() -> std::span<const Format> {
-    static const std::array formats{inkling_format(), chatml_format(), gemma_format(), muse_format()};
+    static const std::array formats{inkling_format(), chatml_format(), gemma_format()};
     return formats;
 }
 

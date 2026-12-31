@@ -327,12 +327,6 @@ auto load_config(const std::filesystem::path& path) -> Result<YAML::Node> {
         const auto wrapped = manifest["model"];
         const auto model_node = nested && nested.IsMap() ? nested : wrapped && wrapped.IsMap() ? wrapped : manifest;
         config["model"] = YAML::Clone(model_node);
-        if (spec->type == "muse_glimmer" && config["vision"]) {
-            for (const auto* key : {"out_hidden_size", "projector_hidden_act", "projector_hidden_size"})
-                if (manifest[key]) config["vision"][key] = YAML::Clone(manifest[key]);
-            if (config["model"]["hidden_size"])
-                config["vision"]["text_hidden_size"] = YAML::Clone(config["model"]["hidden_size"]);
-        }
 
         if (!spec->model_key.empty()) {
             for (const auto* inherited : {"packed_weights_signed", "tie_word_embeddings", "dtype", "torch_dtype"})

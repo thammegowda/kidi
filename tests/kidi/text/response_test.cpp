@@ -62,63 +62,6 @@ TEST(ResponseTest, ChatMLReasoningAndToolCalls) {
     EXPECT_EQ(nested.tool_calls[0].arguments["path"], "a.py");
 }
 
-TEST(ResponseTest, MuseAtemToolCallsAndStreaming) {
-    const std::string full =
-        "<atem:function_calls>\n<atem:invoke name=\"read&amp;file\">\n"
-        "<atem:parameter name=\"pa&#116;h\"> README.md </atem:parameter>\n"
-        "<atem:parameter name=\"limit\">4</atem:parameter>\n"
-        "<atem:parameter name=\"active\">true</atem:parameter>\n"
-        "<atem:parameter name=\"meta\">{\"tags\":[\"a\",\"b\"]}</atem:parameter>\n"
-        "<atem:parameter name=\"empty\">null</atem:parameter>\n"
-        "</atem:invoke>\n<atem:invoke name='write_file'>"
-        "<atem:parameter name='content'>\"hello\"</atem:parameter></atem:invoke>\n</atem:function_calls>";
-    const auto parsed = parse_assistant_response(full);
-    EXPECT_TRUE(parsed.content.empty());
-    ASSERT_EQ(parsed.tool_calls.size(), 2U);
-    EXPECT_EQ(parsed.tool_calls[0].name, "read&file");
-    EXPECT_EQ(parsed.tool_calls[0].arguments["path"], " README.md ");
-    EXPECT_EQ(parsed.tool_calls[0].arguments["limit"], 4);
-    EXPECT_EQ(parsed.tool_calls[0].arguments["active"], true);
-    EXPECT_EQ(parsed.tool_calls[0].arguments["meta"]["tags"].size(), 2U);
-    EXPECT_TRUE(parsed.tool_calls[0].arguments["empty"].is_null());
-    EXPECT_EQ(parsed.tool_calls[1].name, "write_file");
-    EXPECT_EQ(parsed.tool_calls[1].arguments["content"], "hello");
-    EXPECT_TRUE(grows_monotonically(full));
-
-    kidi::text::AssistantResponseStream stream;
-    stream.append("<atem:function_calls>\n<atem:invoke name=\"read_file\">\n");
-    EXPECT_TRUE(stream.response().pending_tool_call);
-    EXPECT_EQ(stream.response().pending_tool_name, "read_file");
-    stream.append("<atem:parameter name=\"path\">README.md</atem:parameter></atem:invoke>");
-    ASSERT_EQ(stream.response().tool_calls.size(), 1U);
-    EXPECT_EQ(stream.response().tool_calls[0].arguments["path"], "README.md");
-    EXPECT_FALSE(stream.response().pending_tool_call);
-}
-
-TEST(ResponseTest, MuseProtocolHeadersAreNotAnswerText) {
-    const std::string full =
-        "<|start|>assistant to=self<|message|>check the file<|eom|>"
-        "<|start|>assistant to=commentary<|message|>I will read it.<|eom|>"
-        "<|start|>assistant to=read_file<|message|>"
-        "<atem:function_calls><atem:invoke name=\"read_file\">"
-        "<atem:parameter name=\"path\">README.md</atem:parameter></atem:invoke></atem:function_calls><|eot|>";
-    const auto parsed = parse_assistant_response(full);
-    EXPECT_EQ(parsed.reasoning, "check the file");
-    EXPECT_EQ(parsed.content, "I will read it.");
-    ASSERT_EQ(parsed.tool_calls.size(), 1U);
-    EXPECT_EQ(parsed.tool_calls[0].name, "read_file");
-    EXPECT_EQ(parsed.tool_calls[0].arguments["path"], "README.md");
-    kidi::text::AssistantResponse previous;
-    for (std::size_t size = 0; size <= full.size(); ++size) {
-        const auto current = parse_assistant_response(std::string_view(full).substr(0, size), false);
-        ASSERT_TRUE(current.reasoning.starts_with(previous.reasoning)) << size << ": " << current.reasoning;
-        ASSERT_TRUE(current.content.starts_with(previous.content)) << size << ": " << current.content;
-        ASSERT_GE(current.tool_calls.size(), previous.tool_calls.size()) << size;
-        previous = current;
-    }
-    EXPECT_TRUE(parse_assistant_response(" to=read_file", false).content.empty());
-}
-
 TEST(ResponseTest, GemmaChannelAndToolCall) {
     auto gemma = parse_assistant_response(
         "<|channel>thought\nreason<channel|>answer<|tool_call>call:read{\"path\":\"a.py\"}<tool_call|>");

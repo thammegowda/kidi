@@ -10,7 +10,6 @@ belong under `.cache/`.
 |---|---|
 | [Gemma 4 E2B on Arm CPU](gemma4/arm/README.md) | Kidi vs. Arm ExecuTorch, ONNX Runtime, and `llama.cpp` |
 | [CUDA](cuda/) | Kidi CUDA vs. compiled vLLM and CPU references; [H100 E4B Q8 comparison with vLLM and llama.cpp](cuda/2026-11-20-e4b-q8-h100-gpu7.md) |
-| [Muse Glimmer Q8 on CUDA](cuda/muse_q8.md) | Portable Q8 model baseline with INT8 KV on an RTX A6000 |
 | [Android](android/README.md) | CPU, Vulkan, QNN, and mobile integration |
 | [Browser](browser/) | WebAssembly/WebGPU latency, ASR, and heap behavior |
 

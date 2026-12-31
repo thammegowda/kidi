@@ -27,7 +27,10 @@ struct ExportOptions {
 /// (F32 [rows, 1]) and `weight_shape` (I64 [2]). The names are unchanged from the source checkpoint.
 auto is_packed_weight(const Weights& weights, std::string_view weight) -> bool;
 auto packed_weight_format(const Weights& weights, std::string_view weight) -> std::optional<ops::WeightFormat>;
-auto resolve_weight_name(const Weights& weights, std::string_view weight) -> Result<std::string>;
+/// Checkpoint tensor names with each packed weight listed once, under its original `.weight` name.
+auto logical_weight_names(const Weights& weights) -> std::vector<std::string>;
+/// Every tensor that can store `weight`: itself and its packed parts.
+auto weight_storage_names(std::string_view weight) -> std::vector<std::string>;
 auto packed_weight_shape(const Weights& weights, std::string_view weight) -> Result<std::vector<std::int64_t>>;
 auto packed_int8_rows(const Weights& weights, std::string_view weight, std::int64_t start, std::int64_t rows)
     -> Result<ops::PackedWeight>;

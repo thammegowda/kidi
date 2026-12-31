@@ -19,14 +19,6 @@ auto merge(AssistantResponse& response, AssistantResponse fragment) -> void {
 }
 
 auto parse_response(std::string_view text, bool complete) -> AssistantResponse {
-    std::string normalized;
-    for (const auto& format : tool::formats())
-        if (format.normalize)
-            if (auto value = format.normalize(text, complete)) {
-                normalized = std::move(*value);
-                text = normalized;
-            }
-
     AssistantResponse response;
     bool reasoning = false;
     const auto append = [&](std::string_view value) {

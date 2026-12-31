@@ -11,8 +11,6 @@
 #include "kidi/model/inkling2.h"
 #include "kidi/model/inkling2_vision.h"
 #include "kidi/model/kokoro.h"
-#include "kidi/model/muse_glimmer.h"
-#include "kidi/model/muse_glimmer_vision.h"
 #include "kidi/model/omnivoice.h"
 #include "kidi/model/qwen3_5.h"
 #include "kidi/model/qwen3_5_vision.h"
@@ -76,13 +74,6 @@ const VisionDescriptor INKLING2_VISION{
         return image::inkling2_image_tokens(encoded, inkling2_image_options(config, request));
     }};
 
-const VisionDescriptor MUSE_GLIMMER_VISION{
-    MuseGlimmerVisionImpl::validate_config,
-    construct_vision<[](const YAML::Node& vision, const YAML::Node&) -> std::shared_ptr<VisionModel> {
-        return MuseGlimmerVision(vision).ptr();
-    }>,
-    MuseGlimmerVisionImpl::tokens};
-
 const std::array MODELS{
     Descriptor{"rtg_transformer_nmt", TRANSLATION_TASKS, ModelKind::SEQ2SEQ_LM, TransformerImpl::validate_config,
                construct_model<Transformer, TransformerImpl::create>},
@@ -92,8 +83,6 @@ const std::array MODELS{
                static_cast<Result<void> (*)(const YAML::Node&)>(Gemma4AssistantImpl::validate_config), nullptr},
     Descriptor{"inkling2", GENERATION_TASKS, ModelKind::CAUSAL_LM, Inkling2Impl::validate_config,
                construct_model<Inkling2, Inkling2Impl::create>, &INKLING2_VISION},
-    Descriptor{"muse_glimmer", GENERATION_TASKS, ModelKind::CAUSAL_LM, MuseGlimmerImpl::validate_config,
-               construct_model<MuseGlimmer, MuseGlimmerImpl::create>, &MUSE_GLIMMER_VISION},
     Descriptor{"qwen3_5", GENERATION_TASKS, ModelKind::CAUSAL_LM, Qwen3_5Impl::validate_config,
                construct_model<Qwen3_5, Qwen3_5Impl::create>, &QWEN3_5_VISION},
     Descriptor{"whisper", RECOGNITION_TASKS, ModelKind::SPEECH_RECOGNITION_LM, WhisperImpl::validate_config,

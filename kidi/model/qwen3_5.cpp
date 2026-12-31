@@ -143,8 +143,6 @@ auto Qwen3_5Impl::state_mapping_specs() const -> std::vector<checkpoint::StateMa
         {.sources = {R"(^(?:mtp|model\.visual)\..*)"}, .op = StateMappingOp::IGNORE},
         {.sources = {R"(^model\.language_model\.(.+)$)"}, .destination = "$1"},
         {.sources = {R"(^model\.(.+)$)"}, .destination = "$1"},
-        // The head is narrowed to the tokenizer vocabulary in set_checkpoint.
-        {.sources = {R"(^lm_head\.weight$)"}, .destination = "head_source"},
         {.sources = {R"(^layers\.(\d+)\.linear_attn\.in_proj_qkv\.weight$)", "layers.$1.linear_attn.in_proj_z.weight",
                      "layers.$1.linear_attn.in_proj_b.weight", "layers.$1.linear_attn.in_proj_a.weight"},
          .destination = "layers.$1.linear_attn.in_proj.weight"},
@@ -162,28 +160,33 @@ auto Qwen3_5Impl::load_checkpoint(const checkpoint::Weights& weights,
         if ((bits != 0 && bits != 4 && bits != 8) || quantization.group_size <= 0)
             throw ops::Failure(
                 {ErrorCode::INVALID_ARGUMENT, "weight bits must be 0, 4 or 8 and group size must be positive"});
-        StateDict extras;
-        auto state = require(prepare_checkpoint(weights, &extras));
-        Tensor head;
-        for (auto& [name, value] : extras) {
-            if (name != "head_source")
-                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "unknown Qwen3.5 checkpoint parameter: " + name});
-            head = std::move(value);
+        const auto center_norms = [](StateDict& state) {
+            for (auto& [name, value] : state)
+                if (zero_centered_norm(name)) value = centered_norm_weight(std::move(value), name);
+        };
+        clear_packed_linears();
+        const auto exported = require(exported_format(weights, quantization));
+        if (exported || quantization.format) {
+            auto context = std::make_unique<ops::Context>(device(), true, std::nullopt, parameter_dtype_);
+            auto state = require(load_packed_linears(*context, weights, exported ? *exported : *quantization.format,
+                                                     quantization.group_size));
+            center_norms(state);
+            require(set_state(state, false));
+            context_ = std::move(context);
+            return {};
         }
-        if (!head.defined()) {
-            const auto found = state.find("embed_tokens.weight");
-            if (found == state.end())
-                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Qwen3.5 checkpoint has no token embeddings"});
-            head = found->second;
-        }
+        auto state = require(prepare_checkpoint(weights));
+        // Tied checkpoints have no separate head; either way it is narrowed to the tokenizer vocabulary.
+        auto found_head = state.find("lm_head.weight");
+        if (found_head == state.end()) found_head = state.find("embed_tokens.weight");
+        if (found_head == state.end())
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Qwen3.5 checkpoint has no token embeddings"});
+        const auto head = found_head->second;
         if (head.dimensions() != 2 || head.size(0) < static_cast<std::size_t>(vocabulary_size()) ||
             head.size(1) != static_cast<std::size_t>(hidden_size()) || head.dtype() != parameter_dtype_)
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "Qwen3.5 output head does not match the model"});
         state.insert_or_assign("lm_head.weight", require(head.narrow(0, 0, vocabulary_size())));
-        for (auto& [name, value] : state) {
-            if (!zero_centered_norm(name)) continue;
-            value = centered_norm_weight(std::move(value), name);
-        }
+        center_norms(state);
         // Accelerators pack projections straight from the host checkpoint so their full-precision copies never
         // occupy device memory; prefill then runs the packed kernels too.
         const bool device_packing = bits && !device().profile().host;

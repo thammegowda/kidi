@@ -90,16 +90,6 @@ TokenEmbeddingImpl::TokenEmbeddingImpl(std::int32_t vocabulary, std::int32_t wid
                            storage);
 }
 auto TokenEmbeddingImpl::external() const -> bool { return tensor::is_external(weight_); }
-auto TokenEmbeddingImpl::set_packed_weights(Tensor values, Tensor scales, std::int32_t bits) -> void {
-    if ((bits != 2 && bits != 4 && bits != 8) || !values.defined() || values.dimensions() != 2 ||
-        values.dtype() != tensor::DType::U8 || values.size(1) != static_cast<std::size_t>(width_) / (8 / bits) ||
-        !scales.defined() || scales.dimensions() != 2 || scales.dtype() != tensor::DType::F32 ||
-        scales.size(0) != values.size(0) || scales.size(1) != 1 || values.device() != scales.device())
-        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid packed token embedding weights"});
-    weight_ = std::move(values);
-    quantization_scale_ = std::move(scales);
-    packed_bits_ = bits;
-}
 auto TokenEmbeddingImpl::forward(ops::Context& context, std::span<const std::int32_t> tokens) const -> Tensor {
     if (!weight_.defined() || tokens.empty())
         throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "uninitialized embedding or empty tokens"});

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -66,8 +67,8 @@ public:
 
     /// Loads an external checkpoint into this model.
     virtual auto set_checkpoint(const checkpoint::Weights& weights) -> Result<void>;
-    /// Checkpoint names of linear weights eligible for quantized export; models can specialize the selection.
-    virtual auto quantization_targets(const checkpoint::Weights& weights) -> Result<std::vector<std::string>>;
+    /// Checkpoint names of the linear weights that `kidi export` quantizes, derived from `state_mapping_specs`.
+    auto quantization_targets(const checkpoint::Weights& weights) -> Result<std::vector<std::string>>;
     virtual auto supports_weight_format(ops::WeightFormat) const noexcept -> bool { return false; }
 
     virtual auto preparation_ns() const noexcept -> std::uint64_t { return 0; }
@@ -77,10 +78,23 @@ protected:
     /// Concrete helper: applies `state_mapping_specs()`, matches against `parameter_specs()`
     /// (routing unmatched keys into `extras` when non-null), and normalizes I8->U8 and F16/BF16->F32.
     auto prepare_checkpoint(const checkpoint::Weights& weights, StateDict* extras = nullptr) const -> Result<StateDict>;
-};
 
-/// Resolves a canonical linear module to the original checkpoint weight names, including fused QKV and gate/up.
-auto linear_weight_sources(std::string_view name, const checkpoint::Weights& weights) -> std::vector<std::string>;
+    /// Weight format of an exported checkpoint, or nothing at full precision. Fails when `quantization` asks for
+    /// another.
+    auto exported_format(const checkpoint::Weights& weights, const RuntimeQuantization& quantization)
+        -> Result<std::optional<ops::WeightFormat>>;
+    /// Streams every linear layer in from an exported checkpoint, or packs a full-precision one, as `format`.
+    /// Returns the remaining parameters, mapped and complete, for the model to adjust and pass to `set_state`.
+    /// An `lm_head` missing from the checkpoint is tied to `embed_tokens`; its padded vocabulary rows are dropped.
+    auto load_packed_linears(ops::Context& context, const checkpoint::Weights& weights, ops::WeightFormat format,
+                             std::int32_t group_size) -> Result<StateDict>;
+    /// Returns linear layers to full-precision storage before a checkpoint is reloaded.
+    auto clear_packed_linears() -> void;
+
+private:
+    /// Checkpoint sources of each linear layer's fused weight, by module name.
+    auto linear_sources(const checkpoint::Weights& weights) -> std::map<std::string, std::vector<std::string>>;
+};
 
 /// Modality-agnostic soft-token span (from a VisionModel or AudioEncoder) spliced at `position` during prefill.
 struct EmbeddingSpan {

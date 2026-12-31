@@ -3,8 +3,9 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
-#include <initializer_list>
 #include <memory>
+#include <numeric>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -132,51 +133,124 @@ auto Model::map_checkpoint(const checkpoint::Weights& weights) const -> Result<c
     return weights.mapped(specs);
 }
 
-auto linear_weight_sources(std::string_view name, const checkpoint::Weights& weights) -> std::vector<std::string> {
-    const auto resolve = [&](std::string_view candidate) -> std::string {
-        for (const auto prefix : {"", "model.", "model.language_model."}) {
-            const auto full = std::string(prefix) + std::string(candidate);
-            if (weights.contains(full) || checkpoint::is_packed_weight(weights, full)) return full;
-        }
-        return {};
-    };
-    const auto split = name.find_last_of('.');
-    const auto parent = split == std::string_view::npos ? std::string{} : std::string(name.substr(0, split + 1));
-    const auto leaf = split == std::string_view::npos ? name : name.substr(split + 1);
-    const auto component = [&](std::string_view projection, std::string_view submodule = "self_attn.") {
-        auto found = resolve(parent + std::string(projection) + ".weight");
-        if (found.empty() && !parent.ends_with(submodule) && (submodule == "mlp." || !parent.ends_with("mlp.")))
-            found = resolve(parent + std::string(submodule) + std::string(projection) + ".weight");
-        return found;
-    };
-    const auto components = [&](std::initializer_list<std::string_view> projections,
-                                std::string_view submodule = "self_attn.") -> std::vector<std::string> {
-        std::vector<std::string> sources;
-        for (const auto projection : projections) {
-            auto found = component(projection, submodule);
-            if (found.empty()) return {};
-            sources.push_back(std::move(found));
-        }
-        return sources;
-    };
-    if (leaf == "qkv_proj") return components({"q_proj", "k_proj", "v_proj"});
-    if (leaf == "gate_up_proj") return components({"gate_proj", "up_proj"}, "mlp.");
-    auto found = resolve(std::string(name) + ".weight");
-    if (found.empty() && (leaf == "gate_proj" || leaf == "o_proj")) found = component(leaf);
-    return found.empty() ? std::vector<std::string>{} : std::vector<std::string>{std::move(found)};
+auto Model::linear_sources(const checkpoint::Weights& weights) -> std::map<std::string, std::vector<std::string>> {
+    const auto names = checkpoint::logical_weight_names(weights);
+    auto traced = checkpoint::trace_state_mappings(names, state_mapping_specs());
+    std::map<std::string, std::vector<std::string>> sources;
+    visit_modules([&](const std::string& name, core::Module& module) {
+        if (!dynamic_cast<layers::LinearImpl*>(&module)) return;
+        if (const auto found = traced.find(name + ".weight"); found != traced.end() && !found->second.empty())
+            sources.emplace(name, std::move(found->second));
+    });
+    return sources;
 }
 
 auto Model::quantization_targets(const checkpoint::Weights& weights) -> Result<std::vector<std::string>> {
-    std::vector<std::string> targets;
-    visit_modules([&](const std::string& name, core::Module& module) {
-        if (!dynamic_cast<layers::LinearImpl*>(&module)) return;
-        auto sources = linear_weight_sources(name, weights);
-        for (auto& source : sources)
-            if (!std::ranges::contains(targets, source)) targets.push_back(std::move(source));
+    try {
+        std::set<std::string> targets;
+        for (const auto& [name, sources] : linear_sources(weights)) targets.insert(sources.begin(), sources.end());
+        if (targets.empty())
+            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "model has no checkpoint linear weights to quantize"});
+        return std::vector<std::string>(targets.begin(), targets.end());
+    } catch (const std::exception& error) {
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, error.what()});
+    }
+}
+
+auto Model::exported_format(const checkpoint::Weights& weights, const RuntimeQuantization& quantization)
+    -> Result<std::optional<ops::WeightFormat>> {
+    std::optional<ops::WeightFormat> format;
+    for (const auto& name : checkpoint::logical_weight_names(weights)) {
+        if (!checkpoint::is_packed_weight(weights, name)) continue;
+        const auto found = checkpoint::packed_weight_format(weights, name);
+        if (!found || (format && *format != *found))
+            return std::unexpected(Error{ErrorCode::UNSUPPORTED, "unsupported packed checkpoint format: " + name});
+        format = found;
+    }
+    if (!format) return format;
+    const auto bits = *format == ops::WeightFormat::Q8 ? 8 : 4;
+    if ((quantization.format && *quantization.format != *format) ||
+        (quantization.weight_bits && quantization.weight_bits != bits))
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "checkpoint is already quantized to " +
+                                                                      std::string(ops::to_string(*format)) +
+                                                                      "; load it with checkpoint precision"});
+    return format;
+}
+
+auto Model::load_packed_linears(ops::Context& context, const checkpoint::Weights& weights, ops::WeightFormat format,
+                                std::int32_t group_size) -> Result<StateDict> {
+    try {
+        constexpr std::string_view head = "lm_head", embedding = "embed_tokens.weight";
+        const auto specs = parameter_specs();
+        const auto linears = linear_sources(weights);
+        std::vector<std::string> stored;
+        for (const auto& [name, sources] : linears)
+            for (const auto& source : sources)
+                for (auto& part : checkpoint::weight_storage_names(source)) stored.push_back(std::move(part));
+        auto state = ops::require(prepare_checkpoint(weights.without(stored)));
+
+        const auto rows_of = [&](const std::string& source) {
+            return checkpoint::is_packed_weight(weights, source)
+                       ? ops::require(checkpoint::packed_weight_shape(weights, source)).front()
+                       : static_cast<std::int64_t>(ops::require(weights.tensor(source)).size(0));
+        };
+        std::set<std::string> loaded;
+        visit_modules([&](const std::string& name, core::Module& module) {
+            auto* linear = dynamic_cast<layers::LinearImpl*>(&module);
+            if (!linear) return;
+            const auto weight = name + ".weight";
+            const auto slot = specs.find(weight);
+            if (slot == specs.end()) return;
+            auto found = linears.find(name);
+            std::vector<std::string> sources;
+            if (found != linears.end()) {
+                sources = found->second;
+            } else if (name == head) {
+                const auto names = checkpoint::logical_weight_names(weights);
+                const auto traced = checkpoint::trace_state_mappings(names, state_mapping_specs());
+                if (const auto tied = traced.find(std::string(embedding)); tied != traced.end()) sources = tied->second;
+            }
+            if (sources.empty()) return;
+            const auto rows = slot->second.shape[0], width = slot->second.shape[1];
+            const auto available = name == head && sources.size() == 1 ? std::max(rows, rows_of(sources[0])) : rows;
+            const auto trim = [&](tensor::Tensor& value) {
+                if (value.defined() && available != rows) value = ops::require(value.narrow(0, 0, rows));
+            };
+            if (format == ops::WeightFormat::NVFP4) {
+                auto blocks = ops::require(checkpoint::load_block_scaled_linear(context, weights, sources));
+                if (available != rows) {
+                    trim(blocks.front().values);
+                    trim(blocks.front().scales);
+                }
+                linear->set_block_scaled_weights(std::move(blocks));
+            } else {
+                auto packed = ops::require(
+                    checkpoint::load_packed_linear(context, weights, sources, available, width, format,
+                                                   std::gcd(group_size, static_cast<std::int32_t>(width))));
+                for (auto* value : {&packed.values, &packed.scales, &packed.zeros}) trim(*value);
+                linear->set_packed_weights(std::move(packed.values), std::move(packed.scales), packed.bits,
+                                           packed.group_size, std::move(packed.zeros));
+            }
+            loaded.insert(weight);
+        });
+        for (const auto& [name, spec] : specs)
+            if (spec.alias.empty() && !loaded.contains(name) && !state.contains(name))
+                throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "missing parameter: " + name});
+        return state;
+    } catch (const ops::Failure& error) {
+        return std::unexpected(error.error());
+    } catch (const std::exception& error) {
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, error.what()});
+    }
+}
+
+auto Model::clear_packed_linears() -> void {
+    visit_modules([](const std::string&, core::Module& module) {
+        if (auto* linear = dynamic_cast<layers::LinearImpl*>(&module)) {
+            linear->clear_block_scaled_weights();
+            linear->clear_packed_weights();
+        }
     });
-    if (targets.empty())
-        return std::unexpected(Error{ErrorCode::UNSUPPORTED, "model has no checkpoint linear weights to quantize"});
-    return targets;
 }
 
 auto Model::prepare_checkpoint(const checkpoint::Weights& weights, StateDict* extras) const -> Result<StateDict> {

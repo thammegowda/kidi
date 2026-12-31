@@ -38,10 +38,16 @@ auto base_name(std::string_view weight) -> std::string {
 
 auto packed_shape(const Weights& weights, const std::string& base) -> std::vector<std::int64_t>;
 
+// NVFP4 packages carry no `weight_shape`; two values share a byte.
+auto packed_nvfp4(const Weights& weights, const std::string& base) -> bool {
+    return weights.contains(base + ".weight_packed") &&
+           require(weights.tensor(base + ".weight_packed")).dtype() == DType::U8;
+}
+
 auto packed_format(const Weights& weights, const std::string& base) -> std::optional<ops::WeightFormat> {
     if (!weights.contains(base + ".weight_packed")) return std::nullopt;
+    if (packed_nvfp4(weights, base)) return ops::WeightFormat::NVFP4;
     const auto packed = require(weights.tensor(base + ".weight_packed"));
-    if (packed.dtype() == DType::U8) return ops::WeightFormat::NVFP4;
     if (packed.dtype() == DType::I32) {
         if (weights.contains(base + ".weight_zero_point")) return ops::WeightFormat::Q4_ASYM;
         if (!weights.contains(base + ".weight_shape")) return std::nullopt;
@@ -54,6 +60,12 @@ auto packed_format(const Weights& weights, const std::string& base) -> std::opti
 }
 
 auto packed_shape(const Weights& weights, const std::string& base) -> std::vector<std::int64_t> {
+    if (packed_nvfp4(weights, base)) {
+        const auto packed = require(weights.tensor(base + ".weight_packed"));
+        if (packed.dimensions() != 2)
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid NVFP4 checkpoint tensors: " + base});
+        return {static_cast<std::int64_t>(packed.size(0)), static_cast<std::int64_t>(packed.size(1) * 2)};
+    }
     auto shape = require(weights.tensor(base + ".weight_shape"));
     if (shape.dtype() != DType::I64 || shape.numel() != 2)
         throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid packed weight shape: " + base});
@@ -292,13 +304,23 @@ auto is_packed_weight(const Weights& weights, std::string_view weight) -> bool {
     return weight.ends_with(".weight") && weights.contains(base_name(weight) + ".weight_packed");
 }
 
-auto resolve_weight_name(const Weights& weights, std::string_view weight) -> Result<std::string> {
-    if (weights.contains(weight) || is_packed_weight(weights, weight)) return std::string(weight);
-    if (weight.starts_with("model.language_model.")) {
-        const auto legacy = "model." + std::string(weight.substr(std::string_view("model.language_model.").size()));
-        if (weights.contains(legacy) || is_packed_weight(weights, legacy)) return legacy;
+auto weight_storage_names(std::string_view weight) -> std::vector<std::string> {
+    std::vector<std::string> names{std::string(weight)};
+    if (weight.ends_with(".weight"))
+        for (const auto suffix : PACKED_SUFFIXES) names.push_back(base_name(weight) + std::string(suffix));
+    return names;
+}
+
+auto logical_weight_names(const Weights& weights) -> std::vector<std::string> {
+    const auto stored = weights.names();
+    std::set<std::string> names(stored.begin(), stored.end());
+    for (const auto& name : stored) {
+        if (!name.ends_with(PACKED_SUFFIXES.front())) continue;
+        const auto weight = name.substr(0, name.size() - PACKED_SUFFIXES.front().size()) + ".weight";
+        for (const auto& part : weight_storage_names(weight)) names.erase(part);
+        names.insert(weight);
     }
-    return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "missing checkpoint tensor: " + std::string(weight)});
+    return {names.begin(), names.end()};
 }
 
 auto packed_weight_format(const Weights& weights, std::string_view weight) -> std::optional<ops::WeightFormat> {
@@ -431,8 +453,7 @@ auto load_packed_linear(ops::Context& context, const Weights& weights, std::span
         auto zeros = q8 ? Tensor{} : require(Tensor::empty({rows, groups}, DType::F32, context.device()));
         constexpr std::int64_t chunk = 4096;
         std::int64_t offset = 0;
-        for (const auto& source : sources) {
-            const auto name = require(resolve_weight_name(weights, source));
+        for (const auto& name : sources) {
             const bool packed = is_packed_weight(weights, name);
             auto raw = packed ? Tensor{} : require(weights.tensor(name));
             if (!packed && raw.dimensions() != 2)
@@ -472,8 +493,7 @@ auto load_block_scaled_linear(ops::Context& context, const Weights& weights, std
     -> Result<std::vector<ops::BlockScaledWeight>> {
     try {
         std::vector<ops::BlockScaledWeight> result;
-        for (const auto& source : sources) {
-            const auto name = require(resolve_weight_name(weights, source));
+        for (const auto& name : sources) {
             if (is_packed_weight(weights, name)) {
                 result.push_back(require(nvfp4_weight(weights, name, context.device())));
                 continue;

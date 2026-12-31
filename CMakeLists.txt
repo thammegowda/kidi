@@ -135,8 +135,6 @@ add_library(kidi
     kidi/model/inkling2.cpp
     kidi/model/kokoro.cpp
     kidi/model/model.cpp
-    kidi/model/muse_glimmer.cpp
-    kidi/model/muse_glimmer_vision.cpp
     kidi/model/omnivoice.cpp
     kidi/model/inkling2_mtp.cpp
     kidi/model/qwen3.cpp
@@ -169,7 +167,6 @@ add_library(kidi
     kidi/text/tool/inkling.cpp
     kidi/text/tool/chatml.cpp
     kidi/text/tool/gemma.cpp
-    kidi/text/tool/muse.cpp
 )
 add_library(kidi::kidi ALIAS kidi)
 

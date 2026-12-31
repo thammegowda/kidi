@@ -92,7 +92,7 @@ auto parse(std::string_view text, std::size_t position, std::string_view marker,
 } // namespace
 
 auto chatml_format() -> const Format& {
-    static const Format format{"chatml", markers, {}, nullptr, parse};
+    static const Format format{"chatml", markers, {}, parse};
     return format;
 }
 

@@ -86,8 +86,8 @@ def load_wmt25_items() -> list[dict[str, Any]]:
 def cmd_prepare_prompts(args: argparse.Namespace) -> int:
     from tokenizers import Tokenizer
 
-    if args.limit_per_direction < 0 or (args.muse and args.inkling2):
-        raise ValueError("limit must be nonnegative and Muse/Inkling modes are mutually exclusive")
+    if args.limit_per_direction < 0:
+        raise ValueError("limit must be nonnegative")
     tok_path = args.model_dir / "tokenizer.json"
     tok = Tokenizer.from_file(str(tok_path))
     items = load_wmt25_items()
@@ -123,8 +123,6 @@ def cmd_prepare_prompts(args: argparse.Namespace) -> int:
             }
             if args.inkling2:
                 req["template_args"] = {"reasoning_effort": "none"}
-            if args.muse:
-                req["template_args"] = {"reasoning_effort": "low", "assistant_prefix": " to=user<|message|>"}
             f.write(json.dumps(req, ensure_ascii=False) + "\n")
 
     meta_path = args.out.with_suffix(".meta.json")
@@ -473,7 +471,6 @@ def main() -> int:
     p_prep.add_argument("--model-dir", type=pathlib.Path, required=True)
     p_prep.add_argument("--out", type=pathlib.Path, required=True)
     p_prep.add_argument("--inkling2", action="store_true")
-    p_prep.add_argument("--muse", action="store_true")
     p_prep.add_argument("--limit-per-direction", type=int, default=0)
 
     p_gen = sub.add_parser("generate")

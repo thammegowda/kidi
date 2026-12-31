@@ -91,7 +91,7 @@ auto parse(std::string_view text, std::size_t position, std::string_view marker,
 } // namespace
 
 auto inkling_format() -> const Format& {
-    static const Format format{"inkling", markers, "<|message_model|>", nullptr, parse};
+    static const Format format{"inkling", markers, "<|message_model|>", parse};
     return format;
 }
 

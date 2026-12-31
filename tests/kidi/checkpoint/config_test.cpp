@@ -128,9 +128,7 @@ TEST_F(ConfigTest, VisionTokenizerMarkersComeFromPackageMetadata) {
          {std::tuple{"gemma4", "<|image|>", "<|image>", "<image|>"},
           std::tuple{"gemma4_text", "<|image|>", "<|image>", "<image|>"},
           std::tuple{"inkling2_loop", "<|unused_200054|>", "", ""}, std::tuple{"qwen3_5", "<|image_pad|>", "", ""},
-          std::tuple{"qwen3_5_text", "<|image_pad|>", "", ""},
-          std::tuple{"muse_glimmer", "<|patch|>", "<|image_start|>", "<|image_end|>"},
-          std::tuple{"muse_glimmer_text", "<|patch|>", "<|image_start|>", "<|image_end|>"}}) {
+          std::tuple{"qwen3_5_text", "<|image_pad|>", "", ""}}) {
         YAML::Node config;
         config["model_type"] = type;
         config["vision_config"]["hidden_size"] = 16;
@@ -158,8 +156,7 @@ TEST_F(ConfigTest, VisionTokenizerMarkersComeFromPackageMetadata) {
 
 TEST_F(ConfigTest, TextAliasesShareCanonicalPackageAndModelLayouts) {
     write_hub_files(true);
-    for (const auto& [canonical, alias] : {std::pair{"gemma4", "gemma4_text"}, std::pair{"qwen3_5", "qwen3_5_text"},
-                                           std::pair{"muse_glimmer", "muse_glimmer_text"}}) {
+    for (const auto& [canonical, alias] : {std::pair{"gemma4", "gemma4_text"}, std::pair{"qwen3_5", "qwen3_5_text"}}) {
         SCOPED_TRACE(alias);
         YAML::Node canonical_document;
         canonical_document["model_type"] = canonical;
@@ -179,10 +176,6 @@ TEST_F(ConfigTest, TextAliasesShareCanonicalPackageAndModelLayouts) {
             } else {
                 document["text_config"] = model;
             }
-            if (std::string_view(canonical) == "muse_glimmer") {
-                document["vision_config"]["hidden_size"] = 8;
-                document["out_hidden_size"] = 32;
-            }
             const auto alias_files = kidi::checkpoint::hub_files(document, true);
             ASSERT_TRUE(alias_files) << alias_files.error().message;
             EXPECT_EQ(*alias_files, *canonical_files);
@@ -192,10 +185,6 @@ TEST_F(ConfigTest, TextAliasesShareCanonicalPackageAndModelLayouts) {
             EXPECT_EQ((*loaded)["model"]["type"].as<std::string>(), canonical);
             EXPECT_EQ((*loaded)["model"]["model_type"].as<std::string>(), alias);
             EXPECT_EQ((*loaded)["model"]["hidden_size"].as<int>(), 16);
-            if (std::string_view(canonical) == "muse_glimmer") {
-                EXPECT_EQ((*loaded)["vision"]["text_hidden_size"].as<int>(), 16);
-                EXPECT_EQ((*loaded)["vision"]["out_hidden_size"].as<int>(), 32);
-            }
         }
     }
 }

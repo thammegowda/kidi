@@ -21,8 +21,6 @@ struct Format {
     std::span<const std::string_view> markers;
     /// A marker that requires parsing the entire response (e.g. Inkling message blocks).
     std::string_view whole_marker;
-    /// Optional dialect header normalization before the core scans markers.
-    auto (*normalize)(std::string_view text, bool complete) -> std::optional<std::string> = nullptr;
     /// Null means the marker is literal in this context; incomplete calls may consume the remainder.
     auto (*parse)(std::string_view text, std::size_t position, std::string_view marker,
                   bool complete) -> std::optional<Fragment>;
@@ -39,6 +37,5 @@ auto tagged_call(std::string_view text, std::size_t position, std::string_view o
 auto inkling_format() -> const Format&;
 auto chatml_format() -> const Format&;
 auto gemma_format() -> const Format&;
-auto muse_format() -> const Format&;
 
 } // namespace kidi::text::tool

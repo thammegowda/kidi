@@ -1999,4 +1999,71 @@ TEST_F(CudaOpsTest, SelectedDevices) {
     EXPECT_FALSE(tensor::Tensor::empty({1}, tensor::DType::F32, tensor::Device::cuda(kidi::cuda::device_count())))
         << "allocation on an out-of-range CUDA device succeeded";
 }
+
+auto check_int8_attention_head128(std::int64_t keys, std::int64_t key_start, std::int64_t window) -> void {
+    using namespace kidi;
+    using ops::require;
+    using tensor::Tensor;
+    const auto device = tensor::Device::cuda();
+    constexpr std::int64_t heads = 32, key_heads = 2, width = 128;
+    const auto make = [&](std::int64_t rows, std::int64_t columns, float phase) {
+        std::vector<float> data(static_cast<std::size_t>(rows * columns));
+        for (std::size_t index = 0; index < data.size(); ++index)
+            data[index] = std::sin(static_cast<float>(index) * 0.13F + phase);
+        return require(Tensor::from_host({1, rows, columns}, std::span<const float>(data), device));
+    };
+    ops::Context context(device, false, std::nullopt, tensor::DType::BF16);
+    ops::Context cpu(tensor::Device::cpu(), false, std::nullopt, tensor::DType::F32);
+    auto key = context.cast(make(keys, key_heads * width, 0.2F), tensor::DType::BF16);
+    auto value = context.cast(make(keys, key_heads * width, 0.7F), tensor::DType::BF16);
+    auto key_i8 = require(Tensor::zeros({1, keys, key_heads * width}, tensor::DType::I8, device));
+    auto value_i8 = require(Tensor::zeros({1, keys, key_heads * width}, tensor::DType::I8, device));
+    auto key_scales = require(Tensor::zeros({keys, key_heads * width / 32}, tensor::DType::F32, device));
+    auto value_scales = require(Tensor::zeros({keys, key_heads * width / 32}, tensor::DType::F32, device));
+    std::vector<std::int32_t> positions(static_cast<std::size_t>(keys));
+    for (std::size_t index = 0; index < positions.size(); ++index) positions[index] = static_cast<std::int32_t>(index);
+    auto all_positions = require(Tensor::from_host({keys}, std::span<const std::int32_t>(positions), device));
+    context.quantize_cache_(key_i8, key_scales, require(key.reshape({keys, key_heads, width})), all_positions);
+    context.quantize_cache_(value_i8, value_scales, require(value.reshape({keys, key_heads, width})), all_positions);
+    const ops::BlockwiseQuantization key_quant{.block_size = 32, .dynamic_scales = key_scales};
+    const ops::BlockwiseQuantization value_quant{.block_size = 32, .dynamic_scales = value_scales};
+    const auto host_values = [](const Tensor& value) {
+        const auto host = require(value.to(tensor::Device::cpu()));
+        const auto data = require(host.data<float>());
+        return std::vector<float>(data.begin(), data.end());
+    };
+    for (const auto queries : {8, 1}) {
+        auto query = context.cast(make(queries, heads * width, 1.1F), tensor::DType::BF16);
+        std::vector<std::int32_t> current(static_cast<std::size_t>(queries));
+        for (std::size_t index = 0; index < current.size(); ++index)
+            current[index] = static_cast<std::int32_t>(keys - queries + index);
+        auto pos = require(Tensor::from_host({1, 1, queries, 1}, std::span<const std::int32_t>(current), device));
+        const auto reference = context.grouped_query_attention_causal(query, key, value, heads, key_heads, pos, window,
+                                                                      1.F / std::sqrt(float(width)), key_start);
+        const auto actual =
+            context.grouped_query_attention_causal(query, key_i8, value_i8, heads, key_heads, pos, window,
+                                                   1.F / std::sqrt(float(width)), key_start, key_quant, value_quant);
+        const auto actual_values = host_values(context.cast(actual, tensor::DType::F32));
+        const auto reference_values = host_values(context.cast(reference, tensor::DType::F32));
+        const auto cpu_reference = cpu.grouped_query_attention_causal(
+            cpu.cast(require(query.to(tensor::Device::cpu())), tensor::DType::F32),
+            cpu.cast(require(key.to(tensor::Device::cpu())), tensor::DType::F32),
+            cpu.cast(require(value.to(tensor::Device::cpu())), tensor::DType::F32), heads, key_heads,
+            require(pos.to(tensor::Device::cpu())), window, 1.F / std::sqrt(float(width)), key_start);
+        const auto cpu_values = host_values(cpu.cast(cpu_reference, tensor::DType::F32));
+        ASSERT_EQ(actual_values.size(), reference_values.size());
+        float largest = 0;
+        for (std::size_t index = 0; index < actual_values.size(); ++index)
+            largest = std::max(largest, std::abs(actual_values[index] - reference_values[index]));
+        EXPECT_LT(largest, 0.02F) << "queries=" << queries << " first=" << actual_values[0] << "/"
+                                  << reference_values[0] << " cpu=" << cpu_values[0];
+    }
+}
+
+TEST_F(CudaOpsTest, Int8AttentionFlashHead128) { check_int8_attention_head128(600, 0, 4); }
+
+TEST_F(CudaOpsTest, Int8AttentionDecodeHead128) {
+    check_int8_attention_head128(1536, 0, 0);
+    check_int8_attention_head128(1536, 256, 512);
+}
 } // namespace
