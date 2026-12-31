@@ -1731,11 +1731,12 @@ auto Context::relative_attention(const Tensor& query, const Tensor& key, const T
     if (device().kind == tensor::DeviceKind::CPU) {
         if (query.dimensions() != 2 || key.dimensions() != 2 || !std::ranges::equal(value.shape(), key.shape()) ||
             relative.dimensions() != 3 || sink.dimensions() != 2 || !std::ranges::equal(gate.shape(), query.shape()) ||
-            shape.heads <= 0 || shape.key_heads <= 0 || shape.heads % shape.key_heads || shape.start < 0 ||
-            shape.window < 0 || shape.extent < 0 || query.size(1) % shape.heads || relative.size(0) != query.size(0) ||
+            shape.heads <= 0 || shape.key_heads <= 0 || shape.heads % shape.key_heads || shape.window < 0 ||
+            shape.extent < 0 || query.size(1) % shape.heads || relative.size(0) != query.size(0) ||
             relative.size(1) != shape.heads || relative.size(2) != shape.extent || sink.size(0) != query.size(0) ||
             sink.size(1) != shape.heads || key.size(1) != query.size(1) / shape.heads * shape.key_heads ||
-            shape.start + query.size(0) > key.size(0))
+            (!positions.defined() && (shape.start < 0 || shape.start > static_cast<std::int64_t>(key.size(0)) -
+                                                                           static_cast<std::int64_t>(query.size(0)))))
             throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid relative attention shapes"});
         const auto queries = cpu_floats(*this, query), offsets = cpu_floats(*this, relative);
         const auto sinks = cpu_floats(*this, sink), gates = cpu_floats(*this, gate);

@@ -77,3 +77,9 @@ threshold produce a nonzero exit code and leave the output file for inspection.
 To tighten the check, run `make test-all MIN_CHRF=100`. Inspect any output differences
 before deliberately updating the expected file or pinned model revision. Neither
 setup nor regression execution overwrites the expected output.
+
+## Hub checkpoint fixture
+
+`hub/tiny-f32-2x2/model.safetensors` is an 88-byte F32 checkpoint containing `weight = [[1, 2], [3, 4]]`.
+The Hub cache test copies it into a temporary cache; it does not access the network.
+Regenerate it with `python3 tests/data/hub/tiny-f32-2x2/generate.py`.

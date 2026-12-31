@@ -286,10 +286,10 @@ public:
     auto snake(const Tensor& input, const Tensor& alpha) -> Tensor;
 
     /// Specialized operations with CPU and CUDA implementations.
-    /// Positions are `start + row` unless a device I32 [tokens] `positions` tensor supplies them. A positive
-    /// `log_floor` multiplies each query's logits by 1 + log_alpha * log(max(1, (position + 1) / log_floor)).
-    /// On CUDA and Metal, `ring_mode` windowed attention with positions reads key `p` from cache row `p % rows`.
-    /// Batched CUDA decode passes U64 [tokens] tables of per-request cache pointers with `cache_rows` rows each.
+    /// Positions are `start + row` unless a device I32 [tokens] `positions` tensor supplies them; then `start` is
+    /// ignored. A positive `log_floor` multiplies each query's logits by 1 + log_alpha * log(max(1, (position + 1) /
+    /// log_floor)). On CUDA and Metal, `ring_mode` windowed attention with positions reads key `p` from cache row `p %
+    /// rows`. Batched CUDA decode passes U64 [tokens] tables of per-request cache pointers with `cache_rows` rows each.
     struct RelativeAttention {
         std::int64_t heads, key_heads, start, window, extent;
         float log_alpha = 0, log_floor = 0;
