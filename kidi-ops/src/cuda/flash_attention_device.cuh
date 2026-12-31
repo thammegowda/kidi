@@ -17,9 +17,10 @@ __device__ __forceinline__ void* resolve_mut(const FlashView& v) {
     return v.binding ? static_cast<unsigned char*>(*v.binding) + v.binding_offset : const_cast<void*>(v.data);
 }
 
-/// Cache row holding key `key`: the key itself for linear caches, or its ring slot.
+/// Maps a logical key index to its physical cache row for every dtype.
 __device__ __forceinline__ std::int64_t key_row(const FlashAttentionArgs& args, int key) {
-    return args.ring_rows ? key % args.ring_rows : key;
+    const auto position = args.key_offset + key;
+    return args.ring_rows ? position % args.ring_rows : position;
 }
 
 /// Writes eight columns of an INT8 cache row to shared memory as BF16. Rows hold `width` INT8 values, and `scales`

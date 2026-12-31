@@ -1,7 +1,7 @@
 #include "kidi/tensor/web_gpu.h"
 #include "kidi/ops/context.h"
-#include "kidi/model/gemma4.h"
-#include "kidi/model/gemma4_vision.h"
+#include "kidi/model/gemma4/model.h"
+#include "kidi/model/gemma4/vision.h"
 #include "kidi/checkpoint/config.h"
 #include "kidi/text/tokenizer.h"
 #include <emscripten.h>
@@ -429,7 +429,7 @@ rope_parameters: {rope_theta: 10000}
             const auto tokens = ops::require(token_storage.data<std::int32_t>());
             const auto expected = ops::require(reference.tensor("logits"));
             const ModuleScope scope(tensor::DType::F32, false, tensor::Device::web_gpu());
-            auto model = ops::require(model::Gemma4Impl::create(config));
+            auto model = ops::require(model::create<model::Gemma4Impl>(config));
             ops::require(model->set_checkpoint(weights));
             auto state = ops::require(model->create_state(8));
             compare(expected, ops::require(model->forward(tokens, *state, true)), 2e-4F);
@@ -462,7 +462,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE auto kidi_gpu_diagnose() -> int {
         auto tokens = ops::require(tokenizer.encode(ops::require(tokenizer.format_chat(messages))));
         const auto dtype = ops::require(weights.tensor("model.language_model.norm.weight")).dtype();
         const ModuleScope scope(dtype, false, tensor::Device::cpu());
-        auto model = ops::require(model::Gemma4Impl::create(config["model"]));
+        auto model = ops::require(model::create<model::Gemma4Impl>(config["model"]));
         ops::require(model->set_checkpoint(weights));
         const auto state = model->state_dict();
         ops::Context cpu, gpu(tensor::Device::web_gpu());

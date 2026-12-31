@@ -2,6 +2,7 @@
 
 #include <array>
 #include <optional>
+#include <span>
 #include <string_view>
 
 #include "kidi/core/module.h"
@@ -76,15 +77,20 @@ private:
 KIDI_MODULE(VisionAttention);
 
 /// Bidirectional ViT self-attention: fused `qkv` projection, half-split rotary on queries and keys, and an output
-/// `proj`. `segments` splits the sequence into equal attention segments (frames or images).
+/// `proj`. Equal segments cover frames/images; explicit boundaries also support uneven spatial windows.
 class VisionAttentionImpl : public Module {
 public:
     VisionAttentionImpl(std::int32_t hidden, std::int32_t heads);
     /// `input` is [1, length, hidden]; `cosine`/`sine` are [1, length, 1, head_width / 2].
     auto forward(ops::Context&, const Tensor& input, const Tensor& cosine, const Tensor& sine,
                  std::int64_t segments = 1) const -> Tensor;
+    /// Boundaries start at 0 and end at `length`; each interval attends only to itself.
+    auto forward_segments(ops::Context&, const Tensor& input, const Tensor& cosine, const Tensor& sine,
+                          std::span<const std::int64_t> boundaries) const -> Tensor;
 
 private:
+    auto run(ops::Context&, const Tensor& input, const Tensor& cosine, const Tensor& sine,
+             std::span<const std::int64_t> boundaries, std::int64_t rows) const -> Tensor;
     std::int64_t hidden_, heads_;
     Linear qkv_, proj_;
 };

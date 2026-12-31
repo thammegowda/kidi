@@ -10,6 +10,7 @@
 #include <initializer_list>
 #include "kidi/tensor/tensor.h"
 #include "kidi/tensor/arena.h"
+#include "kidi/ops/quantization.h"
 
 namespace kidi::graph {
 class Compiler;
@@ -156,6 +157,10 @@ public:
         -> std::optional<std::pair<tensor::Tensor, tensor::Tensor>> {
         return std::nullopt;
     }
+    virtual auto pack_asymmetric_int4(const tensor::Tensor&, std::int32_t)
+        -> std::optional<ops::PackedWeight> { return std::nullopt; }
+    virtual auto pack_nvfp4(const tensor::Tensor&, float)
+        -> std::optional<ops::BlockScaledWeight> { return std::nullopt; }
     virtual auto copy_slice_(tensor::Tensor& destination, const tensor::Tensor& source, std::size_t outer,
                              std::size_t source_bytes, std::size_t destination_bytes, std::size_t offset_bytes)
         -> void = 0;

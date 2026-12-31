@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <memory>
 #include <optional>
 #include <cstddef>
@@ -45,6 +46,12 @@ public:
     auto operator->() const noexcept -> Implementation* { return get(); }
     auto operator*() const noexcept -> Implementation& { return *impl_; }
     explicit operator bool() const noexcept { return static_cast<bool>(impl_); }
+    /// Shares ownership as a base class, so a `Result<Gemma4>` also converts to a `Result<std::shared_ptr<Model>>`.
+    template <typename Base>
+        requires std::derived_from<Implementation, Base>
+    operator std::shared_ptr<Base>() const noexcept {
+        return impl_;
+    }
 
 private:
     std::shared_ptr<Implementation> impl_;

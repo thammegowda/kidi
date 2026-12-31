@@ -72,6 +72,15 @@ TEST_F(FilesTest, WritesFilesAtomically) {
     EXPECT_FALSE(write_atomic(root_ / "missing" / "data.json", "x"));
 }
 
+TEST_F(FilesTest, CreatesUniqueTemporaryDirectoriesWithoutTakingOwnership) {
+    const auto first = create_temporary_directory(root_, ".stage-");
+    const auto second = create_temporary_directory(root_, ".stage-");
+    ASSERT_TRUE(first && second);
+    EXPECT_NE(*first, *second);
+    EXPECT_TRUE(std::filesystem::is_directory(*first) && std::filesystem::is_directory(*second));
+    EXPECT_FALSE(create_temporary_directory(root_ / "missing", ".stage-"));
+}
+
 // Read-modify-writes of one file from many writers (as from many processes) never lose an update.
 TEST_F(FilesTest, UpdatesUnderTheLock) {
     const auto path = root_ / "count";

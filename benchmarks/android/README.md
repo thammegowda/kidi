@@ -237,8 +237,8 @@ On an Apple M5 CPU with four threads, steady-state encoding of 2,304-2,376 patch
 With the existing PyTorch/Transformers reference environment, generate small numerical fixtures locally:
 
 ```sh
-python tests/gemma4_reference.py tests/.cache/gemma4-vision --vision
-python tests/gemma4_reference.py tests/.cache/gemma4-vision-qat --vision --qat
+python tests/kidi/model/gemma4/reference.py tests/.cache/gemma4-vision --vision
+python tests/kidi/model/gemma4/reference.py tests/.cache/gemma4-vision-qat --vision --qat
 cmake --build --preset debug --target kidi_gemma4_image_test
 build-debug/kidi_gemma4_image_test tests/.cache/gemma4-vision
 build-debug/kidi_gemma4_image_test tests/.cache/gemma4-vision-qat qat

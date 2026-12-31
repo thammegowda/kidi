@@ -26,6 +26,17 @@ struct SpecialTokens {
     std::optional<std::int32_t> bos, eos, pad;
 };
 
+struct MultimodalTokenSpec {
+    std::string placeholder, prefix, suffix;
+};
+struct MultimodalSpan {
+    std::size_t position = 0, length = 0;
+};
+struct MultimodalEncoding {
+    std::vector<std::int32_t> ids;
+    std::vector<MultimodalSpan> spans;
+};
+
 class Tokenizer {
 public:
     Tokenizer(Tokenizer&&) noexcept;
@@ -46,6 +57,8 @@ public:
     auto format_chat(const nlohmann::ordered_json& messages,
                      const nlohmann::ordered_json& template_args = nlohmann::ordered_json::object(),
                      bool add_generation_prompt = true) const -> Result<std::string>;
+    auto encode_multimodal(std::string_view rendered, const MultimodalTokenSpec& spec,
+                           std::span<const std::size_t> counts) const -> Result<MultimodalEncoding>;
     auto format_template(std::string_view name, const TemplateArguments& arguments) const -> Result<std::string>;
     auto encode_template(std::string_view name, const TemplateArguments& arguments) const
         -> Result<std::vector<std::int32_t>>;

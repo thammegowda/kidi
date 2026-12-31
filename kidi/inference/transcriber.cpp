@@ -8,7 +8,7 @@
 #include "kidi/checkpoint/config.h"
 #include "kidi/checkpoint/prepare.h"
 #include "kidi/model/registry.h"
-#include "kidi/model/whisper.h"
+#include "kidi/ops/context.h"
 
 namespace kidi::inference {
 using ops::require;
@@ -51,7 +51,11 @@ auto Transcriber::load(const std::filesystem::path& directory, tensor::Device de
         if (!device.profile().supports_audio_transformer())
             throw ops::Failure({ErrorCode::UNSUPPORTED, "device lacks the operations required for Whisper inference"});
         auto config = require(checkpoint::load_config(directory));
-        require(model::WhisperImpl::validate_config(config["model"]));
+        require(model::validate_model_config(config["model"]));
+        const auto type = config["model"]["type"].as<std::string>();
+        if (!model::supports_task(type, model::Task::SPEECH_RECOGNITION))
+            throw ops::Failure({ErrorCode::INVALID_MANIFEST, type + " does not support speech recognition"});
+        const auto& descriptor = *model::find_model(type);
         auto extractor =
             require(audio::WhisperFeatureExtractor::load(config["preprocessor_config_file"].as<std::string>()));
         if (extractor.bins() != config["model"]["num_mel_bins"].as<std::size_t>())
@@ -81,25 +85,18 @@ auto Transcriber::load(const std::filesystem::path& directory, tensor::Device de
         for (const auto* name : {"decoder_start_token_id", "eos_token_id", "no_timestamps_token_id"})
             if (!valid_token(generation[name].as<std::int32_t>()))
                 throw ops::Failure({ErrorCode::INVALID_MANIFEST, "Whisper special token is outside vocabulary"});
-        std::optional<checkpoint::Weights> weights;
-        const auto weights_format = config["weights_format"].as<std::string>("");
-        if (weights_format == "gguf")
+        if (config["weights_format"].as<std::string>("") == "gguf")
             throw ops::Failure(
                 {ErrorCode::UNSUPPORTED, "Whisper GGUF model mapping is not supported; use legacy Whisper GGML"});
-        if (weights_format != "ggml") {
-            weights.emplace(require(checkpoint::Weights::load(config["weights_file"].as<std::string>())));
-            const auto precision = require(weights->tensor("model.encoder.layers.0.fc1.weight")).dtype();
-            if (precision == tensor::DType::F16 || precision == tensor::DType::BF16) weights.reset();
-        }
-        if (!weights) {
-            config = require(
-                checkpoint::load_config(require(checkpoint::prepare(directory, model::WhisperImpl::int8_preparation))));
-            weights.emplace(require(checkpoint::Weights::load(config["weights_file"].as<std::string>())));
-        }
-        const auto parameter = require(weights->tensor("model.encoder.layers.0.fc1.weight"));
+        if (descriptor.preparation)
+            if (const auto hook = require(descriptor.preparation(config, {.device = device})))
+                config = require(checkpoint::load_config(require(checkpoint::prepare(directory, hook))));
+        const auto weights = require(checkpoint::Weights::load(config["weights_file"].as<std::string>()));
+        std::optional<tensor::DType> dtype;
+        if (descriptor.parameter_dtype) dtype = require(descriptor.parameter_dtype(weights));
         auto model = require(model::create_model_as<model::SpeechRecognitionModel>(
-            config["model"], {.device = device, .parameter_dtype = parameter.dtype()}));
-        require(model->set_checkpoint(*weights));
+            config["model"], {.device = device, .parameter_dtype = dtype}));
+        require(model->set_checkpoint(weights));
         auto suppress = token_list(generation["suppress_tokens"]);
         auto begin_suppress = token_list(generation["begin_suppress_tokens"]);
         if (!std::ranges::all_of(suppress, valid_token) || !std::ranges::all_of(begin_suppress, valid_token))

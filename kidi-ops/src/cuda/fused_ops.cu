@@ -1345,62 +1345,48 @@ __global__ void __launch_bounds__(MIX_FAST_THREADS) residual_mix_fast(const __gr
     }
 }
 
-/// Causal depthwise convolution over `padded` rows (the previous W - 1 inputs first), lag-0-first taps, or
-/// ring-buffered over `input` and `state [ring, channels]` when `attribute_count >= 2` (with optional residual when `attribute_count == 3`).
+/// Causal depthwise convolution over `input` and `state [ring, channels]` with lag-0-first taps and optional residual.
 __global__ void short_convolution(const __grid_constant__ Launch plan) {
     const std::size_t index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= plan.elements) return;
     const auto width = plan.attributes[0], channels = plan.output.shape[1];
-    const auto token = static_cast<std::int64_t>(index / channels), channel = static_cast<std::int64_t>(index % channels);
-    if (plan.attribute_count >= 2) {
-        const auto ring = plan.attributes[1];
-        const auto slot = static_cast<std::int64_t>(static_cast<const int*>(address(plan.inputs[3]))[0]);
-        const auto flags = plan.attribute_count == 3 ? plan.attributes[2] : 0;
-        const bool dynamic = plan.attribute_count == 3 ? ((flags & 1) != 0) : (plan.count == 5);
-        const bool has_residual = plan.attribute_count == 3 && ((flags & 2) != 0);
-        const bool update_state = plan.attribute_count == 3 && ((flags & 4) != 0);
-        const auto groups = dynamic ? plan.inputs[4].shape[1] / width : 1;
-        const auto group = channel / (channels / groups);
-        const float cur_val = read(plan.inputs[0], token * channels + channel);
-        float sum = cur_val;
-        for (std::int64_t lag = 0; lag < width; ++lag) {
-            float tap = read(plan.inputs[2], lag * channels + channel);
-            if (dynamic) tap += read(plan.inputs[4], (token * groups + group) * width + lag);
-            const auto prior = token - lag;
-            float value;
-            if (prior >= 0) {
-                value = read(plan.inputs[0], prior * channels + channel);
-            } else {
-                const auto state_row = ((slot + prior) % ring + ring) % ring;
-                value = read(plan.inputs[1], state_row * channels + channel);
-            }
-            sum += tap * value;
-        }
-        auto out = sum * plan.epsilon;
-        if (has_residual) out += read(plan.inputs[plan.count - 1], token * channels + channel);
-        if (update_state) {
-            const auto state_index = ((slot % ring + ring) % ring) * channels + channel;
-            if (plan.inputs[1].type == static_cast<int>(Type::BF16))
-                static_cast<__nv_bfloat16*>(address(plan.inputs[1]))[state_index] = __float2bfloat16(cur_val);
-            else if (plan.inputs[1].type == static_cast<int>(Type::F16))
-                static_cast<__half*>(address(plan.inputs[1]))[state_index] = __float2half(cur_val);
-            else
-                static_cast<float*>(address(plan.inputs[1]))[state_index] = cur_val;
-        }
-        write(plan.output, index, out);
-        return;
-    }
-    const bool dynamic = plan.count == 3;
-    const auto groups = dynamic ? plan.inputs[2].shape[1] / width : 1;
+    const auto token = static_cast<std::int64_t>(index / channels),
+               channel = static_cast<std::int64_t>(index % channels);
+    const auto ring = plan.attributes[1];
+    const auto slot = static_cast<std::int64_t>(static_cast<const int*>(address(plan.inputs[3]))[0]);
+    const auto flags = plan.attribute_count == 3 ? plan.attributes[2] : (plan.count == 5 ? 1 : 0);
+    const bool dynamic = (flags & 1) != 0;
+    const bool has_residual = (flags & 2) != 0;
+    const bool update_state = (flags & 4) != 0;
+    const auto groups = dynamic ? plan.inputs[4].shape[1] / width : 1;
     const auto group = channel / (channels / groups);
-    const auto current = (token + width - 1) * channels + channel;
-    float sum = read(plan.inputs[0], current);
+    const float cur_val = read(plan.inputs[0], token * channels + channel);
+    float sum = cur_val;
     for (std::int64_t lag = 0; lag < width; ++lag) {
-        float tap = read(plan.inputs[1], lag * channels + channel);
-        if (dynamic) tap += read(plan.inputs[2], (token * groups + group) * width + lag);
-        sum += tap * read(plan.inputs[0], current - lag * channels);
+        float tap = read(plan.inputs[2], lag * channels + channel);
+        if (dynamic) tap += read(plan.inputs[4], (token * groups + group) * width + lag);
+        const auto prior = token - lag;
+        float value;
+        if (prior >= 0) {
+            value = read(plan.inputs[0], prior * channels + channel);
+        } else {
+            const auto state_row = ((slot + prior) % ring + ring) % ring;
+            value = read(plan.inputs[1], state_row * channels + channel);
+        }
+        sum += tap * value;
     }
-    write(plan.output, index, sum * plan.epsilon);
+    auto out = sum * plan.epsilon;
+    if (has_residual) out += read(plan.inputs[plan.count - 1], token * channels + channel);
+    if (update_state) {
+        const auto state_index = ((slot % ring + ring) % ring) * channels + channel;
+        if (plan.inputs[1].type == static_cast<int>(Type::BF16))
+            static_cast<__nv_bfloat16*>(address(plan.inputs[1]))[state_index] = __float2bfloat16(cur_val);
+        else if (plan.inputs[1].type == static_cast<int>(Type::F16))
+            static_cast<__half*>(address(plan.inputs[1]))[state_index] = __float2half(cur_val);
+        else
+            static_cast<float*>(address(plan.inputs[1]))[state_index] = cur_val;
+    }
+    write(plan.output, index, out);
 }
 
 /// Vectorized BF16 ring-buffered short_convolution for width == 4, ring == 4, channels % 8 == 0, with optional
@@ -1800,25 +1786,29 @@ __global__ void __launch_bounds__(32)
     }
 }
 
-/// Quantizes rows [tokens, width] to INT8 with one F32 scale per 32 columns (max |x| / 127, rounded to nearest even)
-/// and writes them to cache row `positions[token]`. One warp per 32-column group.
+/// Quantizes rows [tokens, width] to INT8 with one F32 scale per group (max |x| / 127, rounded to nearest even)
+/// and writes them to cache row `positions[token]`. One warp per group (up to 32 columns).
 __global__ void quantize_cache(Launch plan) {
     const auto& cache = plan.inputs[2];
     const auto width = plan.inputs[0].shape[1];
+    const auto groups = plan.inputs[3].rank == 2 ? plan.inputs[3].shape[1] : width / 32;
+    const auto group_width = width / groups;
     const auto group = static_cast<std::int64_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
-    if (group * 32 >= width) return;
+    if (group >= groups) return;
     const int lane = threadIdx.x & 31;
     const auto token = static_cast<std::int64_t>(blockIdx.y);
     const auto row = static_cast<std::int64_t>(static_cast<const int*>(address(plan.inputs[1]))[token]);
-    const float value = read(plan.inputs[0], token * width + group * 32 + lane);
+    const float value = lane < group_width ? read(plan.inputs[0], token * width + group * group_width + lane) : 0.F;
     float maximum = fabsf(value);
     for (int offset = 16; offset > 0; offset >>= 1)
         maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, offset));
     // IEEE division and rounding match the CPU cache quantizer.
     const float scale = maximum > 0 ? __fdiv_rn(maximum, 127.F) : 1.F;
     const float code = fminf(fmaxf(rintf(__fmul_rn(value, __fdiv_rn(1.F, scale))), -127.F), 127.F);
-    request_base<signed char>(cache, token)[row * width + group * 32 + lane] = static_cast<signed char>(code);
-    if (lane == 0) request_base<float>(plan.inputs[3], token)[row * (width / 32) + group] = scale;
+    if (lane < group_width)
+        request_base<signed char>(cache, token)[row * width + group * group_width + lane] =
+            static_cast<signed char>(code);
+    if (lane == 0) request_base<float>(plan.inputs[3], token)[row * groups + group] = scale;
 }
 
 /// Position of query `token`: `start + token`, or the I32 positions operand. Linear caches clamp it to their last row;
@@ -3088,7 +3078,7 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
             const bool res_ok = !has_residual || plan.inputs[plan.count - 1].type == static_cast<int>(Type::BF16) ||
                                 plan.inputs[plan.count - 1].type == static_cast<int>(Type::F32);
             const bool state_ok = plan.inputs[1].type == static_cast<int>(Type::BF16) || is_table(plan.inputs[1]);
-            const bool bf16_w4 = plan.attribute_count >= 2 && plan.attributes[0] == 4 && plan.attributes[1] == 4 &&
+            const bool bf16_w4 = plan.attributes[0] == 4 && plan.attributes[1] == 4 &&
                                  plan.inputs[0].type == static_cast<int>(Type::BF16) && state_ok &&
                                  plan.inputs[2].type == static_cast<int>(Type::BF16) && out_ok && res_ok &&
                                  channels % 8 == 0 && (!dynamic || channels % ((plan.inputs[4].shape[1] / 4) * 8) == 0);
@@ -3158,7 +3148,7 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
                 args.queries = tokens;
                 args.heads = heads;
                 args.key_heads = key_heads;
-                args.key_offset = start;
+                args.query_start = start;
                 args.mask_window = window;
                 // Ring caches address keys by absolute position, so only the positions bound them.
                 const bool ring = plan.attribute_count > 7 && plan.attributes[7];
@@ -3293,7 +3283,7 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
                 }
                 break;
             }
-            const auto groups = plan.inputs[0].shape[1] / 32;
+            const auto groups = plan.inputs[3].rank == 2 ? plan.inputs[3].shape[1] : plan.inputs[0].shape[1] / 32;
             const dim3 grid(static_cast<unsigned>((groups + 7) / 8), static_cast<unsigned>(plan.inputs[0].shape[0]));
             kernel::quantize_cache<<<grid, 256, 0, stream>>>(plan);
             break;

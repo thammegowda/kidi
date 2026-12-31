@@ -36,10 +36,13 @@ struct FlashAttentionArgs {
     std::int64_t queries = 1;
     std::int64_t heads = 1;
     std::int64_t key_heads = 1;
+    /// Absolute position of logical key 0; also its cache row unless `ring_rows` is set.
     std::int64_t key_offset = 0;
+    /// Relative attention: position of query 0 when no explicit positions are supplied.
+    std::int64_t query_start = 0;
     std::int64_t mask_window = 0;
     std::int64_t keys = 0;
-    /// Nonzero for ring caches: key `k` lives in row `k % ring_rows`, and `keys` bounds absolute key positions.
+    /// Nonzero for ring caches: key position `p` lives in row `p % ring_rows`.
     std::int64_t ring_rows = 0;
     std::int64_t extent = 0;
     int head_dim = 0;

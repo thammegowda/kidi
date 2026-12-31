@@ -1,4 +1,4 @@
-#include "kidi/model/inkling2.h"
+#include "kidi/model/inkling2/model.h"
 #include "kidi/model/registry.h"
 #include "kidi/ops/context.h"
 #include "metal/quantized_linear.h"
@@ -142,13 +142,7 @@ TEST_F(FusedMetalTest, RoutingMixClipAndBlendMatchCpu) {
 TEST_F(FusedMetalTest, ShortConvolutionMatchesCpu) {
     constexpr std::int64_t WIDTH = 4, CHANNELS = 32, TOKENS = 5, RING = 6;
     const auto [weight, weight_gpu] = pair({WIDTH, CHANNELS});
-    const auto [padded, padded_gpu] = pair({TOKENS + WIDTH - 1, CHANNELS});
     const auto [taps, taps_gpu] = pair({TOKENS, 2 * WIDTH});
-    expect_close(gpu.short_convolution(padded_gpu, weight_gpu, {}, 0.5F),
-                 cpu.short_convolution(padded, weight, {}, 0.5F), 1e-5F);
-    expect_close(gpu.short_convolution(padded_gpu, weight_gpu, taps_gpu, 0.5F),
-                 cpu.short_convolution(padded, weight, taps, 0.5F), 1e-5F);
-
     const auto [input, input_gpu] = pair({TOKENS, CHANNELS});
     const auto [state, state_gpu] = pair({RING, CHANNELS});
     const std::array<std::int32_t, 1> slot_value{4};
@@ -882,6 +876,57 @@ TEST_F(FusedMetalTest, PackedInt8TwoColumnGemvMatchesCpu) {
             expected[static_cast<std::size_t>(col)] = static_cast<float>(acc * s_vals[static_cast<std::size_t>(col)]);
         }
         expect_close(gpu.packed_linear(x_gpu, w_gpu, s_gpu, 8, width), host({1, cols}, expected), 1e-4F);
+    }
+}
+
+TEST_F(FusedMetalTest, AffineInt4AppliesZeroPoints) {
+    constexpr std::int64_t WIDTH = 128, COLUMNS = 259;
+    for (const std::int32_t group : {16, 32, 128}) {
+        auto dense = random_values(COLUMNS * WIDTH, random, 0.2F);
+        for (auto& value : dense) value += 0.3F;
+        const auto packed = require(ops::pack_asymmetric_int4(host({COLUMNS, WIDTH}, dense), group));
+        const auto [wide_scales, offsets] =
+            require(ops::expand_affine_scales(packed.scales, packed.zeros, packed.global));
+        const auto codes = require(packed.values.data<std::uint8_t>());
+        const auto steps = require(wide_scales.data<float>()), zeros = require(offsets.data<float>());
+        for (std::int64_t index = 0; index < COLUMNS * WIDTH; ++index) {
+            const auto code = (codes[index / 2] >> (index % 2 * 4)) & 15;
+            dense[index] = static_cast<float>((code ^ 8) - 8) * steps[index / group] + zeros[index / group];
+        }
+        const auto weight = host({COLUMNS, WIDTH}, dense);
+        const auto on_gpu = [](const Tensor& value) { return require(value.to(Device::apple_gpu())); };
+        const auto values = on_gpu(packed.values);
+        const auto scale = on_gpu(packed.scales), zero = on_gpu(packed.zeros), global = on_gpu(packed.global);
+        const auto scale_f32 = on_gpu(wide_scales), offset_f32 = on_gpu(offsets);
+        for (const std::int64_t tokens : {1, 9, 70}) {
+            SCOPED_TRACE(std::to_string(group) + " tokens " + std::to_string(tokens));
+            const auto [x, x_gpu] = pair({1, tokens, WIDTH}, 0.5F);
+            const auto expected = cpu.linear(x, weight, {}, true);
+            expect_close(gpu.packed_linear(x_gpu, values, scale, 4, group, 0.F, 0.F, zero, {}, global), expected,
+                         5e-3F);
+            expect_close(gpu.packed_linear(x_gpu, values, scale_f32, 4, group, 0.F, 0.F, offset_f32), expected, 5e-3F);
+            const auto rounded = cpu.cast(cpu.cast(x, DType::BF16), DType::F32);
+            expect_close(
+                gpu.packed_linear(gpu.cast(x_gpu, DType::BF16), values, scale, 4, group, 0.F, 0.F, zero, {}, global),
+                cpu.linear(rounded, weight, {}, true), 2e-2F);
+        }
+    }
+}
+
+TEST_F(FusedMetalTest, WidenedNvfp4MatchesNativeCpu) {
+    constexpr std::int64_t WIDTH = 96, ROWS = 35;
+    std::vector<ops::BlockScaledWeight> segments;
+    for (const auto scale : {0.2F, 3.F})
+        segments.push_back(require(ops::pack_nvfp4(host({ROWS, WIDTH}, random_values(ROWS * WIDTH, random, scale)))));
+    const auto packed = require(ops::widen_nvfp4(segments));
+    const auto values = require(packed.values.to(Device::apple_gpu()));
+    const auto scales = require(packed.scales.to(Device::apple_gpu()));
+    for (const std::int64_t tokens : {1, 9, 70}) {
+        SCOPED_TRACE(tokens);
+        const auto [x, x_gpu] = pair({1, tokens, WIDTH}, 0.5F);
+        const std::array expected{cpu.block_scaled_linear(x, segments[0]), cpu.block_scaled_linear(x, segments[1])};
+        expect_close(gpu.packed_linear(x_gpu, values, scales, packed.bits, packed.group_size), cpu.concat(expected, -1),
+                     1e-2F);
     }
 }
 

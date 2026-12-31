@@ -93,6 +93,7 @@ struct RelativeAttentionGeometry {
 struct AttentionI8Geometry {
     uint tokens, heads, key_heads, key_start, extent, width, key_stride, scale_stride, scale_group;
     float scale;
+    uint window;
 };
 
 // ---- Linear projections ----

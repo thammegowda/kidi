@@ -11,12 +11,12 @@ const call = (name, types = [], values = []) => {
   assert.equal(result.error, undefined, `${name}: ${result.error}`);
   return result;
 };
-const config = JSON.parse(await readFile(new URL('../../tests/data/gemma4/config.json', import.meta.url), 'utf8'));
+const config = JSON.parse(await readFile(new URL('../../tests/kidi/model/gemma4/data/text/config.json', import.meta.url), 'utf8'));
 config.max_position_embeddings = 9216;
 config.decode = {maximum_new_tokens: 8, context_size: 9216};
 module.FS.mkdir('/fixture');
 module.FS.writeFile('/fixture/model.safetensors',
-  new Uint8Array(await readFile(new URL('../../tests/data/gemma4/model.safetensors', import.meta.url))));
+  new Uint8Array(await readFile(new URL('../../tests/kidi/model/gemma4/data/text/model.safetensors', import.meta.url))));
 module.FS.writeFile('/fixture/config.json', JSON.stringify(config));
 const tokens = ['<pad>', '<eos>', '<bos>', '<turn|>', '<|turn>', '<unk>',
   'alpha', 'beta', 'gamma', 'delta', 'theta', 'zeta', 'eta', 'iota', 'kappa', 'lambda'];
@@ -50,7 +50,7 @@ const invalid = JSON.parse(module.ccall('kidi_editor_enqueue', 'string', ['strin
 assert.match(invalid.error, /only accepts user and assistant roles/);
 
 // Make the numerical fixture emit alpha, then EOS, independent of source content.
-const controlled = new Uint8Array(await readFile(new URL('../../tests/data/gemma4/model.safetensors', import.meta.url)));
+const controlled = new Uint8Array(await readFile(new URL('../../tests/kidi/model/gemma4/data/text/model.safetensors', import.meta.url)));
 const view = new DataView(controlled.buffer, controlled.byteOffset, controlled.byteLength);
 const headerBytes = Number(view.getBigUint64(0, true));
 const header = JSON.parse(new TextDecoder().decode(controlled.subarray(8, 8 + headerBytes)));

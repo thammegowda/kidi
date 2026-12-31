@@ -92,7 +92,7 @@ auto ChatEngine::context(const nlohmann::ordered_json& messages, const nlohmann:
     return guarded([&]() -> Result<ChatContext> {
         auto capacity = generator_.context_capacity(options);
         if (!capacity) return std::unexpected(capacity.error());
-        auto tokens = generator_.chat_prompt_tokens(messages, template_args);
+        auto tokens = generator_.chat_prompt_tokens(messages, template_args, options);
         if (!tokens) return std::unexpected(tokens.error());
         const auto limit =
             options.maximum_prompt_tokens ? std::min(*capacity - 1, options.maximum_prompt_tokens) : *capacity - 1;

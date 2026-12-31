@@ -567,7 +567,7 @@ kernel void residual_mix(device const uchar* s0 [[buffer(0)]], device const ucha
 }
 
 // Causal depthwise convolution with lag-0-first taps. Ring form reads earlier rows from `state [ring, channels]`
-// at slot-relative positions; the padded form (flag 8) reads the previous width - 1 rows from `input` itself.
+// at slot-relative positions.
 // Flags: 1 dynamic taps, 2 residual, 4 write the current input into the ring slot (one token only), 16 residual is BF16.
 template <typename In, typename Out>
 kernel void short_convolution_impl(device const In* input [[buffer(0)]], device In* state [[buffer(1)]],
@@ -579,18 +579,15 @@ kernel void short_convolution_impl(device const In* input [[buffer(0)]], device 
     const uint channels = geometry.channels, width = geometry.width;
     const uint token = index / channels, channel = index % channels;
     const uint group = channel / (channels / geometry.groups);
-    const bool padded = geometry.flags & 8u;
-    const int ring = int(geometry.ring), base = padded ? 0 : slot[0];
-    const In raw_current = input[(padded ? token + width - 1 : token) * channels + channel];
+    const int ring = int(geometry.ring), base = slot[0];
+    const In raw_current = input[token * channels + channel];
     const float current = float(raw_current);
     float sum = current;
     for (uint lag = 0; lag < width; ++lag) {
         float tap = weight[lag * channels + channel];
         if (geometry.flags & 1u) tap += float(taps[(token * geometry.groups + group) * width + lag]);
         float value;
-        if (padded)
-            value = float(input[(token + width - 1 - lag) * channels + channel]);
-        else if (int(token) - int(lag) >= 0)
+        if (token >= lag)
             value = float(input[(token - lag) * channels + channel]);
         else
             value = float(state[uint(((base + int(token) - int(lag)) % ring + ring) % ring) * channels + channel]);
@@ -1361,6 +1358,7 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
     const uint row = token * geometry.heads + head;
     const int max_key = positions[token] - int(geometry.key_start);
     const uint limit = max_key < 0 ? 0u : min(geometry.extent, uint(max_key) + 1u);
+    const uint first = geometry.window && max_key >= int(geometry.window) ? uint(max_key) - geometry.window + 1u : 0u;
     float peak = -1e30f, total = 0.0f;
     if (width == 256 && geometry.scale_group == 32) {
         const ulong qbase = ulong(row) * 256 + lane;
@@ -1370,7 +1368,7 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
         const float q6 = query[qbase + 192] * geometry.scale, q7 = query[qbase + 224] * geometry.scale;
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
         const uint key_col = key_head * 256 + lane, s_col = key_head * 8;
-        for (uint k = simd; k < limit; k += GROUPS) {
+        for (uint k = first + simd; k < limit; k += GROUPS) {
             const uint slot = geometry.key_start + k;
             const ulong kbase = ulong(slot) * geometry.key_stride + key_col;
             const ulong sbase = ulong(slot) * geometry.scale_stride + s_col;
@@ -1416,7 +1414,7 @@ kernel void attention_i8(device const float* query [[buffer(0)]], device const c
             q[i] = c < width ? query[ulong(row) * width + c] * geometry.scale : 0.0f;
             accumulator[i] = 0.0f;
         }
-        for (uint k = simd; k < limit; k += GROUPS) {
+        for (uint k = first + simd; k < limit; k += GROUPS) {
             const uint slot = geometry.key_start + k;
             float dot = 0.0f;
             for (uint i = 0; i < values; ++i) {

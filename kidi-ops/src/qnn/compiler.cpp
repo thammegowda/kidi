@@ -3092,7 +3092,7 @@ public:
 
     auto name() const -> std::string_view override { return "qnn-htp"; }
     auto requires_second_capture(std::string_view key) const -> std::optional<bool> override {
-        return !key.starts_with("gemma4_prefill:");
+        return !key.starts_with("prefill:");
     }
 
     // Whole-step graphs use power-of-two cache prefixes. This keeps early decode from reading a 9K-token cache while
@@ -3197,8 +3197,8 @@ public:
     }
 
     auto compile(const Graph& graph, std::string_view key) -> std::unique_ptr<graph::Executable> override {
-        const bool decode = key.starts_with("gemma4_decode:") && key.ends_with(":token");
-        const bool prefill = key.starts_with("gemma4_prefill:");
+        const bool decode = key.starts_with("decode:") && key.ends_with(":token");
+        const bool prefill = key.starts_with("prefill:");
         if (!decode && !prefill) return nullptr;
         if (whole_step()) {
             const auto started = std::chrono::steady_clock::now();

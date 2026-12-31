@@ -1,9 +1,15 @@
 #pragma once
 
+#include <optional>
+#include <span>
 #include <string_view>
+#include <utility>
+#include "kidi/core/enum.h"
 #include "kidi/tensor/tensor.h"
 
 namespace kidi::ops {
+KIDI_DEFINE_ENUM(WeightFormat, Q8, Q4_ASYM, NVFP4);
+
 enum class BlockScaledFormat { NVFP4, MXFP8, INT4, VQ3D, VQ4D };
 /// A composite weight format, not a scalar tensor dtype: packed values, block scales, optional global scale, and
 /// (for VQ3D/VQ4D) the 128x4 F32 codebook loaded from the checkpoint.
@@ -31,11 +37,31 @@ auto vq_codebook_from_checkpoint(BlockScaledFormat format, const tensor::Tensor&
 /// Extracts the compact F32 [128, dim] codebook tensor for saving into a safetensors checkpoint.
 auto vq_codebook_for_checkpoint(BlockScaledFormat format, const tensor::Tensor& padded) -> Result<tensor::Tensor>;
 struct PackedWeight {
+    /// Affine INT4 stores each group's scale and zero point as U8 [rows, groups], and one F32 factor per row in
+    /// `global` [rows, 1]: weight = global * scale * (code - zero). Without `global`, `zeros` are additive F32/F16
+    /// offsets already multiplied by their F32/F16 scales, as GGUF stores them. Nibbles are signed (code - 8) in both.
     tensor::Tensor values, scales, zeros;
     std::int32_t bits, group_size;
+    tensor::Tensor global = {};
+};
+struct QuantizedWeight {
+    std::optional<PackedWeight> packed;
+    std::optional<BlockScaledWeight> block;
 };
 auto pack_weight(const tensor::Tensor& weight, std::int32_t bits = 4, std::int32_t group_size = 128)
     -> Result<PackedWeight>;
+/// Affine INT4 with U8 group scales and MSE clipping that accounts for their rounding. The largest scale of every row
+/// is 255, so the row factor can be recovered from FP32 scales.
+auto pack_asymmetric_int4(const tensor::Tensor& weight, std::int32_t group_size = 128) -> Result<PackedWeight>;
+/// Expands U8 affine scales and zero points to host F32 scales and additive offsets.
+auto expand_affine_scales(const tensor::Tensor& scales, const tensor::Tensor& zeros, const tensor::Tensor& global)
+    -> Result<std::pair<tensor::Tensor, tensor::Tensor>>;
+auto nvfp4_global_scale(const tensor::Tensor& weight) -> Result<float>;
+/// E2M1 values (two per U8), E4M3 block scales (group 16), and one F32 global scale per tensor.
+auto pack_nvfp4(const tensor::Tensor& weight, std::optional<float> global_scale = {}) -> Result<BlockScaledWeight>;
+/// Rewrites NVFP4 row segments as one group-16 INT8 matrix for devices without E2M1 kernels. Twice an E2M1 value is an
+/// integer, so no weight is rounded.
+auto widen_nvfp4(std::span<const BlockScaledWeight> segments) -> Result<PackedWeight>;
 /// Same result as pack_weight(weight, 8, width) for a host matrix, packed in row chunks on the CPU worker pool.
 auto pack_rows_int8(const tensor::Tensor& weight) -> Result<PackedWeight>;
 /// Requantizes checkpoint experts [experts, rows, width] to row-scaled INT8, without expanding the whole bank.

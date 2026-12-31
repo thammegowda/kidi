@@ -42,7 +42,7 @@ This tensor policy is an intentional controlled comparison and may differ from t
 
 Before calling a baseline Q4-MSE, inspect its actual reconstruction.
 `kidi/ops/quantization.cpp::pack_weight` currently uses a symmetric maximum-magnitude grid.
-`kidi/model/inkling2.cpp::pack_q4_mse` clips by MSE but is also symmetric (`-7..+7`).
+`kidi/model/inkling2/model.cpp::pack_q4_mse` clips by MSE but is also symmetric (`-7..+7`).
 Neither should silently stand in for the requested asymmetric baseline.
 Locate/reuse the intended asymmetric implementation, or adapt it explicitly and verify its values, offset, clipping search, group size, rounding, and stored scales against a small reference fixture.
 Use group size 128 as the initial baseline, matching the prior study's chosen operating point; any different setting must be frozen and explained before evaluation.

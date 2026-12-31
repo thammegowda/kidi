@@ -248,9 +248,12 @@ __global__ void quantized_matrix(Launch plan, const signed char* quantized, cons
     const auto bits = packed ? plan.attributes[0] : 8;
     const auto group = packed ? plan.attributes[1] : width;
     const auto groups = width / group;
+    // Affine INT4: U8 scales and zero points with an F32 row factor, or additive offsets already scaled.
+    const bool affine = packed && plan.count >= 4, compact = packed && plan.count == 5;
+    const float factor = compact ? scales[row] * read(plan.inputs[4], column) : scales[row];
     float result = 0;
     for (std::int64_t block = 0; block < groups; ++block) {
-        int sum = 0;
+        int sum = 0, activation_sum = 0;
         for (std::int64_t slot = 0; slot < group; ++slot) {
             const auto contraction = block * group + slot;
             int weight;
@@ -263,9 +266,16 @@ __global__ void quantized_matrix(Launch plan, const signed char* quantized, cons
                 weight = static_cast<const signed char*>(
                     plan.inputs[1]
                         .data)[plan.attributes[0] ? column * width + contraction : contraction * columns + column];
-            sum += (static_cast<int>(quantized[row * width + contraction]) - zeros[row]) * weight;
+            const int activation = static_cast<int>(quantized[row * width + contraction]) - zeros[row];
+            activation_sum += activation;
+            sum += activation * weight;
         }
-        result += static_cast<float>(sum) * scales[row] * read(plan.inputs[2], column * groups + block);
+        const float scale = read(plan.inputs[2], column * groups + block);
+        result += static_cast<float>(sum) * factor * scale;
+        if (affine) {
+            const float zero = read(plan.inputs[3], column * groups + block);
+            result += static_cast<float>(activation_sum) * factor * (compact ? (8.F - zero) * scale : zero);
+        }
     }
     if (!packed) result += read(plan.inputs[3], column);
     if (packed && plan.attribute_count > 2) {

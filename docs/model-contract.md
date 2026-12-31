@@ -57,16 +57,61 @@ Every model directory (local or `<hub_cache>/<owner>/<repo>/`) stores `config.js
 | `TTS` | `kokoro` | `KokoroImpl` | `config.json`, `model.safetensors`, `lexicon-us.tsv` | Conv / LSTM / AdaIN blocks |
 
 `checkpoint::load_config(directory)` reads `config.json`, normalizes Hugging Face `model_type` / `architectures` into `config["model"]["type"]`, and resolves companion file paths (`weights_file`, `tokenizer_file`, etc.).
+Hugging Face `_text` names are aliases of their canonical package; `text_config`, a wrapped `model`, and flat model
+configs are accepted without duplicating package metadata.
+Vision packages also supply `vision.tokenizer` marker metadata (`placeholder`, `prefix`, `suffix`). Tokenizers++
+expands those markers and returns exact soft-token spans; Kidi owns image decoding, vision encoding, and cache identity.
+
+`CausalLanguageModel` takes `CausalModelConfig` for hidden size, effective vocabulary size, maximum positions, and
+state recycling. Its public `set_checkpoint(weights, RuntimeQuantization)` delegates to `load_checkpoint`; the
+default maps and loads registered parameters, and rejects nonzero weight packing unless the model overrides that hook.
+The one-argument form selects checkpoint precision. KV-cache precision selection is shared; each model still decides
+which storage dtypes it supports.
 
 Qwen3 and Qwen3.5 share dimension parsing/validation, projection mapping rules, and device-targeted rotary
-tables through `model/qwen_utils.h`, with common layer dimensions in `layers/qwen3.h`. Their attention and
+tables through `model/decoder.h`, with common layer dimensions in `layers/decoder.h`. Their attention and
 request lifecycles remain separate: Qwen3 is an INT8 backbone with bidirectional/segmented attention;
 Qwen3.5 is a causal decoder with KV and recurrent state. Qwen3.5 runs text on CPU, CUDA and Metal and images on
 CPU; video input is a follow-up goal, not a permanent restriction. The Qwen3.5-4B
 checkpoint has a vision encoder but no native audio encoder. Image soft tokens use interleaved M-RoPE positions
-(`qwen_mrope_positions`/`qwen_mrope_tables`); a request's `image_tokens` (default 280) caps the resized image at
+(`mrope_positions`/`mrope_tables`); a request's `image_tokens` (default 280) caps the resized image at
 `image_tokens * 32 * 32` pixels, a tighter bound than Transformers' 16.7M-pixel default. The 65,536-pixel minimum
 is a target, but the token cap takes priority when the budget is small or rounding prevents satisfying both.
+
+### Quantized export
+
+`kidi export -m MODEL -o DESTINATION --precision FORMAT [--backend cuda:0]` writes a portable, sharded safetensors
+package that keeps the source tensor names:
+
+| Format | Stored tensors |
+|---|---|
+| `q8` | compressed-tensors `pack-quantized`: `weight_packed`, `weight_scale`, `weight_shape` |
+| `q4-asym` | affine INT4 with MSE clipping and `--group-size` groups: the same tensors plus a packed `weight_zero_point` |
+| `nvfp4` | `nvfp4-pack-quantized`: E2M1 values, E4M3 group-16 scales, F32 `weight_global_scale` |
+
+In memory, `q4-asym` keeps a U8 scale and a U8 zero point per group and one FP32 factor per output row:
+`weight = factor * scale * (code - zero)`. The largest scale of each row is 255, so loading recovers this form from the
+exported FP32 scales. Packages from other tools, and WebGPU, keep FP32 scales. On CPU, affine INT4 supports multiples
+of 32, group 16 for widths up to 32, and group 8 for widths up to 16. Other groups return `UNSUPPORTED` instead of
+using a scalar fallback. Use group 32 for large CPU projections. Tiny symmetric projections dequantize once and then
+use dense SIMD.
+
+A model can also have a format of its own, returned by its descriptor's `preparation` hook: `vq3d-compact` for
+Inkling-2 and `q8` for Whisper. That conversion is cached beside the source checkpoint, and the exported package shares
+the file when both are on one filesystem. Formats a model cannot load back are refused.
+
+In the three portable formats, embeddings and vision stay in their source precision, matching vLLM's W8A16 convention. The weights to quantize come
+from the model's `state_mapping_specs()`, so a model needs no export code. To load an exported package, a model calls
+`Model::exported_format`, `prepare_packed_checkpoint` and `load_packed_linears` from its `load_checkpoint`;
+Gemma 4 (except QAT packages, which are already quantized) and Qwen3.5 do so. Pass the
+exported directory or Hub ID directly; Kidi does not guess a sibling checkpoint name. Models that override
+`supports_weight_format` also accept `--precision q4-asym` and `--precision nvfp4` on a full-precision checkpoint.
+Metal has no E2M1 kernels, so it widens `nvfp4` weights to group-16 INT8 at load. No weight is rounded, but they take
+about 1.25 bytes each instead of 0.56.
+
+Assistant response parsing uses a fixed streaming core and explicit format registry in `kidi/text/tool/`;
+new wire formats register in `formats.cpp` and add their source to CMake without changing `parse_assistant_response`
+or `AssistantResponseStream`.
 
 For Qwen3.5 CPU inference, `--precision q8` or `--precision q4` quantizes projections and the output head
 in memory at load time, using the configured worker pool. These explicit low-bit modes use packed operators
@@ -278,7 +323,12 @@ How concrete models load checkpoints using `Model`:
 
 ### 6.4 `ModalityEncoder` / `VisionModel` (`VISION_ENCODER`)
 
-`ModalityEncoder : public Model` defines `output_dim()` and `set_precision(...)`; `VisionModel` adds `encode_image(const image::Gemma4Image&) -> Result<tensor::Tensor>`.
+`ModalityEncoder : public Model` defines `output_dim()` and `set_precision(...)`. `VisionModel` stores the output
+width supplied by each implementation and adds `encode_image(encoded bytes, ImageRequest) -> Result<EmbeddingSpan>`.
+`CausalLanguageModel` owns the optional vision component. The registry binds a family descriptor when the checkpoint
+declares vision; the model loads its weights, counts image tokens without running the tower, and releases its workspaces.
+An absent or null vision config is text-only; declared but invalid or incomplete vision is a load error. Gemma 4's
+token budget is rounded to whole 48-pixel blocks; token counting returns the actual pooled count.
 
 ### 6.5 `SpeechSynthesisModel` (`SPEECH_SYNTHESIS`)
 
@@ -288,32 +338,29 @@ How concrete models load checkpoints using `Model`:
 
 ## 7. Model Registry ([registry.h](../kidi/model/registry.h))
 
-Every top-level model type in `config["model"]["type"]` is registered in `MODELS` with its `Task` list, `ModelKind`, `validate_config`, and factory:
+Each model lives in `kidi/model/<name>/` and its `descriptor.cpp` defines `<name>_descriptors()`. CMake finds those
+folders, compiles them and generates the registry table; nothing else lists models.
 
-```cpp
-namespace kidi::model {
+A `Descriptor` has four required fields: `type`, `tasks`, `kind` and `validate_config`. The optional ones state what
+sets a model apart, so runners, the CLI and backends never test for a model by name:
 
-struct CreateOptions {
-    tensor::Device device = tensor::Device::cpu();
-    std::optional<tensor::DType> parameter_dtype;
-};
+| Field | Purpose |
+|---|---|
+| `create`, `vision` | Construct the model and its optional vision tower: `create<MyModelImpl, Model>`, `&VISION<MyVisionImpl>` |
+| `create_draft`, `load_speech` | Construct a draft model with `create<MyDraftImpl, DraftLanguageModel>`, or load a TTS package with `load_speech<MyModelImpl>` |
+| `parameter_dtype` | Dtype to construct with, when the checkpoint decides it |
+| `preparation` | Cached checkpoint conversion before loading, also used by `kidi export` |
+| `tool_format` | Response markup only this model writes |
+| `hnsw_weight` | Tensor `kidi index` builds an output-head graph from |
+| `npu_synthesis`, `prefers_cpu` | Device preferences |
 
-struct Descriptor {
-    std::string_view type;
-    std::span<const Task> tasks;
-    ModelKind kind;
-    auto (*validate_config)(const YAML::Node& config) -> Result<void>;
-    auto (*create)(const YAML::Node& config) -> Result<std::shared_ptr<Model>> = nullptr;
-};
+`create` in [model.h](../kidi/model/model.h) is the only factory: it calls the class's static `validate_config`, then its
+constructor, and returns exceptions as errors. A vision tower also needs a static `image_tokens`.
 
-auto validate_model_config(const YAML::Node& config) -> Result<void>;
-auto create_model(const YAML::Node& config, CreateOptions options = {}) -> Result<std::shared_ptr<Model>>;
+Never pass a lambda or a file-local function as a template argument here: GCC 14 gives them the same symbol name in every
+`descriptor.cpp`, and the linker keeps one.
 
-template <typename TaskInterface>
-auto create_model_as(const YAML::Node& config, CreateOptions options = {}) -> Result<std::shared_ptr<TaskInterface>>;
-
-} // namespace kidi::model
-```
+If a new model needs behavior that none of these cover, add a field here rather than a name check in shared code.
 
 Task runners validate configs, construct models through `create_model_as<TaskInterface>`, and load weights via `model->set_checkpoint(...)`:
 
@@ -326,10 +373,29 @@ require(model->set_checkpoint(weights));
 
 ---
 
-## 8. Checklist for Adding a New Model
+## 8. Adding or Removing a Model
 
-1. **Layers**: Build with fused projections (`qkv_proj` or `q_proj` + `kv_proj`, and `gate_up_proj`) in [layers/](../kidi/layers).
-2. **Model class**: Inherit the matching task base (`CausalLanguageModel`, `Seq2SeqModel`, `SpeechRecognitionModel`, `VisionModel`, `DraftLanguageModel`, or `SpeechSynthesisModel`) in [model/](../kidi/model).
-3. **Checkpoint mapping**: Override `state_mapping_specs() const` to map external checkpoint names and fuse split projections while passing pre-fused checkpoints through unchanged. Inherit `Model::set_checkpoint` unless custom quantization or parameter validation is needed.
-4. **Registration**: Register `validate_config` and `create` in [registry.cpp](../kidi/model/registry.cpp) and add `config.json` handling in [checkpoint/config.cpp](../kidi/checkpoint/config.cpp).
+To remove a model, delete `kidi/model/<name>/`, its tests in `tests/kidi/model/<name>/`, and its line in
+[packages.jsonl](../kidi/checkpoint/packages.jsonl). To add one, create both folders and the line:
 
+| File | Contents |
+|---|---|
+| `descriptor.cpp` | `<name>_descriptors()`; required |
+| `model.h`, `model.cpp` | The model class, on the matching base in [model.h](../kidi/model/model.h) |
+| `layers.*`, `vision.*`, `image.*`, `tool_format.*` | Only when the model needs its own |
+| `tests/kidi/model/<name>/tests.cmake` | `kidi_add_test(...)` lines; fixtures go in `data/` beside it |
+
+1. **Reuse layers first.** Start from [layers/decoder.h](../kidi/layers/decoder.h) (norm, embedding, gated
+   feed-forward), [layers/linear.h](../kidi/layers/linear.h) and [model/decoder.h](../kidi/model/decoder.h) (rotary and
+   M-RoPE tables, projection fusion). They already reach the fused kernels. Fuse projections: `qkv_proj` (or `q_proj`
+   with `kv_proj`) and `gate_up_proj`.
+2. **Map the checkpoint** in `state_mapping_specs()`. Loading, `kidi export` and packed loading all derive from it.
+3. **Check it is fast before tuning it.** Profile one decode step with `--profile-ops` and look for a fallback kernel, a
+   host transfer, a transpose, or a step that is not captured (`--log-graph-captures` on CUDA).
+4. **Test** against reference logits: prefill, decode, rewind, and one exported format.
+
+Two rules keep this true, checked by the `ModelBoundaries` test: shared code never includes a model's folder, and one
+model never includes another's. Code that two models need moves to `kidi/layers` or `kidi/model`.
+
+Two models are not fully self-contained. `Transcriber` and `kidi/audio/whisper.*` implement Whisper's features and
+decoding loop, and the web UI and agent speech settings name OmniVoice.

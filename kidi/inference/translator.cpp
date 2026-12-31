@@ -1,7 +1,6 @@
 #include "kidi/inference/translator.h"
 #include "kidi/inference/decoder.h"
 #include "kidi/model/registry.h"
-#include "kidi/model/transformer.h"
 
 #include <algorithm>
 #include <array>
@@ -93,10 +92,14 @@ auto Translator::load(const std::filesystem::path& model_directory, tensor::Devi
         return std::unexpected(Error{ErrorCode::INVALID_MANIFEST, "input and output must be moses_tokenized"});
     auto defaults = resolve_options(package->config()["decode"], {});
     if (!defaults) return std::unexpected(std::move(defaults.error()));
-    auto dtype = model::TransformerImpl::checkpoint_dtype(package->weights());
-    if (!dtype) return std::unexpected(std::move(dtype.error()));
-    auto model = model::create_model_as<model::Seq2SeqModel>(package->config()["model"],
-                                                             {.device = device, .parameter_dtype = *dtype});
+    model::CreateOptions options{.device = device};
+    const auto* descriptor = model::find_model(package->config()["model"]["type"].as<std::string>());
+    if (descriptor && descriptor->parameter_dtype) {
+        auto dtype = descriptor->parameter_dtype(package->weights());
+        if (!dtype) return std::unexpected(std::move(dtype.error()));
+        options.parameter_dtype = *dtype;
+    }
+    auto model = model::create_model_as<model::Seq2SeqModel>(package->config()["model"], std::move(options));
     if (!model) return std::unexpected(std::move(model.error()));
     auto loaded = (*model)->set_checkpoint(package->weights());
     if (!loaded) return std::unexpected(std::move(loaded.error()));

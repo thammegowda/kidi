@@ -673,6 +673,10 @@ TEST_F(HnswTest, QuantizedDistances) {
         run(8, 1536, 1536, false);
         run(2, 1536, 1536, false);
         run(2, 32, 128, false);
+        // Groups that end partway through a 64-byte vector.
+        run(8, 96, 384, false);
+        run(4, 96, 384, true);
+        run(2, 96, 384, false);
         for (const bool affine : {false, true}) {
             run(4, 32, 384, affine);
             run(4, 128, 1536, affine);

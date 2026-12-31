@@ -129,10 +129,11 @@ int minimum_inputs(const Descriptor& descriptor) {
         case Op::BLOCK_SCALED_LINEAR:
         case Op::EXPERT_LINEAR:
             return 3;
+        case Op::SHORT_CONVOLUTION:
+            return 4;
         case Op::SCATTER_KV:
             return 5;
         case Op::RESIDUAL_MIX:
-        case Op::SHORT_CONVOLUTION:
         case Op::DEQUANTIZE_EXPERTS:
         case Op::ROUTE_EXPERTS:
         case Op::BLEND_PROLOGUE:
@@ -343,55 +344,39 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
             break;
         }
         case Op::SHORT_CONVOLUTION: {
-            if (descriptor.attribute_count == 2 || descriptor.attribute_count == 3) {
-                const auto width = descriptor.attributes[0], ring = descriptor.attributes[1];
-                const auto flags = descriptor.attribute_count == 3 ? descriptor.attributes[2] : 0;
-                const bool has_taps = descriptor.attribute_count == 3 ? ((flags & 1) != 0) : (count == 5);
-                const bool has_residual = descriptor.attribute_count == 3 && ((flags & 2) != 0);
-                const bool update_state = descriptor.attribute_count == 3 && ((flags & 4) != 0);
-                const int expected_count = 4 + (has_taps ? 1 : 0) + (has_residual ? 1 : 0);
-                const auto& state = descriptor.inputs[1];
-                const auto& weight = descriptor.inputs[2];
-                const auto& slot = descriptor.inputs[3];
-                // A U64 state is a table of per-request [4, channels] BF16 rings updated in place (batched decode).
-                const bool batched = state.type == Type::U64;
-                const bool state_ok = batched ? (state.rank == 1 && state.shape[0] == input.shape[0] &&
-                                                 input.type == Type::BF16 && update_state && width == 4 && ring == 4 &&
-                                                 input.shape[1] % 8 == 0)
-                                              : (state.rank == 2 && state.shape[0] == ring &&
-                                                 state.shape[1] == input.shape[1] && state.type == input.type);
-                const bool slot_ok =
-                    slot.type == Type::I32 && slot.elements() == static_cast<std::size_t>(batched ? input.shape[0] : 1);
-                fail((descriptor.attribute_count == 2 && count != 4 && count != 5) ||
-                         (descriptor.attribute_count == 3 && (flags < 0 || flags > 7 || count != expected_count)) ||
-                         (update_state && !batched && (input.shape[0] != 1 || ring < width)) || width <= 0 ||
-                         ring < width - 1 || input.rank != 2 || !input.shape[0] || !state_ok || weight.rank != 2 ||
-                         weight.shape[0] != width || weight.shape[1] != input.shape[1] || !slot_ok ||
-                         (has_taps && (descriptor.inputs[4].rank != 2 ||
-                                       descriptor.inputs[4].shape[0] != input.shape[0] ||
-                                       descriptor.inputs[4].shape[1] % width ||
-                                       input.shape[1] % (descriptor.inputs[4].shape[1] / width))),
-                     "ring short convolution geometry");
-                if (has_residual) {
-                    const auto& residual = descriptor.inputs[count - 1];
-                    fail(residual.rank != 2 || residual.shape[0] != input.shape[0] ||
-                             residual.shape[1] != input.shape[1] ||
-                             (residual.type != Type::BF16 && residual.type != Type::F32),
-                         "ring short convolution residual");
-                }
-                if (requested_type == Type::F32 || requested_type == Type::BF16) output.type = requested_type;
-                break;
+            fail(descriptor.attribute_count != 2 && descriptor.attribute_count != 3,
+                 "short convolution requires ring geometry");
+            const auto width = descriptor.attributes[0], ring = descriptor.attributes[1];
+            const auto flags = descriptor.attribute_count == 3 ? descriptor.attributes[2] : (count == 5 ? 1 : 0);
+            const bool has_taps = (flags & 1) != 0, has_residual = (flags & 2) != 0, update_state = (flags & 4) != 0;
+            const int expected_count = 4 + has_taps + has_residual;
+            const auto& state = descriptor.inputs[1];
+            const auto& weight = descriptor.inputs[2];
+            const auto& slot = descriptor.inputs[3];
+            // A U64 state is a table of per-request [4, channels] BF16 rings updated in place (batched decode).
+            const bool batched = state.type == Type::U64;
+            const bool state_ok =
+                batched ? (state.rank == 1 && state.shape[0] == input.shape[0] && input.type == Type::BF16 &&
+                           update_state && width == 4 && ring == 4 && input.shape[1] % 8 == 0)
+                        : (state.rank == 2 && state.shape[0] == ring && state.shape[1] == input.shape[1] &&
+                           state.type == input.type);
+            const bool slot_ok =
+                slot.type == Type::I32 && slot.elements() == static_cast<std::size_t>(batched ? input.shape[0] : 1);
+            fail(flags < 0 || flags > 7 || count != expected_count ||
+                     (update_state && !batched && (input.shape[0] != 1 || ring < width)) || width <= 0 ||
+                     ring < width - 1 || input.rank != 2 || !input.shape[0] || !state_ok || weight.rank != 2 ||
+                     weight.shape[0] != width || weight.shape[1] != input.shape[1] || !slot_ok ||
+                     (has_taps && (descriptor.inputs[4].rank != 2 || descriptor.inputs[4].shape[0] != input.shape[0] ||
+                                   descriptor.inputs[4].shape[1] <= 0 || descriptor.inputs[4].shape[1] % width ||
+                                   input.shape[1] % (descriptor.inputs[4].shape[1] / width))),
+                 "ring short convolution geometry");
+            if (has_residual) {
+                const auto& residual = descriptor.inputs[count - 1];
+                fail(residual.rank != 2 || residual.shape[0] != input.shape[0] || residual.shape[1] != input.shape[1] ||
+                         (residual.type != Type::BF16 && residual.type != Type::F32),
+                     "ring short convolution residual");
             }
-            const auto width = descriptor.attribute_count == 1 ? descriptor.attributes[0] : 0;
-            const auto& weight = descriptor.inputs[1];
-            fail(count > 3 || width <= 0 || input.rank != 2 || input.shape[0] < width || weight.rank != 2 ||
-                     weight.shape[0] != width || weight.shape[1] != input.shape[1] ||
-                     (count == 3 && (descriptor.inputs[2].rank != 2 ||
-                                     descriptor.inputs[2].shape[0] != input.shape[0] - width + 1 ||
-                                     descriptor.inputs[2].shape[1] % width ||
-                                     input.shape[1] % (descriptor.inputs[2].shape[1] / width))),
-                 "short convolution geometry");
-            output.shape[0] = input.shape[0] - width + 1;
+            if (requested_type == Type::F32 || requested_type == Type::BF16) output.type = requested_type;
             break;
         }
         case Op::CAUSAL_CONVOLUTION: {
@@ -480,7 +465,8 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
                       : (key.shape[1] == key_heads * width);
             fail(width % 32 || width > 256 || (vq_kv && width != 128) || key.rank != 2 || !valid_key_cols ||
                      !std::equal(key.shape.begin(), key.shape.begin() + 2, value.shape.begin()) ||
-                     attributes[2] < 0 || attributes[2] + tokens > key.shape[0] || attributes[3] < 0 || extent < 0 ||
+                     (count < 7 && (attributes[2] < 0 || attributes[2] > key.shape[0] - tokens)) || attributes[3] < 0 ||
+                     extent < 0 ||
                      descriptor.inputs[3].elements() != static_cast<std::size_t>(tokens * heads * extent) ||
                      descriptor.inputs[4].elements() != static_cast<std::size_t>(tokens * heads) ||
                      descriptor.inputs[5].elements() != input.elements(),
@@ -536,8 +522,8 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
                          positions.type != Type::I32 ||
                          positions.elements() != static_cast<std::size_t>(input.shape[0]) || cache.type != Type::I8 ||
                          (cache.rank != 2 && !(cache.rank == 3 && cache.shape[0] == 1)) || width != input.shape[1] ||
-                         width % 32 || scales.type != Type::F32 || scales.rank != 2 || scales.shape[0] != rows ||
-                         scales.shape[1] * 32 != width,
+                         scales.type != Type::F32 || scales.rank != 2 || scales.shape[0] != rows ||
+                         scales.shape[1] <= 0 || width % scales.shape[1] || width / scales.shape[1] > 32,
                      "INT8 cache update");
             }
             output.rank = 1;
@@ -564,12 +550,26 @@ void validate_attention(const Descriptor& descriptor) {
     const std::int64_t heads = count >= 1 ? descriptor.attributes[0] : 0;
     const std::int64_t key_heads = count >= 2 ? descriptor.attributes[1] : heads;
     const std::int64_t offset = count >= 3 ? descriptor.attributes[2] : 0;
-    if (descriptor.input_count > 4 || query.rank != 3 || key.rank != 3 || value.rank != 3 || heads <= 0 ||
+    if (descriptor.input_count > 6 || descriptor.input_count == 5 || query.rank != 3 || key.rank != 3 ||
+        value.rank != 3 || heads <= 0 ||
         key_heads <= 0 || heads % key_heads || query.shape[2] % heads ||
         key.shape[2] != key_heads * (query.shape[2] / heads) ||
         !std::equal(key.shape.begin(), key.shape.begin() + 3, value.shape.begin()) ||
         (key.shape[0] != 1 && key.shape[0] != query.shape[0]))
         throw std::runtime_error("CUDA: invalid attention geometry");
+    if (descriptor.input_count == 6) {
+        const auto& key_scales = descriptor.inputs[4];
+        const auto& value_scales = descriptor.inputs[5];
+        if (key.type != Type::I8 || value.type != Type::I8 || descriptor.inputs[3].type != Type::I32 ||
+            count < 7 || descriptor.attributes[5] != 1 || key_scales.type != Type::F32 ||
+            value_scales.type != Type::F32 || key_scales.rank != 2 || value_scales.rank != 2 ||
+            key_scales.shape[0] < key.shape[1] || value_scales.shape[0] < key.shape[1] ||
+            key_scales.shape[1] <= 0 || key_scales.shape[1] != value_scales.shape[1] ||
+            key.shape[2] % key_scales.shape[1] || key.shape[2] / key_scales.shape[1] > 32)
+            throw std::runtime_error("CUDA: invalid dynamic INT8 attention scales");
+    } else if (key.type == Type::I8 || value.type == Type::I8) {
+        throw std::runtime_error("CUDA: INT8 attention requires dynamic scales");
+    }
     const std::int64_t keys = count >= 4 ? descriptor.attributes[3] : key.shape[1];
     if (offset < 0 || keys < 0 || offset > key.shape[1] || keys > key.shape[1] - offset)
         throw std::runtime_error("CUDA: attention keys exceed the cache");
@@ -1306,14 +1306,15 @@ struct Program::Impl {
                 operation == Op::QUANTIZED_LINEAR || convolution || snake_linear ||
                 (operation == Op::PACKED_LINEAR &&
                  (descriptor.attributes[0] == 2 || descriptor.attributes[0] == 4 || descriptor.attributes[0] == 8) &&
-                 descriptor.attributes[1] == width);
+                 descriptor.attributes[1] == width && descriptor.input_count == 3);
             cudaDeviceProp properties{};
             check(cudaGetDeviceProperties(&properties, device));
             const auto bits = operation == Op::PACKED_LINEAR ? descriptor.attributes[0] : 8;
             vector_projection = !descriptor.reference_projection && properties.major >= 7 &&
                                 (transposed || operation == Op::PACKED_LINEAR) &&
                                 (bits == 2 || bits == 4 || bits == 8) &&
-                                (operation != Op::PACKED_LINEAR || descriptor.attributes[1] == width) && rows > 0 &&
+                                (operation != Op::PACKED_LINEAR ||
+                                 (descriptor.attributes[1] == width && descriptor.input_count == 3)) && rows > 0 &&
                                 rows <= 4 && width > 0 && width <= 65536 && width % (32 / bits) == 0 &&
                                 output_columns > 0 && output_columns <= INT32_MAX &&
                                 prologue == ProjectionPrologue::NONE;
@@ -1380,22 +1381,28 @@ struct Program::Impl {
                 descriptor.output.elements() * ((input.shape[input.rank - 1] + 2047) / 2048) * token_candidate_bytes(),
                 device));
         } else if (operation == Op::ATTENTION) {
-            if ((descriptor.inputs[1].type != Type::F32 && descriptor.inputs[1].type != Type::BF16) ||
+            if ((descriptor.inputs[1].type != Type::F32 && descriptor.inputs[1].type != Type::BF16 &&
+                 descriptor.inputs[1].type != Type::I8) ||
                 descriptor.inputs[2].type != descriptor.inputs[1].type)
                 throw std::runtime_error("CUDA: quantized KV attention not yet supported");
             const auto keys =
                 descriptor.attribute_count >= 4 ? descriptor.attributes[3] : descriptor.inputs[1].shape[1];
             const auto head_width = input.shape[2] / descriptor.attributes[0];
+            const bool int8_decode = descriptor.inputs[1].type == Type::I8 && input.shape[1] == 1 &&
+                                     head_width == 128 && descriptor.input_count == 6 &&
+                                     descriptor.inputs[4].type == Type::F32 && descriptor.inputs[5].type == Type::F32 &&
+                                     descriptor.inputs[1].shape[2] / descriptor.inputs[4].shape[1] == 32;
+            const auto partition = int8_decode ? INT8_ATTENTION_PARTITION_SIZE : DECODE_ATTENTION_PARTITION_SIZE;
+            const bool wide_decode = descriptor.inputs[1].type != Type::I8 &&
+                                     (descriptor.inputs[1].type == input.type ||
+                                      (input.type == Type::F32 && descriptor.inputs[1].type == Type::BF16)) &&
+                                     input.shape[1] == 1 && (head_width == 256 || head_width == 512);
             if (!descriptor.reference_attention && (input.type == Type::BF16 || input.type == Type::F32) &&
-                (descriptor.inputs[1].type == input.type ||
-                 (input.type == Type::F32 && descriptor.inputs[1].type == Type::BF16)) &&
-                descriptor.output.type == input.type &&
-                input.shape[1] == 1 && (head_width == 256 || head_width == 512))
-                attention_partials.reset(allocate(
-                    input.shape[0] * descriptor.attributes[0] *
-                        ((keys + DECODE_ATTENTION_PARTITION_SIZE - 1) / DECODE_ATTENTION_PARTITION_SIZE) *
-                        (head_width + 2) * sizeof(float),
-                    device));
+                descriptor.output.type == input.type && (int8_decode || wide_decode))
+                attention_partials.reset(allocate(input.shape[0] * descriptor.attributes[0] *
+                                                      ((keys + partition - 1) / partition) * (head_width + 2) *
+                                                      sizeof(float),
+                                                  device));
             if (!attention_partials) {
                 attention_launcher = select_parallel_attention(descriptor, keys, head_width, device);
                 if (!attention_launcher)
@@ -1501,7 +1508,7 @@ void Program::run(const Tensor* inputs, int count, void* output) {
     if (relocated && operation != Op::SCATTER && operation != Op::SCATTER_KV &&
         !(operation == Op::ATTENTION && descriptor.inputs[0].shape[1] == 1) &&
         operation != Op::RELATIVE_ATTENTION && operation != Op::QUANTIZE_CACHE &&
-        !(operation == Op::SHORT_CONVOLUTION && descriptor.attribute_count >= 2))
+        operation != Op::SHORT_CONVOLUTION)
         throw std::runtime_error("CUDA: relocated operands are only supported by scatter and single-query attention");
     if (operation == Op::CONV1D || operation == Op::SNAKE_CONV1D || operation == Op::SNAKE_QUANTIZED_LINEAR) {
         const bool convolution = operation != Op::SNAKE_QUANTIZED_LINEAR;

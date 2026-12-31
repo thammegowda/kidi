@@ -103,6 +103,33 @@ TEST(GraphTest, ReplayMatchesEager) {
     EXPECT_TRUE(context.replay_enabled());
 }
 
+TEST(GraphTest, ReplayCanBeDisabledByEnvironment) {
+    const auto* previous = std::getenv("KIDI_REPLAY");
+    const bool had_previous = previous != nullptr;
+    const std::string old = previous ? previous : "";
+    struct Restore {
+        bool had;
+        std::string value;
+        ~Restore() {
+#if defined(_WIN32)
+            _putenv_s("KIDI_REPLAY", had ? value.c_str() : "");
+#else
+            if (had)
+                setenv("KIDI_REPLAY", value.c_str(), 1);
+            else
+                unsetenv("KIDI_REPLAY");
+#endif
+        }
+    } restore{had_previous, old};
+#if defined(_WIN32)
+    ASSERT_EQ(_putenv_s("KIDI_REPLAY", "0"), 0);
+#else
+    ASSERT_EQ(setenv("KIDI_REPLAY", "0", 1), 0);
+#endif
+    Context context;
+    EXPECT_FALSE(context.replay_enabled());
+}
+
 TEST(GraphTest, ReplayRebindsInputsAndViews) {
     Context context;
     const auto scale = tensor({3}, {2, 3, 4});

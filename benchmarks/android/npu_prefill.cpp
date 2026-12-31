@@ -7,7 +7,7 @@
 #include "kidi/checkpoint/config.h"
 #include "kidi/core/module.h"
 #include "kidi/graph/compiler.h"
-#include "kidi/model/gemma4.h"
+#include "kidi/model/gemma4/model.h"
 #include "kidi/ops/context.h"
 #include "kidi/runtime/operator.h"
 #include "kidi/text/tokenizer.h"
@@ -45,8 +45,8 @@ auto load(const std::filesystem::path& directory, bool npu) -> kidi::model::Gemm
     std::optional<kidi::ops::StepCompilerScope> accelerator;
     if (npu) accelerator.emplace(require(kidi::runtime::npu_step_compiler()));
     const kidi::ModuleScope construction(parameter.dtype(), false, kidi::tensor::Device::cpu());
-    auto model = require(kidi::model::Gemma4Impl::create(config["model"]));
-    require(model->set_checkpoint(weights, 0, 128, true));
+    auto model = require(kidi::model::create<kidi::model::Gemma4Impl>(config["model"]));
+    require(model->set_checkpoint(weights, {.packed_prefill = true}));
     return model;
 }
 

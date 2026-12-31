@@ -1,5 +1,6 @@
 #include "kidi/ops/context.h"
 #include "kidi/ops/cpu_kernels.h"
+#include "kidi/layers/linear.h"
 
 #include <algorithm>
 #include <array>
@@ -546,7 +547,7 @@ TEST(FusedCpuTest, FastInt8PackingMatchesGeneric) {
     EXPECT_FALSE(ops::pack_rows_int8(make_tensor({ROWS, WIDTH}, data)));
 }
 
-TEST(FusedCpuTest, PackCheckpointExpertsToInt8) {
+TEST(FusedCpuTest, PackCheckpointExpertsToInt8AndVq) {
     using ops::require;
     using tensor::DType;
     using tensor::Tensor;
@@ -570,6 +571,7 @@ TEST(FusedCpuTest, PackCheckpointExpertsToInt8) {
         const std::array<float, 2> factors{0.5F, 2.F};
         const auto global = nvfp4 ? make_tensor({EXPERTS}, factors) : Tensor{};
         for (const bool interleaved : {false, true}) {
+            std::vector<float> expanded(EXPERTS * ROWS * WIDTH);
             const auto packed = context.pack_experts(values, scales, global, interleaved);
             ASSERT_EQ(packed.bits, 8);
             ASSERT_EQ(packed.group_size, WIDTH);
@@ -588,7 +590,16 @@ TEST(FusedCpuTest, PackCheckpointExpertsToInt8) {
                         const auto step = steps[expert * ROWS + row];
                         const auto code = std::bit_cast<std::int8_t>(codes[(expert * ROWS + row) * WIDTH + column]);
                         EXPECT_NEAR(code * step, expected, step * 0.501F);
+                        expanded[(expert * ROWS + row) * WIDTH + column] = expected;
                     }
+            for (const auto format : {ops::BlockScaledFormat::VQ3D, ops::BlockScaledFormat::VQ4D}) {
+                const auto actual = require(ops::pack_vq_expert_weights(values, scales, global, interleaved, format));
+                const auto reference =
+                    require(ops::pack_vq_weight(make_tensor({EXPERTS, ROWS, WIDTH}, expanded), format));
+                EXPECT_EQ(require(actual.values.copy_to_host()), require(reference.values.copy_to_host()));
+                EXPECT_EQ(require(actual.scales.copy_to_host()), require(reference.scales.copy_to_host()));
+                EXPECT_EQ(require(actual.global.copy_to_host()), require(reference.global.copy_to_host()));
+            }
         }
         if (nvfp4) EXPECT_THROW(context.pack_experts(values, scales, {}, true), ops::Failure);
         bytes[0] = std::byte{0x7F};
@@ -605,12 +616,8 @@ TEST(FusedCpuTest, RingConvolutionUpdatesAfterReadingHistory) {
     ops::Context context;
     const std::array<float, 8> filters{0.1F, 0.2F, -0.3F, 0.4F, 0.5F, -0.6F, 0.7F, 0.8F};
     const auto weight = make_tensor({WIDTH, CHANNELS}, filters);
-    std::vector<float> input(TOKENS * CHANNELS), padded((TOKENS + WIDTH - 1) * CHANNELS);
+    std::vector<float> input(TOKENS * CHANNELS);
     std::iota(input.begin(), input.end(), 1.F);
-    std::ranges::copy(input, padded.begin() + (WIDTH - 1) * CHANNELS);
-    const auto reference = context.short_convolution(
-        make_tensor({TOKENS + WIDTH - 1, CHANNELS}, padded), weight, {}, 0.5F);
-    const auto expected = require(reference.data<float>());
     auto state = require(Tensor::zeros({1, WIDTH, CHANNELS}, tensor::DType::F32));
     const auto ring = require(state.reshape({WIDTH, CHANNELS}));
     const auto values = make_tensor({TOKENS, CHANNELS}, input);
@@ -623,9 +630,13 @@ TEST(FusedCpuTest, RingConvolutionUpdatesAfterReadingHistory) {
         const auto row = require(values.narrow(0, token, 1));
         const auto output = context.short_convolution(row, ring, weight, {}, position, 0.5F, row, {}, true);
         const auto actual = require(output.data<float>());
-        for (std::int64_t channel = 0; channel < CHANNELS; ++channel)
-            EXPECT_NEAR(actual[channel], expected[token * CHANNELS + channel] + input[token * CHANNELS + channel],
-                        TOLERANCE);
+        for (std::int64_t channel = 0; channel < CHANNELS; ++channel) {
+            const auto current = input[token * CHANNELS + channel];
+            float sum = current;
+            for (std::int64_t lag = 0; lag < WIDTH; ++lag)
+                sum += filters[lag * CHANNELS + channel] * input[(token - lag) * CHANNELS + channel];
+            EXPECT_NEAR(actual[channel], sum * 0.5F + current, TOLERANCE);
+        }
     }
     const auto history = require(state.data<float>());
     for (std::int64_t token = 3; token < TOKENS; ++token)
@@ -647,17 +658,6 @@ TEST(FusedCpuTest, ResidualMix) {
     constexpr float normalized_half = 0.70710678F;
     for (std::size_t index = 0; index < 4; ++index)
         EXPECT_NEAR(mixed_values[index], normalized_half, TOLERANCE) << "residual mix values mismatch at " << index;
-}
-
-TEST(FusedCpuTest, ShortConvolution) {
-    ops::Context context;
-    const std::array<float, 3> padded_values{1.F, 2.F, 3.F};
-    const std::array<float, 2> filter_values{0.1F, 0.2F};
-    const auto convolution =
-        context.short_convolution(make_tensor({3, 1}, padded_values), make_tensor({2, 1}, filter_values), {}, 1.F);
-    const auto convolution_values = ops::require(convolution.data<float>());
-    EXPECT_NEAR(convolution_values[0], 2.4F, TOLERANCE) << "short convolution mismatch";
-    EXPECT_NEAR(convolution_values[1], 3.7F, TOLERANCE) << "short convolution mismatch";
 }
 
 TEST(FusedCpuTest, L2Clip) {
@@ -1045,5 +1045,251 @@ TEST(FusedCpuTest, PackWeight4BitUsesMseClipping) {
     const auto packed = require(ops::pack_weight(make_tensor({ROWS, COLS}, w_data), 4, 128));
     const auto scales = require(std::as_const(packed.scales).data<float>());
     for (std::int64_t r = 0; r < ROWS; ++r) EXPECT_LT(scales[r], 8.F / 7.F);
+}
+
+TEST(FusedCpuTest, AsymmetricInt4UsesMseClippingAndScaledZeros) {
+    using ops::require;
+    constexpr std::int64_t rows = 2, width = 128;
+    std::vector<float> data(static_cast<std::size_t>(rows * width));
+    for (std::int64_t row = 0; row < rows; ++row)
+        for (std::int64_t column = 0; column < width; ++column)
+            data[static_cast<std::size_t>(row * width + column)] =
+                row ? std::sin(static_cast<float>(column) * 0.73F) : 2.F + static_cast<float>(column % 7) * 0.13F;
+    data[0] = 8.F;
+    data[width] = 8.F;
+    const auto packed = require(ops::pack_asymmetric_int4(make_tensor({rows, width}, data), 128));
+    const auto values = require(std::as_const(packed.values).data<std::uint8_t>());
+    const auto [wide_scales, offsets] = require(ops::expand_affine_scales(packed.scales, packed.zeros, packed.global));
+    const auto scales = require(wide_scales.data<float>());
+    const auto zeros = require(offsets.data<float>());
+    EXPECT_EQ(packed.scales.dtype(), tensor::DType::U8);
+    EXPECT_EQ(packed.zeros.dtype(), tensor::DType::U8);
+    EXPECT_EQ(packed.global.numel(), rows);
+    EXPECT_EQ(packed.bits, 4);
+    EXPECT_EQ(packed.group_size, 128);
+    EXPECT_LT(scales[1], 8.F / 15.F);
+    EXPECT_EQ(zeros[0], 8.F * scales[0]);
+    float error = 0.F;
+    for (std::int64_t row = 0; row < rows; ++row)
+        for (std::int64_t column = 0; column < width; ++column) {
+            const auto position = row * width + column;
+            const auto nibble = (values[position / 2] >> ((position % 2) * 4)) & 15U;
+            const int signed_code = nibble < 8 ? static_cast<int>(nibble) : static_cast<int>(nibble) - 16;
+            const auto decoded = signed_code * scales[row] + zeros[row];
+            const auto difference = decoded - data[static_cast<std::size_t>(position)];
+            error += difference * difference;
+        }
+    EXPECT_LT(error, 30.F);
+}
+
+TEST(FusedCpuTest, AffineInt4RoundsSmallGroupScalesUp) {
+    using ops::require;
+    // Groups spanning 1000:1, an all-zero group and an all-zero row.
+    constexpr std::int64_t rows = 2, width = 64, group = 16;
+    std::vector<float> data(rows * width, 0.F);
+    for (std::int64_t column = 0; column < 48; ++column)
+        data[column] = std::sin(static_cast<float>(column) * 1.3F) * (column < 16 ? 1.F : column < 32 ? .01F : .001F);
+    const auto packed = require(ops::pack_asymmetric_int4(make_tensor({rows, width}, data), group));
+    const auto codes = require(packed.scales.data<std::uint8_t>());
+    EXPECT_EQ(codes[0], 255);
+    EXPECT_GE(codes[2], 1);
+    const auto [scales, offsets] = require(ops::expand_affine_scales(packed.scales, packed.zeros, packed.global));
+    const auto steps = require(scales.data<float>()), zeros = require(offsets.data<float>());
+    const auto values = require(packed.values.data<std::uint8_t>());
+    for (std::int64_t index = 0; index < rows * width; ++index) {
+        const auto code = (values[index / 2] >> (index % 2 * 4)) & 15;
+        const auto decoded = static_cast<float>((code ^ 8) - 8) * steps[index / group] + zeros[index / group];
+        if (data[index] == 0.F) EXPECT_EQ(decoded, 0.F) << index;
+        // Clipping may move a group's extremes by up to a third of its range.
+        EXPECT_LE(std::abs(decoded - data[index]), steps[index / group] * 4.F) << index;
+    }
+}
+
+TEST(FusedCpuTest, AffineInt4Group16UsesFastPathAndGlobalFactorsKeyTiles) {
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    constexpr std::int64_t rows = 3, columns = 35, width = 32;
+    const auto values = require(Tensor::zeros({columns, width / 2}, DType::U8));
+    const auto factor1 =
+        require(Tensor::from_host({columns, 1}, std::span<const float>(std::vector<float>(columns, 1.F))));
+    const auto factor2 =
+        require(Tensor::from_host({columns, 1}, std::span<const float>(std::vector<float>(columns, 2.F))));
+    std::vector<float> input_values(rows * width);
+    for (std::size_t index = 0; index < input_values.size(); ++index)
+        input_values[index] = static_cast<float>(index % 13) - 6.F;
+    const auto input = make_tensor({rows, width}, input_values);
+    for (const auto group : {16, 32}) {
+        SCOPED_TRACE(group);
+        const auto groups = width / group;
+        auto scales = require(Tensor::zeros({columns, groups}, DType::U8));
+        const auto points = require(Tensor::zeros({columns, groups}, DType::U8));
+        std::ranges::fill(require(scales.data<std::uint8_t>()), 1);
+        ops::Context context;
+        for (const auto& factor : {factor1, factor2}) {
+            const auto output = context.packed_linear(input, values, scales, 4, group, 0.F, 0.F, points, {}, factor);
+            const auto actual = require(output.data<float>());
+            const auto multiplier = require(factor.data<float>())[0];
+            for (std::int64_t row = 0; row < rows; ++row) {
+                float expected = 0.F;
+                for (std::int64_t channel = 0; channel < width; ++channel)
+                    expected += input_values[row * width + channel] * 8.F * multiplier;
+                for (std::int64_t column = 0; column < columns; ++column)
+                    EXPECT_FLOAT_EQ(actual[row * columns + column], expected);
+            }
+        }
+        const auto only = require(input.narrow(0, 0, 1));
+        EXPECT_FLOAT_EQ(
+            require(
+                context.packed_linear(only, values, scales, 4, group, 0.F, 0.F, points, {}, factor2).data<float>())[0],
+            require(
+                context.packed_linear(only, values, scales, 4, group, 0.F, 0.F, points, {}, factor1).data<float>())[0] *
+                2.F);
+    }
+    const auto groups = width / 8;
+    const auto scales = require(Tensor::zeros({columns, groups}, DType::U8));
+    const auto points = require(Tensor::zeros({columns, groups}, DType::U8));
+    const auto global = require(Tensor::zeros({columns, 1}, DType::F32));
+    ops::Context context;
+    try {
+        (void)context.packed_linear(input, values, scales, 4, 8, 0.F, 0.F, points, {}, global);
+        FAIL() << "small CPU affine groups must fail explicitly";
+    } catch (const ops::Failure& error) {
+        EXPECT_EQ(error.error().code, ErrorCode::UNSUPPORTED);
+    }
+    const auto wide = require(Tensor::zeros({1, 64}, DType::F32));
+    const auto wide_values = require(Tensor::zeros({columns, 32}, DType::U8));
+    const auto wide_scales = require(Tensor::zeros({columns, 4}, DType::U8));
+    const auto wide_points = require(Tensor::zeros({columns, 4}, DType::U8));
+    try {
+        (void)context.packed_linear(wide, wide_values, wide_scales, 4, 16, 0.F, 0.F, wide_points, {}, global);
+        FAIL() << "large CPU affine group 16 must fail explicitly";
+    } catch (const ops::Failure& error) {
+        EXPECT_EQ(error.error().code, ErrorCode::UNSUPPORTED);
+    }
+}
+
+TEST(FusedCpuTest, AffineInt4Group16MatchesDequantizedWeights) {
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    constexpr std::int64_t rows = 7, columns = 35, width = 32, group = 16;
+    std::mt19937 random(7);
+    std::normal_distribution<float> normal(0.F, 0.3F);
+    std::vector<float> dense(columns * width), activation(rows * width);
+    for (auto& value : dense) value = normal(random) + 0.2F;
+    for (auto& value : activation) value = normal(random);
+    const auto packed = require(ops::pack_asymmetric_int4(make_tensor({columns, width}, dense), group));
+    const auto [wide_scales, offsets] = require(ops::expand_affine_scales(packed.scales, packed.zeros, packed.global));
+    const auto codes = require(packed.values.data<std::uint8_t>());
+    const auto scales = require(wide_scales.data<float>()), zeros = require(offsets.data<float>());
+    for (std::int64_t index = 0; index < columns * width; ++index) {
+        const auto code = (codes[index / 2] >> (index % 2 * 4)) & 15;
+        dense[index] = static_cast<float>((code ^ 8) - 8) * scales[index / group] + zeros[index / group];
+    }
+    ops::Context context;
+    const auto input = make_tensor({rows, width}, activation);
+    const auto output =
+        context.packed_linear(input, packed.values, packed.scales, 4, group, 0.F, 0.F, packed.zeros, {}, packed.global);
+    const auto reference = context.linear(input, make_tensor({columns, width}, dense), {}, true);
+    const auto actual = require(output.data<float>()), expected = require(reference.data<float>());
+    for (std::size_t index = 0; index < actual.size(); ++index)
+        EXPECT_NEAR(actual[index], expected[index], 0.05F) << index;
+}
+
+TEST(FusedCpuTest, Nvfp4PacksStandardE2m1AndE4m3) {
+    using ops::require;
+    using tensor::DType;
+    constexpr std::int64_t rows = 2, width = 32;
+    std::vector<float> data(static_cast<std::size_t>(rows * width));
+    for (std::size_t index = 0; index < data.size(); ++index)
+        data[index] = static_cast<float>(static_cast<int>(index % 13) - 6) * 0.37F;
+    const auto packed = require(ops::pack_nvfp4(make_tensor({rows, width}, data)));
+    EXPECT_EQ(packed.format, ops::BlockScaledFormat::NVFP4);
+    EXPECT_EQ(packed.values.dtype(), DType::U8);
+    EXPECT_EQ(packed.scales.dtype(), DType::E4M3);
+    EXPECT_EQ(packed.values.size(1), width / 2);
+    EXPECT_EQ(packed.scales.size(1), width / 16);
+    EXPECT_EQ(packed.global.numel(), 1U);
+    const auto global = require(std::as_const(packed.global).data<float>()).front();
+    EXPECT_GT(global, 0.F);
+    const auto maximum = std::abs(*std::ranges::max_element(
+        data, [](float a, float b) { return std::abs(a) < std::abs(b); }));
+    EXPECT_FLOAT_EQ(global, maximum / (6.F * 448.F));
+    EXPECT_EQ(require(ops::nvfp4_global_scale(make_tensor({rows, width}, std::vector<float>(data.size(), 0.F)))), 1.F);
+}
+
+TEST(FusedCpuTest, NewFormatsRunThroughPackedProjectionBackends) {
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    std::vector devices{tensor::Device::cpu()};
+#if defined(KIDI_HAS_CUDA)
+    if (cuda::available()) devices.push_back(tensor::Device::cuda());
+#endif
+    constexpr std::int64_t rows = 4, width = 32;
+    std::vector<float> weights(static_cast<std::size_t>(rows * width));
+    for (std::size_t index = 0; index < weights.size(); ++index)
+        weights[index] = 1.F + static_cast<float>(index % 11) * 0.17F;
+    const auto raw = make_tensor({rows, width}, weights);
+    const auto asymmetric = require(ops::pack_asymmetric_int4(raw, 32));
+    const auto nvfp4 = require(ops::pack_nvfp4(raw));
+    const std::vector<float> ones(width, 1.F);
+    for (const auto device : devices) {
+        ops::Context context(device);
+        auto input = require(Tensor::from_host({1, 1, width}, std::span<const float>(ones), device));
+        auto a = context.pack_weight_format(raw, ops::WeightFormat::Q4_ASYM, 32).packed.value();
+        auto a_values = std::move(a.values), a_scales = std::move(a.scales), a_zeros = std::move(a.zeros),
+             a_global = std::move(a.global);
+        EXPECT_EQ(require(a_values.copy_to_host()), require(asymmetric.values.copy_to_host()));
+        EXPECT_EQ(require(a_scales.copy_to_host()), require(asymmetric.scales.copy_to_host()));
+        EXPECT_EQ(require(a_zeros.copy_to_host()), require(asymmetric.zeros.copy_to_host()));
+        const auto actual = context.packed_linear(input, a_values, a_scales, 4, 32, 0.F, 0.F, a_zeros, {}, a_global);
+        const auto output = require(actual.copy_to_host());
+        const auto* result = reinterpret_cast<const float*>(output.data());
+        for (std::int64_t row = 0; row < rows; ++row) {
+            float expected = 0.F;
+            for (std::int64_t column = 0; column < width; ++column)
+                expected += weights[static_cast<std::size_t>(row * width + column)];
+            EXPECT_NEAR(result[row], expected, 2.F);
+        }
+
+        auto n = context.pack_weight_format(raw, ops::WeightFormat::NVFP4).block.value();
+        auto n_values = std::move(n.values), n_scales = std::move(n.scales), n_global = std::move(n.global);
+        EXPECT_EQ(require(n_values.copy_to_host()), require(nvfp4.values.copy_to_host()));
+        EXPECT_EQ(require(n_scales.copy_to_host()), require(nvfp4.scales.copy_to_host()));
+        const auto nv = context.block_scaled_linear(input, {ops::BlockScaledFormat::NVFP4, n_values, n_scales,
+                                                            n_global, 16});
+        EXPECT_EQ(nv.numel(), rows);
+        const auto nv_bytes = require(nv.copy_to_host());
+        const auto* nv_result = reinterpret_cast<const float*>(nv_bytes.data());
+        for (std::int64_t row = 0; row < rows; ++row) {
+            float expected = 0.F;
+            for (std::int64_t column = 0; column < width; ++column)
+                expected += weights[static_cast<std::size_t>(row * width + column)];
+            EXPECT_NEAR(nv_result[row], expected, 3.F);
+        }
+    }
+}
+
+TEST(FusedCpuTest, Nvfp4LinearConcatenatesIndependentGlobalScales) {
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    constexpr std::int64_t width = 32, rows = 2;
+    std::vector<float> a(static_cast<std::size_t>(rows * width), 1.F);
+    std::vector<float> b(static_cast<std::size_t>(rows * width), 2.F);
+    const auto left = require(ops::pack_nvfp4(make_tensor({rows, width}, a)));
+    const auto right = require(ops::pack_nvfp4(make_tensor({rows, width}, b)));
+    const ModuleScope scope(DType::F32, false, tensor::Device::cpu());
+    layers::Linear linear(width, rows * 2, true, false);
+    linear->set_block_scaled_weights({left, right});
+    ops::Context context;
+    const std::vector<float> ones(width, 1.F);
+    auto input = require(Tensor::from_host({1, 1, width}, std::span<const float>(ones)));
+    const auto output = require(linear->forward(context, input).copy_to_host());
+    const auto* values = reinterpret_cast<const float*>(output.data());
+    EXPECT_NEAR(values[0], 32.F, 1e-3F);
+    EXPECT_NEAR(values[2], 64.F, 1e-3F);
 }
 } // namespace

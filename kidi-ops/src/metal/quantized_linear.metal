@@ -148,6 +148,48 @@ kernel void expand_packed_weight(device const uchar* weights [[buffer(0)]], devi
     if (index < geometry.width * geometry.columns)
         output[index] = half(unpack_weight(weights, scales, index / geometry.width, index % geometry.width, geometry));
 }
+
+// Affine weights add zero(column, group) to every weight of a group, so each output gains
+// sum over groups of zero(column, group) * sum(input in group).
+template <typename In>
+kernel void packed_group_sums_impl(device const In* input [[buffer(0)]], device float* sums [[buffer(1)]],
+                                   constant PackedGeometry& geometry [[buffer(2)]],
+                                   uint2 index [[thread_position_in_grid]]) {
+    device const In* values = input + ulong(index.y) * geometry.width + index.x * WEIGHT_GROUP;
+    float sum = 0.0f;
+    for (uint channel = 0; channel < WEIGHT_GROUP; ++channel) sum += float(values[channel]);
+    sums[ulong(index.y) * (geometry.width / WEIGHT_GROUP) + index.x] = sum;
+}
+template [[host_name("packed_group_sums")]] kernel void packed_group_sums_impl<float>(
+    device const float*, device float*, constant PackedGeometry&, uint2);
+template [[host_name("packed_group_sums_bf16")]] kernel void packed_group_sums_impl<bfloat>(
+    device const bfloat*, device float*, constant PackedGeometry&, uint2);
+inline float4 load_zeros4(device const uchar* zeros, device const uchar* scales, ulong slot) {
+    if (SCALE_U8)
+        return (8.0f - float4(*(device const packed_uchar4*)(zeros + slot))) *
+               float4(*(device const packed_uchar4*)(scales + slot));
+    if (SCALE_TYPE == 1) return float4(*(device const packed_half4*)((device const half*)zeros + slot));
+    return float4(*(device const packed_float4*)((device const float*)zeros + slot));
+}
+// U8 zero points also apply the row factor that U8 scales leave out of `output`.
+kernel void packed_zero_points(device const float* sums [[buffer(0)]], device const uchar* zeros [[buffer(1)]],
+                               device const uchar* scales [[buffer(2)]], device const float* factors [[buffer(3)]],
+                               device float* output [[buffer(4)]], constant PackedGeometry& geometry [[buffer(5)]],
+                               uint2 index [[thread_position_in_grid]]) {
+    const uint groups = geometry.width / WEIGHT_GROUP;
+    device const float* row = sums + ulong(index.y) * groups;
+    const ulong base = ulong(index.x) * groups;
+    float sum = 0.0f;
+    uint group = 0;
+    for (; group + 4 <= groups; group += 4)
+        sum += dot(float4(*(device const packed_float4*)(row + group)), load_zeros4(zeros, scales, base + group));
+    for (; group < groups; ++group)
+        sum += row[group] * (SCALE_U8 ? (8.0f - float(zeros[base + group])) * float(scales[base + group])
+                                      : load_packed_scale(zeros, base + group));
+    device float& result = output[ulong(index.y) * geometry.columns + index.x];
+    result = SCALE_U8 ? (result + sum) * factors[index.x] : result + sum;
+}
+
 inline float dot_q4_word(float4 a_lo, float4 a_hi, uint word) {
     const int4 lo = int4(((uint4(word) >> uint4(0u, 4u, 8u, 12u)) & 15u) ^ 8u) - 8;
     const int4 hi = int4(((uint4(word) >> uint4(16u, 20u, 24u, 28u)) & 15u) ^ 8u) - 8;

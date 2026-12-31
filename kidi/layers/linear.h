@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 #include "kidi/core/module.h"
 #include "kidi/ops/context.h"
@@ -43,7 +44,14 @@ public:
     auto has_hnsw() const noexcept -> bool;
     auto check_hnsw_binding() const -> void;
     auto release_workspaces() const -> void;
-    auto set_packed_weights(Tensor weight, Tensor scale, std::int32_t bits, std::int32_t group_size) -> void;
+    auto set_packed_weights(Tensor weight, Tensor scale, std::int32_t bits, std::int32_t group_size, Tensor zeros = {},
+                            Tensor global = {}) -> void;
+    auto set_block_scaled_weights(std::vector<ops::BlockScaledWeight> weights) -> void;
+    auto clear_block_scaled_weights() -> void { block_weights_.clear(); }
+    auto clear_packed_weights() -> void {
+        packed_bits_ = 0;
+        packed_zero_ = packed_global_ = {};
+    }
 
 private:
     friend class GatedFeedForwardImpl;
@@ -52,9 +60,10 @@ private:
 
     Tensor weight_, bias_;
     std::optional<QuantizedState> qstate_, bias_qstate_;
-    Tensor packed_scale_;
+    Tensor packed_scale_, packed_zero_, packed_global_;
+    std::vector<ops::BlockScaledWeight> block_weights_;
     Tensor input_scale_, output_scale_;
-    std::int32_t packed_bits_ = 0, input_size_ = 0, group_size_ = 0;
+    std::int32_t packed_bits_ = 0, input_size_ = 0, output_size_ = 0, group_size_ = 0;
     bool transpose_, has_bias_;
     mutable std::unique_ptr<HnswState> hnsw_;
 };

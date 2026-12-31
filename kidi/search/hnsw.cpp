@@ -1,4 +1,5 @@
 #include "kidi/search/hnsw.h"
+#include "kidi/core/files.h"
 #include "kidi/runtime/ynn/graph.h"
 #include <algorithm>
 #include <array>
@@ -10,7 +11,6 @@
 #include <limits>
 #include <mutex>
 #include <optional>
-#include <random>
 #include <type_traits>
 #include <utility>
 #include <zlib.h>
@@ -124,18 +124,11 @@ auto save_atomic_file(const std::filesystem::path& path, std::span<const std::by
     if (bytes.size() > static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()))
         return std::unexpected(Error{ErrorCode::IO, "HNSW output exceeds stream size limits"});
     StagingFile staging;
-    std::random_device random;
-    for (int attempt = 0; attempt < 16 && staging.directory.empty(); ++attempt) {
-        const auto directory = destination.parent_path() / (".kidi-hnsw-" + std::to_string(random()));
-        error.clear();
-        if (std::filesystem::create_directory(directory, error)) {
-            staging.directory = directory;
-        } else if (error && error != std::errc::file_exists) {
-            return std::unexpected(Error{ErrorCode::IO, "cannot create HNSW staging directory: " + error.message()});
-        }
-    }
-    if (staging.directory.empty())
-        return std::unexpected(Error{ErrorCode::IO, "cannot allocate a unique HNSW staging directory"});
+    auto directory = core::create_temporary_directory(destination.parent_path(), ".kidi-hnsw-");
+    if (!directory)
+        return std::unexpected(
+            Error{ErrorCode::IO, "cannot create HNSW staging directory: " + directory.error().message});
+    staging.directory = std::move(*directory);
     std::ofstream output(staging.file(), std::ios::binary | std::ios::trunc);
     if (!output) return std::unexpected(Error{ErrorCode::IO, "cannot create staged HNSW index"});
     output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -310,6 +303,14 @@ auto status_error(ynn_status status, std::optional<Error>& failure, const char* 
     return {ErrorCode::RUNTIME, runtime_msg};
 }
 
+/// `bits` is 0 for FP32 and BF16 rows.
+auto require_cpu(std::int32_t bits) -> void {
+    if (!ynn::is_hnsw_supported(bits))
+        throw Failure({ErrorCode::UNSUPPORTED,
+                       "HNSW needs a CPU with AVX-512 (x86) or dot-product (ARM) instructions, "
+                       "which this one lacks"});
+}
+
 } // namespace
 
 struct HnswIndex::State {
@@ -318,6 +319,7 @@ struct HnswIndex::State {
     ynn::hnsw_search_index search_index;
 
     State(SerializedGraph topology, tensor::Tensor table) : graph(std::move(topology)), vectors(std::move(table)) {
+        require_cpu(0);
         const auto bytes = require(std::as_const(vectors).host_bytes());
         const auto status = ynn::prepare_hnsw_dense_search(graph.topology, bytes.data(),
                                                            vectors.dtype() == tensor::DType::BF16, &search_index);
@@ -328,6 +330,7 @@ struct HnswIndex::State {
     State(SerializedGraph topology, tensor::Tensor weight_table, const tensor::Tensor& scale_table,
           const tensor::Tensor& zero_table, std::int32_t weight_bits, std::int32_t group, float act_scale)
         : graph(std::move(topology)), vectors(std::move(weight_table)) {
+        require_cpu(weight_bits);
         const auto w_bytes = require(std::as_const(vectors).host_bytes());
         const auto s_bytes = require(scale_table.host_bytes());
         const auto z_bytes = zero_table.defined() ? require(zero_table.host_bytes()) : std::span<const std::byte>{};
@@ -522,6 +525,7 @@ auto HnswIndex::build(tensor::Tensor vectors, HnswBuildOptions options, HnswProg
         graph.weights_crc32 = hnsw_crc32(table);
         graph.candidates = options.candidates;
         graph.ef_search = options.ef_search;
+        require_cpu(0);
         std::mutex mutex;
         std::optional<Error> failure;
         const ynn::hnsw_build_options build_opts{

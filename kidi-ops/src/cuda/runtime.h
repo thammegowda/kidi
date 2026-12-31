@@ -124,6 +124,13 @@ void synchronize(int device = 0);
 /// non-finite weight or a scale underflow.
 bool pack_weight(const void* weight, Type type, std::int64_t rows, std::int64_t width, int bits, int group,
                  std::uint8_t* values, float* scales, int device = 0);
+bool pack_asymmetric_int4(const void* weight, Type type, std::int64_t rows, std::int64_t width, int group,
+                          std::uint8_t* values, std::uint8_t* scales, std::uint8_t* zeros, float* global,
+                          int device = 0);
+bool pack_nvfp4(const void* weight, Type type, std::int64_t rows, std::int64_t width, float global,
+                std::uint8_t* values, std::uint8_t* scales, int device = 0);
+/// Copies compressed-tensors offset-128 INT8 bytes to a device slice and converts them to signed bytes in place.
+void copy_offset_int8(void* destination, const void* source, std::size_t bytes, int device = 0);
 void start_profiler();
 void stop_profiler();
 /// Registers the 128-centroid VQ3D and VQ4D codebooks (four floats per centroid) read by VQ expert projections.

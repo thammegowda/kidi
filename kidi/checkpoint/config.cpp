@@ -19,6 +19,9 @@ struct PackageSpec {
     std::string task;
     std::string model_key;
     std::string fallback;
+    std::string metal_match, metal_precision;
+    std::string vision_placeholder, vision_prefix, vision_suffix;
+    std::vector<std::string> aliases;
     std::vector<std::string> requires_keys;
     std::vector<std::string> copy_keys;
     std::vector<std::string> files;
@@ -49,6 +52,16 @@ auto package_specs() -> const std::vector<PackageSpec>& {
             if (node["task"]) spec.task = node["task"].as<std::string>();
             if (node["model_key"]) spec.model_key = node["model_key"].as<std::string>();
             if (node["fallback"]) spec.fallback = node["fallback"].as<std::string>();
+            if (const auto vision = node["vision_tokens"]; vision && vision.IsMap()) {
+                spec.vision_placeholder = vision["placeholder"].as<std::string>("");
+                spec.vision_prefix = vision["prefix"].as<std::string>("");
+                spec.vision_suffix = vision["suffix"].as<std::string>("");
+            }
+            if (const auto metal = node["metal_precision"]; metal && metal.IsMap()) {
+                spec.metal_match = metal["name"].as<std::string>();
+                spec.metal_precision = metal["precision"].as<std::string>();
+            }
+            spec.aliases = string_list(node["aliases"]);
             spec.requires_keys = string_list(node["requires"]);
             spec.copy_keys = string_list(node["copy"]);
             spec.files = string_list(node["files"]);
@@ -65,6 +78,8 @@ auto package_specs() -> const std::vector<PackageSpec>& {
 auto find_package_spec(std::string_view type) -> const PackageSpec* {
     for (const auto& spec : package_specs())
         if (spec.model_type == type) return &spec;
+    for (const auto& spec : package_specs())
+        if (std::ranges::contains(spec.aliases, type)) return &spec;
     return nullptr;
 }
 
@@ -175,6 +190,12 @@ auto is_weight_file(std::string_view name) -> bool {
 auto native_qat(const YAML::Node& model_config) -> bool {
     const auto quantization = model_config["quantization_config"];
     return quantization && quantization.IsMap() && quantization["quant_method"].as<std::string>("") == "gemma";
+}
+
+auto metal_precision(std::string_view model) -> std::string {
+    for (const auto& spec : package_specs())
+        if (!spec.metal_match.empty() && model.contains(spec.metal_match)) return spec.metal_precision;
+    return {};
 }
 
 auto package_examples(std::string_view task) -> std::vector<PackageExample> {
@@ -304,10 +325,20 @@ auto load_config(const std::filesystem::path& path) -> Result<YAML::Node> {
         config["format_version"] = 1;
         if (!spec->task.empty()) config["task"] = spec->task;
         if (document["external_tensors"]) config["external_tensors"] = YAML::Clone(document["external_tensors"]);
-        if (manifest["vision_config"]) config["vision"] = YAML::Clone(manifest["vision_config"]);
+        if (manifest["vision_config"] && !manifest["vision_config"].IsNull())
+            config["vision"] = YAML::Clone(manifest["vision_config"]);
+        if (config["vision"] && !spec->vision_placeholder.empty()) {
+            if (!config["vision"]["tokenizer"]) config["vision"]["tokenizer"] = YAML::Node(YAML::NodeType::Map);
+            for (const auto& [key, value] :
+                 {std::pair{"placeholder", spec->vision_placeholder}, std::pair{"prefix", spec->vision_prefix},
+                  std::pair{"suffix", spec->vision_suffix}})
+                if (!config["vision"]["tokenizer"][key]) config["vision"]["tokenizer"][key] = value;
+        }
+        const auto nested = !spec->model_key.empty() ? manifest[spec->model_key] : YAML::Node{};
+        const auto wrapped = manifest["model"];
+        const auto model_node = nested && nested.IsMap() ? nested : wrapped && wrapped.IsMap() ? wrapped : manifest;
+        config["model"] = YAML::Clone(model_node);
 
-        const auto model_node = !spec->model_key.empty() ? manifest[spec->model_key] : manifest["model"];
-        config["model"] = YAML::Clone(model_node && model_node.IsMap() ? model_node : manifest);
         if (!spec->model_key.empty()) {
             for (const auto* inherited : {"packed_weights_signed", "tie_word_embeddings", "dtype", "torch_dtype"})
                 if ((!config["model"][inherited] || config["model"][inherited].IsNull()) && manifest[inherited])
@@ -343,6 +374,9 @@ auto load_config(const std::filesystem::path& path) -> Result<YAML::Node> {
             for (const auto& entry : spec->files)
                 if (is_weight_file(entry)) weight_candidates.push_back(entry);
             if (weight_candidates.empty()) weight_candidates.emplace_back("model.safetensors");
+            // `kidi export` writes shards, whatever the source package used.
+            if (!std::ranges::contains(weight_candidates, "model.safetensors.index.json"))
+                weight_candidates.emplace_back("model.safetensors.index.json");
         }
         auto weights = resolve_weights(directory, explicit_weights, weight_candidates);
         if (!weights) return std::unexpected(weights.error());

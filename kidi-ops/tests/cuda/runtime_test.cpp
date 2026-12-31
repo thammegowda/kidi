@@ -207,7 +207,8 @@ void check_slice(int device) {
 }
 
 template <typename Element = std::uint16_t, typename CacheElement = Element>
-void check_attention(int device, std::int64_t keys = 19, bool long_decode_only = false) {
+void check_attention(int device, std::int64_t keys = 19, bool long_decode_only = false,
+                     bool flash_offset_only = false) {
     using namespace kidi::cuda;
     using Buffer = std::unique_ptr<void, decltype(&release)>;
     constexpr std::int64_t batches = 2, heads = 4, offset = 3;
@@ -223,6 +224,7 @@ void check_attention(int device, std::int64_t keys = 19, bool long_decode_only =
                     if (long_decode_only &&
                         (queries != 1 || (width != 256 && width != 512) || key_heads != 2 || shared))
                         continue;
+                    if (flash_offset_only && (queries != 17 || width != 64 || key_heads != 1 || shared)) continue;
                     const auto key_batches = shared ? 1 : batches;
                     std::vector<Element> query(batches * queries * heads * width);
                     std::vector<CacheElement> key(key_batches * capacity * key_heads * width), value(key.size());
@@ -377,6 +379,55 @@ void check_nonbroadcast_causal_attention(int device, bool per_key) {
                     << "CUDA nonbroadcast causal attention differs from reference: per_key=" << per_key;
             }
         }
+}
+
+void check_int8_attention_offset(int device) {
+    using namespace kidi::cuda;
+    using Buffer = std::unique_ptr<void, decltype(&release)>;
+    constexpr int heads = 4, queries = 17, width = 64, offset = 7, keys = 35, capacity = keys + offset + 4;
+    std::vector<float> query(queries * heads * width);
+    std::vector<std::int8_t> key(capacity * width), value(key.size());
+    std::vector<float> key_scales(capacity * 2, 0.015625F), value_scales(key_scales);
+    for (std::size_t index = 0; index < query.size(); ++index)
+        query[index] = (static_cast<int>(index * 7 % 31) - 15) * 0.03125F;
+    for (std::size_t index = 0; index < key.size(); ++index) {
+        key[index] = static_cast<std::int8_t>(static_cast<int>(index * 11 % 61) - 30);
+        value[index] = static_cast<std::int8_t>(static_cast<int>(index * 13 % 53) - 26);
+    }
+    std::vector<std::int32_t> positions(queries);
+    for (int index = 0; index < queries; ++index) positions[index] = offset + 8 + index;
+    Buffer q(allocate(query.size() * sizeof(float), device), release), k(allocate(key.size(), device), release),
+        v(allocate(value.size(), device), release), ks(allocate(key_scales.size() * sizeof(float), device), release),
+        vs(allocate(value_scales.size() * sizeof(float), device), release),
+        p(allocate(positions.size() * sizeof(std::int32_t), device), release),
+        output(allocate(query.size() * sizeof(float), device), release);
+    copy_to_device(q.get(), query.data(), query.size() * sizeof(float), device);
+    copy_to_device(k.get(), key.data(), key.size(), device);
+    copy_to_device(v.get(), value.data(), value.size(), device);
+    copy_to_device(ks.get(), key_scales.data(), key_scales.size() * sizeof(float), device);
+    copy_to_device(vs.get(), value_scales.data(), value_scales.size() * sizeof(float), device);
+    copy_to_device(p.get(), positions.data(), positions.size() * sizeof(std::int32_t), device);
+    const std::array<Tensor, 6> inputs{Tensor{q.get(), Type::F32, 3, {1, queries, heads * width}, device},
+                                       Tensor{k.get(), Type::I8, 3, {1, capacity, width}, device},
+                                       Tensor{v.get(), Type::I8, 3, {1, capacity, width}, device},
+                                       Tensor{p.get(), Type::I32, 4, {1, 1, queries, 1}, device},
+                                       Tensor{ks.get(), Type::F32, 2, {capacity, 2}, device},
+                                       Tensor{vs.get(), Type::F32, 2, {capacity, 2}, device}};
+    Descriptor descriptor;
+    descriptor.operation = Op::ATTENTION;
+    descriptor.input_count = inputs.size();
+    std::copy(inputs.begin(), inputs.end(), descriptor.inputs.begin());
+    descriptor.attribute_count = 7;
+    descriptor.attributes = {heads, 1, offset, keys, 0, 1, 12};
+    descriptor.reference_attention = true;
+    Program(descriptor, device).run(inputs.data(), inputs.size(), output.get());
+    std::vector<float> expected(query.size()), actual(query.size());
+    copy_to_host(expected.data(), output.get(), expected.size() * sizeof(float), device);
+    descriptor.reference_attention = false;
+    Program(descriptor, device).run(inputs.data(), inputs.size(), output.get());
+    copy_to_host(actual.data(), output.get(), actual.size() * sizeof(float), device);
+    for (std::size_t index = 0; index < actual.size(); ++index)
+        EXPECT_NEAR(actual[index], expected[index], 0.004F + 0.008F * std::abs(expected[index])) << index;
 }
 
 // Prefill-sized causal and sliding-window attention with position masks, including a later chunk whose queries start
@@ -1359,6 +1410,10 @@ TEST_F(CudaRuntimeTest, Attention) {
             check_attention<float>(device);
         }
         {
+            SCOPED_TRACE("F32 FlashAttention offset keys=513");
+            check_attention<float>(device, 513, false, true);
+        }
+        {
             SCOPED_TRACE("F32 query, BF16 cache keys=19");
             check_attention<float, std::uint16_t>(device);
         }
@@ -1376,6 +1431,8 @@ TEST_F(CudaRuntimeTest, Attention) {
         }
     });
 }
+
+TEST_F(CudaRuntimeTest, Int8AttentionOffset) { on_each_device(check_int8_attention_offset); }
 
 TEST_F(CudaRuntimeTest, NonbroadcastCausal) {
     on_each_device([](int device) {

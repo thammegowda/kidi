@@ -628,7 +628,7 @@ CUDA does not support this VQ format; use CPU for numerical screening and Metal
 on the target Mac for speed and peak-memory measurements.
 Browser and extension suites remain separate. Individual targets are
 `python-test`, `web-test`, and `regression-test`. See
-[tests/data/README.md](tests/data/README.md) for fixtures and numerical contracts.
+[the RTG regression notes](tests/kidi/model/rtg_transformer/README.md) for its fixtures and numerical contract.
 
 RTG regression defaults to `KIDI_BACKEND=ynnpack`. Override it with
 `make test-all KIDI_BACKEND=mps` on a supported Mac; the generic `BACKEND`
@@ -730,7 +730,7 @@ not promises for other devices or proof of quality equivalence across quantizers
 
 ### Inkling 2 core benchmark
 
-The opt-in [model test](tests/kidi/model/inkling2_test.cpp) benchmarks native
+The opt-in [model test](tests/kidi/model/inkling2/model_test.cpp) benchmarks native
 checkpoint weights directly, without a server, chat template, or UI:
 
 ```bash

@@ -741,7 +741,6 @@ TEST_P(EagerTest, CausalPositionsMatchExplicitMask) {
     const ops::BlockwiseQuantization key_quantization{.block_size = GROUP, .dynamic_scales = scales[0]};
     const ops::BlockwiseQuantization value_quantization{.block_size = GROUP, .dynamic_scales = scales[1]};
     for (const auto [tokens, window] : {std::pair{40, 0}, {3, 0}, {1, 0}, {40, 16}, {1, 16}}) {
-        if (window && device.kind == tensor::DeviceKind::A_GPU) continue;
         check(HEADS, KEY_HEADS, tokens, window, 0.0625F, caches[0], caches[1], key_quantization, value_quantization,
               "dynamic int8", references[0], references[1]);
     }
@@ -753,16 +752,6 @@ TEST_P(EagerTest, CausalPositionsMatchExplicitMask) {
                                                   key_quantization, value_quantization);
         },
         ErrorCode::UNSUPPORTED));
-    if (device.kind == tensor::DeviceKind::A_GPU)
-        EXPECT_TRUE(fails_with_code(
-            [&] {
-                const auto positions = ops::require(tensor::Tensor::zeros({1, 1, 1, 1}, tensor::DType::I32, device));
-                const auto query =
-                    ops::require(tensor::Tensor::zeros({1, 1, HEADS * WIDTH}, tensor::DType::F32, device));
-                (void)context.grouped_query_attention_causal(query, caches[0], caches[1], HEADS, KEY_HEADS, positions,
-                                                             16, 1.F, 0, key_quantization, value_quantization);
-            },
-            ErrorCode::UNSUPPORTED));
 }
 
 TEST_P(EagerTest, LongGqa) {

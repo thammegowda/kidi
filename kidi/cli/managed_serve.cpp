@@ -158,7 +158,8 @@ auto effective_precision(const agent::RuntimeSettings& runtime, const std::strin
     if (runtime.precision != "auto") return runtime.precision;
 #if defined(__APPLE__)
     const bool metal = runtime.backend == "auto" || runtime.backend == "mps";
-    if (metal && model.find("Inkling-2") != std::string::npos) return "vq3d-compact";
+    if (metal)
+        if (auto precision = checkpoint::metal_precision(model); !precision.empty()) return precision;
 #endif
     return "checkpoint";
 }
@@ -179,7 +180,7 @@ auto list_available_models() -> std::vector<agent::ModelChoice> {
                 const auto repo_name = repo.path().filename().string();
                 if (repo_name.empty() || repo_name.front() == '.') continue;
                 if (!fs::exists(repo.path() / "config.json", ec)) continue;
-                // Only include chat/agentic checkpoints (skip ASR/TTS/translation caches like Whisper or OmniVoice).
+                // Only include chat/agentic checkpoints (skip ASR/TTS/translation caches).
                 std::string family;
                 if (auto cfg = checkpoint::load_config(repo.path()); cfg) {
                     const auto task = (*cfg)["task"] ? (*cfg)["task"].as<std::string>("") : std::string{};

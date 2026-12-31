@@ -8,7 +8,7 @@
 
 #include "kidi/audio/whisper.h"
 #include "kidi/checkpoint/config.h"
-#include "kidi/model/whisper.h"
+#include "kidi/model/whisper/model.h"
 
 namespace {
 using kidi::ops::require;
@@ -66,7 +66,7 @@ auto main(int argc, char** argv) -> int {
 
         auto weights = require(kidi::checkpoint::Weights::load(config["model_file"].as<std::string>()));
         const kidi::ModuleScope construction(kidi::tensor::DType::F32, false, kidi::tensor::Device::cpu());
-        auto model = require(kidi::model::WhisperImpl::create(config["model"]));
+        auto model = require(kidi::model::create<kidi::model::WhisperImpl>(config["model"]));
         require(model->set_checkpoint(weights));
         auto source = require(model->encode(features));
         const auto expected_convolution =

@@ -265,14 +265,14 @@ class HubCliTest(unittest.TestCase):
 
             assistant_repo = repos / "google" / "gemma-4-E2B-it-assistant"
             assistant_repo.mkdir(parents=True)
-            shutil.copy2(repo_root / "tests/data/gemma4-assistant/config.json", assistant_repo / "config.json")
-            shutil.copy2(repo_root / "tests/data/gemma4-assistant/model.safetensors",
+            shutil.copy2(repo_root / "tests/kidi/model/gemma4/data/assistant/config.json", assistant_repo / "config.json")
+            shutil.copy2(repo_root / "tests/kidi/model/gemma4/data/assistant/model.safetensors",
                          assistant_repo / "model.safetensors")
 
             target_dir = base / "target"
             target_dir.mkdir()
-            shutil.copy2(repo_root / "tests/data/gemma4/model.safetensors", target_dir / "model.safetensors")
-            doc = json.loads((repo_root / "tests/data/gemma4/config.json").read_text())
+            shutil.copy2(repo_root / "tests/kidi/model/gemma4/data/text/model.safetensors", target_dir / "model.safetensors")
+            doc = json.loads((repo_root / "tests/kidi/model/gemma4/data/text/config.json").read_text())
             doc["decode"] = {"context_size": 16, "maximum_new_tokens": 6}
             (target_dir / "config.json").write_text(json.dumps(doc))
             (target_dir / "tokenizer.json").write_text(json.dumps({

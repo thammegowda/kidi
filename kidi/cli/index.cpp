@@ -4,7 +4,8 @@
 #include "kidi/checkpoint/config.h"
 #include "kidi/checkpoint/hub.h"
 #include "kidi/checkpoint/weights.h"
-#include "kidi/model/gemma4.h"
+#include "kidi/core/files.h"
+#include "kidi/model/registry.h"
 #include "kidi/runtime/ynn/graph.h"
 #include "kidi/search/hnsw.h"
 #if defined(KIDI_HAS_CUDA)
@@ -15,7 +16,6 @@
 #include <cstdlib>
 #include <fstream>
 #include <optional>
-#include <random>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -35,15 +35,11 @@ namespace {
 class TemporaryDirectory {
 public:
     TemporaryDirectory() {
-        std::random_device random;
-        for (int attempt = 0; attempt < 16; ++attempt) {
-            const auto candidate = std::filesystem::temp_directory_path() / (".kidi-cuvs-" + std::to_string(random()));
-            if (std::filesystem::create_directory(candidate)) {
-                path_ = candidate;
-                return;
-            }
-        }
-        throw ops::Failure({ErrorCode::IO, "cannot create a unique cuVS export directory"});
+        auto path = core::create_temporary_directory(std::filesystem::temp_directory_path(), ".kidi-cuvs-");
+        if (!path)
+            throw ops::Failure(
+                {ErrorCode::IO, "cannot create a unique cuVS export directory: " + path.error().message});
+        path_ = std::move(*path);
     }
     ~TemporaryDirectory() {
         std::error_code error;
@@ -178,7 +174,7 @@ auto build_cuda_index(const tensor::Tensor&, search::HnswBuildOptions, std::size
 } // namespace
 
 auto configure_index_parser(ArgumentParser& parser) -> void {
-    parser.description("Learn and save MODEL/lm_head.hnsw from original Gemma FP32/BF16 output weights.");
+    parser.description("Learn and save MODEL/lm_head.hnsw from original FP32/BF16 output weights.");
     add_model_options(parser);
     parser.add_argument("-o", "--output")
         .type<std::filesystem::path>()
@@ -242,13 +238,18 @@ auto index_command(const Namespace& arguments, const std::filesystem::path& dire
         log::error("{}", config.error().message);
         return 1;
     }
-    auto valid = model::Gemma4Impl::validate_config((*config)["model"]);
+    auto valid = model::validate_model_config((*config)["model"]);
     if (!valid) {
         log::error("{}", valid.error().message);
         return 1;
     }
+    const auto* descriptor = model::find_model((*config)["model"]["type"].as<std::string>());
+    if (descriptor->hnsw_weight.empty()) {
+        log::error("{} does not support an HNSW output head", descriptor->type);
+        return 2;
+    }
     if (checkpoint::native_qat((*config)["model"])) {
-        log::error("HNSW learning requires original FP32/BF16 Gemma weights");
+        log::error("HNSW learning requires original FP32/BF16 weights");
         return 2;
     }
     auto weights = checkpoint::Weights::load((*config)["weights_file"].as<std::string>());
@@ -256,7 +257,7 @@ auto index_command(const Namespace& arguments, const std::filesystem::path& dire
         log::error("{}", weights.error().message);
         return 1;
     }
-    auto vectors = weights->tensor("model.language_model.embed_tokens.weight");
+    auto vectors = weights->tensor(descriptor->hnsw_weight);
     if (!vectors) {
         log::error("{}", vectors.error().message);
         return 1;

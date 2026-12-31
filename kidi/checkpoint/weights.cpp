@@ -391,7 +391,22 @@ auto concatenate_entries(const std::vector<RawTensorView>& inputs, std::int64_t 
     };
 }
 
-auto current_keys(const std::unordered_map<std::string, Entry>& entries) -> std::vector<std::string> {
+/// Concrete source names of one mapping match, or nothing when any of them is absent.
+template <typename Entries>
+auto matched_sources(const Entries& entries, const StateMappingSpec& spec, std::size_t anchor_index,
+                     const std::string& key, const std::smatch& match) -> std::vector<std::string> {
+    std::vector<std::string> sources;
+    sources.reserve(spec.sources.size());
+    for (std::size_t index = 0; index < spec.sources.size(); ++index) {
+        auto source = index == anchor_index ? key : render_template(spec.sources[index], match);
+        if (!entries.contains(is_zero_reference(source) ? source.substr(2) : source)) return {};
+        sources.push_back(std::move(source));
+    }
+    return sources;
+}
+
+template <typename Entries>
+auto current_keys(const Entries& entries) -> std::vector<std::string> {
     std::vector<std::string> keys;
     keys.reserve(entries.size());
     for (const auto& [name, unused] : entries) keys.push_back(name);
@@ -410,17 +425,8 @@ auto apply_state_mappings(Storage& impl, std::span<const StateMappingSpec> specs
             std::smatch match;
             if (!std::regex_match(key, match, anchor)) continue;
 
-            std::vector<std::string> sources;
-            sources.reserve(spec.sources.size());
-            bool complete = true;
-            for (std::size_t index = 0; index < spec.sources.size(); ++index) {
-                auto source = index == anchor_index ? key : render_template(spec.sources[index], match);
-                const auto lookup =
-                    is_zero_reference(source) ? std::string_view(source).substr(2) : std::string_view(source);
-                complete = complete && impl.entries.contains(std::string(lookup));
-                sources.push_back(std::move(source));
-            }
-            if (!complete) continue;
+            const auto sources = matched_sources(impl.entries, spec, anchor_index, key, match);
+            if (sources.empty()) continue;
 
             if (spec.op == StateMappingOp::IGNORE || spec.destination.empty()) {
                 for (const auto& source : sources) {
@@ -523,6 +529,45 @@ auto Weights::mapped(std::span<const StateMappingSpec> mappings) const -> Result
     } catch (const std::exception& error) {
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, std::string("cannot map weights: ") + error.what()});
     }
+}
+
+auto Weights::without(std::span<const std::string> names) const -> Weights {
+    auto impl = std::make_shared<Impl>(impl_->storage, impl_->entries);
+    for (const auto& name : names) impl->entries.erase(name);
+    return Weights(std::move(impl));
+}
+
+auto trace_state_mappings(std::span<const std::string> names, std::span<const StateMappingSpec> mappings)
+    -> std::map<std::string, std::vector<std::string>> {
+    std::map<std::string, std::vector<std::string>> entries;
+    for (const auto& name : names) entries.emplace(name, std::vector{name});
+    for (const auto& spec : mappings) {
+        const auto anchor_index = find_anchor_index(spec.sources);
+        const std::regex anchor(spec.sources[anchor_index]);
+        for (const auto& key : current_keys(entries)) {
+            std::smatch match;
+            if (!entries.contains(key) || !std::regex_match(key, match, anchor)) continue;
+            const auto sources = matched_sources(entries, spec, anchor_index, key, match);
+            if (sources.empty()) continue;
+            const bool ignored = spec.op == StateMappingOp::IGNORE || spec.destination.empty();
+            const auto destination = ignored ? std::string{} : render_template(spec.destination, match);
+            if (!ignored && !std::ranges::contains(sources, destination) && entries.contains(destination)) continue;
+            bool stacked = spec.op == StateMappingOp::CONCAT && (sources.size() == 1 || spec.concat_axis == 0);
+            std::vector<std::string> origins;
+            for (const auto& source : sources) {
+                if (is_zero_reference(source)) {
+                    stacked = false;
+                    continue;
+                }
+                auto node = entries.extract(source);
+                if (node.empty()) continue;
+                stacked = stacked && !node.mapped().empty();
+                origins.insert(origins.end(), node.mapped().begin(), node.mapped().end());
+            }
+            if (!ignored) entries.emplace(destination, stacked ? std::move(origins) : std::vector<std::string>{});
+        }
+    }
+    return entries;
 }
 
 auto Weights::contains(std::string_view name) const -> bool { return impl_->entries.contains(std::string(name)); }

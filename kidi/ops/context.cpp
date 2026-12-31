@@ -16,6 +16,7 @@
 #include <list>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <atomic>
@@ -169,11 +170,14 @@ auto validate_attention_quantization(const Tensor& key, const tensor::Device& de
     if (quantized && !dynamic_scaled() && !device.profile().int8_cache_tokens)
         throw Failure({ErrorCode::UNSUPPORTED, "INT8 attention caches are unsupported by this backend"});
     if (quantized && dynamic_scaled() && device.kind != tensor::DeviceKind::A_GPU &&
-        device.kind != tensor::DeviceKind::CPU)
-        throw Failure({ErrorCode::UNSUPPORTED, "dynamic INT8 attention caches require CPU or Metal"});
-    if (quantized && dynamic_scaled() && device.kind == tensor::DeviceKind::A_GPU &&
+        device.kind != tensor::DeviceKind::CPU && device.kind != tensor::DeviceKind::CUDA)
+        throw Failure({ErrorCode::UNSUPPORTED, "dynamic INT8 attention caches require CPU, CUDA, or Metal"});
+    if (quantized && dynamic_scaled() && key.size(0) != 1)
+        throw Failure({ErrorCode::INVALID_ARGUMENT, "dynamic INT8 attention caches require one batch"});
+    if (quantized && dynamic_scaled() && device.kind != tensor::DeviceKind::CPU &&
+        key_quantization.dynamic_scales.size(1) &&
         key.size(2) / key_quantization.dynamic_scales.size(1) > 32)
-        throw Failure({ErrorCode::INVALID_ARGUMENT, "Metal INT8 attention supports up to 32 columns/group"});
+        throw Failure({ErrorCode::INVALID_ARGUMENT, "GPU INT8 attention supports up to 32 columns/group"});
     const auto valid_static = [](const BlockwiseQuantization& metadata) {
         return !metadata.dynamic_scales.defined() && metadata.block_size > 0 && !metadata.scales.empty() &&
                metadata.scales.size() == metadata.zero_points.size() &&
@@ -435,7 +439,11 @@ struct Context::Impl {
             invalid(!floating(input.dtype()) || input.dimensions() < 2 || !width || width % group ||
                         group % (8 / bits) || inputs[1].dtype() != tensor::DType::U8 || inputs[1].dimensions() != 2 ||
                         !inputs[1].size(0) || inputs[1].size(1) != width / (8 / bits) ||
-                        (inputs[2].dtype() != tensor::DType::F32 && inputs[2].dtype() != tensor::DType::F16) ||
+                        (inputs.size() == 5
+                             ? inputs[2].dtype() != tensor::DType::U8 || inputs[3].dtype() != tensor::DType::U8 ||
+                                   !std::ranges::equal(inputs[3].shape(), inputs[2].shape()) ||
+                                   inputs[4].dtype() != tensor::DType::F32 || inputs[4].numel() != inputs[1].size(0)
+                             : inputs[2].dtype() != tensor::DType::F32 && inputs[2].dtype() != tensor::DType::F16) ||
                         inputs[2].dimensions() != 2 || inputs[2].size(0) != inputs[1].size(0) ||
                         inputs[2].size(1) != width / group,
                     "packed linear shape or dtype mismatch");
@@ -727,8 +735,9 @@ Context::Context(tensor::Device device, bool packed_prefill, std::optional<bool>
     impl_->activation_dtype = impl_->backend->activation_dtype(parameter_dtype);
     if (device.profile().host) impl_->compiler = default_compiler;
     const auto accelerator_replay = impl_->compiler && impl_->compiler->captures_prefill();
-    options.enabled =
-        !eager_steps && impl_->backend->supports_replay() && (replay_enabled.value_or(true) || accelerator_replay);
+    const auto* replay_env = std::getenv("KIDI_REPLAY");
+    options.enabled = !eager_steps && (!replay_env || std::string_view(replay_env) != "0") &&
+                      impl_->backend->supports_replay() && (replay_enabled.value_or(true) || accelerator_replay);
     impl_->replays = graph::Session(impl_->compiler ? impl_->compiler : impl_->backend->graph_compiler(), options);
 }
 Context::~Context() = default;
@@ -750,7 +759,7 @@ auto Context::synchronize() -> void {
 }
 auto Context::profile_phase(std::string_view phase) -> void {
     if (!impl_->profile_requested) return;
-    if (phase == "encoder" || phase == "gemma4_request") impl_->profiling = ++impl_->requests > impl_->skip_requests;
+    if (phase == "encoder" || phase == "request") impl_->profiling = ++impl_->requests > impl_->skip_requests;
     impl_->phase = phase;
 }
 auto Context::preparation_ns() const noexcept -> std::uint64_t { return impl_->preparation; }
@@ -1095,6 +1104,36 @@ auto Context::pack_linear_weight(const Tensor& weight, std::int32_t bits, std::i
     packed.scales = require(packed.scales.to(device()));
     return packed;
 }
+
+auto Context::pack_weight_format(const Tensor& weight, WeightFormat format, std::int32_t group_size,
+                                 std::optional<float> global_scale) -> QuantizedWeight {
+    if (format == WeightFormat::Q8) {
+        if (!weight.defined() || weight.dimensions() != 2 || !weight.size(1))
+            throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid Q8 weight"});
+        return {pack_linear_weight(weight, 8, static_cast<std::int32_t>(weight.size(1))), {}};
+    }
+    if (format == WeightFormat::Q4_ASYM) {
+        if (auto packed = impl_->backend->pack_asymmetric_int4(weight, group_size))
+            return {std::move(*packed), {}};
+        const auto host = weight.is_host_accessible() ? weight : require(weight.to(tensor::Device::cpu()));
+        auto packed = require(pack_asymmetric_int4(host, group_size));
+        packed.values = require(packed.values.to(device()));
+        packed.scales = require(packed.scales.to(device()));
+        packed.zeros = require(packed.zeros.to(device()));
+        packed.global = require(packed.global.to(device()));
+        return {std::move(packed), {}};
+    }
+    if (global_scale && (!std::isfinite(*global_scale) || *global_scale <= 0.F))
+        throw Failure({ErrorCode::INVALID_ARGUMENT, "NVFP4 global scale must be finite and positive"});
+    const auto host = weight.is_host_accessible() ? weight : require(weight.to(tensor::Device::cpu()));
+    const auto global = global_scale ? *global_scale : require(nvfp4_global_scale(host));
+    if (auto packed = impl_->backend->pack_nvfp4(weight, global)) return {{}, std::move(*packed)};
+    auto packed = require(pack_nvfp4(host, global));
+    packed.values = require(packed.values.to(device()));
+    packed.scales = require(packed.scales.to(device()));
+    packed.global = require(packed.global.to(device()));
+    return {{}, std::move(packed)};
+}
 auto Context::bind_packed_zero(const Tensor& scales, Tensor zeros) -> void {
     if (scales.defined() && zeros.defined()) impl_->packed_zeros[scales.storage_identity()] = std::move(zeros);
 }
@@ -1130,7 +1169,7 @@ auto Context::fuses(const Tensor& input, const ProjectionPrologue& prologue) con
 }
 auto Context::packed_linear(const Tensor& input, const Tensor& weight, const Tensor& scales, std::int32_t bits,
                             std::int32_t group_size, float input_scale, float output_scale, const Tensor& zeros,
-                            const ProjectionPrologue& prologue) -> Tensor {
+                            const ProjectionPrologue& prologue, const Tensor& global) -> Tensor {
     if (!std::isfinite(input_scale) || input_scale < 0 || !std::isfinite(output_scale) || output_scale < 0)
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid calibrated projection scales"});
     const Tensor* bound_zero = zeros.defined() ? &zeros : nullptr;
@@ -1144,7 +1183,7 @@ auto Context::packed_linear(const Tensor& input, const Tensor& weight, const Ten
         const auto width = input.size(-1) / (gate ? 2 : 1);
         if (!fuses(input, prologue) || bits != 8 || bound_zero || group_size != width)
             return packed_linear(apply(input, prologue), weight, scales, bits, group_size, input_scale, output_scale,
-                                 zeros);
+                                 zeros, {}, global);
         // Attribute layout: {bits, group, output_scale, prologue kind (1 = RMS norm, 2 = GELU gate), epsilon}.
         const std::array<std::int64_t, 5> attributes{bits, group_size, std::bit_cast<std::int32_t>(output_scale),
                                                      gate ? 2 : 1, std::bit_cast<std::int32_t>(prologue.epsilon)};
@@ -1172,19 +1211,29 @@ auto Context::packed_linear(const Tensor& input, const Tensor& weight, const Ten
         return impl_->run({Operation::PACKED_LINEAR, attributes, tensor::DType::BF16, 0.F},
                           {&activation, &weight, &scales});
     }
-    if (impl_->precision == core::InferencePrecision::BF16 || impl_->precision == core::InferencePrecision::QAT_FP32) {
+    const bool qat_fp32 = impl_->precision == core::InferencePrecision::QAT_FP32;
+    const bool bf16_reference = impl_->precision == core::InferencePrecision::BF16;
+    const auto input_width = input.dimensions() >= 2 ? input.size(-1) : 0;
+    // Tiny symmetric projections can run as dense SIMD without expanding large packed weights.
+    const bool small_exact = impl_->precision == core::InferencePrecision::CHECKPOINT &&
+                             device().kind == tensor::DeviceKind::CPU && input.dtype() == tensor::DType::F32 &&
+                             input_scale == 0.F && output_scale == 0.F && !bound_zero && input_width > 0 &&
+                             input_width <= 256 && weight.dimensions() == 2 && weight.size(0) <= 65536 / input_width &&
+                             scales.dtype() == tensor::DType::F32;
+    if (qat_fp32 || bf16_reference || small_exact) {
         const auto valid_bits = bits == 2 || bits == 4 || bits == 8;
         const auto values_per_byte = valid_bits ? 8 / bits : 0;
         const auto width = weight.dimensions() == 2 ? weight.size(1) * values_per_byte : 0;
         const auto groups = group_size > 0 ? width / group_size : 0;
-        if (!device().profile().host || !valid_bits || input.dimensions() == 0 || group_size <= 0 ||
-            width != input.size(-1) || width % group_size || weight.dimensions() != 2 ||
-            (weight.dtype() != tensor::DType::U8 && weight.dtype() != tensor::DType::I8) ||
-            scales.dtype() != tensor::DType::F32 || scales.numel() != weight.size(0) * groups)
-            throw Failure({ErrorCode::UNSUPPORTED,
+        if (!device().profile().host || !valid_bits || !input_width || group_size <= 0 || width != input_width ||
+            width % group_size || weight.dimensions() != 2 ||
+            (weight.dtype() != tensor::DType::U8 && (small_exact || weight.dtype() != tensor::DType::I8)) ||
+            scales.dtype() != tensor::DType::F32 || scales.numel() != weight.size(0) * groups ||
+            (small_exact && (!weight.size(0) || group_size % values_per_byte || scales.dimensions() != 2 ||
+                             scales.size(0) != weight.size(0) || scales.size(1) != groups)))
+            throw Failure({small_exact ? ErrorCode::INVALID_ARGUMENT : ErrorCode::UNSUPPORTED,
                            "selected precision requires CPU packed weights with compatible group scales"});
-        const bool qat_fp32 = impl_->precision == core::InferencePrecision::QAT_FP32;
-        const auto weight_dtype = qat_fp32 ? tensor::DType::F32 : tensor::DType::BF16;
+        const auto weight_dtype = bf16_reference ? tensor::DType::BF16 : tensor::DType::F32;
         const auto bytes = require(weight.host_bytes());
         const auto scale_bytes = require(scales.host_bytes());
         const auto key = Impl::DequantizedKey{
@@ -1238,6 +1287,9 @@ auto Context::packed_linear(const Tensor& input, const Tensor& weight, const Ten
                                       output_scale == 0.F && (!bound_zero || !bound_zero->defined())
                                   ? input.dtype()
                                   : tensor::DType::F32;
+    if (bound_zero && global.defined())
+        return impl_->run({Operation::PACKED_LINEAR, attributes, output_dtype, input_scale},
+                          {&input, &weight, &scales, bound_zero, &global});
     if (bound_zero && bound_zero->defined())
         return impl_->run({Operation::PACKED_LINEAR, attributes, output_dtype, input_scale},
                           {&input, &weight, &scales, bound_zero});
@@ -1543,43 +1595,6 @@ auto Context::residual_mix(std::span<const Tensor> sources, const Tensor& querie
     inputs.push_back(queries);
     return impl_->run({Operation::RESIDUAL_MIX, {}, tensor::DType::F32, epsilon}, inputs);
 }
-auto Context::short_convolution(const Tensor& padded, const Tensor& weight, const Tensor& taps, float scale) -> Tensor {
-    if (weight.dimensions() != 2 || !weight.size(0) || !weight.size(1) || !std::isfinite(scale))
-        throw Failure({ErrorCode::INVALID_ARGUMENT, "short convolution requires nonempty [width, channels] taps"});
-    if (device().kind == tensor::DeviceKind::CPU) {
-        const auto width = static_cast<std::int64_t>(weight.size(0));
-        const auto channels = static_cast<std::int64_t>(weight.size(1));
-        if (padded.dimensions() != 2 || padded.size(1) != channels || padded.size(0) < width)
-            throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid short convolution input shape"});
-        const auto rows = static_cast<std::int64_t>(padded.size(0)) - width + 1;
-        const auto input_values = cpu_floats(*this, padded);
-        const auto weight_values = cpu_floats(*this, weight);
-        const auto tap_values = taps.defined() ? cpu_floats(*this, taps) : HostFloats{};
-        std::int64_t groups = 1;
-        if (taps.defined()) {
-            if (taps.dimensions() != 2 || taps.size(0) != rows || !taps.size(1) || taps.size(1) % width ||
-                channels % (taps.size(1) / width))
-                throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid short convolution dynamic taps"});
-            groups = taps.size(1) / width;
-        }
-        std::vector<const float*> sources(static_cast<std::size_t>(rows * width));
-        for (std::int64_t token = 0; token < rows; ++token)
-            for (std::int64_t lag = 0; lag < width; ++lag)
-                sources[static_cast<std::size_t>(token * width + lag)] =
-                    input_values.data() + (token + width - 1 - lag) * channels;
-        return cpu_output(*this, {rows, channels}, padded.dtype(), [&](float* output) {
-            return cpu::short_convolution(sources.data(), input_values.data() + (width - 1) * channels,
-                                          weight_values.data(), taps.defined() ? tap_values.data() : nullptr, nullptr,
-                                          {rows, channels, width, groups, scale}, output);
-        });
-    }
-    if (device().kind != tensor::DeviceKind::CUDA && device().kind != tensor::DeviceKind::A_GPU)
-        throw Failure({ErrorCode::UNSUPPORTED, "short convolution requires CPU, CUDA or Metal"});
-    const std::array<std::int64_t, 1> attributes{static_cast<std::int64_t>(weight.size(0))};
-    if (taps.defined())
-        return impl_->run({Operation::SHORT_CONVOLUTION, attributes, padded.dtype(), scale}, {&padded, &weight, &taps});
-    return impl_->run({Operation::SHORT_CONVOLUTION, attributes, padded.dtype(), scale}, {&padded, &weight});
-}
 auto Context::short_convolution(const Tensor& input, const Tensor& state, const Tensor& weight, const Tensor& taps,
                                 const Tensor& slot, float scale, const Tensor& residual,
                                 std::optional<tensor::DType> output_dtype, bool update_state) -> Tensor {
@@ -1699,11 +1714,12 @@ auto Context::relative_attention(const Tensor& query, const Tensor& key, const T
     if (device().kind == tensor::DeviceKind::CPU) {
         if (query.dimensions() != 2 || key.dimensions() != 2 || !std::ranges::equal(value.shape(), key.shape()) ||
             relative.dimensions() != 3 || sink.dimensions() != 2 || !std::ranges::equal(gate.shape(), query.shape()) ||
-            shape.heads <= 0 || shape.key_heads <= 0 || shape.heads % shape.key_heads || shape.start < 0 ||
-            shape.window < 0 || shape.extent < 0 || query.size(1) % shape.heads || relative.size(0) != query.size(0) ||
+            shape.heads <= 0 || shape.key_heads <= 0 || shape.heads % shape.key_heads || shape.window < 0 ||
+            shape.extent < 0 || query.size(1) % shape.heads || relative.size(0) != query.size(0) ||
             relative.size(1) != shape.heads || relative.size(2) != shape.extent || sink.size(0) != query.size(0) ||
             sink.size(1) != shape.heads || key.size(1) != query.size(1) / shape.heads * shape.key_heads ||
-            shape.start + query.size(0) > key.size(0))
+            (!positions.defined() && (shape.start < 0 || shape.start > static_cast<std::int64_t>(key.size(0)) -
+                                                                           static_cast<std::int64_t>(query.size(0)))))
             throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid relative attention shapes"});
         const auto queries = cpu_floats(*this, query), offsets = cpu_floats(*this, relative);
         const auto sinks = cpu_floats(*this, sink), gates = cpu_floats(*this, gate);
@@ -1812,8 +1828,7 @@ auto Context::quantize_cache_(Tensor& cache, Tensor& scales, const Tensor& input
                    (scales.dtype() == tensor::DType::F16 || scales.dtype() == tensor::DType::F32))
                 : (scales.dtype() == tensor::DType::F32 && scales.size(1) != 0 && scales.size(1) % input.size(1) == 0 &&
                    cache.size(2) % scales.size(1) == 0 &&
-                   (device().kind == tensor::DeviceKind::A_GPU ? cache.size(2) / scales.size(1) <= 32
-                                                               : cache.size(2) / scales.size(1) == 32)));
+                   cache.size(2) / scales.size(1) <= 32));
         if (!input.dimensions() || input.size(0) == 0 || (!batched && (!valid_cols || !valid_scales)))
             throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid GPU quantized cache update"});
         auto flat = require(input.reshape(
@@ -1906,8 +1921,6 @@ auto Context::grouped_query_attention_causal(const Tensor& query, const Tensor& 
     const std::array<std::int64_t, 7> attributes{
         heads, key_value_heads, key_start, static_cast<std::int64_t>(key.size(1)) - key_start, parity_math, 1, window};
     if (key.dtype() == tensor::DType::I8 && key_quantization.dynamic_scales.defined()) {
-        if (window && device().kind == tensor::DeviceKind::A_GPU)
-            throw Failure({ErrorCode::UNSUPPORTED, "Metal INT8 causal attention has no sliding window"});
         return impl_->run({Operation::ATTENTION, attributes, query.dtype(), scale},
                           {&query, &key, &value, &query_positions, &key_quantization.dynamic_scales,
                            &value_quantization.dynamic_scales});
@@ -2097,6 +2110,18 @@ auto Context::slice(const Tensor& input, std::int64_t axis, std::int64_t start, 
     if (input.device() != device()) throw Failure({ErrorCode::INVALID_ARGUMENT, "slice operand device mismatch"});
     auto view = require(input.narrow(axis, start, length));
     if (view.is_contiguous() && (device().profile().offset_views || view.storage_offset() == 0)) return view;
+    // Behind unit axes the rows are adjacent even though the unit axes keep the wider strides, e.g. single-token QKV.
+    // CUDA kernels load 16 bytes at a time, so less aligned slices are still copied.
+    const auto leading =
+        static_cast<std::size_t>(axis < 0 ? axis + static_cast<std::int64_t>(input.dimensions()) : axis);
+    if (device().kind == tensor::DeviceKind::CUDA && input.is_contiguous() &&
+        std::ranges::all_of(input.shape().first(leading), [](const auto extent) { return extent == 1; }) &&
+        static_cast<std::size_t>(view.storage_offset()) * tensor::element_size(input.dtype()) % 16 == 0) {
+        const auto flat = require(input.reshape({static_cast<std::int64_t>(input.numel())}));
+        return require(require(flat.narrow(0, view.storage_offset() - input.storage_offset(),
+                                           static_cast<std::int64_t>(view.numel())))
+                           .reshape(view.shape()));
+    }
     const std::array attributes{axis, start, length};
     return impl_->run({Operation::SLICE, attributes, input.dtype()}, {&input});
 }

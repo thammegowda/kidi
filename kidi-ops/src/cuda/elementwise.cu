@@ -181,21 +181,38 @@ __global__ void normalize(Launch plan) {
     }
 }
 
-constexpr int rms_values_per_thread = 10;
+// Each of the 256 threads keeps its columns in registers: narrow rows need up to 10, wide hidden rows up to 32.
+constexpr int narrow_rms_values = 10, wide_rms_values = 32;
 
-template <typename Element, typename OutputElement, Op Operation>
+template <typename Element, typename OutputElement, Op Operation, int Values = narrow_rms_values>
 __global__ void dense_rms_normalize(Launch plan) {
     __shared__ float partial[8];
     const auto width = plan.output.shape[plan.output.rank - 1], row = static_cast<std::int64_t>(blockIdx.x);
     const auto* input = static_cast<const Element*>(plan.inputs[0].data) + row * width;
     const auto* scale = static_cast<const float*>(plan.inputs[1].data);
-    float values[rms_values_per_thread]{}, sum = 0;
+    // All loads are issued before their first use, so a thread waits for memory once rather than once per value.
+    // Threads past the end of the row read its first column and discard it.
+    Element loaded[Values];
+    float scales[Values], sum = 0;
 #pragma unroll
-    for (int chunk = 0; chunk < rms_values_per_thread; ++chunk) {
+    for (int chunk = 0; chunk < Values; ++chunk) {
         const auto column = threadIdx.x + chunk * 256;
-        if (column < width) {
-            values[chunk] = static_cast<float>(input[column]);
-            sum = fmaf(values[chunk], values[chunk], sum);
+        loaded[chunk] = input[column < width ? column : 0];
+        scales[chunk] = scale[column < width ? column : 0];
+    }
+    float values[Values];
+#pragma unroll
+    for (int chunk = 0; chunk < Values; ++chunk) {
+        values[chunk] = threadIdx.x + chunk * 256 < width ? static_cast<float>(loaded[chunk]) : 0.F;
+        sum = fmaf(values[chunk], values[chunk], sum);
+    }
+    Element residuals[Operation == Op::RMS_NORM_RESIDUAL ? Values : 1];
+    if constexpr (Operation == Op::RMS_NORM_RESIDUAL) {
+        const auto* residual = static_cast<const Element*>(plan.inputs[2].data) + row * width;
+#pragma unroll
+        for (int chunk = 0; chunk < Values; ++chunk) {
+            const auto column = threadIdx.x + chunk * 256;
+            residuals[chunk] = residual[column < width ? column : 0];
         }
     }
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
@@ -210,13 +227,12 @@ __global__ void dense_rms_normalize(Launch plan) {
     __syncthreads();
     const float inverse = partial[0];
 #pragma unroll
-    for (int chunk = 0; chunk < rms_values_per_thread; ++chunk) {
+    for (int chunk = 0; chunk < Values; ++chunk) {
         const auto column = threadIdx.x + chunk * 256;
         if (column >= width) continue;
-        float result = values[chunk] * inverse * scale[column];
+        float result = values[chunk] * inverse * scales[chunk];
         if constexpr (Operation == Op::RMS_NORM_RESIDUAL) {
-            result = static_cast<float>(static_cast<Element>(result)) +
-                     static_cast<float>(static_cast<const Element*>(plan.inputs[2].data)[row * width + column]);
+            result = static_cast<float>(static_cast<Element>(result)) + static_cast<float>(residuals[chunk]);
             if (plan.count == 4)
                 result = static_cast<float>(static_cast<Element>(result)) *
                          static_cast<const float*>(plan.inputs[3].data)[0];
@@ -277,31 +293,37 @@ __global__ void warp_rms_rotary(Launch plan, unsigned int rows) {
     }
 }
 
+template <typename Element, typename OutputElement, Op Operation>
+void launch_dense_rms(const Launch& plan, unsigned int rows, cudaStream_t stream) {
+    if (plan.output.shape[plan.output.rank - 1] <= 256 * narrow_rms_values)
+        dense_rms_normalize<Element, OutputElement, Operation><<<rows, 256, 0, stream>>>(plan);
+    else
+        dense_rms_normalize<Element, OutputElement, Operation, wide_rms_values><<<rows, 256, 0, stream>>>(plan);
+}
+
 template <typename Element>
 bool dense_rms(const Launch& plan, Op operation, unsigned int rows, cudaStream_t stream) {
     const auto floating = static_cast<int>(Type::F32);
-    if (plan.attribute_count || plan.inputs[1].type != floating ||
-        plan.output.shape[plan.output.rank - 1] > 256 * rms_values_per_thread)
-        return false;
+    const auto width = plan.output.shape[plan.output.rank - 1];
+    if (plan.attribute_count || plan.inputs[1].type != floating || width > 256 * wide_rms_values) return false;
     if (operation == Op::RMS_NORM && plan.inputs[0].type == floating &&
         plan.output.type == static_cast<int>(Type::BF16)) {
-        dense_rms_normalize<float, __nv_bfloat16, Op::RMS_NORM><<<rows, 256, 0, stream>>>(plan);
+        launch_dense_rms<float, __nv_bfloat16, Op::RMS_NORM>(plan, rows, stream);
         return true;
     }
     if (plan.inputs[0].type != plan.output.type) return false;
     if (operation == Op::RMS_NORM) {
-        dense_rms_normalize<Element, Element, Op::RMS_NORM><<<rows, 256, 0, stream>>>(plan);
+        launch_dense_rms<Element, Element, Op::RMS_NORM>(plan, rows, stream);
     } else if (operation == Op::RMS_NORM_RESIDUAL && plan.inputs[2].type == plan.output.type &&
                (plan.count == 3 || plan.inputs[3].type == floating)) {
-        dense_rms_normalize<Element, Element, Op::RMS_NORM_RESIDUAL><<<rows, 256, 0, stream>>>(plan);
+        launch_dense_rms<Element, Element, Op::RMS_NORM_RESIDUAL>(plan, rows, stream);
     } else if (operation == Op::RMS_ROTARY && plan.inputs[2].type == floating && plan.inputs[3].type == floating) {
-        const auto width = plan.output.shape[plan.output.rank - 1];
         if (width == 256)
             warp_rms_rotary<Element, 8><<<(rows + 7) / 8, 256, 0, stream>>>(plan, rows);
         else if (width == 512)
             warp_rms_rotary<Element, 16><<<(rows + 7) / 8, 256, 0, stream>>>(plan, rows);
         else
-            dense_rms_normalize<Element, Element, Op::RMS_ROTARY><<<rows, 256, 0, stream>>>(plan);
+            launch_dense_rms<Element, Element, Op::RMS_ROTARY>(plan, rows, stream);
     } else {
         return false;
     }

@@ -122,7 +122,7 @@ commands, configuration and the standalone client.
 |---|---|---|
 | NVIDIA CUDA | `cuda[:INDEX]` | Linux, Ampere or newer; native [`kidi-ops`](kidi-ops/README.md) kernels with graph capture/replay in a static CUDA 13 binary (`make release-cuda`) |
 | Apple Metal | `mps` | Apple Silicon macOS |
-| CPU ([`ynnpack-dev`](https://github.com/thammegowda/ynnpack-dev)) | `ynnpack` | Arm64 NEON/DOTPROD/SME2 and x86-64 AVX2/AVX-512 on macOS, Linux, Windows and Android |
+| CPU ([`ynnpack-dev`](https://github.com/thammegowda/ynnpack-dev)) | `ynnpack` | Arm64 NEON/DOTPROD/SME2 and x86-64 AVX2/AVX-512 on macOS, Linux, Windows and Android; quantized models need DOTPROD or AVX-512 |
 | Vulkan, Qualcomm QNN NPU, WebGPU | `vulkan`, `npu` | Android and browser apps; Vulkan is experimental on desktop |
 
 `--backend auto` (the default) picks CUDA, then Metal, then CPU. `kidi agent` is built on Linux and macOS.

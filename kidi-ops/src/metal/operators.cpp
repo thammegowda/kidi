@@ -175,7 +175,7 @@ public:
     Stream& stream;
     std::optional<metal::Executable> executable;
     std::optional<metal::QuantizedLinear> quantized;
-    Tensor packed_weight, packed_scales;
+    Tensor packed_weight, packed_scales, packed_zeros, packed_global;
     Tensor ffn_gate_up_weight, ffn_gate_up_scales, ffn_down_weight, ffn_down_scales;
     float ffn_gate_up_output_scale = 0;
     float ffn_down_input_scale = 0, ffn_down_output_scale = 0;
@@ -464,6 +464,13 @@ public:
                 packed_scales, output, packed_bits, packed_group, integer_w8 ? packed_input_scale : 0.F,
                 packed_output_scale, vector_projection));
         }
+        if (packed_zeros.defined()) {
+            auto sums = stream.acquire(
+                std::array{static_cast<std::int64_t>(rows), static_cast<std::int64_t>(packed_zeros.size(1))},
+                DType::F32);
+            require(metal::encode_packed_zero_points(stream.commands(), inputs[0], packed_zeros, packed_scales,
+                                                     packed_global, sums, output, packed_group));
+        }
     }
     auto run_(TensorInputs inputs, Tensor& destination) -> Tensor override {
         const metal::AutoreleasePool pool;
@@ -559,27 +566,24 @@ public:
         }
         if (fused)
             for (std::size_t index = 0; index < inputs.size(); ++index) {
-                const bool integer =
-                    (operation == Operation::SHORT_CONVOLUTION && spec.attributes.size() > 1 && index == 3) ||
-                    (operation == Operation::RELATIVE_ATTENTION && index == 6) ||
-                    (operation == Operation::QUANTIZE_CACHE && index == 1) || (dynamic_i8_attention && index == 3);
+                const bool integer = (operation == Operation::SHORT_CONVOLUTION && index == 3) ||
+                                     (operation == Operation::RELATIVE_ATTENTION && index == 6) ||
+                                     (operation == Operation::QUANTIZE_CACHE && index == 1) ||
+                                     (dynamic_i8_attention && index == 3);
                 const bool kv_cache =
                     (operation == Operation::RELATIVE_ATTENTION || dynamic_i8_attention) && (index == 1 || index == 2);
                 const bool qcache_dst = operation == Operation::QUANTIZE_CACHE && index == 2;
                 const bool kv_scale = (operation == Operation::RELATIVE_ATTENTION && (index == 7 || index == 8)) ||
                                       (operation == Operation::QUANTIZE_CACHE && index == 3);
                 const bool act_operand =
-                    bf16_capable &&
-                    ((operation == Operation::RESIDUAL_MIX && index + 1 < inputs.size()) ||
-                     (operation == Operation::SHORT_CONVOLUTION &&
-                      (index == 0 || (spec.attributes.size() > 1 && index == 1) ||
-                       (spec.attributes.size() == 1 && index == 2) || (spec.attributes.size() > 1 && index >= 4))) ||
-                     (operation == Operation::RELATIVE_ATTENTION &&
-                      (index == 0 || index == 3 || index == 4 || index == 5)) ||
-                     (operation == Operation::BLEND_EPILOGUE && index == 2) ||
-                     ((operation == Operation::ROUTE_EXPERTS || operation == Operation::L2_CLIP ||
-                       operation == Operation::QUANTIZE_CACHE) &&
-                      index == 0));
+                    bf16_capable && ((operation == Operation::RESIDUAL_MIX && index + 1 < inputs.size()) ||
+                                     (operation == Operation::SHORT_CONVOLUTION && (index <= 1 || index >= 4)) ||
+                                     (operation == Operation::RELATIVE_ATTENTION &&
+                                      (index == 0 || index == 3 || index == 4 || index == 5)) ||
+                                     (operation == Operation::BLEND_EPILOGUE && index == 2) ||
+                                     ((operation == Operation::ROUTE_EXPERTS || operation == Operation::L2_CLIP ||
+                                       operation == Operation::QUANTIZE_CACHE) &&
+                                      index == 0));
                 if (kv_cache) {
                     invalid(inputs[index].dtype() != DType::BF16 && inputs[index].dtype() != DType::I8 &&
                                 inputs[index].dtype() != DType::U8,
@@ -679,14 +683,6 @@ public:
                          static_cast<std::int64_t>(queries.size(1))};
                 break;
             }
-            case Operation::SHORT_CONVOLUTION:
-                if (spec.attributes.size() == 1) {
-                    invalid(input.dimensions() != 2 || inputs[1].dimensions() != 2 ||
-                                input.size(1) != inputs[1].size(1) || shape[0] < spec.attributes[0],
-                            "invalid Metal padded short convolution geometry");
-                    shape[0] -= spec.attributes[0] - 1;
-                }
-                break;
             case Operation::BLEND_PROLOGUE:
                 shape.back() *= 2;
                 break;
@@ -990,6 +986,13 @@ public:
             result->packed_output_scale = std::bit_cast<float>(static_cast<std::int32_t>(spec.attributes[2]));
             result->packed_weight = require(inputs[1].to(tensor::Device::apple_gpu()));
             result->packed_scales = require(inputs[2].to(tensor::Device::apple_gpu()));
+            if (inputs.size() >= 4) {
+                if (!std::ranges::equal(inputs[3].shape(), inputs[2].shape()) || spec.dtype != DType::F32 ||
+                    result->packed_input_scale > 0 || result->packed_output_scale > 0)
+                    throw ops::Failure({ErrorCode::UNSUPPORTED, "unsupported Metal affine packed projection"});
+                result->packed_zeros = require(inputs[3].to(tensor::Device::apple_gpu()));
+                if (inputs.size() == 5) result->packed_global = require(inputs[4].to(tensor::Device::apple_gpu()));
+            }
             result->shape.assign(inputs[0].shape().begin(), inputs[0].shape().end());
             result->shape.back() = inputs[1].size(0);
             if (!spec.packed_prefill && !spec.vector_projection && inputs[0].numel() / inputs[0].size(-1) >= 4 &&

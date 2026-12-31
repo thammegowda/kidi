@@ -140,6 +140,8 @@ public:
     /// temporaries and per-call operator arguments. Replay may rebind inputs of the same shape and dtype. Outputs
     /// belong to the captured step and are overwritten by the next call with the same key. Backends without replay,
     /// or `KIDI_REPLAY=0`, run `step` eagerly on every call. Trusted operator-only steps may disable validation.
+    /// Keys starting with `prefill:` or `decode:` mark whole transformer steps: the NPU compiler lowers only those, and
+    /// CUDA runs `prefill:` steps eagerly. Other keys should start with a prefix of their own.
     auto replay(std::string_view key, std::span<const Tensor> inputs, const Step& step, bool validate_structure = true)
         -> std::span<const Tensor>;
     auto replay_enabled() const noexcept -> bool;
@@ -163,6 +165,8 @@ public:
                                 bool packed_prefill = true, bool eager = false) -> void;
     /// ops::pack_weight with the result on this context's device; packs on the device when the backend can.
     auto pack_linear_weight(const Tensor& weight, std::int32_t bits, std::int32_t group_size) -> PackedWeight;
+    auto pack_weight_format(const Tensor& weight, WeightFormat format, std::int32_t group_size = 128,
+                            std::optional<float> global_scale = {}) -> QuantizedWeight;
     auto bind_packed_zero(const Tensor& scales, Tensor zeros) -> void;
     auto add(const Tensor& left, const Tensor& right) -> Tensor;
     auto add_(Tensor& left, const Tensor& right) -> Tensor&;
@@ -192,7 +196,8 @@ public:
                           bool transpose_weight = false) -> Tensor;
     auto packed_linear(const Tensor& input, const Tensor& weight, const Tensor& scales, std::int32_t bits,
                        std::int32_t group_size, float input_scale = 0.F, float output_scale = 0.F,
-                       const Tensor& zeros = {}, const ProjectionPrologue& prologue = {}) -> Tensor;
+                       const Tensor& zeros = {}, const ProjectionPrologue& prologue = {}, const Tensor& global = {})
+        -> Tensor;
     /// True when packed projections of `input` can fuse `prologue`; otherwise each one runs it separately.
     auto fuses(const Tensor& input, const ProjectionPrologue& prologue) const -> bool;
     /// Runs a projection prologue as its own operation.
@@ -284,10 +289,10 @@ public:
     auto snake(const Tensor& input, const Tensor& alpha) -> Tensor;
 
     /// Specialized operations with CPU and CUDA implementations.
-    /// Positions are `start + row` unless a device I32 [tokens] `positions` tensor supplies them. A positive
-    /// `log_floor` multiplies each query's logits by 1 + log_alpha * log(max(1, (position + 1) / log_floor)).
-    /// On CUDA and Metal, `ring_mode` windowed attention with positions reads key `p` from cache row `p % rows`.
-    /// Batched CUDA decode passes U64 [tokens] tables of per-request cache pointers with `cache_rows` rows each.
+    /// Positions are `start + row` unless a device I32 [tokens] `positions` tensor supplies them; then `start` is
+    /// ignored. A positive `log_floor` multiplies each query's logits by 1 + log_alpha * log(max(1, (position + 1) /
+    /// log_floor)). On CUDA and Metal, `ring_mode` windowed attention with positions reads key `p` from cache row `p %
+    /// rows`. Batched CUDA decode passes U64 [tokens] tables of per-request cache pointers with `cache_rows` rows each.
     struct RelativeAttention {
         std::int64_t heads, key_heads, start, window, extent;
         float log_alpha = 0, log_floor = 0;
@@ -298,13 +303,11 @@ public:
     /// RMS-normalizes each [tokens, width] source and mixes them per token with softmax weights from the
     /// [queries, width] pseudo-queries; returns FP32 [queries, tokens, width].
     auto residual_mix(std::span<const Tensor> sources, const Tensor& queries, float epsilon) -> Tensor;
-    /// Causal depthwise convolution of `padded` [W - 1 + tokens, channels] with lag-0-first `weight` [W, channels]
-    /// plus optional per-token `taps` [tokens, groups * W]; returns (convolution + current input) * scale.
-    auto short_convolution(const Tensor& padded, const Tensor& weight, const Tensor& taps, float scale) -> Tensor;
-    /// Ring-buffered causal depthwise convolution of `input` [tokens, channels] reading prior rows from `state`
-    /// [ring, channels] starting before `slot` (I32 [1], index of row 0 mod `ring`), optionally adding `residual`
-    /// and updating `state[slot]` in place when `tokens == 1 && update_state`. On CUDA, a U64 [tokens] `state` table
-    /// of per-request BF16 [4, channels] rings with I32 [tokens] `slot` decodes one token per request in one launch.
+    /// Causal depthwise convolution of `input` [tokens, channels] with lag-0-first `weight` [W, channels] and
+    /// optional per-token `taps` [tokens, groups * W]. Prior rows come from `state` [ring, channels] before `slot`
+    /// (I32 [1], index of input row 0 in the ring). Returns (convolution + input) * scale, plus optional `residual`.
+    /// Updates `state[slot]` when `tokens == 1 && update_state`. On CUDA, a U64 [tokens] `state` table of per-request
+    /// BF16 [4, channels] rings with I32 [tokens] `slot` decodes one token per request in one launch.
     auto short_convolution(const Tensor& input, const Tensor& state, const Tensor& weight, const Tensor& taps,
                            const Tensor& slot, float scale, const Tensor& residual = {},
                            std::optional<tensor::DType> output_dtype = {}, bool update_state = false) -> Tensor;

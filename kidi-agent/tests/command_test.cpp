@@ -441,6 +441,8 @@ TEST_F(AgentTerminal, KeepsLiveProgressVisibleBeforeServerStatus) {
     ASSERT_TRUE(wait_for("Generating tool call (2048 bytes generated)", from));
     send("\003");
     ASSERT_TRUE(wait_for("cancelled", from));
+    // Keys typed before the prompt opens are ignored.
+    ASSERT_TRUE(wait_empty_prompt(output_text_.find("cancelled", from)));
     send("/exit\r");
     finish();
 }
