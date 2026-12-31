@@ -480,7 +480,8 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
                       : (key.shape[1] == key_heads * width);
             fail(width % 32 || width > 256 || (vq_kv && width != 128) || key.rank != 2 || !valid_key_cols ||
                      !std::equal(key.shape.begin(), key.shape.begin() + 2, value.shape.begin()) ||
-                     attributes[2] < 0 || attributes[2] + tokens > key.shape[0] || attributes[3] < 0 || extent < 0 ||
+                     (count < 7 && (attributes[2] < 0 || attributes[2] > key.shape[0] - tokens)) || attributes[3] < 0 ||
+                     extent < 0 ||
                      descriptor.inputs[3].elements() != static_cast<std::size_t>(tokens * heads * extent) ||
                      descriptor.inputs[4].elements() != static_cast<std::size_t>(tokens * heads) ||
                      descriptor.inputs[5].elements() != input.elements(),

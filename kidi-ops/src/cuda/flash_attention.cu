@@ -147,8 +147,8 @@ __global__ void __launch_bounds__(kThreads)
     const std::int64_t v_batch = args.value.shape[0] == 1 ? 0 : batch;
     const std::int64_t kv_stride = args.key_heads * HeadDim;
     const bool int8 = args.key.type == static_cast<int>(Type::I8);
-    const auto k_start = k_batch * args.key.shape[1] + (HasRelative || int8 ? 0 : args.key_offset);
-    const auto v_start = v_batch * args.value.shape[1] + (HasRelative || int8 ? 0 : args.key_offset);
+    const auto k_start = k_batch * args.key.shape[1];
+    const auto v_start = v_batch * args.value.shape[1];
     const auto head_start = int8 ? 0 : static_cast<std::int64_t>(key_head) * HeadDim;
     const auto* k_base = k_ptr + k_start * kv_stride + head_start;
     const auto* v_base = v_ptr + v_start * kv_stride + head_start;
@@ -177,9 +177,8 @@ __global__ void __launch_bounds__(kThreads)
         full_key_begin = structured_full_key_begin;
         full_key_end = structured_full_key_end;
     } else if constexpr (HasRelative) {
-        const std::int64_t lo =
-            args.mask_window > 0 ? args.key_offset + base_q - args.mask_window + 1 : 0;
-        const std::int64_t hi = args.key_offset + base_q + q_per_cta;
+        const std::int64_t lo = args.mask_window > 0 ? args.query_start + base_q - args.mask_window + 1 : 0;
+        const std::int64_t hi = args.query_start + base_q + q_per_cta;
         key_begin = lo <= 0 ? 0 : (lo < args.keys ? static_cast<int>(lo) : static_cast<int>(args.keys));
         key_end = hi <= 0 ? 0 : (hi < args.keys ? static_cast<int>(hi) : static_cast<int>(args.keys));
         if (key_end < key_begin) key_end = key_begin;
@@ -247,8 +246,8 @@ __global__ void __launch_bounds__(kThreads)
                 const int h_idx = base_h + r % g_pack;
                 if (q_idx < args.queries && r / g_pack < q_per_cta && k_idx < keys) {
                     float mv = 0.F;
-                    std::int64_t query_position = args.key_offset + q_idx;
-                    const std::int64_t key_position = args.has_mask ? args.key_offset + k_idx : k_idx;
+                    std::int64_t query_position = args.query_start + q_idx;
+                    const std::int64_t key_position = args.key_offset + k_idx;
                     if (args.has_mask) {
                         const std::size_t m_off =
                             static_cast<std::size_t>(batch) * m_s0 + static_cast<std::size_t>(h_idx) * m_s1 +
@@ -332,13 +331,11 @@ __global__ void __launch_bounds__(kThreads)
             const int k_pos = t0 + row;
             const bool valid = k_pos < keys;
             auto* destination = kv_smem + row * HeadDim + kv_swizzle_chunk(row, chunk) * 8;
+            const auto cache_row = valid ? key_row(args, k_pos) : 0;
             if (int8)
-                load_int8_chunk(destination, k_codes, k_scales,
-                                valid ? key_row(args, k_pos) + (HasRelative ? 0 : args.key_offset) : 0,
-                                head_column + chunk * 8, kv_stride, valid);
+                load_int8_chunk(destination, k_codes, k_scales, cache_row, head_column + chunk * 8, kv_stride, valid);
             else
-                ptx::cp_async_zfill_16<false>(
-                    destination, k_base + (valid ? key_row(args, k_pos) : 0) * kv_stride + chunk * 8, valid);
+                ptx::cp_async_zfill_16<false>(destination, k_base + cache_row * kv_stride + chunk * 8, valid);
         }
         ptx::cp_async_fence();
         ptx::cp_async_wait<0>();
@@ -381,13 +378,11 @@ __global__ void __launch_bounds__(kThreads)
             const int k_pos = t0 + row;
             const bool valid = k_pos < keys;
             auto* destination = kv_smem + row * HeadDim + kv_swizzle_chunk(row, chunk) * 8;
+            const auto cache_row = valid ? key_row(args, k_pos) : 0;
             if (int8)
-                load_int8_chunk(destination, v_codes, v_scales,
-                                valid ? key_row(args, k_pos) + (HasRelative ? 0 : args.key_offset) : 0,
-                                head_column + chunk * 8, kv_stride, valid);
+                load_int8_chunk(destination, v_codes, v_scales, cache_row, head_column + chunk * 8, kv_stride, valid);
             else
-                ptx::cp_async_zfill_16<false>(
-                    destination, v_base + (valid ? key_row(args, k_pos) : 0) * kv_stride + chunk * 8, valid);
+                ptx::cp_async_zfill_16<false>(destination, v_base + cache_row * kv_stride + chunk * 8, valid);
         }
         ptx::cp_async_fence();
 
@@ -615,10 +610,8 @@ __global__ void __launch_bounds__(FaConfig<HeadDim>::Threads)
     const std::int64_t q_row_stride = args.heads * HeadDim;
     const std::int64_t kv_stride = args.key_heads * HeadDim;
     const bool int8 = args.key.type == static_cast<int>(Type::I8);
-    const auto k_start = (args.key.shape[0] == 1 ? 0 : batch) * args.key.shape[1] +
-                         (HasRelative || int8 ? 0 : args.key_offset);
-    const auto v_start = (args.value.shape[0] == 1 ? 0 : batch) * args.value.shape[1] +
-                         (HasRelative || int8 ? 0 : args.key_offset);
+    const auto k_start = (args.key.shape[0] == 1 ? 0 : batch) * args.key.shape[1];
+    const auto v_start = (args.value.shape[0] == 1 ? 0 : batch) * args.value.shape[1];
     const auto head_start = int8 ? 0 : static_cast<std::int64_t>(key_head) * HeadDim;
     const auto* k_base =
         static_cast<const __nv_bfloat16*>(resolve_view(args.key)) + k_start * kv_stride + head_start;
@@ -643,11 +636,11 @@ __global__ void __launch_bounds__(FaConfig<HeadDim>::Threads)
         full_begin = bounds[2];
         full_end = bounds[3];
     } else if constexpr (HasRelative) {
-        const std::int64_t lo = args.mask_window > 0 ? args.key_offset + base_q - args.mask_window + 1 : 0;
+        const std::int64_t lo = args.mask_window > 0 ? args.query_start + base_q - args.mask_window + 1 : 0;
         const std::int64_t full_lo =
-            args.mask_window > 0 ? args.key_offset + base_q + q_per_cta - 1 - args.mask_window + 1 : 0;
-        const std::int64_t hi = args.key_offset + base_q + q_per_cta;
-        const std::int64_t full_hi = args.key_offset + base_q + 1;
+            args.mask_window > 0 ? args.query_start + base_q + q_per_cta - 1 - args.mask_window + 1 : 0;
+        const std::int64_t hi = args.query_start + base_q + q_per_cta;
+        const std::int64_t full_hi = args.query_start + base_q + 1;
         key_begin = lo <= 0 ? 0 : (lo < keys ? static_cast<int>(lo) : keys);
         key_end = hi <= 0 ? 0 : (hi < keys ? static_cast<int>(hi) : keys);
         full_begin = full_lo <= 0 ? 0 : (full_lo < keys ? static_cast<int>(full_lo) : keys);
@@ -799,7 +792,7 @@ __global__ void __launch_bounds__(FaConfig<HeadDim>::Threads)
                 const int chunk = v % KChunks;
                 const int key = first_key + row;
                 const bool valid = key < keys;
-                const auto cache_row = valid ? key_row(args, key) + (HasRelative ? 0 : args.key_offset) : 0;
+                const auto cache_row = valid ? key_row(args, key) : 0;
                 const int slot = (buffer * Bc + row) * HeadDim + kv_swizzle_chunk(row, chunk) * 8;
                 if (int8) {
                     load_int8_chunk(k_smem + slot, k_codes, k_scales, cache_row, head_column + chunk * 8, kv_stride, valid);
@@ -834,7 +827,7 @@ __global__ void __launch_bounds__(FaConfig<HeadDim>::Threads)
                     positions[static_cast<std::size_t>(batch) * m_s0 + static_cast<std::size_t>(q_idx) * m_s2];
                 query_position[half] = (HasRelative && raw_pos >= keys) ? keys - 1 : raw_pos;
             } else if constexpr (HasRelative) {
-                query_position[half] = static_cast<int>(args.key_offset) + q_idx;
+                query_position[half] = static_cast<int>(args.query_start) + q_idx;
             }
             if constexpr (HasRelative) {
                 row_tau[half] =
@@ -901,7 +894,7 @@ __global__ void __launch_bounds__(FaConfig<HeadDim>::Threads)
                 const int half = e >> 1;
                 const int key = t0 + n * 8 + tid4 * 2 + (e & 1);
                 bool valid = key < keys && row_valid[half];
-                const std::int64_t key_position = (HasRelative && !positions) ? key : args.key_offset + key;
+                const std::int64_t key_position = args.key_offset + key;
                 if (!unmasked && (positions || HasRelative)) {
                     valid = valid && key_position <= query_position[half] &&
                             (!args.mask_window || query_position[half] - key_position < args.mask_window);
@@ -1251,10 +1244,10 @@ __global__ void __launch_bounds__(kThreads, 4)
     const std::int64_t k_batch = args.key.shape[0] == 1 ? 0 : batch;
     const std::int64_t v_batch = args.value.shape[0] == 1 ? 0 : batch;
     const std::int64_t kv_stride = args.key_heads * HeadDim;
-    const auto* k_base = k_ptr + (k_batch * args.key.shape[1] + args.key_offset) * kv_stride +
-                         static_cast<std::int64_t>(key_head) * HeadDim;
-    const auto* v_base = v_ptr + (v_batch * args.value.shape[1] + args.key_offset) * kv_stride +
-                         static_cast<std::int64_t>(key_head) * HeadDim;
+    const auto* k_base =
+        k_ptr + k_batch * args.key.shape[1] * kv_stride + static_cast<std::int64_t>(key_head) * HeadDim;
+    const auto* v_base =
+        v_ptr + v_batch * args.value.shape[1] * kv_stride + static_cast<std::int64_t>(key_head) * HeadDim;
 
     int key_begin = 0;
     int key_end = static_cast<int>(args.keys);
@@ -1340,8 +1333,7 @@ __global__ void __launch_bounds__(kThreads, 4)
             const int k_pos = t0 + row;
             const bool valid = k_pos < keys;
             ptx::cp_async_zfill_16<false>(k_smem + row * HeadDim + col4,
-                                          k_base + static_cast<std::int64_t>(valid ? k_pos : 0) * kv_stride + col4,
-                                          valid);
+                                          k_base + (valid ? key_row(args, k_pos) : 0) * kv_stride + col4, valid);
         }
         ptx::cp_async_fence();
         if constexpr (DoubleBuffer) {
@@ -1351,8 +1343,7 @@ __global__ void __launch_bounds__(kThreads, 4)
                 const int k_pos = t0 + row;
                 const bool valid = k_pos < keys;
                 ptx::cp_async_zfill_16<false>(v_smem + row * HeadDim + col4,
-                                              v_base + static_cast<std::int64_t>(valid ? k_pos : 0) * kv_stride + col4,
-                                              valid);
+                                              v_base + (valid ? key_row(args, k_pos) : 0) * kv_stride + col4, valid);
             }
             ptx::cp_async_fence();
             ptx::cp_async_wait<1>();
@@ -1391,8 +1382,7 @@ __global__ void __launch_bounds__(kThreads, 4)
                 const int k_pos = t0 + row;
                 const bool valid = k_pos < keys;
                 ptx::cp_async_zfill_16<false>(v_smem + row * HeadDim + col4,
-                                              v_base + static_cast<std::int64_t>(valid ? k_pos : 0) * kv_stride + col4,
-                                              valid);
+                                              v_base + (valid ? key_row(args, k_pos) : 0) * kv_stride + col4, valid);
             }
             ptx::cp_async_fence();
         }

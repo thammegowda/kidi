@@ -967,6 +967,47 @@ TEST_F(CudaOpsTest, RelativeAttentionRingCache) {
         }
 }
 
+TEST_F(CudaOpsTest, RelativeAttentionPositionsOverrideStart) {
+    using namespace kidi;
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    constexpr std::int64_t heads = 4, key_heads = 1, width = 64, rows = 96, first = 20, extent = 4;
+    const auto make = [](tensor::Device device, std::vector<std::int64_t> shape, std::int64_t seed) {
+        std::size_t count = 1;
+        for (const auto size : shape) count *= size;
+        std::vector<float> values(count);
+        for (std::size_t index = 0; index < count; ++index)
+            values[index] = static_cast<float>(static_cast<int>((index * seed) % 31) - 15) / 16.F;
+        return require(Tensor::from_host(std::move(shape), std::span<const float>(values), device));
+    };
+    for (const auto device : {tensor::Device::cpu(), tensor::Device::cuda()})
+        for (const auto tokens : {8, 64}) {
+            SCOPED_TRACE(::testing::Message() << "device=" << static_cast<int>(device.kind) << " tokens=" << tokens);
+            ops::Context context(device, false, false, DType::BF16);
+            const auto query = make(device, {tokens, heads * width}, 7),
+                       gate = make(device, {tokens, heads * width}, 17);
+            const auto key = make(device, {rows, key_heads * width}, 11),
+                       value = make(device, {rows, key_heads * width}, 13);
+            const auto relative = make(device, {tokens, heads, extent}, 19), sink = make(device, {tokens, heads}, 23);
+            std::vector<std::int32_t> position_values(tokens);
+            std::iota(position_values.begin(), position_values.end(), static_cast<std::int32_t>(first));
+            const auto positions =
+                require(Tensor::from_host({tokens}, std::span<const std::int32_t>(position_values), device));
+            ops::Context::RelativeAttention shape{
+                .heads = heads, .key_heads = key_heads, .start = first, .window = 16, .extent = extent};
+            const auto expected = context.relative_attention(query, key, value, relative, sink, gate, shape);
+            for (const auto start : {0, -1, 999}) {
+                shape.start = start;
+                const auto actual =
+                    context.relative_attention(query, key, value, relative, sink, gate, shape, positions);
+                EXPECT_EQ(require(actual.copy_to_host()), require(expected.copy_to_host())) << "start=" << start;
+            }
+            shape.start = 999;
+            EXPECT_THROW(context.relative_attention(query, key, value, relative, sink, gate, shape), ops::Failure);
+        }
+}
+
 TEST_F(CudaOpsTest, QuantizeCacheUsesPerRequestPointerTables) {
     using namespace kidi;
     using ops::require;

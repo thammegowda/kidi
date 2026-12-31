@@ -3162,7 +3162,7 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
                 args.queries = tokens;
                 args.heads = heads;
                 args.key_heads = key_heads;
-                args.key_offset = start;
+                args.query_start = start;
                 args.mask_window = window;
                 // Ring caches address keys by absolute position, so only the positions bound them.
                 const bool ring = plan.attribute_count > 7 && plan.attributes[7];
