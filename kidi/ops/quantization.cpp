@@ -83,6 +83,40 @@ auto pack_code(std::span<std::uint8_t> packed, std::size_t position, std::int32_
         static_cast<std::uint8_t>((code & ((1 << bits) - 1)) << ((position % per_byte) * bits));
 }
 
+struct AffineRange {
+    float scale = 0.F;
+    int zero = 0;
+};
+
+auto affine_code(float value, AffineRange range) -> int {
+    return static_cast<int>(std::clamp(std::round(value / range.scale + static_cast<float>(range.zero)), 0.F, 15.F));
+}
+
+/// MSE-best clipped range of one group; its scale is 0 when every value is 0. A nonzero `unit` rounds each candidate
+/// scale up to a U8 multiple of it.
+auto affine_range(std::span<const float> group, float unit) -> AffineRange {
+    const auto [low, high] = std::ranges::minmax(group);
+    const float minimum = std::min(low, 0.F), maximum = std::max(high, 0.F);
+    float best_error = std::numeric_limits<float>::infinity();
+    AffineRange best;
+    for (const auto fraction : MSE_FRACS) {
+        AffineRange range{(maximum * fraction - minimum * fraction) / 15.F};
+        if (range.scale <= 0.F) continue;
+        if (unit > 0.F) range.scale = std::clamp(std::ceil(range.scale / unit), 1.F, 255.F) * unit;
+        range.zero = static_cast<int>(std::clamp(std::round(-minimum * fraction / range.scale), 0.F, 15.F));
+        float error = 0.F;
+        for (const auto value : group) {
+            const auto difference = value - static_cast<float>(affine_code(value, range) - range.zero) * range.scale;
+            error += difference * difference;
+        }
+        if (error < best_error) {
+            best_error = error;
+            best = range;
+        }
+    }
+    return best;
+}
+
 struct ExpertSource {
     std::int64_t experts = 0, rows = 0, width = 0, block = 0;
     bool nvfp4, interleaved;
@@ -163,59 +197,78 @@ auto pack_asymmetric_int4(const tensor::Tensor& weight, std::int32_t group_size)
         const auto rows = static_cast<std::int64_t>(weight.size(0)), width = static_cast<std::int64_t>(weight.size(1));
         const auto groups = width / group_size;
         auto values = require(tensor::Tensor::zeros({rows, width / 2}, tensor::DType::U8));
-        auto scales = require(tensor::Tensor::empty({rows, groups}, tensor::DType::F32));
-        auto zeros = require(tensor::Tensor::empty({rows, groups}, tensor::DType::F32));
+        auto scales = require(tensor::Tensor::empty({rows, groups}, tensor::DType::U8));
+        auto zeros = require(tensor::Tensor::empty({rows, groups}, tensor::DType::U8));
+        auto global = require(tensor::Tensor::empty({rows, 1}, tensor::DType::F32));
         const auto source = require(std::as_const(weight).host_bytes());
         auto codes = require(values.data<std::uint8_t>());
-        auto steps = require(scales.data<float>());
-        auto points = require(zeros.data<float>());
-        require(runtime::ynn::parallel_ranges(rows, 32, [&](std::size_t first, std::size_t last) {
-            std::vector<float> group(static_cast<std::size_t>(group_size));
+        auto steps = require(scales.data<std::uint8_t>());
+        auto points = require(zeros.data<std::uint8_t>());
+        auto factors = require(global.data<float>());
+        require(runtime::ynn::parallel_ranges(rows, 8, [&](std::size_t first, std::size_t last) {
+            std::vector<float> data(static_cast<std::size_t>(width));
+            std::vector<AffineRange> ranges(static_cast<std::size_t>(groups));
             for (auto row = first; row < last; ++row) {
+                for (std::int64_t column = 0; column < width; ++column) {
+                    data[column] = weight_value(source.data(), weight.dtype(), row * width + column);
+                    if (!std::isfinite(data[column]))
+                        throw Failure({ErrorCode::INVALID_ARGUMENT, "non-finite INT4 weight"});
+                }
+                const auto group = [&](std::int64_t g) {
+                    return std::span<const float>(data).subspan(g * group_size, group_size);
+                };
+                float peak = 0.F;
                 for (std::int64_t g = 0; g < groups; ++g) {
-                    float minimum = 0.F, maximum = 0.F;
-                    for (std::int32_t column = 0; column < group_size; ++column) {
-                        const auto value =
-                            weight_value(source.data(), weight.dtype(), row * width + g * group_size + column);
-                        if (!std::isfinite(value))
-                            throw Failure({ErrorCode::INVALID_ARGUMENT, "non-finite INT4 weight"});
-                        group[static_cast<std::size_t>(column)] = value;
-                        minimum = std::min(minimum, value);
-                        maximum = std::max(maximum, value);
+                    ranges[g] = affine_range(group(g), 0.F);
+                    peak = std::max(peak, ranges[g].scale);
+                }
+                if (peak / 255.F < std::numeric_limits<float>::min()) {
+                    peak = 1.F;
+                    std::ranges::fill(ranges, AffineRange{peak, 0});
+                }
+                const float unit = peak / 255.F;
+                factors[row] = unit;
+                for (std::int64_t g = 0; g < groups; ++g) {
+                    float code = 255.F;
+                    if (ranges[g].scale != peak) {
+                        ranges[g] = affine_range(group(g), unit);
+                        code = std::max(1.F, std::round(ranges[g].scale / unit));
                     }
-                    float best_error = std::numeric_limits<float>::infinity(), best_scale = 1.F;
-                    int best_zero = 0;
-                    for (const auto fraction : MSE_FRACS) {
-                        const float low = minimum * fraction, high = maximum * fraction;
-                        const float scale = (high - low) / 15.F;
-                        if (scale <= 0.F) continue;
-                        const int zero = static_cast<int>(std::clamp(std::round(-low / scale), 0.F, 15.F));
-                        float error = 0.F;
-                        for (const auto value : group) {
-                            const auto code = std::clamp(std::round(value / scale + zero), 0.F, 15.F);
-                            const auto difference = value - (code - zero) * scale;
-                            error += difference * difference;
-                        }
-                        if (error < best_error) {
-                            best_error = error;
-                            best_scale = scale;
-                            best_zero = zero;
-                        }
-                    }
-                    const auto index = row * groups + g;
-                    steps[index] = best_scale;
-                    points[index] = static_cast<float>(8 - best_zero) * best_scale;
-                    for (std::int32_t column = 0; column < group_size; ++column) {
-                        const auto code = static_cast<std::uint8_t>(
-                            std::clamp(std::round(group[static_cast<std::size_t>(column)] / best_scale + best_zero),
-                                       0.F, 15.F));
-                        const auto position = row * width + g * group_size + column;
-                        pack_code(codes, position, 4, code ^ 8U);
-                    }
+                    ranges[g].scale = code * unit;
+                    steps[row * groups + g] = static_cast<std::uint8_t>(code);
+                    points[row * groups + g] = static_cast<std::uint8_t>(ranges[g].zero);
+                    for (std::int64_t column = g * group_size; column < (g + 1) * group_size; ++column)
+                        pack_code(codes, row * width + column, 4, affine_code(data[column], ranges[g]) ^ 8);
                 }
             }
         }));
-        return PackedWeight{std::move(values), std::move(scales), std::move(zeros), 4, group_size};
+        return PackedWeight{std::move(values), std::move(scales), std::move(zeros), 4, group_size, std::move(global)};
+    } catch (const Failure& error) {
+        return std::unexpected(error.error());
+    }
+}
+
+auto expand_affine_scales(const tensor::Tensor& scales, const tensor::Tensor& zeros, const tensor::Tensor& global)
+    -> Result<std::pair<tensor::Tensor, tensor::Tensor>> {
+    using tensor::DType;
+    try {
+        if (scales.dtype() != DType::U8 || zeros.dtype() != DType::U8 || global.dtype() != DType::F32 ||
+            scales.dimensions() != 2 || !std::ranges::equal(scales.shape(), zeros.shape()) ||
+            global.numel() != scales.size(0))
+            throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid affine INT4 scales"});
+        const auto steps = require(scales.copy_to_host()), points = require(zeros.copy_to_host());
+        const auto factor_bytes = require(global.copy_to_host());
+        const auto* factors = reinterpret_cast<const float*>(factor_bytes.data());
+        const std::vector<std::int64_t> shape(scales.shape().begin(), scales.shape().end());
+        auto wide_scales = require(tensor::Tensor::empty(shape, DType::F32));
+        auto offsets = require(tensor::Tensor::empty(shape, DType::F32));
+        auto scale_values = require(wide_scales.data<float>()), offset_values = require(offsets.data<float>());
+        const auto groups = scales.size(1);
+        for (std::size_t index = 0; index < scale_values.size(); ++index) {
+            scale_values[index] = std::to_integer<int>(steps[index]) * factors[index / groups];
+            offset_values[index] = static_cast<float>(8 - std::to_integer<int>(points[index])) * scale_values[index];
+        }
+        return std::pair{std::move(wide_scales), std::move(offsets)};
     } catch (const Failure& error) {
         return std::unexpected(error.error());
     }
@@ -294,24 +347,45 @@ auto pack_nvfp4(const tensor::Tensor& weight, std::optional<float> global_scale)
     }
 }
 
-auto pack_weight_format(const tensor::Tensor& weight, WeightFormat format, std::int32_t group_size,
-                        std::optional<float> global_scale)
-    -> Result<QuantizedWeight> {
-    if (format == WeightFormat::Q8) {
-        if (!weight.defined() || weight.dimensions() != 2 || !weight.size(1))
-            return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Q8 weight"});
-        auto packed = pack_weight(weight, 8, static_cast<std::int32_t>(weight.size(1)));
-        if (!packed) return std::unexpected(packed.error());
-        return QuantizedWeight{std::move(*packed), {}};
+auto widen_nvfp4(std::span<const BlockScaledWeight> segments) -> Result<PackedWeight> {
+    using tensor::DType;
+    using tensor::Tensor;
+    try {
+        std::int64_t rows = 0;
+        for (const auto& segment : segments) {
+            if (segment.format != BlockScaledFormat::NVFP4 || segment.values.dtype() != DType::U8 ||
+                segment.scales.dtype() != DType::E4M3 || segment.values.dimensions() != 2 ||
+                segment.scales.dimensions() != 2 || segment.values.size(1) != segments.front().values.size(1) ||
+                segment.values.size(0) != segment.scales.size(0) ||
+                segment.values.size(1) != segment.scales.size(1) * 8 || segment.global.numel() != 1)
+                throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid NVFP4 segment"});
+            rows += static_cast<std::int64_t>(segment.values.size(0));
+        }
+        if (!rows) throw Failure({ErrorCode::INVALID_ARGUMENT, "NVFP4 widening requires weights"});
+        const auto groups = static_cast<std::int64_t>(segments.front().scales.size(1)), width = groups * 16;
+        auto values = require(Tensor::empty({rows, width}, DType::U8));
+        auto scales = require(Tensor::empty({rows, groups}, DType::F32));
+        auto* codes = require(values.data<std::uint8_t>()).data();
+        auto* steps = require(scales.data<float>()).data();
+        for (const auto& segment : segments) {
+            const auto source = require(segment.values.host_bytes()), blocks = require(segment.scales.host_bytes());
+            const auto global = require(segment.global.data<float>()).front();
+            const auto count = segment.values.size(0);
+            require(runtime::ynn::parallel_ranges(count, 32, [&](std::size_t first, std::size_t last) {
+                for (auto index = first * groups; index < last * groups; ++index)
+                    steps[index] = decode_e4m3(std::to_integer<std::uint8_t>(blocks[index])) * global * 0.5F;
+                for (auto index = first * width; index < last * width; ++index) {
+                    const auto code = std::to_integer<int>(source[index / 2]) >> (index % 2 * 4) & 15;
+                    codes[index] = static_cast<std::uint8_t>(static_cast<std::int8_t>(2.F * E2M1[code]));
+                }
+            }));
+            codes += count * width;
+            steps += count * groups;
+        }
+        return PackedWeight{std::move(values), std::move(scales), {}, 8, 16};
+    } catch (const Failure& error) {
+        return std::unexpected(error.error());
     }
-    if (format == WeightFormat::Q4_ASYM) {
-        auto packed = pack_asymmetric_int4(weight, group_size);
-        if (!packed) return std::unexpected(packed.error());
-        return QuantizedWeight{std::move(*packed), {}};
-    }
-    auto packed = pack_nvfp4(weight, global_scale);
-    if (!packed) return std::unexpected(packed.error());
-    return QuantizedWeight{{}, std::move(*packed)};
 }
 
 auto pack_expert_weights(const tensor::Tensor& values, const tensor::Tensor& scales, const tensor::Tensor& global,

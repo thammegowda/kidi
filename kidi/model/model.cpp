@@ -241,15 +241,23 @@ auto Model::load_packed_linears(ops::Context& context, const checkpoint::Weights
                     trim(blocks.front().values);
                     trim(blocks.front().scales);
                 }
+                if (context.device().kind == tensor::DeviceKind::A_GPU) {
+                    // Metal has group-scaled INT8 kernels but none for E2M1.
+                    auto packed = ops::require(ops::widen_nvfp4(blocks));
+                    linear->set_packed_weights(ops::require(packed.values.to(context.device())),
+                                               ops::require(packed.scales.to(context.device())), packed.bits,
+                                               packed.group_size);
+                    return;
+                }
                 linear->set_block_scaled_weights(std::move(blocks));
                 return;
             }
             auto packed =
                 ops::require(checkpoint::load_packed_linear(context, weights, sources, stored, width, format,
                                                             std::gcd(group_size, static_cast<std::int32_t>(width))));
-            for (auto* value : {&packed.values, &packed.scales, &packed.zeros}) trim(*value);
+            for (auto* value : {&packed.values, &packed.scales, &packed.zeros, &packed.global}) trim(*value);
             linear->set_packed_weights(std::move(packed.values), std::move(packed.scales), packed.bits,
-                                       packed.group_size, std::move(packed.zeros));
+                                       packed.group_size, std::move(packed.zeros), std::move(packed.global));
         });
         return {};
     } catch (const ops::Failure& error) {

@@ -127,16 +127,22 @@ auto LinearImpl::release_workspaces() const -> void {
 }
 
 auto LinearImpl::set_packed_weights(Tensor weight, Tensor scale, std::int32_t bits, std::int32_t group_size,
-                                    Tensor zeros) -> void {
+                                    Tensor zeros, Tensor global) -> void {
     if ((bits != 2 && bits != 4 && bits != 8) || !transpose_ || group_size <= 0 || group_size % (8 / bits) ||
         input_size_ % group_size || !weight.defined() || !scale.defined())
         throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid packed linear replacement"});
-    if (zeros.defined() && (zeros.dtype() != DType::F32 && zeros.dtype() != DType::F16 ||
-                            !std::ranges::equal(zeros.shape(), scale.shape()) || zeros.device() != scale.device()))
+    const bool compact = global.defined();
+    if (compact && (scale.dtype() != DType::U8 || !zeros.defined() || global.dtype() != DType::F32 ||
+                    global.numel() != scale.size(0) || global.device() != scale.device()))
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid packed linear global scales"});
+    if (zeros.defined() &&
+        ((compact ? zeros.dtype() != DType::U8 : zeros.dtype() != DType::F32 && zeros.dtype() != DType::F16) ||
+         !std::ranges::equal(zeros.shape(), scale.shape()) || zeros.device() != scale.device()))
         throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid packed linear zero points"});
     weight_ = std::move(weight);
     packed_scale_ = std::move(scale);
     packed_zero_ = std::move(zeros);
+    packed_global_ = std::move(global);
     block_weights_.clear();
     packed_bits_ = bits;
     group_size_ = group_size;
@@ -180,8 +186,12 @@ auto LinearImpl::bind_hnsw(const std::filesystem::path& path, const Tensor& pack
                 if (!input_scale_.defined() || input_scale_.numel() != 1)
                     throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "HNSW linear activation scale is not bound"});
                 const float in_scale = require(std::as_const(input_scale_).data<float>())[0];
-                return require(search::HnswIndex::load_quantized(path, weight_, packed_scale_, packed_zero,
-                                                                 packed_bits_, group_size_, in_scale));
+                auto scales = packed_scale_, zeros = packed_zero;
+                if (packed_global_.defined())
+                    std::tie(scales, zeros) =
+                        require(ops::expand_affine_scales(packed_scale_, packed_zero_, packed_global_));
+                return require(search::HnswIndex::load_quantized(path, weight_, scales, zeros, packed_bits_,
+                                                                 group_size_, in_scale));
             }
             if (weight_.dtype() != DType::F32 && weight_.dtype() != DType::BF16)
                 throw ops::Failure(
@@ -227,9 +237,9 @@ auto LinearImpl::forward(ops::Context& context, const Tensor& input, const ops::
     if (!weight_.defined() || (has_bias_ && !bias_.defined()))
         throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "linear state has not been initialized"});
     if (packed_bits_) {
-        auto output = context.packed_linear(input, weight_, packed_scale_, packed_bits_, group_size_,
-                                            require(input_scale_.data<float>())[0],
-                                            require(output_scale_.data<float>())[0], packed_zero_, prologue);
+        auto output = context.packed_linear(
+            input, weight_, packed_scale_, packed_bits_, group_size_, require(input_scale_.data<float>())[0],
+            require(output_scale_.data<float>())[0], packed_zero_, prologue, packed_global_);
         if (packed_zero_.defined() && input.dtype() == DType::BF16 && output.dtype() == DType::F32)
             output = context.cast(output, DType::BF16);
         if (!has_bias_) return output;

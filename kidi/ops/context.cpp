@@ -439,7 +439,11 @@ struct Context::Impl {
             invalid(!floating(input.dtype()) || input.dimensions() < 2 || !width || width % group ||
                         group % (8 / bits) || inputs[1].dtype() != tensor::DType::U8 || inputs[1].dimensions() != 2 ||
                         !inputs[1].size(0) || inputs[1].size(1) != width / (8 / bits) ||
-                        (inputs[2].dtype() != tensor::DType::F32 && inputs[2].dtype() != tensor::DType::F16) ||
+                        (inputs.size() == 5
+                             ? inputs[2].dtype() != tensor::DType::U8 || inputs[3].dtype() != tensor::DType::U8 ||
+                                   !std::ranges::equal(inputs[3].shape(), inputs[2].shape()) ||
+                                   inputs[4].dtype() != tensor::DType::F32 || inputs[4].numel() != inputs[1].size(0)
+                             : inputs[2].dtype() != tensor::DType::F32 && inputs[2].dtype() != tensor::DType::F16) ||
                         inputs[2].dimensions() != 2 || inputs[2].size(0) != inputs[1].size(0) ||
                         inputs[2].size(1) != width / group,
                     "packed linear shape or dtype mismatch");
@@ -1116,6 +1120,7 @@ auto Context::pack_weight_format(const Tensor& weight, WeightFormat format, std:
         packed.values = require(packed.values.to(device()));
         packed.scales = require(packed.scales.to(device()));
         packed.zeros = require(packed.zeros.to(device()));
+        packed.global = require(packed.global.to(device()));
         return {std::move(packed), {}};
     }
     if (global_scale && (!std::isfinite(*global_scale) || *global_scale <= 0.F))
@@ -1164,7 +1169,7 @@ auto Context::fuses(const Tensor& input, const ProjectionPrologue& prologue) con
 }
 auto Context::packed_linear(const Tensor& input, const Tensor& weight, const Tensor& scales, std::int32_t bits,
                             std::int32_t group_size, float input_scale, float output_scale, const Tensor& zeros,
-                            const ProjectionPrologue& prologue) -> Tensor {
+                            const ProjectionPrologue& prologue, const Tensor& global) -> Tensor {
     if (!std::isfinite(input_scale) || input_scale < 0 || !std::isfinite(output_scale) || output_scale < 0)
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid calibrated projection scales"});
     const Tensor* bound_zero = zeros.defined() ? &zeros : nullptr;
@@ -1178,7 +1183,7 @@ auto Context::packed_linear(const Tensor& input, const Tensor& weight, const Ten
         const auto width = input.size(-1) / (gate ? 2 : 1);
         if (!fuses(input, prologue) || bits != 8 || bound_zero || group_size != width)
             return packed_linear(apply(input, prologue), weight, scales, bits, group_size, input_scale, output_scale,
-                                 zeros);
+                                 zeros, {}, global);
         // Attribute layout: {bits, group, output_scale, prologue kind (1 = RMS norm, 2 = GELU gate), epsilon}.
         const std::array<std::int64_t, 5> attributes{bits, group_size, std::bit_cast<std::int32_t>(output_scale),
                                                      gate ? 2 : 1, std::bit_cast<std::int32_t>(prologue.epsilon)};
@@ -1206,19 +1211,29 @@ auto Context::packed_linear(const Tensor& input, const Tensor& weight, const Ten
         return impl_->run({Operation::PACKED_LINEAR, attributes, tensor::DType::BF16, 0.F},
                           {&activation, &weight, &scales});
     }
-    if (impl_->precision == core::InferencePrecision::BF16 || impl_->precision == core::InferencePrecision::QAT_FP32) {
+    const bool qat_fp32 = impl_->precision == core::InferencePrecision::QAT_FP32;
+    const bool bf16_reference = impl_->precision == core::InferencePrecision::BF16;
+    const auto input_width = input.dimensions() >= 2 ? input.size(-1) : 0;
+    // Tiny symmetric projections can run as dense SIMD without expanding large packed weights.
+    const bool small_exact = impl_->precision == core::InferencePrecision::CHECKPOINT &&
+                             device().kind == tensor::DeviceKind::CPU && input.dtype() == tensor::DType::F32 &&
+                             input_scale == 0.F && output_scale == 0.F && !bound_zero && input_width > 0 &&
+                             input_width <= 256 && weight.dimensions() == 2 && weight.size(0) <= 65536 / input_width &&
+                             scales.dtype() == tensor::DType::F32;
+    if (qat_fp32 || bf16_reference || small_exact) {
         const auto valid_bits = bits == 2 || bits == 4 || bits == 8;
         const auto values_per_byte = valid_bits ? 8 / bits : 0;
         const auto width = weight.dimensions() == 2 ? weight.size(1) * values_per_byte : 0;
         const auto groups = group_size > 0 ? width / group_size : 0;
-        if (!device().profile().host || !valid_bits || input.dimensions() == 0 || group_size <= 0 ||
-            width != input.size(-1) || width % group_size || weight.dimensions() != 2 ||
-            (weight.dtype() != tensor::DType::U8 && weight.dtype() != tensor::DType::I8) ||
-            scales.dtype() != tensor::DType::F32 || scales.numel() != weight.size(0) * groups)
-            throw Failure({ErrorCode::UNSUPPORTED,
+        if (!device().profile().host || !valid_bits || !input_width || group_size <= 0 || width != input_width ||
+            width % group_size || weight.dimensions() != 2 ||
+            (weight.dtype() != tensor::DType::U8 && (small_exact || weight.dtype() != tensor::DType::I8)) ||
+            scales.dtype() != tensor::DType::F32 || scales.numel() != weight.size(0) * groups ||
+            (small_exact && (!weight.size(0) || group_size % values_per_byte || scales.dimensions() != 2 ||
+                             scales.size(0) != weight.size(0) || scales.size(1) != groups)))
+            throw Failure({small_exact ? ErrorCode::INVALID_ARGUMENT : ErrorCode::UNSUPPORTED,
                            "selected precision requires CPU packed weights with compatible group scales"});
-        const bool qat_fp32 = impl_->precision == core::InferencePrecision::QAT_FP32;
-        const auto weight_dtype = qat_fp32 ? tensor::DType::F32 : tensor::DType::BF16;
+        const auto weight_dtype = bf16_reference ? tensor::DType::BF16 : tensor::DType::F32;
         const auto bytes = require(weight.host_bytes());
         const auto scale_bytes = require(scales.host_bytes());
         const auto key = Impl::DequantizedKey{
@@ -1272,6 +1287,9 @@ auto Context::packed_linear(const Tensor& input, const Tensor& weight, const Ten
                                       output_scale == 0.F && (!bound_zero || !bound_zero->defined())
                                   ? input.dtype()
                                   : tensor::DType::F32;
+    if (bound_zero && global.defined())
+        return impl_->run({Operation::PACKED_LINEAR, attributes, output_dtype, input_scale},
+                          {&input, &weight, &scales, bound_zero, &global});
     if (bound_zero && bound_zero->defined())
         return impl_->run({Operation::PACKED_LINEAR, attributes, output_dtype, input_scale},
                           {&input, &weight, &scales, bound_zero});

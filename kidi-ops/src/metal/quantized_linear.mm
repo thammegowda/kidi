@@ -544,9 +544,8 @@ auto encode_expand_packed_weight(CommandBatch& batch, const Tensor& weight, cons
         weight.size(0) != output.size(0) || weight.size(1) * (8 / bits) != output.size(1) ||
         scales.size(0) != output.size(0) || scales.size(1) != output.size(1) / group_size)
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid streamed packed weight geometry"});
-    const bool scale_f16 = scales.dtype() == DType::F16;
     auto pipeline = kernel_pipeline(KernelLibrary::QUANTIZED, "expand_packed_weight",
-                                    FunctionConstants::packed(bits, group_size, false, scale_f16));
+                                    FunctionConstants::packed(bits, group_size, false, scales.dtype()));
     if (!pipeline) return std::unexpected(std::move(pipeline.error()));
     const PackedGeometry geometry{1, static_cast<std::uint32_t>(output.size(1)),
                                   static_cast<std::uint32_t>(output.size(0)), 0, 0};
@@ -656,7 +655,7 @@ auto encode_packed_linear(CommandBatch& batch, const Tensor& input, const Tensor
                                                              .group_size = group_size,
                                                              .scale_f16 = scale_f16,
                                                              .vector_projection = vector_projection});
-    const auto constants = FunctionConstants::packed(bits, group_size, output_scale > 0, scale_f16);
+    const auto constants = FunctionConstants::packed(bits, group_size, output_scale > 0, scales.dtype());
     const auto load = [&](const PackedLaunch& launch) {
         return kernel_pipeline(launch.library, launch.names.pick(bf16_input, bf16_output), constants);
     };
@@ -676,6 +675,39 @@ auto encode_packed_linear(CommandBatch& batch, const Tensor& input, const Tensor
                                       (geometry.columns + launch->columns_per_group - 1) / launch->columns_per_group,
                                       (geometry.rows + launch->rows_per_group - 1) / launch->rows_per_group, 1)
             threadsPerThreadgroup:MTLSizeMake(32, launch->threads_y, 1)];
+    return status;
+}
+
+auto encode_packed_zero_points(CommandBatch& batch, const Tensor& input, const Tensor& zeros, const Tensor& scales,
+                               const Tensor& global, Tensor& sums, Tensor& output, std::int32_t group_size)
+    -> Result<void> {
+    const bool compact = global.defined();
+    const bool bf16 = input.dtype() == DType::BF16;
+    if ((!bf16 && input.dtype() != DType::F32) || output.dtype() != DType::F32 || sums.dtype() != DType::F32 ||
+        (compact ? zeros.dtype() != DType::U8 || scales.dtype() != DType::U8 || global.dtype() != DType::F32 ||
+                       global.numel() != output.size(-1)
+                 : zeros.dtype() != DType::F32 && zeros.dtype() != DType::F16) ||
+        !std::ranges::equal(zeros.shape(), scales.shape()) || zeros.dimensions() != 2 || group_size <= 0 ||
+        zeros.size(1) * group_size != input.size(-1) || zeros.size(0) != output.size(-1) ||
+        sums.numel() != input.numel() / group_size)
+        return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "invalid Metal packed zero points"});
+    const PackedGeometry geometry{static_cast<std::uint32_t>(input.numel() / input.size(-1)),
+                                  static_cast<std::uint32_t>(input.size(-1)), static_cast<std::uint32_t>(zeros.size(0)),
+                                  0, 0};
+    const auto constants = FunctionConstants::packed(4, group_size, false, zeros.dtype());
+    const auto reduce =
+        kernel_pipeline(KernelLibrary::QUANTIZED, bf16 ? "packed_group_sums_bf16" : "packed_group_sums", constants);
+    const auto apply = kernel_pipeline(KernelLibrary::QUANTIZED, "packed_zero_points", constants);
+    auto encoder_handle = batch.compute_encoder();
+    if (!encoder_handle) return std::unexpected(std::move(encoder_handle.error()));
+    id<MTLComputeCommandEncoder> encoder = (__bridge id<MTLComputeCommandEncoder>)*encoder_handle;
+    auto status = bind_kernel(encoder, reduce, {input, sums}, geometry);
+    if (!status) return status;
+    [encoder dispatchThreads:MTLSizeMake(zeros.size(1), geometry.rows, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    status = bind_kernel(encoder, apply, {sums, zeros, scales, compact ? global : sums, output}, geometry);
+    if (status)
+        [encoder dispatchThreads:MTLSizeMake(geometry.columns, geometry.rows, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     return status;
 }
 

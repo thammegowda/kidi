@@ -243,14 +243,14 @@ auto expect_exports_match_runtime_packing(kidi::tensor::Device device) -> void {
             SCOPED_TRACE(std::string(to_string(format)) + (tied ? " tied" : " untied"));
             const auto destination = root / to_string(format);
             require(kidi::checkpoint::export_quantized(root / "source", destination, weights, targets,
-                                                       {.format = format, .group_size = 8, .shard_bytes = 8192}));
+                                                       {.format = format, .group_size = 16, .shard_bytes = 8192}));
             const auto exported =
                 require(kidi::checkpoint::Weights::load(destination / "model.safetensors.index.json"));
-            require(model->set_checkpoint(weights, {.group_size = 8, .format = format}));
+            require(model->set_checkpoint(weights, {.group_size = 16, .format = format}));
             const auto runtime = run();
             // This tiny random model amplifies rounding: 8-bit rounded weights in FP32 already move logits by 0.92.
             if (format == WeightFormat::Q8) EXPECT_LT(max_difference(runtime, reference.logits), 1.2F);
-            require(model->set_checkpoint(exported, {.group_size = 8}));
+            require(model->set_checkpoint(exported, {.group_size = 16}));
             const auto portable = run();
             ASSERT_EQ(portable.size(), reference.logits.size());
             EXPECT_LT(max_difference(portable, runtime), 1e-3F);

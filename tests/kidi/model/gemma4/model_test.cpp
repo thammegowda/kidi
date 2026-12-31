@@ -1410,8 +1410,8 @@ auto expect_exports_match_runtime_packing(kidi::tensor::Device device) -> void {
     std::filesystem::create_directories(root / "source");
     auto document = nlohmann::json::parse(std::ifstream(fixture_directory("text") / "config.json"));
     for (const auto& [name, value] :
-         {std::pair{"hidden_size", 32}, std::pair{"intermediate_size", 48}, std::pair{"head_dim", 16},
-          std::pair{"global_head_dim", 32}, std::pair{"hidden_size_per_layer_input", 16}})
+         {std::pair{"hidden_size", 32}, std::pair{"intermediate_size", 64}, std::pair{"head_dim", 16},
+          std::pair{"global_head_dim", 32}, std::pair{"hidden_size_per_layer_input", 32}})
         document[name] = value;
     std::ofstream(root / "source/config.json") << document;
     const auto config = YAML::LoadFile((root / "source/config.json").string());
@@ -1433,9 +1433,9 @@ auto expect_exports_match_runtime_packing(kidi::tensor::Device device) -> void {
     const auto targets = require(model->quantization_targets(weights));
     EXPECT_FALSE(std::ranges::any_of(targets, [](const auto& name) { return name.contains("embed_tokens"); }));
     const std::array<std::int32_t, 5> tokens{1, 5, 3, 9, 2};
-    const auto run = [&] {
-        auto cache = require(model->create_state(8));
-        return copy_tensor_values<float>(require(model->forward(tokens, *cache, true)));
+    const auto run = [&](model::Gemma4Impl& current) {
+        auto cache = require(current.create_state(8));
+        return copy_tensor_values<float>(require(current.forward(tokens, *cache, true)));
     };
     const auto expect_near = [](const std::vector<float>& actual, const std::vector<float>& expected, float tolerance) {
         ASSERT_EQ(actual.size(), expected.size());
@@ -1443,29 +1443,28 @@ auto expect_exports_match_runtime_packing(kidi::tensor::Device device) -> void {
             ASSERT_LE(std::abs(actual[index] - expected[index]), tolerance) << "at " << index;
     };
     require(model->set_checkpoint(weights));
-    const auto reference = run();
+    const auto reference = run(*model);
+    const auto group = device.kind == tensor::DeviceKind::CPU ? 32 : 16;
     for (const auto format : {ops::WeightFormat::Q8, ops::WeightFormat::Q4_ASYM, ops::WeightFormat::NVFP4}) {
         SCOPED_TRACE(std::string(to_string(format)));
         const auto destination = root / to_string(format);
         require(checkpoint::export_quantized(root / "source", destination, weights, targets,
-                                             {.format = format, .group_size = 16}));
-        require(model->set_checkpoint(weights, {.group_size = 16, .format = format}));
-        const auto runtime = run();
+                                             {.format = format, .group_size = group}));
+        require(model->set_checkpoint(weights, {.group_size = group, .format = format}));
+        const auto runtime = run(*model);
         const auto exported_config = YAML::LoadFile((destination / "config.json").string());
         auto exported = require(model::create<model::Gemma4Impl>(exported_config));
         require(exported->set_checkpoint(
-            require(checkpoint::Weights::load(destination / "model.safetensors.index.json")), {.group_size = 16}));
-        std::swap(model, exported);
-        expect_near(run(), runtime, 1e-3F);
-        std::swap(model, exported);
+            require(checkpoint::Weights::load(destination / "model.safetensors.index.json")), {.group_size = group}));
+        expect_near(run(*exported), runtime, 1e-3F);
         if (format == ops::WeightFormat::Q8) {
-            require(model->set_checkpoint(weights, {.weight_bits = 8, .group_size = 16, .packed_prefill = true}));
-            expect_near(runtime, run(), 1e-3F);
+            require(model->set_checkpoint(weights, {.weight_bits = 8, .group_size = group, .packed_prefill = true}));
+            expect_near(runtime, run(*model), 1e-3F);
         }
         EXPECT_NE(runtime, reference);
     }
     require(model->set_checkpoint(weights));
-    expect_near(run(), reference, 1e-5F);
+    expect_near(run(*model), reference, 1e-5F);
     std::filesystem::remove_all(root);
 }
 

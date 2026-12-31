@@ -1208,15 +1208,17 @@ public:
         const auto source = weight.device() == device_ ? weight : require(weight.to(device_));
         const auto rows = static_cast<std::int64_t>(weight.size(0)), width = static_cast<std::int64_t>(weight.size(1));
         auto values = require(Tensor::empty({rows, width / 2}, tensor::DType::U8, device_));
-        auto scales = require(Tensor::empty({rows, width / group}, tensor::DType::F32, device_));
-        auto zeros = require(Tensor::empty({rows, width / group}, tensor::DType::F32, device_));
+        auto scales = require(Tensor::empty({rows, width / group}, tensor::DType::U8, device_));
+        auto zeros = require(Tensor::empty({rows, width / group}, tensor::DType::U8, device_));
+        auto global = require(Tensor::empty({rows, 1}, tensor::DType::F32, device_));
         if (!kidi::cuda::pack_asymmetric_int4(require(buffer_view(source)).data,
                                               static_cast<kidi::cuda::Type>(weight.dtype()), rows, width, group,
                                               static_cast<std::uint8_t*>(require(buffer_view(values)).data),
-                                              static_cast<float*>(require(buffer_view(scales)).data),
-                                              static_cast<float*>(require(buffer_view(zeros)).data), device_.index))
+                                              static_cast<std::uint8_t*>(require(buffer_view(scales)).data),
+                                              static_cast<std::uint8_t*>(require(buffer_view(zeros)).data),
+                                              static_cast<float*>(require(buffer_view(global)).data), device_.index))
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "non-finite asymmetric INT4 weight"});
-        return ops::PackedWeight{std::move(values), std::move(scales), std::move(zeros), 4, group};
+        return ops::PackedWeight{std::move(values), std::move(scales), std::move(zeros), 4, group, std::move(global)};
     }
     auto pack_nvfp4(const Tensor& weight, float global) -> std::optional<ops::BlockScaledWeight> override {
         if (!weight.defined() || weight.dimensions() != 2 || !weight.is_contiguous() || !weight.size(0) ||

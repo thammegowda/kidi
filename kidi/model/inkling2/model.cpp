@@ -138,9 +138,12 @@ auto pack_q4_mse(const Tensor& weight, std::int32_t group_size = 32) -> ops::Pac
 }
 
 auto narrow_packed(const ops::PackedWeight& packed, std::int64_t offset, std::int64_t rows) -> ops::PackedWeight {
-    return {require(packed.values.narrow(0, offset, rows)), require(packed.scales.narrow(0, offset, rows)),
-            packed.zeros.defined() ? require(packed.zeros.narrow(0, offset, rows)) : Tensor{}, packed.bits,
-            packed.group_size};
+    return {require(packed.values.narrow(0, offset, rows)),
+            require(packed.scales.narrow(0, offset, rows)),
+            packed.zeros.defined() ? require(packed.zeros.narrow(0, offset, rows)) : Tensor{},
+            packed.bits,
+            packed.group_size,
+            packed.global.defined() ? require(packed.global.narrow(0, offset, rows)) : Tensor{}};
 }
 
 auto host_floats(const checkpoint::Weights& weights, const std::string& name) -> std::vector<float> {

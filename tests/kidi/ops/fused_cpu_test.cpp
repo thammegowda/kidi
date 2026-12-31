@@ -1070,8 +1070,12 @@ TEST(FusedCpuTest, AsymmetricInt4UsesMseClippingAndScaledZeros) {
     data[width] = 8.F;
     const auto packed = require(ops::pack_asymmetric_int4(make_tensor({rows, width}, data), 128));
     const auto values = require(std::as_const(packed.values).data<std::uint8_t>());
-    const auto scales = require(std::as_const(packed.scales).data<float>());
-    const auto zeros = require(std::as_const(packed.zeros).data<float>());
+    const auto [wide_scales, offsets] = require(ops::expand_affine_scales(packed.scales, packed.zeros, packed.global));
+    const auto scales = require(wide_scales.data<float>());
+    const auto zeros = require(offsets.data<float>());
+    EXPECT_EQ(packed.scales.dtype(), tensor::DType::U8);
+    EXPECT_EQ(packed.zeros.dtype(), tensor::DType::U8);
+    EXPECT_EQ(packed.global.numel(), rows);
     EXPECT_EQ(packed.bits, 4);
     EXPECT_EQ(packed.group_size, 128);
     EXPECT_LT(scales[1], 8.F / 15.F);
@@ -1087,6 +1091,121 @@ TEST(FusedCpuTest, AsymmetricInt4UsesMseClippingAndScaledZeros) {
             error += difference * difference;
         }
     EXPECT_LT(error, 30.F);
+}
+
+TEST(FusedCpuTest, AffineInt4RoundsSmallGroupScalesUp) {
+    using ops::require;
+    // Groups spanning 1000:1, an all-zero group and an all-zero row.
+    constexpr std::int64_t rows = 2, width = 64, group = 16;
+    std::vector<float> data(rows * width, 0.F);
+    for (std::int64_t column = 0; column < 48; ++column)
+        data[column] = std::sin(static_cast<float>(column) * 1.3F) * (column < 16 ? 1.F : column < 32 ? .01F : .001F);
+    const auto packed = require(ops::pack_asymmetric_int4(make_tensor({rows, width}, data), group));
+    const auto codes = require(packed.scales.data<std::uint8_t>());
+    EXPECT_EQ(codes[0], 255);
+    EXPECT_GE(codes[2], 1);
+    const auto [scales, offsets] = require(ops::expand_affine_scales(packed.scales, packed.zeros, packed.global));
+    const auto steps = require(scales.data<float>()), zeros = require(offsets.data<float>());
+    const auto values = require(packed.values.data<std::uint8_t>());
+    for (std::int64_t index = 0; index < rows * width; ++index) {
+        const auto code = (values[index / 2] >> (index % 2 * 4)) & 15;
+        const auto decoded = static_cast<float>((code ^ 8) - 8) * steps[index / group] + zeros[index / group];
+        if (data[index] == 0.F) EXPECT_EQ(decoded, 0.F) << index;
+        // Clipping may move a group's extremes by up to a third of its range.
+        EXPECT_LE(std::abs(decoded - data[index]), steps[index / group] * 4.F) << index;
+    }
+}
+
+TEST(FusedCpuTest, AffineInt4Group16UsesFastPathAndGlobalFactorsKeyTiles) {
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    constexpr std::int64_t rows = 3, columns = 35, width = 32;
+    const auto values = require(Tensor::zeros({columns, width / 2}, DType::U8));
+    const auto factor1 =
+        require(Tensor::from_host({columns, 1}, std::span<const float>(std::vector<float>(columns, 1.F))));
+    const auto factor2 =
+        require(Tensor::from_host({columns, 1}, std::span<const float>(std::vector<float>(columns, 2.F))));
+    std::vector<float> input_values(rows * width);
+    for (std::size_t index = 0; index < input_values.size(); ++index)
+        input_values[index] = static_cast<float>(index % 13) - 6.F;
+    const auto input = make_tensor({rows, width}, input_values);
+    for (const auto group : {16, 32}) {
+        SCOPED_TRACE(group);
+        const auto groups = width / group;
+        auto scales = require(Tensor::zeros({columns, groups}, DType::U8));
+        const auto points = require(Tensor::zeros({columns, groups}, DType::U8));
+        std::ranges::fill(require(scales.data<std::uint8_t>()), 1);
+        ops::Context context;
+        for (const auto& factor : {factor1, factor2}) {
+            const auto output = context.packed_linear(input, values, scales, 4, group, 0.F, 0.F, points, {}, factor);
+            const auto actual = require(output.data<float>());
+            const auto multiplier = require(factor.data<float>())[0];
+            for (std::int64_t row = 0; row < rows; ++row) {
+                float expected = 0.F;
+                for (std::int64_t channel = 0; channel < width; ++channel)
+                    expected += input_values[row * width + channel] * 8.F * multiplier;
+                for (std::int64_t column = 0; column < columns; ++column)
+                    EXPECT_FLOAT_EQ(actual[row * columns + column], expected);
+            }
+        }
+        const auto only = require(input.narrow(0, 0, 1));
+        EXPECT_FLOAT_EQ(
+            require(
+                context.packed_linear(only, values, scales, 4, group, 0.F, 0.F, points, {}, factor2).data<float>())[0],
+            require(
+                context.packed_linear(only, values, scales, 4, group, 0.F, 0.F, points, {}, factor1).data<float>())[0] *
+                2.F);
+    }
+    const auto groups = width / 8;
+    const auto scales = require(Tensor::zeros({columns, groups}, DType::U8));
+    const auto points = require(Tensor::zeros({columns, groups}, DType::U8));
+    const auto global = require(Tensor::zeros({columns, 1}, DType::F32));
+    ops::Context context;
+    try {
+        (void)context.packed_linear(input, values, scales, 4, 8, 0.F, 0.F, points, {}, global);
+        FAIL() << "small CPU affine groups must fail explicitly";
+    } catch (const ops::Failure& error) {
+        EXPECT_EQ(error.error().code, ErrorCode::UNSUPPORTED);
+    }
+    const auto wide = require(Tensor::zeros({1, 64}, DType::F32));
+    const auto wide_values = require(Tensor::zeros({columns, 32}, DType::U8));
+    const auto wide_scales = require(Tensor::zeros({columns, 4}, DType::U8));
+    const auto wide_points = require(Tensor::zeros({columns, 4}, DType::U8));
+    try {
+        (void)context.packed_linear(wide, wide_values, wide_scales, 4, 16, 0.F, 0.F, wide_points, {}, global);
+        FAIL() << "large CPU affine group 16 must fail explicitly";
+    } catch (const ops::Failure& error) {
+        EXPECT_EQ(error.error().code, ErrorCode::UNSUPPORTED);
+    }
+}
+
+TEST(FusedCpuTest, AffineInt4Group16MatchesDequantizedWeights) {
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    constexpr std::int64_t rows = 7, columns = 35, width = 32, group = 16;
+    std::mt19937 random(7);
+    std::normal_distribution<float> normal(0.F, 0.3F);
+    std::vector<float> dense(columns * width), activation(rows * width);
+    for (auto& value : dense) value = normal(random) + 0.2F;
+    for (auto& value : activation) value = normal(random);
+    const auto packed = require(ops::pack_asymmetric_int4(make_tensor({columns, width}, dense), group));
+    const auto [wide_scales, offsets] = require(ops::expand_affine_scales(packed.scales, packed.zeros, packed.global));
+    const auto codes = require(packed.values.data<std::uint8_t>());
+    const auto scales = require(wide_scales.data<float>()), zeros = require(offsets.data<float>());
+    for (std::int64_t index = 0; index < columns * width; ++index) {
+        const auto code = (codes[index / 2] >> (index % 2 * 4)) & 15;
+        dense[index] = static_cast<float>((code ^ 8) - 8) * scales[index / group] + zeros[index / group];
+    }
+    ops::Context context;
+    const auto input = make_tensor({rows, width}, activation);
+    const auto output =
+        context.packed_linear(input, packed.values, packed.scales, 4, group, 0.F, 0.F, packed.zeros, {}, packed.global);
+    const auto reference = context.linear(input, make_tensor({columns, width}, dense), {}, true);
+    const auto actual = require(output.data<float>()), expected = require(reference.data<float>());
+    for (std::size_t index = 0; index < actual.size(); ++index)
+        EXPECT_NEAR(actual[index], expected[index], 0.05F) << index;
 }
 
 TEST(FusedCpuTest, Nvfp4PacksStandardE2m1AndE4m3) {
@@ -1131,9 +1250,12 @@ TEST(FusedCpuTest, NewFormatsRunThroughPackedProjectionBackends) {
         ops::Context context(device);
         auto input = require(Tensor::from_host({1, 1, width}, std::span<const float>(ones), device));
         auto a = context.pack_weight_format(raw, ops::WeightFormat::Q4_ASYM, 32).packed.value();
-        auto a_values = std::move(a.values), a_scales = std::move(a.scales), a_zeros = std::move(a.zeros);
+        auto a_values = std::move(a.values), a_scales = std::move(a.scales), a_zeros = std::move(a.zeros),
+             a_global = std::move(a.global);
         EXPECT_EQ(require(a_values.copy_to_host()), require(asymmetric.values.copy_to_host()));
-        const auto actual = context.packed_linear(input, a_values, a_scales, 4, 32, 0.F, 0.F, a_zeros);
+        EXPECT_EQ(require(a_scales.copy_to_host()), require(asymmetric.scales.copy_to_host()));
+        EXPECT_EQ(require(a_zeros.copy_to_host()), require(asymmetric.zeros.copy_to_host()));
+        const auto actual = context.packed_linear(input, a_values, a_scales, 4, 32, 0.F, 0.F, a_zeros, {}, a_global);
         const auto output = require(actual.copy_to_host());
         const auto* result = reinterpret_cast<const float*>(output.data());
         for (std::int64_t row = 0; row < rows; ++row) {

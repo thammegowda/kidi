@@ -25,6 +25,11 @@ auto encode_packed_linear(CommandBatch& batch, const tensor::Tensor& input, cons
                           const tensor::Tensor& scales, tensor::Tensor& output, std::int32_t bits,
                           std::int32_t group_size, float input_scale = 0.F, float output_scale = 0.F,
                           bool vector_projection = false) -> Result<void>;
+/// Adds the affine zero-point term of a packed projection to its F32 `output`, then applies the row factors `global`
+/// of U8 scales, if any. `sums` is F32 [rows, groups] scratch.
+auto encode_packed_zero_points(CommandBatch& batch, const tensor::Tensor& input, const tensor::Tensor& zeros,
+                               const tensor::Tensor& scales, const tensor::Tensor& global, tensor::Tensor& sums,
+                               tensor::Tensor& output, std::int32_t group_size) -> Result<void>;
 auto encode_bf16_linear(CommandBatch& batch, const tensor::Tensor& input, const tensor::Tensor& weight,
                         tensor::Tensor& output) -> Result<void>;
 auto encode_packed_gate_up(CommandBatch& batch, const tensor::Tensor& input, const tensor::Tensor& weight,

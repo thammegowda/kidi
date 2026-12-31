@@ -86,8 +86,15 @@ package that keeps the source tensor names:
 | Format | Stored tensors |
 |---|---|
 | `q8` | compressed-tensors `pack-quantized`: `weight_packed`, `weight_scale`, `weight_shape` |
-| `q4-asym` | affine INT4 with MSE clipping: the same tensors plus a packed `weight_zero_point` |
+| `q4-asym` | affine INT4 with MSE clipping and `--group-size` groups: the same tensors plus a packed `weight_zero_point` |
 | `nvfp4` | `nvfp4-pack-quantized`: E2M1 values, E4M3 group-16 scales, F32 `weight_global_scale` |
+
+In memory, `q4-asym` keeps a U8 scale and a U8 zero point per group and one FP32 factor per output row:
+`weight = factor * scale * (code - zero)`. The largest scale of each row is 255, so loading recovers this form from the
+exported FP32 scales. Packages from other tools, and WebGPU, keep FP32 scales. On CPU, affine INT4 supports multiples
+of 32, group 16 for widths up to 32, and group 8 for widths up to 16. Other groups return `UNSUPPORTED` instead of
+using a scalar fallback. Use group 32 for large CPU projections. Tiny symmetric projections dequantize once and then
+use dense SIMD.
 
 A model can also have a format of its own, returned by its descriptor's `preparation` hook: `vq3d-compact` for
 Inkling-2 and `q8` for Whisper. That conversion is cached beside the source checkpoint, and the exported package shares
@@ -99,6 +106,8 @@ from the model's `state_mapping_specs()`, so a model needs no export code. To lo
 Gemma 4 (except QAT packages, which are already quantized) and Qwen3.5 do so. Pass the
 exported directory or Hub ID directly; Kidi does not guess a sibling checkpoint name. Models that override
 `supports_weight_format` also accept `--precision q4-asym` and `--precision nvfp4` on a full-precision checkpoint.
+Metal has no E2M1 kernels, so it widens `nvfp4` weights to group-16 INT8 at load. No weight is rounded, but they take
+about 1.25 bytes each instead of 0.56.
 
 Assistant response parsing uses a fixed streaming core and explicit format registry in `kidi/text/tool/`;
 new wire formats register in `formats.cpp` and add their source to CMake without changing `parse_assistant_response`

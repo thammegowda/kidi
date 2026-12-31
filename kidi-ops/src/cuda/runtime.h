@@ -125,7 +125,8 @@ void synchronize(int device = 0);
 bool pack_weight(const void* weight, Type type, std::int64_t rows, std::int64_t width, int bits, int group,
                  std::uint8_t* values, float* scales, int device = 0);
 bool pack_asymmetric_int4(const void* weight, Type type, std::int64_t rows, std::int64_t width, int group,
-                           std::uint8_t* values, float* scales, float* zeros, int device = 0);
+                          std::uint8_t* values, std::uint8_t* scales, std::uint8_t* zeros, float* global,
+                          int device = 0);
 bool pack_nvfp4(const void* weight, Type type, std::int64_t rows, std::int64_t width, float global,
                 std::uint8_t* values, std::uint8_t* scales, int device = 0);
 /// Copies compressed-tensors offset-128 INT8 bytes to a device slice and converts them to signed bytes in place.

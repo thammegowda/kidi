@@ -2,10 +2,11 @@
 constant uint WEIGHT_BITS [[function_constant(0)]];
 constant uint WEIGHT_GROUP [[function_constant(1)]];
 constant bool CALIBRATE_OUTPUT [[function_constant(2)]];
-constant bool SCALE_F16 [[function_constant(3)]];
+constant uint SCALE_TYPE [[function_constant(3)]]; // 0: F32, 1: F16, 2: U8 in units of an F32 row factor
+constant bool SCALE_U8 = SCALE_TYPE == 2;
 
 inline float load_packed_scale(device const uchar* scales, ulong index) {
-    return load_scale(scales, SCALE_F16, index);
+    return SCALE_U8 ? float(scales[index]) : load_scale(scales, SCALE_TYPE == 1, index);
 }
 
 // Dequantizes weight (column, channel) from signed WEIGHT_BITS codes with one scale per WEIGHT_GROUP channels.

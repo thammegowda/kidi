@@ -101,6 +101,17 @@ TEST_F(PackedPrecisionTest, DequantCacheScales) {
     EXPECT_NEAR(alternate_values[1], -0.025F, TOLERANCE) << "dequantized weight cache ignored changed scales";
 }
 
+TEST_F(PackedPrecisionTest, TinyProjectionRejectsMismatchedPackedShapes) {
+    using namespace kidi;
+    using ops::require;
+    ops::Context context;
+    const auto wide_weight = require(tensor::Tensor::zeros({2, 3}, tensor::DType::U8));
+    const std::array scale_values{1.F, 1.F, 1.F, 1.F};
+    const auto extra_scales = require(tensor::Tensor::from_host({2, 2}, std::span<const float>(scale_values)));
+    EXPECT_THROW(context.packed_linear(input, wide_weight, scales, 8, 2), ops::Failure);
+    EXPECT_THROW(context.packed_linear(input, weight, extra_scales, 8, 2), ops::Failure);
+}
+
 TEST_F(PackedPrecisionTest, QatFp32KeepsActivationRounding) {
     using namespace kidi;
     using ops::require;

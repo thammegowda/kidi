@@ -21,6 +21,7 @@ belong under `.cache/`.
 | [CPU](cpu/) | Stable native reference fixtures |
 | [Gemma 4](gemma4/) | Whole-model runtime and quality probes |
 | [Metal](metal/) | Operator lowering and packed-kernel measurements |
+| [VQ2D quality protocol](quality/vq2d-wmt26.adoc) | Planned Gemma-3 BF16/Q8/Q4/VQ2D translation comparison with paired bootstrap analysis |
 | [RTG](rtg/) | Translation runtime and PyTorch reference |
 | [TTS](tts/) | Synthesis timing and calibration |
 | [Whisper](whisper/) | Speech-recognition quality checks |

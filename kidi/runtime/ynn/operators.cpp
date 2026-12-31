@@ -1091,29 +1091,33 @@ struct PackedTileKey {
     std::size_t block_size = 0;
     std::int32_t bits = 0;
     bool fp32_symmetric = false;
+    const void* global_id = nullptr;
+    std::int64_t global_offset = 0;
     auto operator<=>(const PackedTileKey&) const = default;
 };
 
 class BlockwiseLinear final : public Operator {
 public:
     static auto supports(const OperatorSpec& spec, TensorInputs inputs) noexcept -> bool {
-        if (spec.operation != Operation::PACKED_LINEAR || spec.dynamic_parameters ||
-            (inputs.size() != 3 && inputs.size() != 4) || spec.attributes.size() < 3 || spec.epsilon > 0.F)
+        if (spec.operation != Operation::PACKED_LINEAR || spec.dynamic_parameters || inputs.size() < 3 ||
+            inputs.size() > 5 || spec.attributes.size() < 3 || spec.epsilon > 0.F)
             return false;
         const auto bits = static_cast<std::int32_t>(spec.attributes[0]);
         if (!::ynn::is_blockwise_linear_supported(bits)) return false;
         const auto block_size = static_cast<std::size_t>(spec.attributes[1]);
-        if (block_size < 32 || (inputs[0].size(-1) % block_size != 0)) return false;
-        const auto valid_meta = [](DType dt) { return dt == DType::F32 || dt == DType::F16; };
+        if (block_size < (bits == 8 ? 16 : 32) || (inputs[0].size(-1) % block_size != 0)) return false;
+        const auto valid_meta = [&](DType dt) {
+            return inputs.size() == 5 ? dt == DType::U8 : dt == DType::F32 || dt == DType::F16;
+        };
         if (inputs[0].dtype() != DType::F32 || !valid_meta(inputs[2].dtype())) return false;
         if (bits == 4) {
             return (block_size % 32 == 0) && inputs[1].dtype() == DType::U8 &&
-                   (inputs.size() == 4 ||
+                   (inputs.size() >= 4 ||
                     (block_size < static_cast<std::size_t>(inputs[0].size(-1)) && inputs[1].size(0) >= 256)) &&
                    (inputs.size() == 3 || valid_meta(inputs[3].dtype()));
         }
         if (bits == 8) {
-            return (block_size % 16 == 0) && inputs.size() == 3 && inputs[1].size(0) >= 64 &&
+            return (block_size % 16 == 0) && inputs.size() == 3 &&
                    (inputs[1].dtype() == DType::I8 || inputs[1].dtype() == DType::U8);
         }
         return false;
@@ -1245,23 +1249,34 @@ private:
 class SymmetricPackedLinear final : public Operator {
 public:
     static auto supports(const OperatorSpec& spec, TensorInputs inputs) noexcept -> bool {
-        if (spec.operation != Operation::PACKED_LINEAR || spec.dynamic_parameters || inputs.size() != 3 ||
-            spec.attributes.size() < 3 || spec.epsilon <= 0.F)
+        if (spec.operation != Operation::PACKED_LINEAR || spec.dynamic_parameters || inputs.size() < 3 ||
+            inputs.size() > 5 || spec.attributes.size() < 3 || spec.epsilon < 0.F)
             return false;
         const auto bits = static_cast<std::int32_t>(spec.attributes[0]);
-        if (!::ynn::is_symmetric_linear_supported(bits)) return false;
+        if ((bits != 2 && bits != 4 && bits != 8) || !::ynn::is_symmetric_linear_supported(bits)) return false;
         const auto block_size = static_cast<std::size_t>(spec.attributes[1]);
         const auto values_per_byte = static_cast<std::size_t>(8 / bits);
         const auto in_features = static_cast<std::size_t>(inputs[0].size(-1));
         if (block_size == 0 || in_features == 0 || (in_features % block_size != 0) ||
             (block_size % values_per_byte != 0))
             return false;
+        if (inputs.size() > 3) {
+            if (bits != 4 || (block_size != 16 && (block_size != 8 || in_features > 16)) ||
+                (block_size == 16 && in_features > 32) || !std::ranges::equal(inputs[2].shape(), inputs[3].shape()))
+                return false;
+            const auto compact = inputs.size() == 5;
+            const auto valid = compact ? DType::U8 : inputs[2].dtype();
+            if (inputs[3].dtype() != valid || (compact && inputs[4].dtype() != DType::F32)) return false;
+        } else if (spec.epsilon <= 0.F && block_size < 8 && (block_size < 4 || in_features > 32)) {
+            return false;
+        }
         if (inputs[0].dtype() != DType::F32 || !inputs[0].is_contiguous() || !inputs[1].is_contiguous() ||
             !inputs[2].is_contiguous())
             return false;
         if (inputs[1].dimensions() != 2 || inputs[1].size(1) * values_per_byte != in_features) return false;
         const bool valid_weight = inputs[1].dtype() == DType::U8 || (bits == 8 && inputs[1].dtype() == DType::I8);
-        const bool valid_scale = inputs[2].dtype() == DType::F32 || inputs[2].dtype() == DType::F16;
+        const bool valid_scale = inputs[2].dtype() == DType::F32 || inputs[2].dtype() == DType::F16 ||
+                                 (inputs.size() == 5 && inputs[2].dtype() == DType::U8);
         return valid_weight && valid_scale && inputs[2].numel() == inputs[1].size(0) * (in_features / block_size);
     }
 
@@ -1294,7 +1309,7 @@ public:
     }
 
     SymmetricPackedLinear(const OperatorSpec& spec, const Tensor& sample_input, const Tensor& weight,
-                          Tensor packed_tiles, tensor::Arena& arena)
+                          Tensor packed_tiles, const Tensor& zeros, tensor::Arena& arena)
         : packed_(std::move(packed_tiles)),
           packed_ptr_(require(std::as_const(packed_).host_bytes()).data()),
           bits_(static_cast<std::int32_t>(spec.attributes[0])),
@@ -1305,7 +1320,21 @@ public:
           padded_block_(::ynn::symmetric_linear_padded_block(block_size_)),
           input_scale_(spec.epsilon > 0.F ? spec.epsilon : 0.F),
           output_scale_(std::bit_cast<float>(static_cast<std::int32_t>(spec.attributes[2]))),
-          pool_(&arena) {}
+          has_zero_(zeros.defined()),
+          pool_(&arena) {
+        if (!has_zero_) return;
+        zeros_.resize(zeros.numel());
+        const auto data = require(zeros.host_bytes());
+        if (zeros.dtype() == DType::F32) {
+            std::memcpy(zeros_.data(), data.data(), data.size());
+        } else {
+            for (std::size_t index = 0; index < zeros_.size(); ++index) {
+                std::uint16_t value;
+                std::memcpy(&value, data.data() + index * sizeof(value), sizeof(value));
+                zeros_[index] = checkpoint::ggml::detail::fp16_to_fp32(value);
+            }
+        }
+    }
 
     auto run(TensorInputs inputs) -> Tensor override {
         std::vector<std::int64_t> out_shape(inputs[0].shape().begin(), inputs[0].shape().end());
@@ -1329,45 +1358,83 @@ private:
         const auto total_blocks = rows * blocks_;
         if (act_q_.size() < total_blocks * padded_block_) act_q_.resize(total_blocks * padded_block_);
         if (act_scale_.size() < total_blocks) act_scale_.resize(total_blocks);
+        if (has_zero_ && act_bsum_.size() < total_blocks) act_bsum_.resize(total_blocks);
 
         const auto tiles = ::ynn::blockwise_linear_tile_count(out_features_);
         const auto threads = ynn::thread_count();
         if (threads <= 1 || tiles <= 1 || (rows == 1 && in_features_ * out_features_ <= 64 * 1024)) {
             ::ynn::quantize_symmetric_blocks_f32(bits_, rows, in_features_, block_size_, input_scale_, x, act_q_.data(),
                                                  act_scale_.data(), 0, total_blocks);
-            ::ynn::symmetric_linear_f32(bits_, rows, out_features_, in_features_, block_size_, output_scale_,
-                                        packed_ptr_, act_q_.data(), act_scale_.data(), y, out_features_, 0, tiles);
-            return;
-        }
-
-        const auto min_tile_grain = tiles >= threads * 8 ? std::size_t{2} : std::size_t{1};
-        if (rows * in_features_ < 8192 || total_blocks < 4) {
+            ::ynn::symmetric_linear_f32(bits_, rows, out_features_, in_features_, block_size_,
+                                        has_zero_ ? 0.F : output_scale_, packed_ptr_, act_q_.data(), act_scale_.data(),
+                                        y, out_features_, 0, tiles);
+        } else if (rows * in_features_ < 8192 || total_blocks < 4) {
+            const auto min_tile_grain = tiles >= threads * 8 ? std::size_t{2} : std::size_t{1};
             ::ynn::quantize_symmetric_blocks_f32(bits_, rows, in_features_, block_size_, input_scale_, x, act_q_.data(),
                                                  act_scale_.data(), 0, total_blocks);
             require(ynn::parallel_ranges(tiles, min_tile_grain, [&](std::size_t t_begin, std::size_t t_end) {
-                ::ynn::symmetric_linear_f32(bits_, rows, out_features_, in_features_, block_size_, output_scale_,
-                                            packed_ptr_, act_q_.data(), act_scale_.data(), y, out_features_, t_begin,
-                                            t_end);
+                ::ynn::symmetric_linear_f32(bits_, rows, out_features_, in_features_, block_size_,
+                                            has_zero_ ? 0.F : output_scale_, packed_ptr_, act_q_.data(),
+                                            act_scale_.data(), y, out_features_, t_begin, t_end);
             }));
-            return;
+        } else {
+            const auto min_tile_grain = tiles >= threads * 8 ? std::size_t{2} : std::size_t{1};
+            const auto workers = std::min(threads, tiles);
+            const auto q_grain = std::max<std::size_t>(1, total_blocks / (workers * 4));
+            const auto t_grain = std::max<std::size_t>(min_tile_grain, tiles / (workers * 8));
+            ynn::ParallelRangeSlots q_slots(total_blocks, workers), t_slots(tiles, workers);
+            require(ynn::parallel_team(workers, 0, [&](const ynn::WorkerContext& worker, ynn::PhaseBarrier& barrier) {
+                drain_range_slots(q_slots, worker.tid, q_grain, [&](std::size_t b_begin, std::size_t b_end) {
+                    ::ynn::quantize_symmetric_blocks_f32(bits_, rows, in_features_, block_size_, input_scale_, x,
+                                                         act_q_.data(), act_scale_.data(), b_begin, b_end);
+                });
+                if (!barrier.arrive_and_wait()) return;
+                drain_range_slots(t_slots, worker.tid, t_grain, [&](std::size_t t_begin, std::size_t t_end) {
+                    ::ynn::symmetric_linear_f32(bits_, rows, out_features_, in_features_, block_size_,
+                                                has_zero_ ? 0.F : output_scale_, packed_ptr_, act_q_.data(),
+                                                act_scale_.data(), y, out_features_, t_begin, t_end);
+                });
+            }));
         }
+        if (has_zero_) apply_zero_points(x, y, rows);
+    }
 
-        const auto workers = std::min(threads, tiles);
-        const auto q_grain = std::max<std::size_t>(1, total_blocks / (workers * 4));
-        const auto t_grain = std::max<std::size_t>(min_tile_grain, tiles / (workers * 8));
-        ynn::ParallelRangeSlots q_slots(total_blocks, workers), t_slots(tiles, workers);
-        require(ynn::parallel_team(workers, 0, [&](const ynn::WorkerContext& worker, ynn::PhaseBarrier& barrier) {
-            drain_range_slots(q_slots, worker.tid, q_grain, [&](std::size_t b_begin, std::size_t b_end) {
-                ::ynn::quantize_symmetric_blocks_f32(bits_, rows, in_features_, block_size_, input_scale_, x,
-                                                     act_q_.data(), act_scale_.data(), b_begin, b_end);
-            });
-            if (!barrier.arrive_and_wait()) return;
-            drain_range_slots(t_slots, worker.tid, t_grain, [&](std::size_t t_begin, std::size_t t_end) {
-                ::ynn::symmetric_linear_f32(bits_, rows, out_features_, in_features_, block_size_, output_scale_,
-                                            packed_ptr_, act_q_.data(), act_scale_.data(), y, out_features_, t_begin,
-                                            t_end);
-            });
-        }));
+    auto apply_zero_points(const float* x, float* y, std::size_t rows) -> void {
+        for (std::size_t row = 0; row < rows; ++row) {
+            auto* sums = act_bsum_.data() + row * blocks_;
+            const auto* values = x + row * in_features_;
+            for (std::size_t block = 0; block < blocks_; ++block) {
+                float sum = 0.F;
+                for (std::size_t channel = 0; channel < block_size_; ++channel)
+                    sum += values[block * block_size_ + channel];
+                sums[block] = sum;
+            }
+        }
+        const auto apply = [&](std::size_t begin, std::size_t end) {
+            for (std::size_t item = begin; item < end; ++item) {
+                const auto row = item / out_features_, column = item % out_features_;
+                const auto* sums = act_bsum_.data() + row * blocks_;
+                const auto* zeros = zeros_.data() + column * blocks_;
+                float a = 0.F, b = 0.F, c = 0.F, d = 0.F;
+                std::size_t block = 0;
+                for (; block + 4 <= blocks_; block += 4) {
+                    a += sums[block] * zeros[block];
+                    b += sums[block + 1] * zeros[block + 1];
+                    c += sums[block + 2] * zeros[block + 2];
+                    d += sums[block + 3] * zeros[block + 3];
+                }
+                float correction = (a + b) + (c + d);
+                for (; block < blocks_; ++block) correction += sums[block] * zeros[block];
+                y[item] += correction;
+                if (output_scale_ > 0.F)
+                    y[item] = std::clamp(std::nearbyint(y[item] / output_scale_), -128.F, 127.F) * output_scale_;
+            }
+        };
+        const auto count = rows * out_features_;
+        if (count < 4096 || ynn::thread_count() <= 1)
+            apply(0, count);
+        else
+            require(ynn::parallel_ranges(count, 256, apply));
     }
 
     Tensor packed_;
@@ -1375,9 +1442,10 @@ private:
     std::int32_t bits_;
     std::size_t out_features_, in_features_, block_size_, blocks_, padded_block_;
     float input_scale_, output_scale_;
+    bool has_zero_;
     OutputPool pool_;
     std::vector<std::int8_t> act_q_;
-    std::vector<float> act_scale_;
+    std::vector<float> act_scale_, act_bsum_, zeros_;
 };
 
 class PackedFeedForward final : public Operator {
@@ -2677,82 +2745,6 @@ private:
     OutputPool pool_;
 };
 
-class PortablePackedLinearOp final : public Operator {
-public:
-    PortablePackedLinearOp(const OperatorSpec& spec, TensorInputs inputs, tensor::Arena& arena)
-        : bits_(static_cast<std::int32_t>(spec.attributes[0])),
-          block_size_(static_cast<std::size_t>(spec.attributes[1])),
-          input_scale_(spec.epsilon),
-          output_scale_(std::bit_cast<float>(static_cast<std::int32_t>(spec.attributes[2]))),
-          n_(static_cast<std::size_t>(inputs[1].size(0))),
-          k_(static_cast<std::size_t>(inputs[0].size(-1))),
-          blocks_(k_ / block_size_),
-          has_zero_(inputs.size() == 4),
-          pool_(&arena) {
-        if (!spec.dynamic_parameters) {
-            unpack_params(inputs);
-            cached_ = true;
-        }
-    }
-
-    auto run(TensorInputs inputs) -> Tensor override {
-        std::vector<std::int64_t> shape(inputs[0].shape().begin(), inputs[0].shape().end());
-        shape.back() = static_cast<std::int64_t>(n_);
-        auto output = pool_.acquire(shape, DType::F32, tensor::Device::cpu());
-        apply(inputs, output);
-        return output;
-    }
-    auto run_(TensorInputs, Tensor&) -> Tensor override {
-        throw ops::Failure({ErrorCode::UNSUPPORTED, "packed linear cannot run in place"});
-    }
-    auto run_into(TensorInputs inputs, std::span<Tensor> outputs) -> void override { apply(inputs, outputs.back()); }
-    auto allocations() const -> AllocationStats override { return pool_.allocations(); }
-
-private:
-    auto unpack_params(TensorInputs inputs) -> void {
-        w_.resize(n_ * k_);
-        ::ynn::portable_packed_linear_unpack_weights(
-            bits_, reinterpret_cast<const std::uint8_t*>(require(std::as_const(inputs[1]).host_bytes()).data()), n_, k_,
-            static_cast<std::size_t>(inputs[1].size(1)), w_.data());
-        scales_.resize(inputs[2].numel());
-        ::ynn::portable_packed_linear_decode_meta(require(std::as_const(inputs[2]).host_bytes()).data(),
-                                                  inputs[2].dtype() == DType::F16, scales_.size(), scales_.data());
-        if (has_zero_) {
-            zeros_.resize(inputs[3].numel());
-            ::ynn::portable_packed_linear_decode_meta(require(std::as_const(inputs[3]).host_bytes()).data(),
-                                                      inputs[3].dtype() == DType::F16, zeros_.size(), zeros_.data());
-        }
-    }
-
-    auto apply(TensorInputs inputs, Tensor& output) -> void {
-        if (!cached_) unpack_params(inputs);
-        const auto rows = inputs[0].numel() / k_;
-        if (rows == 0) return;
-        const auto* x = require(inputs[0].data<float>()).data();
-        auto* y = require(output.data<float>()).data();
-        if (rows <= 1 || ynn::thread_count() <= 1 || rows * n_ * k_ < 32768) {
-            ::ynn::portable_packed_linear_f32(rows, n_, k_, block_size_, input_scale_, output_scale_, has_zero_, x,
-                                              w_.data(), scales_.data(), has_zero_ ? zeros_.data() : nullptr, y, 0,
-                                              rows);
-            return;
-        }
-        require(ynn::parallel_ranges(rows, 1, [&](std::size_t begin, std::size_t end) {
-            ::ynn::portable_packed_linear_f32(rows, n_, k_, block_size_, input_scale_, output_scale_, has_zero_, x,
-                                              w_.data(), scales_.data(), has_zero_ ? zeros_.data() : nullptr, y, begin,
-                                              end);
-        }));
-    }
-
-    std::int32_t bits_;
-    std::size_t block_size_;
-    float input_scale_, output_scale_;
-    std::size_t n_, k_, blocks_;
-    bool has_zero_, cached_ = false;
-    std::vector<std::int8_t> w_;
-    std::vector<float> scales_, zeros_;
-    OutputPool pool_;
-};
-
 class RouteExperts final : public Operator {
 public:
     RouteExperts(const OperatorSpec& spec, TensorInputs inputs, tensor::Arena& arena) : pool_(&arena) {
@@ -3224,7 +3216,7 @@ public:
             return std::make_unique<QuantizeInt8>(spec.epsilon, arena_);
         if (BlockwiseLinear::supports(spec, inputs)) {
             const auto bits = static_cast<std::int32_t>(spec.attributes[0]);
-            const bool has_zero = inputs.size() == 4;
+            const bool has_zero = inputs.size() >= 4;
             const auto block_size = static_cast<std::size_t>(spec.attributes[1]);
             const PackedTileKey key{inputs[1].storage_identity(),
                                     inputs[1].storage_offset(),
@@ -3234,11 +3226,15 @@ public:
                                     has_zero ? inputs[3].storage_offset() : 0,
                                     block_size,
                                     bits,
-                                    false};
+                                    false,
+                                    inputs.size() == 5 ? inputs[4].storage_identity() : nullptr,
+                                    inputs.size() == 5 ? inputs[4].storage_offset() : 0};
             auto& cached_tiles = packed_tile_cache_[key];
             if (!cached_tiles.defined()) {
-                cached_tiles = BlockwiseLinear::pack_tiles(bits, inputs[1], inputs[2], has_zero ? inputs[3] : Tensor{},
-                                                           block_size);
+                auto scales = inputs[2], zeros = has_zero ? inputs[3] : Tensor{};
+                if (inputs.size() == 5)
+                    std::tie(scales, zeros) = require(ops::expand_affine_scales(inputs[2], inputs[3], inputs[4]));
+                cached_tiles = BlockwiseLinear::pack_tiles(bits, inputs[1], scales, zeros, block_size);
                 if (inputs[1].size(0) < 65536) {
                     inputs[1].release_pages();
                     inputs[2].release_pages();
@@ -3250,24 +3246,30 @@ public:
         if (SymmetricPackedLinear::supports(spec, inputs)) {
             const auto bits = static_cast<std::int32_t>(spec.attributes[0]);
             const auto block_size = static_cast<std::size_t>(spec.attributes[1]);
+            const bool affine = inputs.size() > 3;
             const PackedTileKey key{inputs[1].storage_identity(),
                                     inputs[1].storage_offset(),
                                     inputs[2].storage_identity(),
                                     inputs[2].storage_offset(),
-                                    nullptr,
-                                    0,
+                                    affine ? inputs[3].storage_identity() : nullptr,
+                                    affine ? inputs[3].storage_offset() : 0,
                                     block_size,
                                     bits,
-                                    true};
+                                    true,
+                                    inputs.size() == 5 ? inputs[4].storage_identity() : nullptr,
+                                    inputs.size() == 5 ? inputs[4].storage_offset() : 0};
             auto& cached_tiles = packed_tile_cache_[key];
+            auto scales = inputs[2], zeros = affine ? inputs[3] : Tensor{};
+            if (inputs.size() == 5)
+                std::tie(scales, zeros) = require(ops::expand_affine_scales(inputs[2], inputs[3], inputs[4]));
             if (!cached_tiles.defined()) {
-                cached_tiles = SymmetricPackedLinear::pack_tiles(bits, inputs[1], inputs[2], block_size);
+                cached_tiles = SymmetricPackedLinear::pack_tiles(bits, inputs[1], scales, block_size);
                 if (inputs[1].size(0) < 65536) {
                     inputs[1].release_pages();
                     inputs[2].release_pages();
                 }
             }
-            return std::make_unique<SymmetricPackedLinear>(spec, inputs[0], inputs[1], cached_tiles, arena_);
+            return std::make_unique<SymmetricPackedLinear>(spec, inputs[0], inputs[1], cached_tiles, zeros, arena_);
         }
         if (spec.operation == Operation::BLOCK_SCALED_LINEAR)
             return std::make_unique<BlockScaledLinear>(spec, inputs, arena_);
@@ -3365,9 +3367,10 @@ public:
             return std::make_unique<GatherOp>(spec, inputs, arena_);
         if (spec.operation == Operation::CONCAT && inputs.size() > 0 && !spec.attributes.empty())
             return std::make_unique<ConcatOp>(spec, inputs, arena_);
-        if (spec.operation == Operation::PACKED_LINEAR && (inputs.size() == 3 || inputs.size() == 4) &&
-            spec.attributes.size() >= 3)
-            return std::make_unique<PortablePackedLinearOp>(spec, inputs, arena_);
+        if (spec.operation == Operation::PACKED_LINEAR)
+            throw ops::Failure({ErrorCode::UNSUPPORTED,
+                                "CPU packed linear: unsupported precision or group size (affine INT4: group 16 for "
+                                "widths up to 32, or multiples of 32; group 8 only for widths up to 16)"});
         throw ops::Failure({ErrorCode::UNSUPPORTED,
                             "CPU backend does not support operation: " + std::string(operation_name(spec.operation))});
     }

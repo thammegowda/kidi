@@ -175,7 +175,7 @@ public:
     Stream& stream;
     std::optional<metal::Executable> executable;
     std::optional<metal::QuantizedLinear> quantized;
-    Tensor packed_weight, packed_scales;
+    Tensor packed_weight, packed_scales, packed_zeros, packed_global;
     Tensor ffn_gate_up_weight, ffn_gate_up_scales, ffn_down_weight, ffn_down_scales;
     float ffn_gate_up_output_scale = 0;
     float ffn_down_input_scale = 0, ffn_down_output_scale = 0;
@@ -463,6 +463,13 @@ public:
                 stream.commands(), calibrated_input.defined() ? calibrated_input : inputs[0], packed_weight,
                 packed_scales, output, packed_bits, packed_group, integer_w8 ? packed_input_scale : 0.F,
                 packed_output_scale, vector_projection));
+        }
+        if (packed_zeros.defined()) {
+            auto sums = stream.acquire(
+                std::array{static_cast<std::int64_t>(rows), static_cast<std::int64_t>(packed_zeros.size(1))},
+                DType::F32);
+            require(metal::encode_packed_zero_points(stream.commands(), inputs[0], packed_zeros, packed_scales,
+                                                     packed_global, sums, output, packed_group));
         }
     }
     auto run_(TensorInputs inputs, Tensor& destination) -> Tensor override {
@@ -990,6 +997,13 @@ public:
             result->packed_output_scale = std::bit_cast<float>(static_cast<std::int32_t>(spec.attributes[2]));
             result->packed_weight = require(inputs[1].to(tensor::Device::apple_gpu()));
             result->packed_scales = require(inputs[2].to(tensor::Device::apple_gpu()));
+            if (inputs.size() >= 4) {
+                if (!std::ranges::equal(inputs[3].shape(), inputs[2].shape()) || spec.dtype != DType::F32 ||
+                    result->packed_input_scale > 0 || result->packed_output_scale > 0)
+                    throw ops::Failure({ErrorCode::UNSUPPORTED, "unsupported Metal affine packed projection"});
+                result->packed_zeros = require(inputs[3].to(tensor::Device::apple_gpu()));
+                if (inputs.size() == 5) result->packed_global = require(inputs[4].to(tensor::Device::apple_gpu()));
+            }
             result->shape.assign(inputs[0].shape().begin(), inputs[0].shape().end());
             result->shape.back() = inputs[1].size(0);
             if (!spec.packed_prefill && !spec.vector_projection && inputs[0].numel() / inputs[0].size(-1) >= 4 &&

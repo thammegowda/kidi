@@ -38,8 +38,9 @@ auto packed_int8_rows(const Weights& weights, std::string_view weight, std::int6
 auto copy_packed_int8_rows(const Weights& weights, std::string_view weight, std::int64_t start, std::int64_t rows,
                            tensor::Tensor& values, tensor::Tensor& scales, std::int64_t offset, ops::Context& context)
     -> Result<void>;
+/// `compact` recovers the packer's U8 scales; it needs a weight whose FP32 scales came from ops::pack_asymmetric_int4.
 auto packed_q4_rows(const Weights& weights, std::string_view weight, std::int64_t start, std::int64_t rows,
-                    std::int32_t group_size) -> Result<ops::PackedWeight>;
+                    std::int32_t group_size, bool compact) -> Result<ops::PackedWeight>;
 auto packed_q4_group_size(const Weights& weights, std::string_view weight) -> Result<std::int32_t>;
 auto nvfp4_weight(const Weights& weights, std::string_view weight, tensor::Device device)
     -> Result<ops::BlockScaledWeight>;

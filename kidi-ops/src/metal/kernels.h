@@ -22,9 +22,10 @@ struct FunctionConstants {
     std::uint8_t bool_mask = 0;
 
     static auto vq(std::uint32_t dim) -> FunctionConstants { return {{dim}, 1, 0}; }
-    static auto packed(std::uint32_t bits, std::uint32_t group_size, bool calibrate_output, bool scale_f16)
+    static auto packed(std::uint32_t bits, std::uint32_t group_size, bool calibrate_output, tensor::DType scale)
         -> FunctionConstants {
-        return {{bits, group_size, calibrate_output, scale_f16}, 4, 0b1100};
+        const std::uint32_t scale_type = scale == tensor::DType::U8 ? 2 : scale == tensor::DType::F16;
+        return {{bits, group_size, calibrate_output, scale_type}, 4, 0b0100};
     }
     auto operator<=>(const FunctionConstants&) const = default;
 };

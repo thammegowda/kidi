@@ -132,6 +132,52 @@ TEST_F(QuantizedExportTest, AffinePackingPreservesPartialWordsAcrossRowChunks) {
     EXPECT_FALSE(config["quantization_config"]["config_groups"]["group_0"]["weights"]["symmetric"].as<bool>());
 }
 
+TEST_F(QuantizedExportTest, AffineLoadRecoversByteScales) {
+    const auto source = save(9, 32);
+    auto exported = export_to("q4", root / "source", source, {.format = WeightFormat::Q4_ASYM, .group_size = 16});
+    EXPECT_EQ(require(exported.tensor("linear.weight_scale")).dtype(), DType::F32);
+    kidi::ops::Context context(kidi::tensor::Device::cpu());
+    const std::vector<std::string> sources{"linear.weight", "other.weight"};
+    const auto load = [&](const Weights& weights) {
+        return require(kidi::checkpoint::load_packed_linear(context, weights, sources, 18, 32, WeightFormat::Q4_ASYM));
+    };
+    const auto compact = load(exported);
+    const auto packed = require(kidi::ops::pack_asymmetric_int4(raw, 16));
+    const auto twice = [&](const Tensor& value) {
+        auto once = bytes(value);
+        once.insert(once.end(), once.begin(), once.end());
+        return once;
+    };
+    EXPECT_EQ(compact.scales.dtype(), DType::U8);
+    EXPECT_EQ(bytes(compact.values), twice(packed.values)) << "packed and full-precision sources must fuse in order";
+    EXPECT_EQ(bytes(compact.scales), twice(packed.scales));
+    EXPECT_EQ(bytes(compact.zeros), twice(packed.zeros));
+
+    // Another tool's scales are not U8 multiples, so both sources keep FP32 scales.
+    auto state = require(exported.state_dict());
+    auto scales = require(state.at("linear.weight_scale").to(kidi::tensor::Device::cpu()));
+    std::vector<float> foreign(scales.numel());
+    for (std::size_t index = 0; index < foreign.size(); ++index)
+        foreign[index] = 0.1F + std::sqrt(float(index)) * 0.01F;
+    state.insert_or_assign("linear.weight_scale", require(Tensor::from_host({9, 2}, std::span<const float>(foreign))));
+    require(Weights::save(root / "foreign.safetensors", state));
+    const auto wide = load(require(Weights::load(root / "foreign.safetensors")));
+    EXPECT_EQ(wide.scales.dtype(), DType::F32);
+    EXPECT_FALSE(wide.global.defined());
+    const auto wide_scales = require(wide.scales.data<float>());
+    EXPECT_TRUE(std::ranges::equal(wide_scales.first(foreign.size()), foreign));
+}
+
+TEST_F(QuantizedExportTest, CpuRejectsSlowAffineGroup16AtLoad) {
+    const auto source = save(9, 64);
+    auto exported = export_to("q4", root / "source", source, {.format = WeightFormat::Q4_ASYM, .group_size = 16});
+    kidi::ops::Context context(kidi::tensor::Device::cpu());
+    const std::vector<std::string> names{"linear.weight"};
+    auto loaded = kidi::checkpoint::load_packed_linear(context, exported, names, 9, 64, WeightFormat::Q4_ASYM);
+    ASSERT_FALSE(loaded);
+    EXPECT_EQ(loaded.error().code, kidi::ErrorCode::UNSUPPORTED);
+}
+
 TEST_F(QuantizedExportTest, Nvfp4UsesStandardTensors) {
     const auto exported = export_to("nvfp4", root / "source", save(4, 32), {.format = WeightFormat::NVFP4});
     EXPECT_EQ(require(exported.tensor("linear.weight_packed")).dtype(), DType::U8);

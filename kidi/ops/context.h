@@ -196,7 +196,8 @@ public:
                           bool transpose_weight = false) -> Tensor;
     auto packed_linear(const Tensor& input, const Tensor& weight, const Tensor& scales, std::int32_t bits,
                        std::int32_t group_size, float input_scale = 0.F, float output_scale = 0.F,
-                       const Tensor& zeros = {}, const ProjectionPrologue& prologue = {}) -> Tensor;
+                       const Tensor& zeros = {}, const ProjectionPrologue& prologue = {}, const Tensor& global = {})
+        -> Tensor;
     /// True when packed projections of `input` can fuse `prologue`; otherwise each one runs it separately.
     auto fuses(const Tensor& input, const ProjectionPrologue& prologue) const -> bool;
     /// Runs a projection prologue as its own operation.

@@ -1,5 +1,6 @@
 #include "cuda/launch.h"
 
+#include <cfloat>
 #include <cstdint>
 
 namespace kidi::cuda {
@@ -75,43 +76,92 @@ __global__ void offset_int8(std::uint32_t* destination, std::size_t words) {
     if (index < words) destination[index] ^= 0x80808080U;
 }
 
-__device__ int affine_code(float value, float scale, int zero) {
-    return static_cast<int>(fminf(15.F, fmaxf(0.F, roundf(value / scale + zero))));
+struct AffineRange {
+    float scale;
+    int zero;
+};
+
+__device__ int affine_code(float value, AffineRange range) {
+    return static_cast<int>(fminf(15.F, fmaxf(0.F, roundf(__fadd_rn(__fdiv_rn(value, range.scale), range.zero)))));
 }
 
-__global__ void pack_asymmetric(const void* weight, Type type, std::int64_t rows, std::int64_t width, int group,
-                                std::uint8_t* values, float* scales, float* zeros, int* failed) {
+// Mirrors affine_range in ops/quantization.cpp.
+__device__ AffineRange affine_range(const void* weight, Type type, std::int64_t begin, int group, float unit) {
+    float minimum = 0.F, maximum = 0.F;
+    for (int column = 0; column < group; ++column) {
+        const auto value = read_weight(weight, type, begin + column);
+        minimum = fminf(minimum, value);
+        maximum = fmaxf(maximum, value);
+    }
+    AffineRange best{0.F, 0};
+    float best_error = INFINITY;
+    for (const auto fraction : MSE_FRACS) {
+        const float low = __fmul_rn(minimum, fraction), high = __fmul_rn(maximum, fraction);
+        AffineRange range{__fdiv_rn(__fsub_rn(high, low), 15.F), 0};
+        if (range.scale <= 0.F) continue;
+        if (unit > 0.F) range.scale = __fmul_rn(fminf(255.F, fmaxf(1.F, ceilf(__fdiv_rn(range.scale, unit)))), unit);
+        range.zero = static_cast<int>(fminf(15.F, fmaxf(0.F, roundf(__fdiv_rn(-low, range.scale)))));
+        float error = 0.F;
+        for (int column = 0; column < group; ++column) {
+            const auto value = read_weight(weight, type, begin + column);
+            const auto decoded = __fmul_rn(static_cast<float>(affine_code(value, range) - range.zero), range.scale);
+            const auto difference = __fsub_rn(value, decoded);
+            error = __fadd_rn(error, __fmul_rn(difference, difference));
+        }
+        if (error < best_error) { best_error = error; best = range; }
+    }
+    return best;
+}
+
+// First pass: each group's unrounded range. `zeros` keeps its zero point for the group that sets the row factor.
+__global__ void affine_ranges(const void* weight, Type type, std::int64_t rows, std::int64_t width, int group,
+                              float* ranges, std::uint8_t* zeros, int* failed) {
     const auto index = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const auto groups = width / group;
     if (index >= rows * groups) return;
     const auto begin = (index / groups) * width + (index % groups) * group;
-    float minimum = 0.F, maximum = 0.F;
-    for (int column = 0; column < group; ++column) {
-        const auto value = read_weight(weight, type, begin + column);
-        if (!isfinite(value)) { atomicExch(failed, 1); return; }
-        minimum = fminf(minimum, value);
-        maximum = fmaxf(maximum, value);
+    for (int column = 0; column < group; ++column)
+        if (!isfinite(read_weight(weight, type, begin + column))) { atomicExch(failed, 1); return; }
+    const auto range = affine_range(weight, type, begin, group, 0.F);
+    ranges[index] = range.scale;
+    zeros[index] = static_cast<std::uint8_t>(range.zero);
+}
+
+// Second pass, one thread per row: the largest range becomes scale 255.
+__global__ void affine_factors(std::int64_t rows, std::int64_t groups, float* ranges, std::uint8_t* zeros,
+                               float* global) {
+    const auto row = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    float peak = 0.F;
+    for (std::int64_t g = 0; g < groups; ++g) peak = fmaxf(peak, ranges[row * groups + g]);
+    if (__fdiv_rn(peak, 255.F) < FLT_MIN) {
+        peak = 1.F;
+        for (std::int64_t g = 0; g < groups; ++g) { ranges[row * groups + g] = peak; zeros[row * groups + g] = 0; }
     }
-    float best = INFINITY, scale = 1.F;
-    int zero = 0;
-    for (const auto fraction : MSE_FRACS) {
-        const float low = minimum * fraction, high = maximum * fraction;
-        const float candidate = (high - low) / 15.F;
-        if (candidate <= 0.F) continue;
-        const int point = static_cast<int>(fminf(15.F, fmaxf(0.F, roundf(-low / candidate))));
-        float error = 0.F;
-        for (int column = 0; column < group; ++column) {
-            const auto value = read_weight(weight, type, begin + column);
-            const auto difference = value - (affine_code(value, candidate, point) - point) * candidate;
-            error += difference * difference;
-        }
-        if (error < best) { best = error; scale = candidate; zero = point; }
+    for (std::int64_t g = 0; g < groups; ++g)
+        if (ranges[row * groups + g] == peak) ranges[row * groups + g] = -1.F;
+    global[row] = __fdiv_rn(peak, 255.F);
+}
+
+__global__ void pack_asymmetric(const void* weight, Type type, std::int64_t rows, std::int64_t width, int group,
+                                const float* ranges, const float* global, std::uint8_t* values, std::uint8_t* scales,
+                                std::uint8_t* zeros) {
+    const auto index = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto groups = width / group;
+    if (index >= rows * groups) return;
+    const auto begin = (index / groups) * width + (index % groups) * group;
+    const float unit = global[index / groups];
+    AffineRange range{255.F, zeros[index]};
+    if (ranges[index] >= 0.F) {
+        range = affine_range(weight, type, begin, group, unit);
+        range.scale = fmaxf(1.F, roundf(__fdiv_rn(range.scale, unit)));
     }
-    scales[index] = scale;
-    zeros[index] = (8 - zero) * scale;
+    scales[index] = static_cast<std::uint8_t>(range.scale);
+    zeros[index] = static_cast<std::uint8_t>(range.zero);
+    range.scale = __fmul_rn(range.scale, unit);
     for (int column = 0; column < group; column += 2) {
-        const int a = affine_code(read_weight(weight, type, begin + column), scale, zero) ^ 8;
-        const int b = affine_code(read_weight(weight, type, begin + column + 1), scale, zero) ^ 8;
+        const int a = affine_code(read_weight(weight, type, begin + column), range) ^ 8;
+        const int b = affine_code(read_weight(weight, type, begin + column + 1), range) ^ 8;
         values[(begin + column) / 2] = static_cast<std::uint8_t>(a | (b << 4));
     }
 }
@@ -195,7 +245,7 @@ bool pack_weight(const void* weight, Type type, std::int64_t rows, std::int64_t 
 }
 
 bool pack_asymmetric_int4(const void* weight, Type type, std::int64_t rows, std::int64_t width, int group,
-                          std::uint8_t* values, float* scales, float* zeros, int device) {
+                          std::uint8_t* values, std::uint8_t* scales, std::uint8_t* zeros, float* global, int device) {
     if (rows <= 0 || width <= 0 || group <= 0 || group % 2 || width % group)
         throw std::runtime_error("CUDA: invalid asymmetric INT4 geometry");
     DeviceScope scope(device);
@@ -203,8 +253,12 @@ bool pack_asymmetric_int4(const void* weight, Type type, std::int64_t rows, std:
     auto* failed = static_cast<int*>(failed_buf.get());
     check(cudaMemset(failed, 0, sizeof(int)));
     const auto groups = rows * (width / group);
-    pack_asymmetric<<<static_cast<unsigned>((groups + 127) / 128), 128>>>(
-        weight, type, rows, width, group, values, scales, zeros, failed);
+    std::unique_ptr<void, decltype(&release)> range_buf(allocate(groups * sizeof(float), device), release);
+    auto* ranges = static_cast<float*>(range_buf.get());
+    const auto blocks = [](std::int64_t threads) { return static_cast<unsigned>((threads + 127) / 128); };
+    affine_ranges<<<blocks(groups), 128>>>(weight, type, rows, width, group, ranges, zeros, failed);
+    affine_factors<<<blocks(rows), 128>>>(rows, width / group, ranges, zeros, global);
+    pack_asymmetric<<<blocks(groups), 128>>>(weight, type, rows, width, group, ranges, global, values, scales, zeros);
     check(cudaGetLastError());
     int result = 0;
     check(cudaMemcpy(&result, failed, sizeof(int), cudaMemcpyDeviceToHost));
