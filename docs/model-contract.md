@@ -89,7 +89,11 @@ package that keeps the source tensor names:
 | `q4-asym` | affine INT4 with MSE clipping: the same tensors plus a packed `weight_zero_point` |
 | `nvfp4` | `nvfp4-pack-quantized`: E2M1 values, E4M3 group-16 scales, F32 `weight_global_scale` |
 
-Embeddings and vision stay in their source precision, matching vLLM's W8A16 convention. The weights to quantize come
+A model can also have a format of its own, returned by its descriptor's `preparation` hook: `vq3d-compact` for
+Inkling-2 and `q8` for Whisper. That conversion is cached beside the source checkpoint, and the exported package shares
+the file when both are on one filesystem. Formats a model cannot load back are refused.
+
+In the three portable formats, embeddings and vision stay in their source precision, matching vLLM's W8A16 convention. The weights to quantize come
 from the model's `state_mapping_specs()`, so a model needs no export code. To load an exported package, a model calls
 `Model::exported_format`, `prepare_packed_checkpoint` and `load_packed_linears` from its `load_checkpoint`;
 Gemma 4 (except QAT packages, which are already quantized) and Qwen3.5 do so. Pass the

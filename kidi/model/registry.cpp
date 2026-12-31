@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "kidi/log/log.h"
+
 namespace kidi::model {
 
 auto task_name(Task task) -> std::string_view {
@@ -63,6 +65,11 @@ auto create_model(const YAML::Node& config, CreateOptions options) -> Result<std
             auto causal = std::dynamic_pointer_cast<CausalLanguageModel>(*model);
             if (!causal)
                 return std::unexpected(Error{ErrorCode::UNSUPPORTED, "model does not support vision: " + type});
+            if (const auto valid = descriptor->vision->validate_config(options.vision_config);
+                !valid && valid.error().code == ErrorCode::UNSUPPORTED) {
+                log::warn("{}; image input is disabled", valid.error().message);
+                return model;
+            }
             if (auto bound = causal->configure_vision(options.vision_config, config, *descriptor->vision,
                                                       options.parameter_dtype.value_or(module_dtype));
                 !bound)

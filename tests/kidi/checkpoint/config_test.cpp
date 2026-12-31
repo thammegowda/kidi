@@ -189,6 +189,16 @@ TEST_F(ConfigTest, TextAliasesShareCanonicalPackageAndModelLayouts) {
     }
 }
 
+TEST_F(ConfigTest, OpensShardedExportsOfSingleFileModels) {
+    write_hub_files(true);
+    std::filesystem::remove(directory / "model.safetensors");
+    write(directory / "model.safetensors.index.json", R"({"weight_map": {}})");
+    write(directory / "config.json", R"({"model_type": "gemma4", "hidden_size": 16})");
+    const auto loaded = kidi::checkpoint::load_config(directory);
+    ASSERT_TRUE(loaded) << loaded.error().message;
+    EXPECT_TRUE((*loaded)["weights_file"].as<std::string>().ends_with("model.safetensors.index.json"));
+}
+
 TEST_F(ConfigTest, LoadsOmniVoiceManifest) {
     YAML::Node omnivoice;
     omnivoice["model_type"] = "omnivoice";

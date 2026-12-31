@@ -374,6 +374,9 @@ auto load_config(const std::filesystem::path& path) -> Result<YAML::Node> {
             for (const auto& entry : spec->files)
                 if (is_weight_file(entry)) weight_candidates.push_back(entry);
             if (weight_candidates.empty()) weight_candidates.emplace_back("model.safetensors");
+            // `kidi export` writes shards, whatever the source package used.
+            if (!std::ranges::contains(weight_candidates, "model.safetensors.index.json"))
+                weight_candidates.emplace_back("model.safetensors.index.json");
         }
         auto weights = resolve_weights(directory, explicit_weights, weight_candidates);
         if (!weights) return std::unexpected(weights.error());

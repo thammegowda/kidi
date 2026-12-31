@@ -1,6 +1,7 @@
 #include "kidi/checkpoint/quantization.h"
 #include "kidi/graph/compiler.h"
 #include "kidi/model/gemma4/model.h"
+#include "kidi/model/registry.h"
 #include "kidi/checkpoint/safetensors/mapped.h"
 #include "kidi/inference/generator.h"
 #include "kidi/runtime/operator.h"
@@ -1466,6 +1467,19 @@ auto expect_exports_match_runtime_packing(kidi::tensor::Device device) -> void {
     require(model->set_checkpoint(weights));
     expect_near(run(), reference, 1e-5F);
     std::filesystem::remove_all(root);
+}
+
+TEST(Gemma4Test, UnsupportedVisionTowerLoadsAsTextOnly) {
+    using namespace kidi;
+    const auto fixture = load_fixture("gemma4");
+    auto vision = YAML::Load(
+        "{patch_size: 16, pooling_kernel_size: 3, head_dim: 64, num_attention_heads: 12, num_key_value_heads: 12, "
+        "use_clipped_linears: true}");
+    const auto model = model::create_model_as<model::CausalLanguageModel>(fixture->config, {.vision_config = vision});
+    ASSERT_TRUE(model) << model.error().message;
+    EXPECT_FALSE((*model)->vision_enabled());
+    vision.remove("patch_size");
+    EXPECT_FALSE(model::create_model(fixture->config, {.vision_config = vision})) << "malformed metadata is an error";
 }
 
 TEST(Gemma4Test, ExportedCheckpointsMatchRuntimePacking) {

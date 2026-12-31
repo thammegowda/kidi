@@ -620,4 +620,47 @@ auto export_quantized(const std::filesystem::path& source_input, const std::file
     }
 }
 
+auto export_prepared(const std::filesystem::path& source_input, const std::filesystem::path& destination_input,
+                     PreparationHook preparation, bool force) -> Result<void> {
+    std::filesystem::path temporary;
+    try {
+        const auto source = std::filesystem::absolute(source_input).lexically_normal();
+        const auto destination = std::filesystem::absolute(destination_input).lexically_normal();
+        if (!std::filesystem::is_directory(source) || destination_input.empty() ||
+            (std::filesystem::exists(destination) && std::filesystem::equivalent(source, destination)))
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid checkpoint export paths"});
+        if (std::filesystem::exists(destination) && !force)
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "export destination exists; use --force to replace it"});
+        const auto weights = std::filesystem::path(require(load_config(source))["weights_file"].as<std::string>());
+        const auto converted = require(prepare(source, preparation));
+        const auto parent = destination.parent_path();
+        std::filesystem::create_directories(parent);
+        auto staging = core::create_temporary_directory(parent, ".kidi-export-");
+        if (!staging)
+            throw ops::Failure(
+                {ErrorCode::IO, "cannot create checkpoint export staging directory: " + staging.error().message});
+        temporary = std::move(*staging);
+        const auto filename =
+            weights.extension() == ".safetensors" ? weights.filename() : std::filesystem::path("model.safetensors");
+        std::error_code unlinked;
+        std::filesystem::create_hard_link(converted / "model.safetensors", temporary / filename, unlinked);
+        if (unlinked) std::filesystem::copy_file(converted / "model.safetensors", temporary / filename);
+        for (const auto& entry : std::filesystem::directory_iterator(source)) {
+            const auto name = entry.path().filename();
+            if (!entry.is_regular_file() || name == weights.filename() || name.string().starts_with('.') ||
+                name.string().ends_with(".safetensors.index.json"))
+                continue;
+            std::filesystem::copy_file(entry.path(), temporary / name);
+        }
+        publish(temporary, destination, force);
+        return {};
+    } catch (const ops::Failure& error) {
+        if (!temporary.empty()) std::filesystem::remove_all(temporary);
+        return std::unexpected(error.error());
+    } catch (const std::exception& error) {
+        if (!temporary.empty()) std::filesystem::remove_all(temporary);
+        return std::unexpected(Error{ErrorCode::RUNTIME, error.what()});
+    }
+}
+
 } // namespace kidi::checkpoint

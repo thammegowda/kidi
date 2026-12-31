@@ -143,4 +143,31 @@ TEST_F(QuantizedExportTest, Nvfp4UsesStandardTensors) {
     EXPECT_EQ(config["quantization_config"]["format"].as<std::string>(), "nvfp4-pack-quantized");
 }
 
+TEST_F(QuantizedExportTest, PreparedExportKeepsPackageLayout) {
+    std::ofstream(root / "source/config.json", std::ios::trunc) << R"({"model_type": "inkling2_loop"})";
+    std::ofstream(root / "source/tokenizer.json") << "{}";
+    std::ofstream(root / "source/notes.txt") << "kept";
+    std::filesystem::remove(root / "source/model.safetensors");
+    const std::vector<float> data{1, 2};
+    const auto value = require(Tensor::from_host({2}, std::span<const float>(data)));
+    constexpr auto WEIGHTS = "model-00001-of-00001.safetensors";
+    require(Weights::save(root / "source" / WEIGHTS, {{"weight", value}}));
+    const auto preparation = [](const YAML::Node& config) -> kidi::Result<kidi::checkpoint::Preparation> {
+        return kidi::checkpoint::Preparation{
+            .source = config["weights_file"].as<std::string>(),
+            .cache_directory = "converted",
+            .format = "test",
+            .convert = [](const YAML::Node&, const Weights& weights) -> kidi::Result<kidi::StateDict> {
+                return kidi::StateDict{{"converted", require(weights.tensor("weight"))}};
+            }};
+    };
+    require(kidi::checkpoint::export_prepared(root / "source", root / "out", preparation));
+    EXPECT_TRUE(require(Weights::load(root / "out" / WEIGHTS)).contains("converted"));
+    EXPECT_TRUE(std::filesystem::exists(root / "out/notes.txt"));
+    EXPECT_TRUE(std::filesystem::exists(root / "out/tokenizer.json"));
+    EXPECT_FALSE(std::filesystem::exists(root / "out/converted"));
+    EXPECT_FALSE(kidi::checkpoint::export_prepared(root / "source", root / "out", preparation)) << "needs force";
+    require(kidi::checkpoint::export_prepared(root / "source", root / "out", preparation, true));
+}
+
 } // namespace

@@ -170,11 +170,13 @@ auto inspect(const std::filesystem::path& directory) -> int {
 }
 
 auto export_command(const kidi::cli::Namespace& arguments, const std::filesystem::path& directory) -> int {
-    const auto format = kidi::core::parse_enum<kidi::ops::WeightFormat>(arguments.get<std::string>("precision"));
-    if (!format) {
+    const auto& name = arguments.get<std::string>("precision");
+    const auto precision = kidi::core::parse_precision(name);
+    if (!precision) {
         kidi::log::error("unsupported export precision");
         return 2;
     }
+    const auto format = kidi::core::parse_enum<kidi::ops::WeightFormat>(name);
     const auto shard_mib = arguments.get<std::size_t>("shard_mib");
     const auto group = arguments.get<std::int32_t>("group_size");
     if (arguments.get<std::int64_t>("rows") <= 0 || !shard_mib || group <= 0 || group % 2 ||
@@ -189,6 +191,25 @@ auto export_command(const kidi::cli::Namespace& arguments, const std::filesystem
         kidi::log::error("{}", config.error().message);
         return 1;
     }
+    const auto type = (*config)["model"]["type"].as<std::string>();
+    if (const auto* descriptor = kidi::model::find_model(type); descriptor && descriptor->preparation) {
+        const auto hook = descriptor->preparation(*config, {kidi::tensor::Device::cpu(), *precision});
+        if (!hook) {
+            kidi::log::error("{}", hook.error().message);
+            return 1;
+        }
+        if (*hook) {
+            const auto output = arguments.get<std::filesystem::path>("output");
+            const auto exported =
+                kidi::checkpoint::export_prepared(directory, output, *hook, arguments.get<bool>("force"));
+            if (!exported) {
+                kidi::log::error("{}", exported.error().message);
+                return 1;
+            }
+            kidi::log::info("exported {} as {} to {}", type, name, output.string());
+            return 0;
+        }
+    }
     auto model = kidi::model::create_model((*config)["model"], {.device = kidi::tensor::Device::cpu()});
     if (!model) {
         kidi::log::error("{}", model.error().message);
@@ -198,6 +219,11 @@ auto export_command(const kidi::cli::Namespace& arguments, const std::filesystem
     if (!weights) {
         kidi::log::error("{}", weights.error().message);
         return 1;
+    }
+    // Never write a package that this model could not load back.
+    if (!format || !(*model)->supports_weight_format(*format)) {
+        kidi::log::error("{} does not support {} export", type, name);
+        return 2;
     }
     auto targets = (*model)->quantization_targets(*weights);
     if (!targets) {
@@ -889,12 +915,14 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
     auto& index_parser = commands.add_parser("index", "build a reusable CPU HNSW index for a model");
     kidi::cli::configure_index_parser(index_parser);
     index_parser.epilog(format_model_examples("chat"));
-    auto& export_parser = commands.add_parser("export", "export portable quantized safetensors");
-    export_parser.description("Streams model linear weights through Kidi's quantizers into compressed-tensors.");
+    auto& export_parser = commands.add_parser("export", "save a quantized copy of a model");
+    export_parser.description(
+        "Quantize a model once and save it as a package that loads directly. q8, q4-asym and nvfp4 are "
+        "compressed-tensors formats for Gemma 4 and Qwen3.5; vq3d-compact is for Inkling-2, and Whisper supports q8.");
     export_parser.add_argument("-o", "--output").type<std::filesystem::path>().required().help("destination directory");
     export_parser.add_argument("-q", "--precision")
         .default_value(std::string("q8"))
-        .choices(kidi::core::enum_names<kidi::ops::WeightFormat>());
+        .choices({"q8", "q4-asym", "nvfp4", "vq3d-compact"});
     export_parser.add_argument("--group-size").dest("group_size").type<std::int32_t>().default_value<std::int32_t>(128)
         .help("asymmetric INT4 group size; NVFP4 uses 16");
     export_parser.add_argument("--rows").type<std::int64_t>().default_value<std::int64_t>(4096);

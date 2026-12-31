@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "kidi/checkpoint/prepare.h"
 #include "kidi/checkpoint/weights.h"
 #include "kidi/ops/context.h"
 #include "kidi/ops/quantization.h"
@@ -53,5 +54,10 @@ auto load_block_scaled_linear(ops::Context& context, const Weights& weights, std
 auto export_quantized(const std::filesystem::path& source, const std::filesystem::path& destination,
                       const Weights& weights, std::span<const std::string> targets, ExportOptions options = {})
     -> Result<void>;
+
+/// Writes a loadable package from a model's own converted checkpoint: the cached conversion of `source` (see
+/// `prepare`) under the original weight file name, plus the source package's other files. `source` is a directory.
+auto export_prepared(const std::filesystem::path& source, const std::filesystem::path& destination,
+                     PreparationHook preparation, bool force = false) -> Result<void>;
 
 } // namespace kidi::checkpoint

@@ -56,7 +56,8 @@ struct Descriptor {
         -> Result<std::shared_ptr<SpeechSynthesisModel>> = nullptr;
     /// Dtype to construct the model with, when it depends on the checkpoint.
     auto (*parameter_dtype)(const checkpoint::Weights& weights) -> Result<tensor::DType> = nullptr;
-    /// Conversion to run and cache before loading, or a null hook when the checkpoint loads as it is.
+    /// Conversion to run and cache before loading, or a null hook when the checkpoint loads as it is. `kidi export`
+    /// also asks for one, on the CPU, for precisions the portable weight formats do not cover.
     auto (*preparation)(const YAML::Node& config, const PreparationRequest& request)
         -> Result<checkpoint::PreparationHook> = nullptr;
     /// Response markup only this model writes; ChatML is always understood.
