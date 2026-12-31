@@ -318,6 +318,87 @@ TEST_F(MuseGlimmerTest, CudaInt8KvMatchesReference) {
     expect_int8_kv(*cuda, tokens, logits);
 }
 
+TEST_F(MuseGlimmerTest, CudaDecodeReplayMatchesEager) {
+    const auto device = kidi::tensor::Device::cuda();
+    if (!available(device)) GTEST_SKIP() << "CUDA unavailable";
+    const kidi::ModuleScope scope(kidi::tensor::DType::F32, true, device);
+    const auto weights = require(kidi::checkpoint::Weights::load(directory / "model.safetensors"));
+    const auto previous = kidi::ops::profile_options();
+    auto logged = previous;
+    logged.log_graph_captures = true;
+    kidi::ops::set_profile_options(logged);
+    auto replay = require(kidi::model::create_model_as<kidi::model::CausalLanguageModel>(
+        config["model"], {.device = device, .parameter_dtype = kidi::tensor::DType::F32}));
+    require(replay->set_checkpoint(weights));
+    kidi::ops::EagerScope eager_scope;
+    auto eager = require(kidi::model::create_model_as<kidi::model::CausalLanguageModel>(
+        config["model"], {.device = device, .parameter_dtype = kidi::tensor::DType::F32}));
+    require(eager->set_checkpoint(weights));
+    EXPECT_TRUE(replay->supports_device_tokens());
+    for (const auto kv : {kidi::core::KVCachePrecision::INT8, kidi::core::KVCachePrecision::BF16}) {
+        replay->set_kv_cache_precision(kv);
+        eager->set_kv_cache_precision(kv);
+        auto replay_state = require(replay->create_state(16)), eager_state = require(eager->create_state(16));
+        require(replay->prefill(std::span(tokens).first(3), *replay_state));
+        require(eager->prefill(std::span(tokens).first(3), *eager_state));
+        testing::internal::CaptureStderr();
+        for (int pass = 0; pass < 2; ++pass) {
+            for (std::size_t index = 3; index < tokens.size(); ++index) {
+                const auto token =
+                    require(Tensor::from_host({1}, std::span<const std::int32_t>(tokens).subspan(index, 1), device));
+                const auto actual = require(replay->forward_device_token(token, *replay_state));
+                EXPECT_EQ(actual.device(), device);
+                const auto expected = require(eager->forward_token(std::span(tokens).subspan(index, 1), *eager_state));
+                EXPECT_EQ(values<std::int32_t>(actual)[0], expected) << "pass=" << pass << " token=" << index;
+            }
+            if (pass == 0) replay->trim_workspaces();
+            require(replay->rewind(*replay_state, 3));
+            require(eager->rewind(*eager_state, 3));
+        }
+        const auto captures = testing::internal::GetCapturedStderr();
+        const auto capture = captures.find("kidi_cuda_graph|key=muse_decode:");
+        EXPECT_NE(capture, std::string::npos);
+        if (capture != std::string::npos)
+            EXPECT_EQ(captures.find("kidi_cuda_graph|key=muse_decode:", capture + 1), std::string::npos) << captures;
+        const auto direct = kv == kidi::core::KVCachePrecision::INT8 ? "direct_inputs=17" : "direct_inputs=9";
+        EXPECT_NE(captures.find(direct), std::string::npos) << captures;
+    }
+    kidi::ops::set_profile_options(previous);
+}
+
+TEST_F(MuseGlimmerTest, CudaDecodeReplayCropsSlidingHistory) {
+    const auto device = kidi::tensor::Device::cuda();
+    if (!available(device)) GTEST_SKIP() << "CUDA unavailable";
+    const kidi::ModuleScope scope(kidi::tensor::DType::F32, true, device);
+    auto config_model = YAML::Clone(config["model"]);
+    config_model["max_position_embeddings"] = 384;
+    const auto weights = require(kidi::checkpoint::Weights::load(directory / "model.safetensors"));
+    auto replay = require(kidi::model::MuseGlimmerImpl::create(config_model));
+    require(replay->set_checkpoint(weights));
+    kidi::ops::EagerScope eager_scope;
+    auto eager = require(kidi::model::MuseGlimmerImpl::create(config_model));
+    require(eager->set_checkpoint(weights));
+    for (const auto kv : {kidi::core::KVCachePrecision::INT8, kidi::core::KVCachePrecision::BF16}) {
+        replay->set_kv_cache_precision(kv);
+        eager->set_kv_cache_precision(kv);
+        auto replay_state = require(replay->create_state(384)), eager_state = require(eager->create_state(384));
+        std::vector<std::int32_t> prompt(256);
+        for (std::size_t index = 0; index < prompt.size(); ++index) prompt[index] = tokens[index % tokens.size()];
+        require(replay->prefill(prompt, *replay_state));
+        require(eager->prefill(prompt, *eager_state));
+        for (int pass = 0; pass < 2; ++pass) {
+            for (std::size_t index = 0; index < 5; ++index) {
+                const auto input = std::span(tokens).subspan(index, 1);
+                const auto actual = values<float>(require(replay->forward(input, *replay_state)));
+                const auto expected = values<float>(require(eager->forward(input, *eager_state)));
+                EXPECT_LT(difference(actual, expected), 1e-3F) << "pass=" << pass << " token=" << index;
+            }
+            require(replay->rewind(*replay_state, 256));
+            require(eager->rewind(*eager_state, 256));
+        }
+    }
+}
+
 TEST_F(MuseGlimmerTest, MetalInt8KvMatchesReference) {
     const auto device = kidi::tensor::Device::apple_gpu();
     if (!available(device)) GTEST_SKIP() << "Metal unavailable";
@@ -328,10 +409,9 @@ TEST_F(MuseGlimmerTest, MetalInt8KvMatchesReference) {
     expect_int8_kv(*metal, tokens, logits);
 }
 
-TEST_F(MuseGlimmerTest, CudaInt8KvFlashHead128) {
+auto check_cuda_int8_head128(std::int64_t keys, std::int64_t key_start, std::int64_t window) -> void {
     const auto device = kidi::tensor::Device::cuda();
-    if (!available(device)) GTEST_SKIP() << "CUDA unavailable";
-    constexpr std::int64_t heads = 32, key_heads = 2, width = 128, keys = 600;
+    constexpr std::int64_t heads = 32, key_heads = 2, width = 128;
     const auto make = [&](std::int64_t rows, std::int64_t columns, float phase) {
         std::vector<float> data(static_cast<std::size_t>(rows * columns));
         for (std::size_t index = 0; index < data.size(); ++index)
@@ -339,6 +419,7 @@ TEST_F(MuseGlimmerTest, CudaInt8KvFlashHead128) {
         return require(Tensor::from_host({1, rows, columns}, std::span<const float>(data), device));
     };
     kidi::ops::Context context(device, false, std::nullopt, kidi::tensor::DType::BF16);
+    kidi::ops::Context cpu(kidi::tensor::Device::cpu(), false, std::nullopt, kidi::tensor::DType::F32);
     auto key = context.cast(make(keys, key_heads * width, 0.2F), kidi::tensor::DType::BF16);
     auto value = context.cast(make(keys, key_heads * width, 0.7F), kidi::tensor::DType::BF16);
     auto key_i8 = require(Tensor::zeros({1, keys, key_heads * width}, kidi::tensor::DType::I8, device));
@@ -358,15 +439,34 @@ TEST_F(MuseGlimmerTest, CudaInt8KvFlashHead128) {
         for (std::size_t index = 0; index < current.size(); ++index)
             current[index] = static_cast<std::int32_t>(keys - queries + index);
         auto pos = require(Tensor::from_host({1, 1, queries, 1}, std::span<const std::int32_t>(current), device));
-        const auto reference = context.grouped_query_attention_causal(query, key, value, heads, key_heads, pos, 4,
-                                                                      1.F / std::sqrt(float(width)));
-        const auto actual = context.grouped_query_attention_causal(query, key_i8, value_i8, heads, key_heads, pos, 4,
-                                                                   1.F / std::sqrt(float(width)), 0, key_quant,
-                                                                   value_quant);
-        EXPECT_LT(difference(values<float>(context.cast(actual, kidi::tensor::DType::F32)),
-                             values<float>(context.cast(reference, kidi::tensor::DType::F32))),
-                  0.02F);
+        const auto reference = context.grouped_query_attention_causal(query, key, value, heads, key_heads, pos, window,
+                                                                      1.F / std::sqrt(float(width)), key_start);
+        const auto actual =
+            context.grouped_query_attention_causal(query, key_i8, value_i8, heads, key_heads, pos, window,
+                                                   1.F / std::sqrt(float(width)), key_start, key_quant, value_quant);
+        const auto actual_values = values<float>(context.cast(actual, kidi::tensor::DType::F32));
+        const auto reference_values = values<float>(context.cast(reference, kidi::tensor::DType::F32));
+        const auto cpu_reference = cpu.grouped_query_attention_causal(
+            cpu.cast(require(query.to(kidi::tensor::Device::cpu())), kidi::tensor::DType::F32),
+            cpu.cast(require(key.to(kidi::tensor::Device::cpu())), kidi::tensor::DType::F32),
+            cpu.cast(require(value.to(kidi::tensor::Device::cpu())), kidi::tensor::DType::F32), heads, key_heads,
+            require(pos.to(kidi::tensor::Device::cpu())), window, 1.F / std::sqrt(float(width)), key_start);
+        const auto cpu_values = values<float>(cpu.cast(cpu_reference, kidi::tensor::DType::F32));
+        EXPECT_LT(difference(actual_values, reference_values), 0.02F)
+            << "queries=" << queries << " first=" << actual_values[0] << "/" << reference_values[0]
+            << " cpu=" << cpu_values[0];
     }
+}
+
+TEST_F(MuseGlimmerTest, CudaInt8KvFlashHead128) {
+    if (!available(kidi::tensor::Device::cuda())) GTEST_SKIP() << "CUDA unavailable";
+    check_cuda_int8_head128(600, 0, 4);
+}
+
+TEST_F(MuseGlimmerTest, CudaInt8KvDecodeHead128) {
+    if (!available(kidi::tensor::Device::cuda())) GTEST_SKIP() << "CUDA unavailable";
+    check_cuda_int8_head128(1536, 0, 0);
+    check_cuda_int8_head128(1536, 256, 512);
 }
 
 TEST_F(MuseGlimmerTest, Bf16CheckpointAndCache) {

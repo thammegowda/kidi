@@ -4,6 +4,8 @@
 #include "kidi/model/model.h"
 
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 #include <yaml-cpp/yaml.h>
 
@@ -12,7 +14,17 @@ namespace kidi::model {
 struct MuseGlimmerState : LanguageModelState {
     std::vector<layers::KeyValue> caches;
     std::vector<EmbeddingSpan> images;
-    std::size_t position = 0, capacity = 0;
+    struct Rotary {
+        tensor::Tensor cosine, sine;
+    };
+    std::vector<Rotary> rotary;
+    tensor::Tensor positions, position_step;
+    std::vector<tensor::Tensor> step_inputs;
+    std::string step_key;
+    std::int64_t step_extent = -1, step_start = -1;
+    std::optional<ops::TokenOutput> step_output;
+    std::size_t position = 0, capacity = 0, position_value = 0;
+    bool step_scaled = false;
 
     auto sequence_position() const noexcept -> std::size_t override { return position; }
     auto sequence_capacity() const noexcept -> std::size_t override { return capacity; }
@@ -38,6 +50,11 @@ public:
     auto prefill(std::span<const std::int32_t> tokens, LanguageModelState& state) -> Result<void> override;
     auto forward(std::span<const std::int32_t> tokens, LanguageModelState& state, bool all_logits = false,
                  tensor::Tensor* hidden = nullptr) -> Result<tensor::Tensor> override;
+    auto select_token(std::span<const std::int32_t> tokens, LanguageModelState& state, bool all_tokens = false,
+                      tensor::Tensor* hidden = nullptr) -> Result<tensor::Tensor> override;
+    auto forward_device_token(const tensor::Tensor& token, LanguageModelState& state)
+        -> Result<tensor::Tensor> override;
+    auto supports_device_tokens() const -> bool override;
 
 private:
     struct State;
@@ -45,8 +62,16 @@ private:
     auto load_packed_checkpoint(const checkpoint::Weights& weights, RuntimeQuantization quantization,
                                 ops::WeightFormat format, bool portable) -> void;
     auto release_model_workspaces() -> void override;
+    auto trim_model_workspaces() -> void override;
     auto run(std::span<const std::int32_t> tokens, MuseGlimmerState& state, bool head, bool all_logits,
              tensor::Tensor* hidden) -> tensor::Tensor;
+    auto decode(const tensor::Tensor& token, MuseGlimmerState& state, std::optional<ops::TokenOutput> select)
+        -> tensor::Tensor;
+    auto execute(const tensor::Tensor& values, const tensor::Tensor& positions, std::span<const tensor::Tensor> rotary,
+                 std::span<layers::KeyValue> caches, std::int64_t first, std::int64_t extent,
+                 std::int64_t sliding_start, bool indexed) -> tensor::Tensor;
+    auto project(const tensor::Tensor& values, tensor::Tensor* hidden, std::optional<ops::TokenOutput> select)
+        -> tensor::Tensor;
     std::unique_ptr<State> impl_;
 };
 

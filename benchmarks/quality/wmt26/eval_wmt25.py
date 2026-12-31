@@ -142,6 +142,8 @@ def cmd_prepare_prompts(args: argparse.Namespace) -> int:
 def cmd_generate(args: argparse.Namespace) -> int:
     import sacrebleu
 
+    if args.profile and args.max_active != 1:
+        raise ValueError("--profile requires --max-active 1 for per-request decode timings")
     items = load_wmt25_items()
     by_id = {it["id"]: it for it in items}
     prompts_by_id = {}
@@ -182,6 +184,12 @@ def cmd_generate(args: argparse.Namespace) -> int:
     ]
     if args.context_size:
         cmd.extend(["--context-size", str(args.context_size)])
+    if args.kv_cache_precision:
+        cmd.extend(["--kv-cache-precision", args.kv_cache_precision])
+    if args.prefill_chunk_size:
+        cmd.extend(["--prefill-chunk-size", str(args.prefill_chunk_size)])
+    if args.profile:
+        cmd.append("--profile")
     print(f"[generate] {args.system}: running {' '.join(cmd)}", flush=True)
     t0 = time.time()
     subprocess.run(cmd, check=True)
@@ -266,6 +274,15 @@ def cmd_generate(args: argparse.Namespace) -> int:
         "chrf2_macro": chrf_macro,
         "chrf2_by_direction": chrf_by_dir,
     }
+    if args.profile:
+        prompt_tokens = sum(r["prompt_tokens"] for r in raw_rows)
+        prefill_ns = sum(r["prefill_ns"] for r in raw_rows)
+        decode_tokens = sum(r["decode_tokens"] for r in raw_rows)
+        decode_ns = sum(r["decode_ns"] for r in raw_rows)
+        manifest.update(prompt_tokens=prompt_tokens, prefill_seconds=prefill_ns / 1e9,
+                        prefill_tps=round(prompt_tokens * 1e9 / prefill_ns, 1) if prefill_ns else 0,
+                        decode_seconds=decode_ns / 1e9,
+                        decode_tps=round(decode_tokens * 1e9 / decode_ns, 1) if decode_ns else 0)
     (out_dir / "gen_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(
         f"[generate] {args.system:14s} | wall={wall:.1f}s | tok/s={manifest['tokens_per_sec']} "
@@ -470,6 +487,9 @@ def main() -> int:
     p_gen.add_argument("--max-active", type=int, default=16)
     p_gen.add_argument("--cache-tokens", type=int, default=65536)
     p_gen.add_argument("--context-size", type=int, default=0)
+    p_gen.add_argument("--kv-cache-precision", choices=["auto", "fp32", "bf16", "int8", "vq3d", "vq4d"])
+    p_gen.add_argument("--prefill-chunk-size", type=int, default=0)
+    p_gen.add_argument("--profile", action="store_true")
 
     p_ana = sub.add_parser("analyze")
     p_ana.add_argument("--runs-dir", type=pathlib.Path, required=True)
