@@ -19,6 +19,7 @@ struct PackageSpec {
     std::string task;
     std::string model_key;
     std::string fallback;
+    std::string metal_match, metal_precision;
     std::string vision_placeholder, vision_prefix, vision_suffix;
     std::vector<std::string> aliases;
     std::vector<std::string> requires_keys;
@@ -55,6 +56,10 @@ auto package_specs() -> const std::vector<PackageSpec>& {
                 spec.vision_placeholder = vision["placeholder"].as<std::string>("");
                 spec.vision_prefix = vision["prefix"].as<std::string>("");
                 spec.vision_suffix = vision["suffix"].as<std::string>("");
+            }
+            if (const auto metal = node["metal_precision"]; metal && metal.IsMap()) {
+                spec.metal_match = metal["name"].as<std::string>();
+                spec.metal_precision = metal["precision"].as<std::string>();
             }
             spec.aliases = string_list(node["aliases"]);
             spec.requires_keys = string_list(node["requires"]);
@@ -185,6 +190,12 @@ auto is_weight_file(std::string_view name) -> bool {
 auto native_qat(const YAML::Node& model_config) -> bool {
     const auto quantization = model_config["quantization_config"];
     return quantization && quantization.IsMap() && quantization["quant_method"].as<std::string>("") == "gemma";
+}
+
+auto metal_precision(std::string_view model) -> std::string {
+    for (const auto& spec : package_specs())
+        if (!spec.metal_match.empty() && model.contains(spec.metal_match)) return spec.metal_precision;
+    return {};
 }
 
 auto package_examples(std::string_view task) -> std::vector<PackageExample> {

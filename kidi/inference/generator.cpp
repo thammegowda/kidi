@@ -3,9 +3,7 @@
 #include "kidi/inference/generator.h"
 #include <cstring>
 #include "kidi/core/memory.h"
-#include "kidi/model/gemma4/image.h"
-#include "kidi/model/gemma4/assistant.h"
-#include "kidi/model/inkling2/model.h"
+#include "kidi/image/resize.h"
 #include "kidi/model/registry.h"
 #include "kidi/runtime/operator.h"
 #include "kidi/tensor/backend.h"
@@ -270,12 +268,16 @@ struct Generator::DraftBackend {
         -> Result<std::unique_ptr<DraftBackend>> {
         try {
             const auto assistant_config = require(checkpoint::load_config(directory));
+            const auto type = assistant_config["model"]["type"].as<std::string>();
+            const auto* descriptor = model::find_model(type);
+            if (!descriptor || !descriptor->create_draft)
+                throw ops::Failure({ErrorCode::UNSUPPORTED, type + " is not a draft model"});
             const ModuleScope scope(tensor::DType::F32, false, device);
-            auto assistant = require(model::Gemma4AssistantImpl::create(assistant_config["model"], target_config));
+            auto assistant = require(descriptor->create_draft(assistant_config["model"], target_config));
             const auto weights = require(checkpoint::Weights::load(assistant_config["weights_file"].as<std::string>()));
             require(assistant->set_checkpoint(weights));
             auto backend = std::make_unique<DraftBackend>();
-            backend->drafter = assistant.ptr();
+            backend->drafter = std::move(assistant);
             return backend;
         } catch (const ops::Failure& error) {
             return std::unexpected(error.error());
@@ -474,23 +476,14 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
         const auto pad = token_or("pad_token_id", tokenizer_tokens.pad);
         const auto warmup = token_or("bos_token_id", tokenizer_tokens.bos);
         auto weights_path = std::filesystem::path(config["weights_file"].as<std::string>());
-        auto loaded_weights = std::optional(require(checkpoint::Weights::load(weights_path)));
 #if !defined(__EMSCRIPTEN__)
-        if (vq_mode && model_type == "inkling2" && !loaded_weights->contains("kidi.vq.version")) {
-            loaded_weights.reset();
-            weights_path =
-                require(checkpoint::prepare(directory, model::Inkling2Impl::vq_preparation)) / "model.safetensors";
-            loaded_weights.emplace(require(checkpoint::Weights::load(weights_path)));
-        } else if (options.device.kind == tensor::DeviceKind::CPU && model_type == "inkling2" &&
-                   precision == core::InferencePrecision::CHECKPOINT && (weight_bits == 0 || weight_bits == 8) &&
-                   !loaded_weights->contains("kidi.cpu.version") && !loaded_weights->contains("kidi.vq.version")) {
-            loaded_weights.reset();
-            weights_path =
-                require(checkpoint::prepare(directory, model::Inkling2Impl::int8_preparation)) / "model.safetensors";
-            loaded_weights.emplace(require(checkpoint::Weights::load(weights_path)));
+        if (const auto* descriptor = model::find_model(model_type); descriptor && descriptor->preparation) {
+            const auto hook = require(descriptor->preparation(
+                config, {options.device, vq_mode ? options.precision : precision, weight_bits}));
+            if (hook) weights_path = require(checkpoint::prepare(directory, hook)) / "model.safetensors";
         }
 #endif
-        auto weights = std::move(*loaded_weights);
+        auto weights = require(checkpoint::Weights::load(weights_path));
         for (const auto& declared : config["external_tensors"]) {
             if (!external)
                 throw ops::Failure({ErrorCode::UNSUPPORTED, "model declares external tensors but none were provided"});
@@ -1561,7 +1554,7 @@ auto Generator::accept_pending_tokens(GenerationStep& result) -> void {
         const auto request = std::ranges::find(running_, pending.id, &QueuedGeneration::id);
         if (request == running_.end()) continue;
         const auto token = require(std::as_const(pending.selected).data<std::int32_t>())[pending.index];
-        if (token < 0) throw ops::Failure({ErrorCode::RUNTIME, "Gemma 4 returned invalid token scores"});
+        if (token < 0) throw ops::Failure({ErrorCode::RUNTIME, "model returned invalid token scores"});
         (pending.prefill ? request->stats.prefill_ns : request->stats.decode_ns) += elapsed(pending.started);
         accept_token(result, *request, token);
     }
@@ -1667,7 +1660,7 @@ auto Generator::decode_device_chained(GenerationStep& result, QueuedGeneration& 
             throw ops::Failure({ErrorCode::RUNTIME, "invalid asynchronous token readback size"});
         std::int32_t token = -1;
         std::memcpy(&token, bytes.data(), sizeof(token));
-        if (token < 0) throw ops::Failure({ErrorCode::RUNTIME, "Gemma 4 returned invalid token scores"});
+        if (token < 0) throw ops::Failure({ErrorCode::RUNTIME, "model returned invalid token scores"});
         decode.logical_position = pending.position;
         request.stats.decode_ns = elapsed(decode.started);
         accept_token(result, request, token);

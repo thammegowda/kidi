@@ -10,6 +10,7 @@
 #include <expected>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -35,9 +36,6 @@
 #include "kidi/inference/generator.h"
 #include "kidi/inference/synthesizer.h"
 #include "kidi/inference/transcriber.h"
-#include "kidi/model/omnivoice/model.h"
-#include "kidi/model/kokoro/model.h"
-#include "kidi/model/gemma4/model.h"
 #include "kidi/model/registry.h"
 #include "kidi/ops/context.h"
 #include "kidi/runtime/ynn/graph.h"
@@ -99,6 +97,41 @@ auto configure_cpu_threads(std::int32_t threads, kidi::tensor::Device device) ->
     }
 }
 
+/// Dtype that holds most of the checkpoint's bytes.
+auto dominant_dtype(const kidi::checkpoint::Weights& weights) -> std::string {
+    std::map<std::string, std::size_t> bytes;
+    for (const auto& name : weights.names())
+        if (const auto value = weights.tensor(name))
+            bytes[std::string(kidi::tensor::to_string(value->dtype()))] += value->nbytes();
+    const auto largest = std::ranges::max_element(bytes, {}, [](const auto& entry) { return entry.second; });
+    return largest == bytes.end() ? "unknown" : largest->first;
+}
+
+auto inspect_model(const YAML::Node& document) -> int {
+    auto weights = kidi::checkpoint::Weights::load(document["weights_file"].as<std::string>());
+    if (!weights) {
+        kidi::log::error("{}", weights.error().message);
+        return 1;
+    }
+    const auto& model = document["model"];
+    const auto* descriptor = kidi::model::find_model(model["type"].as<std::string>());
+    std::cout << "model: " << descriptor->type << '\n';
+    for (const auto task : descriptor->tasks) std::cout << "task: " << kidi::model::task_name(task) << '\n';
+    std::cout << "weights: " << document["weights_file"].as<std::string>() << '\n'
+              << "weight tensors: " << weights->size() << '\n'
+              << "weight dtype: " << dominant_dtype(*weights) << '\n';
+    if (kidi::checkpoint::native_qat(model)) std::cout << "native QAT: yes\n";
+    for (const auto& [key, label] :
+         {std::pair{"num_hidden_layers", "layers"}, std::pair{"encoder_layers", "encoder layers"},
+          std::pair{"decoder_layers", "decoder layers"}, std::pair{"vocab_size", "vocabulary"},
+          std::pair{"sample_rate", "sample rate"}})
+        if (const auto value = model[key]; value && value.IsScalar())
+            std::cout << label << ": " << value.as<std::string>() << '\n';
+    const auto device = descriptor->prefers_cpu ? kidi::tensor::Device::cpu() : kidi::module_device;
+    std::cout << "default device: " << kidi::tensor::to_string(device) << '\n';
+    return 0;
+}
+
 auto inspect(const std::filesystem::path& directory) -> int {
     auto document = kidi::checkpoint::load_config(directory);
     if (!document) {
@@ -110,100 +143,7 @@ auto inspect(const std::filesystem::path& directory) -> int {
         return 1;
     }
     const auto type = (*document)["model"]["type"].as<std::string>();
-    if (type == "whisper") {
-        auto weights = kidi::checkpoint::Weights::load((*document)["weights_file"].as<std::string>());
-        if (!weights) {
-            kidi::log::error("{}", weights.error().message);
-            return 1;
-        }
-        const auto parameter = weights->tensor("model.encoder.conv1.weight");
-        if (!parameter) {
-            kidi::log::error("{}", parameter.error().message);
-            return 1;
-        }
-        std::cout << "format: huggingface\n"
-                  << "model: whisper\n"
-                  << "weights: " << (*document)["weights_file"].as<std::string>() << '\n'
-                  << "weight tensors: " << weights->size() << '\n'
-                  << "weight dtype: " << kidi::tensor::to_string(parameter->dtype()) << '\n'
-                  << "encoder layers: " << (*document)["model"]["encoder_layers"].as<int>() << '\n'
-                  << "decoder layers: " << (*document)["model"]["decoder_layers"].as<int>() << '\n'
-                  << "vocabulary: " << (*document)["model"]["vocab_size"].as<int>() << '\n'
-                  << "execution device: cpu\n";
-        return 0;
-    }
-    if (type == "gemma4") {
-        auto weights = kidi::checkpoint::Weights::load((*document)["weights_file"].as<std::string>());
-        if (!weights) {
-            kidi::log::error("{}", weights.error().message);
-            return 1;
-        }
-        const bool qat = kidi::checkpoint::native_qat((*document)["model"]);
-        const auto embedding = weights->tensor(qat ? "model.language_model.embed_tokens.embedding_quantized"
-                                                   : "model.language_model.embed_tokens.weight");
-        if (!embedding) {
-            kidi::log::error("{}", embedding.error().message);
-            return 1;
-        }
-        std::cout << "format: " << (*document)["format_version"].as<int>() << '\n'
-                  << "model: gemma4\n"
-                  << "weights: " << (*document)["weights_file"].as<std::string>() << '\n'
-                  << "checkpoint tensors (including unused modalities): " << weights->size() << '\n'
-                  << "weight dtype: " << kidi::tensor::to_string(embedding->dtype()) << '\n'
-                  << "native mobile QAT: " << (qat ? "yes" : "no") << '\n'
-                  << "text layers: " << (*document)["model"]["num_hidden_layers"].as<int>() << '\n'
-                  << "vocabulary: " << (*document)["model"]["vocab_size"].as<int>() << '\n'
-                  << "default device: " << kidi::tensor::to_string(kidi::module_device) << '\n';
-        return 0;
-    }
-    if (type == "omnivoice") {
-        auto weights = kidi::checkpoint::Weights::load((*document)["weights_file"].as<std::string>());
-        if (!weights) {
-            kidi::log::error("{}", weights.error().message);
-            return 1;
-        }
-        const auto embedding = weights->tensor("llm.embed_tokens.weight");
-        if (!embedding) {
-            kidi::log::error("{}", embedding.error().message);
-            return 1;
-        }
-        const auto& model = (*document)["model"];
-        std::cout << "format: " << (*document)["format_version"].as<int>() << '\n'
-                  << "task: tts\n"
-                  << "model: omnivoice\n"
-                  << "weights: " << (*document)["weights_file"].as<std::string>() << '\n'
-                  << "weight tensors: " << weights->size() << '\n'
-                  << "weight dtype: " << kidi::tensor::to_string(embedding->dtype()) << '\n'
-                  << "text layers: " << model["llm_config"]["num_hidden_layers"].as<int>() << '\n'
-                  << "text vocabulary: " << model["llm_config"]["vocab_size"].as<int>() << '\n'
-                  << "audio codebooks: " << model["num_audio_codebook"].as<int>() << '\n'
-                  << "sample rate: " << model["codec_config"]["sample_rate"].as<int>() << '\n'
-                  << "execution device: cpu\n";
-        return 0;
-    }
-    if (type == "kokoro") {
-        auto weights = kidi::checkpoint::Weights::load((*document)["weights_file"].as<std::string>());
-        if (!weights) {
-            kidi::log::error("{}", weights.error().message);
-            return 1;
-        }
-        const auto embedding = weights->tensor("bert.module.embeddings.word_embeddings.weight");
-        if (!embedding) {
-            kidi::log::error("{}", embedding.error().message);
-            return 1;
-        }
-        const auto& model = (*document)["model"];
-        std::cout << "format: " << (*document)["format_version"].as<int>() << '\n'
-                  << "task: tts\n"
-                  << "model: kokoro\n"
-                  << "weights: " << (*document)["weights_file"].as<std::string>() << '\n'
-                  << "weight tensors: " << weights->size() << '\n'
-                  << "weight dtype: " << kidi::tensor::to_string(embedding->dtype()) << '\n'
-                  << "voices: " << model["voices"].size() << '\n'
-                  << "sample rate: " << model["sample_rate"].as<int>() << '\n'
-                  << "execution device: cpu\n";
-        return 0;
-    }
+    if (!kidi::model::supports_task(type, kidi::model::Task::TRANSLATION)) return inspect_model(*document);
     auto package = kidi::checkpoint::Package::load(directory);
     if (!package) {
         kidi::log::error("{}", package.error().message);
@@ -614,7 +554,7 @@ auto prepare_command(const kidi::cli::Namespace& arguments, const std::filesyste
     }
     const auto required = task == kidi::model::Task::TRANSLATION ? kidi::tensor::TransformerSupport::GENERAL
                                                                  : kidi::tensor::TransformerSupport::QUANTIZED;
-    const auto device = inference_device(arguments, required, true, task == kidi::model::Task::TTS && type == "kokoro");
+    const auto device = inference_device(arguments, required, true, kidi::model::find_model(type)->prefers_cpu);
     kidi::log::info("inference device: {} (backend={})", kidi::tensor::to_string(device),
                          arguments.get<std::string>("backend"));
     configure_cpu_threads(threads, device);
@@ -1065,7 +1005,7 @@ auto kidi::cli::main(int argc, const char* const argv[], [[maybe_unused]] const 
         .help("optional generated audio-token dump");
 
     auto& inspect_parser = commands.add_parser("inspect", "inspect a model package");
-    inspect_parser.description("Inspect an RTG, Gemma 4, OmniVoice, Kokoro, or direct Whisper model package.");
+    inspect_parser.description("Show a model package's type, weights, dimensions and default device.");
     inspect_parser.epilog(format_model_examples());
     kidi::cli::add_model_options(inspect_parser);
 

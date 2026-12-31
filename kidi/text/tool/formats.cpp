@@ -1,12 +1,18 @@
+#include "kidi/model/registry.h"
 #include "kidi/text/tool/format.h"
 
 #include <algorithm>
-#include <array>
+#include <vector>
 
 namespace kidi::text::tool {
 
 auto formats() -> std::span<const Format> {
-    static const std::array formats{inkling_format(), chatml_format(), gemma_format()};
+    static const auto formats = [] {
+        std::vector result{chatml_format()};
+        for (const auto& model : model::registered_models())
+            if (model.tool_format) result.push_back(model.tool_format());
+        return result;
+    }();
     return formats;
 }
 

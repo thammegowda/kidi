@@ -4,8 +4,15 @@
 namespace kidi::model {
 namespace {
 
-const std::array DESCRIPTORS{
-    Descriptor{"omnivoice", TTS_TASKS, ModelKind::SPEECH_SYNTHESIS, OmniVoiceImpl::validate_config, nullptr},
+constexpr std::array DESCRIPTORS{
+    Descriptor{
+        .type = "omnivoice",
+        .tasks = TTS_TASKS,
+        .kind = ModelKind::SPEECH_SYNTHESIS,
+        .validate_config = OmniVoiceImpl::validate_config,
+        .load_speech = load_speech<OmniVoiceImpl::load>,
+        .npu_synthesis = true,
+    },
 };
 
 } // namespace

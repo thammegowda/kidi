@@ -36,8 +36,7 @@ public:
     auto preparation_ns() const noexcept -> std::uint64_t override;
     auto release_workspaces() -> void override;
 
-    /// Decodes host codebook-major audio tokens for browser voice-reference playback.
-    auto decode_reference(std::span<const std::int32_t> tokens) -> Result<audio::Waveform>;
+    auto decode_reference(std::span<const std::int32_t> tokens) -> Result<audio::Waveform> override;
 
 private:
     static auto create(const YAML::Node& config) -> Result<OmniVoice>;

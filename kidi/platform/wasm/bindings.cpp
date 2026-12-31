@@ -4,7 +4,7 @@
 #include "kidi/inference/generator.h"
 #include "kidi/inference/synthesizer.h"
 #include "kidi/inference/transcriber.h"
-#include "kidi/model/omnivoice/model.h"
+#include "kidi/model/registry.h"
 #include "kidi/checkpoint/config.h"
 #include "kidi/runtime/ynn/graph.h"
 #include "kidi/tensor/external.h"
@@ -534,8 +534,9 @@ EMSCRIPTEN_KEEPALIVE auto kidi_tts_decode_reference(const std::int32_t* tokens, 
         if (!tokens || !count || count > 80000 || session().directory.empty())
             throw std::runtime_error("Invalid reference codec input");
         auto package = kidi::ops::require(kidi::checkpoint::load_config(std::filesystem::path(session().directory)));
-        auto model =
-            kidi::ops::require(kidi::model::OmniVoiceImpl::load(std::move(package), kidi::tensor::Device::cpu()));
+        const auto* descriptor = kidi::model::find_model(package["model"]["type"].as<std::string>());
+        if (!descriptor || !descriptor->load_speech) throw std::runtime_error("The loaded package is not a TTS model");
+        auto model = kidi::ops::require(descriptor->load_speech(std::move(package), kidi::tensor::Device::cpu()));
         auto waveform = kidi::ops::require(model->decode_reference({tokens, count}));
         auto* audio = static_cast<float*>(std::malloc(waveform.samples.size() * sizeof(float)));
         if (!audio) throw std::runtime_error("Cannot allocate reference waveform");

@@ -7,8 +7,6 @@
 #include <sstream>
 
 #include "kidi/checkpoint/config.h"
-#include "kidi/model/kokoro/model.h"
-#include "kidi/model/omnivoice/model.h"
 #include "kidi/model/registry.h"
 #include "kidi/ops/context.h"
 #include "kidi/runtime/operator.h"
@@ -210,22 +208,19 @@ auto Synthesizer::load(const std::filesystem::path& directory, tensor::Device de
         const auto type = config["model"]["type"].as<std::string>();
         if (!model::supports_task(type, model::Task::TTS))
             throw ops::Failure({ErrorCode::INVALID_MANIFEST, type + " does not support the TTS task"});
+        const auto* descriptor = model::find_model(type);
+        if (!descriptor->load_speech)
+            throw ops::Failure({ErrorCode::UNSUPPORTED, "no TTS loader for model type: " + type});
         std::optional<ops::StepCompilerScope> accelerator;
         if (device.kind == tensor::DeviceKind::Q_NPU) {
-            if (type != "omnivoice")
+            if (!descriptor->npu_synthesis)
                 throw ops::Failure({ErrorCode::UNSUPPORTED, type + " does not support Qualcomm NPU synthesis"});
             accelerator.emplace(require(runtime::npu_step_compiler()));
             device = tensor::Device::cpu();
         }
         require(runtime::ynn::reserve_thread_pool(runtime::ynn::thread_count()));
         auto sentences = require(text::SentenceSegmenter::load(config["sentence_prefixes_file"].as<std::string>()));
-        std::shared_ptr<model::SpeechSynthesisModel> model;
-        if (type == "omnivoice")
-            model = require(model::OmniVoiceImpl::load(std::move(config), device)).ptr();
-        else if (type == "kokoro")
-            model = require(model::KokoroImpl::load(std::move(config), device)).ptr();
-        else
-            throw ops::Failure({ErrorCode::UNSUPPORTED, "no TTS loader for model type: " + type});
+        auto model = require(descriptor->load_speech(std::move(config), device));
         return Synthesizer(std::move(model), std::move(sentences), device);
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());

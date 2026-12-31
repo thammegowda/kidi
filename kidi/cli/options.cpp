@@ -47,8 +47,9 @@ auto add_quantization_options(ArgumentParser& parser, QuantizationOptions defaul
     std::string precision_help =
         "weight and compute policy: checkpoint (stored format), bf16 (reference), q8 (INT8 per channel), "
         "q4 (symmetric INT4 groups of 128), q4-asym (affine INT4 with MSE clipping), nvfp4 (E2M1 groups of 16), "
-        "vq3d-compact (Inkling-2 compact VQ/Q4)";
-    if (defaults.allow_auto_precision) precision_help = "auto selects vq3d-compact for Inkling-2 on Metal; " + precision_help;
+        "vq3d-compact (compact VQ/Q4 where supported)";
+    if (defaults.allow_auto_precision)
+        precision_help = "auto selects the model's preferred Metal precision; " + precision_help;
     if (defaults.allow_qat_oracle) precision_help += ", qat-fp32 (QAT oracle)";
 
     group.add_argument("-q", "--precision")
@@ -83,11 +84,11 @@ auto add_speculative_options(ArgumentParser& parser, bool include_assistant) -> 
     group.add_argument("--mtp")
         .dest("mtp")
         .action(Action::STORE_TRUE)
-        .help("enable built-in MTP speculative decoding (e.g. Inkling-2 on Metal); greedy decoding only");
+        .help("enable built-in MTP speculative decoding where the model supports it; greedy decoding only");
     group.add_argument("--prompt-lookup")
         .dest("prompt_lookup")
         .action(Action::STORE_TRUE)
-        .help("draft repeated prompt/history tokens for CPU Inkling-2; greedy decoding only");
+        .help("draft repeated prompt/history tokens on CPU where supported; greedy decoding only");
     group.add_argument("--draft-tokens")
         .dest("draft_tokens")
         .type<std::size_t>()

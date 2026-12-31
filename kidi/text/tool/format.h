@@ -19,13 +19,14 @@ struct Fragment {
 struct Format {
     std::string_view name;
     std::span<const std::string_view> markers;
-    /// A marker that requires parsing the entire response (e.g. Inkling message blocks).
+    /// A marker that requires parsing the entire response (e.g. message blocks).
     std::string_view whole_marker;
     /// Null means the marker is literal in this context; incomplete calls may consume the remainder.
     auto (*parse)(std::string_view text, std::size_t position, std::string_view marker,
                   bool complete) -> std::optional<Fragment>;
 };
 
+/// ChatML plus the formats declared by registered models.
 auto formats() -> std::span<const Format>;
 auto partial_marker(std::string_view value) -> bool;
 auto trim(std::string_view value) -> std::string_view;
@@ -34,8 +35,6 @@ auto infer_tool_name(std::string_view body) -> std::string;
 auto tagged_call(std::string_view text, std::size_t position, std::string_view opening, std::string_view closing,
                  bool complete) -> Fragment;
 
-auto inkling_format() -> const Format&;
 auto chatml_format() -> const Format&;
-auto gemma_format() -> const Format&;
 
 } // namespace kidi::text::tool

@@ -21,6 +21,7 @@
 #include "kidi/ops/quantization.h"
 
 namespace kidi::audio {
+struct Waveform;
 struct WhisperFeatures;
 }
 namespace kidi::inference {
@@ -100,7 +101,7 @@ private:
 struct EmbeddingSpan {
     std::size_t position = 0;
     tensor::Tensor embeddings; // [1, span_tokens, hidden_size]
-    /// Merged (time, height, width) token grid for models with multi-axis positions (Qwen M-RoPE); zero otherwise.
+    /// Merged (time, height, width) token grid for models with multi-axis positions (M-RoPE); zero otherwise.
     std::array<std::int32_t, 3> grid{};
 };
 
@@ -373,6 +374,8 @@ public:
         -> Result<std::optional<std::size_t>> {
         return std::optional<std::size_t>{};
     }
+    /// Decodes host codebook-major reference tokens, for playing back a stored voice prompt.
+    virtual auto decode_reference(std::span<const std::int32_t> /*tokens*/) -> Result<audio::Waveform>;
     virtual auto start_synthesis(std::string_view text, const inference::SynthesisOptions& options)
         -> Result<std::unique_ptr<inference::SynthesisSession>> = 0;
     virtual auto execution() const -> std::string = 0;

@@ -144,9 +144,7 @@ add_library(kidi
     kidi/text/response.cpp
     kidi/text/tool/formats.cpp
     kidi/text/tool/payload.cpp
-    kidi/text/tool/inkling.cpp
     kidi/text/tool/chatml.cpp
-    kidi/text/tool/gemma.cpp
 )
 add_library(kidi::kidi ALIAS kidi)
 include(cmake/models.cmake)

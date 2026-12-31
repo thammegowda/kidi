@@ -1,4 +1,4 @@
-#include "kidi/text/tool/format.h"
+#include "kidi/model/inkling2/tool_format.h"
 
 #include <algorithm>
 #include <array>
@@ -81,18 +81,21 @@ constexpr std::array<std::string_view, 8> markers{"<|message_model|>",
                                                   "<|content_invoke_tool_text|>",
                                                   "<|content_tool_error|>"};
 
-auto parse(std::string_view text, std::size_t position, std::string_view marker,
-           bool complete) -> std::optional<Fragment> {
+auto parse(std::string_view text, std::size_t position, std::string_view marker, bool complete)
+    -> std::optional<Fragment> {
     if (marker == "<|end_message|>" || marker == "<|content_model_end_sampling|>") return std::nullopt;
     const auto start = marker == "<|message_model|>" ? 0 : position;
     return Fragment{.consumed = text.size() - start, .response = parse_message_blocks(text.substr(start), complete)};
 }
 
 } // namespace
+} // namespace kidi::text::tool
 
-auto inkling_format() -> const Format& {
-    static const Format format{"inkling", markers, "<|message_model|>", parse};
+namespace kidi::model {
+
+auto inkling2_tool_format() -> const text::tool::Format& {
+    static const text::tool::Format format{"inkling", text::tool::markers, "<|message_model|>", text::tool::parse};
     return format;
 }
 
-} // namespace kidi::text::tool
+} // namespace kidi::model

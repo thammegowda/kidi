@@ -9,8 +9,13 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include "kidi/checkpoint/prepare.h"
 #include "kidi/model/model.h"
 #include "kidi/ops/context.h"
+
+namespace kidi::text::tool {
+struct Format;
+}
 
 namespace kidi::model {
 
@@ -27,7 +32,15 @@ struct CreateOptions {
     YAML::Node vision_config;
 };
 
+/// How a checkpoint is about to be run, for models that convert theirs first.
+struct PreparationRequest {
+    tensor::Device device;
+    core::InferencePrecision precision = core::InferencePrecision::CHECKPOINT;
+    std::int32_t weight_bits = 0;
+};
+
 /// One model type. Each `kidi/model/<name>/descriptor.cpp` defines `<name>_descriptors()`; CMake finds the folder.
+/// Only the first four fields are required; the rest describe what sets a model apart, so shared code never names one.
 struct Descriptor {
     std::string_view type;
     std::span<const Task> tasks;
@@ -35,6 +48,23 @@ struct Descriptor {
     auto (*validate_config)(const YAML::Node& config) -> Result<void>;
     auto (*create)(const YAML::Node& config) -> Result<std::shared_ptr<Model>> = nullptr;
     const VisionDescriptor* vision = nullptr;
+    /// Builds a draft model for the target it will speculate for.
+    auto (*create_draft)(const YAML::Node& config, const YAML::Node& target)
+        -> Result<std::shared_ptr<DraftLanguageModel>> = nullptr;
+    /// Builds and loads a TTS model from its whole package configuration.
+    auto (*load_speech)(YAML::Node package, tensor::Device device)
+        -> Result<std::shared_ptr<SpeechSynthesisModel>> = nullptr;
+    /// Dtype to construct the model with, when it depends on the checkpoint.
+    auto (*parameter_dtype)(const checkpoint::Weights& weights) -> Result<tensor::DType> = nullptr;
+    /// Conversion to run and cache before loading, or a null hook when the checkpoint loads as it is.
+    auto (*preparation)(const YAML::Node& config, const PreparationRequest& request)
+        -> Result<checkpoint::PreparationHook> = nullptr;
+    /// Response markup only this model writes; ChatML is always understood.
+    auto (*tool_format)() -> const text::tool::Format& = nullptr;
+    /// Checkpoint tensor that `kidi index` builds an output-head HNSW graph from; empty when unsupported.
+    std::string_view hnsw_weight;
+    bool npu_synthesis = false; ///< TTS runs through the NPU step compiler.
+    bool prefers_cpu = false;   ///< `--backend auto` stays on the CPU.
 };
 
 inline constexpr std::array TRANSLATION_TASKS{Task::TRANSLATION};
@@ -49,6 +79,14 @@ auto construct_model(const YAML::Node& config) -> Result<std::shared_ptr<Model>>
     auto created = Factory(config);
     if (!created) return std::unexpected(std::move(created.error()));
     return std::shared_ptr<Model>(created->ptr());
+}
+
+/// Adapts a model's typed `load` to `Descriptor::load_speech`.
+template <auto Load>
+auto load_speech(YAML::Node package, tensor::Device device) -> Result<std::shared_ptr<SpeechSynthesisModel>> {
+    auto loaded = Load(std::move(package), device);
+    if (!loaded) return std::unexpected(std::move(loaded.error()));
+    return std::shared_ptr<SpeechSynthesisModel>(loaded->ptr());
 }
 
 /// Adapts a throwing vision constructor to `VisionDescriptor::create`.

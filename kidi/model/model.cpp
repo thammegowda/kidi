@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "kidi/audio/wav.h"
 #include "kidi/checkpoint/ggml/dequantize.h"
 #include "kidi/checkpoint/quantization.h"
 #include "kidi/core/memory.h"
@@ -279,6 +280,10 @@ auto Model::set_checkpoint(const checkpoint::Weights& weights) -> Result<void> {
     auto state = prepare_checkpoint(weights);
     if (!state) return std::unexpected(std::move(state.error()));
     return set_state(*state);
+}
+
+auto SpeechSynthesisModel::decode_reference(std::span<const std::int32_t>) -> Result<audio::Waveform> {
+    return std::unexpected(Error{ErrorCode::UNSUPPORTED, "model does not decode voice references"});
 }
 
 auto LanguageModel::rewind(LanguageModelState&, std::size_t) -> Result<void> {

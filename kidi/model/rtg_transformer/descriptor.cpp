@@ -4,9 +4,15 @@
 namespace kidi::model {
 namespace {
 
-const std::array DESCRIPTORS{
-    Descriptor{"rtg_transformer_nmt", TRANSLATION_TASKS, ModelKind::SEQ2SEQ_LM, TransformerImpl::validate_config,
-               construct_model<Transformer, TransformerImpl::create>},
+constexpr std::array DESCRIPTORS{
+    Descriptor{
+        .type = "rtg_transformer_nmt",
+        .tasks = TRANSLATION_TASKS,
+        .kind = ModelKind::SEQ2SEQ_LM,
+        .validate_config = TransformerImpl::validate_config,
+        .create = construct_model<Transformer, TransformerImpl::create>,
+        .parameter_dtype = TransformerImpl::checkpoint_dtype,
+    },
 };
 
 } // namespace

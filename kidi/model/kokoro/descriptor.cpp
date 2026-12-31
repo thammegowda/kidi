@@ -4,8 +4,15 @@
 namespace kidi::model {
 namespace {
 
-const std::array DESCRIPTORS{
-    Descriptor{"kokoro", TTS_TASKS, ModelKind::SPEECH_SYNTHESIS, KokoroImpl::validate_config, nullptr},
+constexpr std::array DESCRIPTORS{
+    Descriptor{
+        .type = "kokoro",
+        .tasks = TTS_TASKS,
+        .kind = ModelKind::SPEECH_SYNTHESIS,
+        .validate_config = KokoroImpl::validate_config,
+        .load_speech = load_speech<static_cast<Result<Kokoro> (*)(YAML::Node, tensor::Device)>(KokoroImpl::load)>,
+        .prefers_cpu = true,
+    },
 };
 
 } // namespace
