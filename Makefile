@@ -76,11 +76,11 @@ web-smoke-test: web-test-deps
 	npm --prefix kidi-ui run test:pages -- "$(abspath $(WEB_DIR))"
 
 regression-test: setup-test debug
-	$(TEST_PYTHON) tests/rtg_regression.py setup
-	$(TEST_PYTHON) tests/rtg_regression.py run --binary "$(KIDI_BIN)" --backend "$(KIDI_BACKEND)" --threads "$(THREADS)" --min-chrf "$(MIN_CHRF)"
+	$(TEST_PYTHON) tests/kidi/model/rtg_transformer/regression.py setup
+	$(TEST_PYTHON) tests/kidi/model/rtg_transformer/regression.py run --binary "$(KIDI_BIN)" --backend "$(KIDI_BACKEND)" --threads "$(THREADS)" --min-chrf "$(MIN_CHRF)"
 
 prepare-test: build-python-test
-	$(if $(filter debug,$(TEST_PRESET)),$(TEST_PYTHON) tests/rtg_regression.py setup)
+	$(if $(filter debug,$(TEST_PRESET)),$(TEST_PYTHON) tests/kidi/model/rtg_transformer/regression.py setup)
 	cmake --preset $(TEST_PRESET) -DKIDI_BUILD_INTEGRATION_TESTS=ON \
 		-DKIDI_TEST_PYTHON="$(abspath $(TEST_PYTHON))" \
 		-DKIDI_TEST_BACKEND="$(TEST_BACKEND)" -DKIDI_TEST_THREADS="$(THREADS)" -DKIDI_TEST_MIN_CHRF="$(MIN_CHRF)" \

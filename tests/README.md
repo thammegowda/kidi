@@ -116,10 +116,10 @@ and assertions; some binaries contain multiple closely related suites.
 | `rtg_int8_precision` | 2 | INT8 precision: [INT8](kidi/layers/int8_precision_test.cpp) |
 | `qwen3` | 5 | Qwen model behavior: [Qwen](kidi/model/omnivoice/qwen3_test.cpp) |
 
-Tests mirror the source tree: `kidi/x/y` is tested in `tests/kidi/x/y`. Those of one model are in
-`tests/kidi/model/<name>/` and are found by CMake, including each model's package
-metadata (`<name>_package`) and response format (`<name>_tool_format`). Shared tests use Gemma 4 as their only sample
-model. `ModelBoundaries` fails when code outside a model's folder includes it.
+Tests mirror the source tree: `kidi/x/y` is tested in `tests/kidi/x/y`, and fixtures live in `data/` beside the tests
+that own them. Tests of one model are in `tests/kidi/model/<name>/` and are found by CMake, including its package
+metadata (`<name>_package`) and response format (`<name>_tool_format`). Shared tests use Gemma 4, with its `data/text`
+fixture, as their only sample model. `ModelBoundaries` fails when code outside a model's folder includes it.
 
 The remaining baseline entries are `GpuPool`, `kidi_agent_managed`,
 `MultiGpu.cuda`, and `MultiGpu.ops_cuda`. Python, browser, RTG integration,

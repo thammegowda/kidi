@@ -811,14 +811,14 @@ auto reference_tolerance(bool qat, kidi::tensor::Device device, std::size_t capa
 class Gemma4RefTest : public ::testing::TestWithParam<const char*> {
 protected:
     void SetUp() override { fixture = load_fixture(GetParam()); }
-    auto qat() const -> bool { return GetParam() == std::string_view("gemma4-qat"); }
+    auto qat() const -> bool { return GetParam() == std::string_view("qat"); }
 
     std::unique_ptr<Fixture> fixture;
 };
 
-INSTANTIATE_TEST_SUITE_P(, Gemma4RefTest, ::testing::Values("gemma4", "gemma4-qat"),
+INSTANTIATE_TEST_SUITE_P(, Gemma4RefTest, ::testing::Values("text", "qat"),
                          [](const ::testing::TestParamInfo<const char*>& info) -> std::string {
-                             return info.param == std::string_view("gemma4-qat") ? "qat" : "base";
+                             return info.param == std::string_view("qat") ? "qat" : "base";
                          });
 
 TEST_P(Gemma4RefTest, MissingHeadDim) {
@@ -1254,7 +1254,7 @@ TEST_P(Gemma4RefTest, LongPrefill) {
 
 TEST(Gemma4Test, QatRejectsZeroScales) {
     using namespace kidi;
-    const auto fixture = load_fixture("gemma4-qat");
+    const auto fixture = load_fixture("qat");
     const auto& directory = fixture->directory;
     const auto& config = fixture->config;
     const auto sentinel_path = std::filesystem::temp_directory_path() / "kidi-gemma4-zero-scale.safetensors";
@@ -1310,19 +1310,19 @@ TEST(Gemma4Test, QatRejectsZeroScales) {
 
 TEST(Gemma4Test, BfloatCudaModel) {
     if (!executes(kidi::tensor::Device::cuda())) GTEST_SKIP() << "CUDA execution is unavailable";
-    const auto fixture = load_fixture("gemma4");
+    const auto fixture = load_fixture("text");
     check_bfloat_model(fixture->config, *fixture->checkpoint, fixture->tokens);
 }
 
 TEST(Gemma4Test, AsyncCudaServing) {
     if (!executes(kidi::tensor::Device::cuda())) GTEST_SKIP() << "CUDA execution is unavailable";
-    check_async_serving(load_fixture("gemma4")->config);
+    check_async_serving(load_fixture("text")->config);
 }
 
 TEST(Gemma4Test, HnswHeadMatchesDense) {
     using namespace kidi;
     using ops::require;
-    const auto fixture = load_fixture("gemma4");
+    const auto fixture = load_fixture("text");
     const ModuleScope construction(tensor::DType::F32, false, tensor::Device::cpu());
     auto model = create_model(*fixture);
     auto hnsw_model = create_model(*fixture);
@@ -1342,7 +1342,7 @@ TEST(Gemma4Test, HnswHeadMatchesDense) {
 TEST(Gemma4Test, QuantizedTokenPrefill) {
     using namespace kidi;
     using ops::require;
-    const auto fixture = load_fixture("gemma4");
+    const auto fixture = load_fixture("text");
     const auto tokens = fixture->tokens;
     const ModuleScope construction(tensor::DType::F32, false, tensor::Device::cpu());
     for (const auto bits : {4, 8}) {
@@ -1362,7 +1362,7 @@ TEST(Gemma4Test, QuantizedTokenPrefill) {
 TEST(Gemma4Test, QatPrecisionsFinite) {
     using namespace kidi;
     using ops::require;
-    const auto fixture = load_fixture("gemma4-qat");
+    const auto fixture = load_fixture("qat");
     const ModuleScope construction(tensor::DType::F32, false, tensor::Device::cpu());
     auto model = create_model(*fixture);
     for (const auto precision : {core::InferencePrecision::BF16, core::InferencePrecision::QAT_FP32}) {
@@ -1388,7 +1388,7 @@ auto fixture_package(std::string_view fixture, const std::string& name) -> std::
 
 TEST(Gemma4Test, QatRejectsOtherWeightFormats) {
     using namespace kidi;
-    const auto directory = fixture_package("gemma4-qat", "kidi-qat-precision-policy-test");
+    const auto directory = fixture_package("qat", "kidi-qat-precision-policy-test");
     ASSERT_TRUE(inference::Generator::load(directory, inference::ModelLoadOptions{}))
         << "QAT fixture package must load at checkpoint precision";
     for (const auto precision :
@@ -1408,7 +1408,7 @@ auto expect_exports_match_runtime_packing(kidi::tensor::Device device) -> void {
     const auto root = std::filesystem::temp_directory_path() / ("kidi-gemma4-export-" + std::to_string(::getpid()));
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root / "source");
-    auto document = nlohmann::json::parse(std::ifstream(fixture_directory("gemma4") / "config.json"));
+    auto document = nlohmann::json::parse(std::ifstream(fixture_directory("text") / "config.json"));
     for (const auto& [name, value] :
          {std::pair{"hidden_size", 32}, std::pair{"intermediate_size", 48}, std::pair{"head_dim", 16},
           std::pair{"global_head_dim", 32}, std::pair{"hidden_size_per_layer_input", 16}})
@@ -1471,7 +1471,7 @@ auto expect_exports_match_runtime_packing(kidi::tensor::Device device) -> void {
 
 TEST(Gemma4Test, UnsupportedVisionTowerLoadsAsTextOnly) {
     using namespace kidi;
-    const auto fixture = load_fixture("gemma4");
+    const auto fixture = load_fixture("text");
     auto vision = YAML::Load(
         "{patch_size: 16, pooling_kernel_size: 3, head_dim: 64, num_attention_heads: 12, num_key_value_heads: 12, "
         "use_clipped_linears: true}");
@@ -1494,8 +1494,8 @@ TEST(Gemma4Test, CudaExportedCheckpointsMatchRuntimePacking) {
 TEST(Gemma4Test, Q8PrecisionPacksWeightsAtLoad) {
     using namespace kidi;
     using ops::require;
-    const auto fixture = load_fixture("gemma4");
-    const auto directory = fixture_package("gemma4", "kidi-q8-precision-test");
+    const auto fixture = load_fixture("text");
+    const auto directory = fixture_package("text", "kidi-q8-precision-test");
     // Multi-row prefill keeps the BF16 matrices unless packed prefill is enabled, so compare a single-row forward.
     const auto logits = [&](inference::Generator generator) {
         const auto output = require(generator.prefill_logits(fixture->tokens.first(1)));

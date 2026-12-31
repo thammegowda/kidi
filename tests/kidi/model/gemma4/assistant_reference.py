@@ -119,9 +119,9 @@ def generate(target_directory: Path, destination: Path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    data = Path(__file__).resolve().parents[3] / "data"
-    parser.add_argument("--target", type=Path, default=data / "gemma4")
-    parser.add_argument("--output", type=Path, default=data / "gemma4-assistant")
+    data = Path(__file__).resolve().parent / "data"
+    parser.add_argument("--target", type=Path, default=data / "text")
+    parser.add_argument("--output", type=Path, default=data / "assistant")
     arguments = parser.parse_args()
     generate(arguments.target, arguments.output)
 

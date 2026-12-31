@@ -161,6 +161,6 @@ void check(const std::filesystem::path& directory) {
 TEST(Gemma4MtpTest, FeaturesAndCacheRewind) { check(std::filesystem::path(KIDI_GEMMA4_FIXTURE)); }
 
 TEST(Gemma4MtpTest, QatFeaturesAndCacheRewind) {
-    check(std::filesystem::path(KIDI_GEMMA4_FIXTURE).parent_path() / "gemma4-qat");
+    check(std::filesystem::path(KIDI_GEMMA4_FIXTURE).parent_path() / "qat");
 }
 } // namespace

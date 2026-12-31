@@ -9,7 +9,7 @@ independently computed Transformers FP32 outputs.
 Generated using PyTorch 2.14.0 and Transformers 5.17.0, seed 173:
 
 ```sh
-python tests/kidi/model/gemma4/reference.py tests/data/gemma4
+python tests/kidi/model/gemma4/reference.py tests/kidi/model/gemma4/data/text
 ```
 
 Normal CTest execution reads the checked-in fixtures and does not require Python,

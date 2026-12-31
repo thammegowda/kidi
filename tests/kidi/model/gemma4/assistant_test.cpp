@@ -211,13 +211,13 @@ void check_generation(const std::filesystem::path& fixture, const std::filesyste
 }
 
 auto target_fixture() -> std::filesystem::path { return KIDI_GEMMA4_FIXTURE; }
-auto assistant_fixture() -> std::filesystem::path { return target_fixture().parent_path() / "gemma4-assistant"; }
+auto assistant_fixture() -> std::filesystem::path { return target_fixture().parent_path() / "assistant"; }
 
 TEST(Gemma4DraftTest, SharesTargetCache) { check_reference(target_fixture(), assistant_fixture()); }
 
 TEST(Gemma4DraftTest, MatchesGreedy) { check_generation(target_fixture(), assistant_fixture()); }
 
 TEST(Gemma4DraftTest, QatMatchesGreedy) {
-    check_generation(target_fixture().parent_path() / "gemma4-qat", assistant_fixture());
+    check_generation(target_fixture().parent_path() / "qat", assistant_fixture());
 }
 } // namespace

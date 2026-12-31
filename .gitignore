@@ -47,12 +47,12 @@ __pycache__/
 # Local model/audio exports; retain deliberate, small test fixtures.
 *.safetensors
 *.wav
-!/tests/data/**/*.safetensors
-!/tests/data/**/*.wav
+!/tests/**/data/**/*.safetensors
+!/tests/**/data/**/*.wav
 
 /tests/**/.cache/
 /tests/**/*.log
-/tests/data/**/*.out.txt
+/tests/**/data/**/*.out.txt
 
 # Generated benchmark output; retain only canonical references and reports.
 /benchmarks/**/.cache/

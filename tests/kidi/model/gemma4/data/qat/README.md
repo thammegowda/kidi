@@ -7,7 +7,7 @@ and explicit cache rounding before the Transformers cache update. No pretrained
 weights are included.
 
 ```sh
-python tests/kidi/model/gemma4/reference.py tests/data/gemma4-qat --qat
+python tests/kidi/model/gemma4/reference.py tests/kidi/model/gemma4/data/qat --qat
 ```
 
 The C++ test checks all 80 reference logits for prefill, incremental decoding,

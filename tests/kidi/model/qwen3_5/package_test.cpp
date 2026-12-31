@@ -64,7 +64,10 @@ TEST(HubTest, ResolvesCompleteChatCacheOffline) {
     std::ofstream(model / "model.safetensors.index.json")
         << R"({"weight_map":{"a":"a.safetensors","b":"b.safetensors"}})";
     for (const auto* name : {"a.safetensors", "b.safetensors"}) std::ofstream(model / name) << "{}";
-    fs::copy_file(fs::path(KIDI_HUB_FIXTURE), model / "model.safetensors");
+    const std::array<float, 4> weight{1, 2, 3, 4};
+    const auto matrix = kidi::tensor::Tensor::from_host({2, 2}, std::span<const float>(weight));
+    ASSERT_TRUE(matrix) << matrix.error().message;
+    ASSERT_TRUE(kidi::checkpoint::Weights::save(model / "model.safetensors", {{"weight", *matrix}}));
     std::ofstream(model / "tokenizer.json")
         << R"({"version":"1.0","pre_tokenizer":{"type":"WhitespaceSplit"},)"
            R"("model":{"type":"WordLevel","unk_token":"[UNK]","vocab":{"[UNK]":0,"hello":1}}})";
