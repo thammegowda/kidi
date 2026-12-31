@@ -360,15 +360,15 @@ require(model->set_checkpoint(weights));
 
 ## 8. Adding or Removing a Model
 
-To remove a model, delete `kidi/model/<name>/` and its line in
-[packages.jsonl](../kidi/checkpoint/packages.jsonl). To add one, create the folder and the line:
+To remove a model, delete `kidi/model/<name>/`, its tests in `tests/kidi/model/<name>/`, and its line in
+[packages.jsonl](../kidi/checkpoint/packages.jsonl). To add one, create both folders and the line:
 
 | File | Contents |
 |---|---|
 | `descriptor.cpp` | `<name>_descriptors()`; required |
 | `model.h`, `model.cpp` | The model class, on the matching base in [model.h](../kidi/model/model.h) |
 | `layers.*`, `vision.*`, `image.*`, `tool_format.*` | Only when the model needs its own |
-| `tests/tests.cmake` | `kidi_add_test(...)` lines; fixtures go in `tests/data/` |
+| `tests/kidi/model/<name>/tests.cmake` | `kidi_add_test(...)` lines; fixtures go in `data/` beside it |
 
 1. **Reuse layers first.** Start from [layers/decoder.h](../kidi/layers/decoder.h) (norm, embedding, gated
    feed-forward), [layers/linear.h](../kidi/layers/linear.h) and [model/decoder.h](../kidi/model/decoder.h) (rotary and

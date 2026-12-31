@@ -119,7 +119,7 @@ def generate(target_directory: Path, destination: Path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    data = Path(__file__).resolve().parents[4] / "tests" / "data"
+    data = Path(__file__).resolve().parents[3] / "data"
     parser.add_argument("--target", type=Path, default=data / "gemma4")
     parser.add_argument("--output", type=Path, default=data / "gemma4-assistant")
     arguments = parser.parse_args()

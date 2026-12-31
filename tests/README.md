@@ -76,24 +76,24 @@ and assertions; some binaries contain multiple closely related suites.
 | `whisper_audio` | 2 | Whisper audio preprocessing: [audio](kidi/audio/whisper_test.cpp) |
 | `duration` | 2 | Multilingual duration estimation: [duration](kidi/audio/duration_test.cpp) |
 | `wav` | 4 | WAV parsing and validation: [wav](kidi/audio/wav_test.cpp) |
-| `gemma4_image` | 6 | Gemma image preprocessing: [image](../kidi/model/gemma4/tests/image_test.cpp) |
+| `gemma4_image` | 6 | Gemma image preprocessing: [image](kidi/model/gemma4/image_test.cpp) |
 | `response` | 8 | Assistant-response parsing: [response](kidi/text/response_test.cpp) |
 | `tokenizer` | 8 | Tokenizer files and chat templates: [tokenizer](kidi/text/tokenizer_test.cpp) |
 | `phonemizer` | 1 | Phonemization: [phonemizer](kidi/text/phonemizer_test.cpp) |
 | `sentence` | 2 | Sentence segmentation: [sentence](kidi/text/sentence_test.cpp) |
 | `rtg_package` | 4 | RTG package configuration and special IDs: [package](kidi/checkpoint/package_test.cpp) |
-| `gemma4` | 36 | Base/QAT reference logits, caches, replay, batched decode, quantization and serving: [Gemma](../kidi/model/gemma4/tests/model_test.cpp) |
-| `inkling2` | 7 | Real-checkpoint parity, prefix serving, replay and long prompts; includes two disabled benchmarks: [Inkling](../kidi/model/inkling2/tests/model_test.cpp) |
-| `kokoro` | 1 | Kokoro model behavior: [Kokoro](../kidi/model/kokoro/tests/model_test.cpp) |
+| `gemma4` | 36 | Base/QAT reference logits, caches, replay, batched decode, quantization and serving: [Gemma](kidi/model/gemma4/model_test.cpp) |
+| `inkling2` | 7 | Real-checkpoint parity, prefix serving, replay and long prompts; includes two disabled benchmarks: [Inkling](kidi/model/inkling2/model_test.cpp) |
+| `kokoro` | 1 | Kokoro model behavior: [Kokoro](kidi/model/kokoro/model_test.cpp) |
 | `model_registry` | 2 | Model registration: [registry](kidi/model/registry_test.cpp) |
-| `whisper` | 7 | Whisper model, attention and packing: [Whisper](../kidi/model/whisper/tests/model_test.cpp) |
+| `whisper` | 7 | Whisper model, attention and packing: [Whisper](kidi/model/whisper/model_test.cpp) |
 | `decoder` | 11 | Decoding and batching: [decoder](kidi/inference/decoder_test.cpp) |
 | `chat_api` | 3 | Server chat API: [chat API](kidi/server/chat_api_test.cpp) |
 | `chat` | 5 | Chat inference and CLI backend selection: [chat](kidi/inference/chat_test.cpp), [backend](kidi/cli/backend_test.cpp) |
 | `speculative` | 11 | Speculative decoding contracts: [speculative](kidi/inference/speculative_test.cpp) |
-| `gemma4_mtp` | 2 | Multi-token prediction: [MTP](../kidi/model/gemma4/tests/mtp_test.cpp) |
-| `gemma4_assistant` | 3 | Draft-model behavior: [assistant](../kidi/model/gemma4/tests/assistant_test.cpp) |
-| `voice` | 4 | Voice inference: [voice](../kidi/model/omnivoice/tests/voice_test.cpp) |
+| `gemma4_mtp` | 2 | Multi-token prediction: [MTP](kidi/model/gemma4/mtp_test.cpp) |
+| `gemma4_assistant` | 3 | Draft-model behavior: [assistant](kidi/model/gemma4/assistant_test.cpp) |
+| `voice` | 4 | Voice inference: [voice](kidi/model/omnivoice/voice_test.cpp) |
 | `weights` | 9 | GGML/GGUF import and Safetensors mapping/round-trip: [weights](kidi/checkpoint/weights_test.cpp) |
 | `tensor` | 9 | Tensor storage and operations: [tensor](kidi/tensor/tensor_test.cpp) |
 | `cuda` | 28 | CUDA operator integration, replay, lifetimes and CPU parity: [operators](../kidi-ops/tests/cuda/operators_test.cpp) |
@@ -114,9 +114,10 @@ and assertions; some binaries contain multiple closely related suites.
 | `rtg_attention` | 5 | Attention/SDPA parity: [attention](kidi/layers/attention_test.cpp) |
 | `rtg_precision` | 7 | Floating and packed precision: [precision](kidi/layers/precision_test.cpp) |
 | `rtg_int8_precision` | 2 | INT8 precision: [INT8](kidi/layers/int8_precision_test.cpp) |
-| `qwen3` | 5 | Qwen model behavior: [Qwen](../kidi/model/omnivoice/tests/qwen3_test.cpp) |
+| `qwen3` | 5 | Qwen model behavior: [Qwen](kidi/model/omnivoice/qwen3_test.cpp) |
 
-Tests of one model live beside it in `kidi/model/<name>/tests/` and are found by CMake, including each model's package
+Tests mirror the source tree: `kidi/x/y` is tested in `tests/kidi/x/y`. Those of one model are in
+`tests/kidi/model/<name>/` and are found by CMake, including each model's package
 metadata (`<name>_package`) and response format (`<name>_tool_format`). Shared tests use Gemma 4 as their only sample
 model. `ModelBoundaries` fails when code outside a model's folder includes it.
 
