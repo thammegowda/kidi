@@ -668,6 +668,11 @@ wheel. Without it, CUTLASS-only kernels are not built or tested.
 Run only the GPU tests (kernels plus CUDA model checks) with
 `ctest --preset debug-cuda -L cuda`.
 
+Tests labelled `simd` run quantized models or HNSW search, so they fail on CPUs without AVX-512 (x86) or
+dot-product (ARM) instructions. Skip them there with `ctest --preset debug -LE simd`, or set `KIDI_TEST_EMULATOR`
+to a command prefix such as `sde64 -spr --`. Linux x64 CI runs them this way under
+[Intel SDE](https://www.intel.com/content/www/us/en/download/684897/intel-software-development-emulator.html).
+
 Native tests are GoogleTest binaries (GoogleTest comes from the `ynnpack-dev`
 submodule). CTest lists functional groups as `Native.<target stem>`. Select a
 group with `-R`, or run a binary directly with `--gtest_filter` for one suite or case:
