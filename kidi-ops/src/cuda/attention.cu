@@ -76,6 +76,15 @@ __global__ void attention_values(Launch plan, const float* scores, std::int64_t 
 template <typename Element, int Vector>
 __device__ void load_decode_vector(const Element* source, float (&output)[Vector]) {
     if constexpr (std::is_same_v<Element, __nv_bfloat16>) {
+        if constexpr (Vector == 4) {
+            const auto packed = *reinterpret_cast<const uint2*>(source);
+            const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&packed);
+            const float2 first = __bfloat1622float2(pairs[0]), second = __bfloat1622float2(pairs[1]);
+            output[0] = first.x;
+            output[1] = first.y;
+            output[2] = second.x;
+            output[3] = second.y;
+        }
 #pragma unroll
         for (int block = 0; block < Vector / 8; ++block) {
             union Packed {
@@ -99,6 +108,26 @@ __device__ void load_decode_vector(const Element* source, float (&output)[Vector
             output[block * 4 + 2] = value.z;
             output[block * 4 + 3] = value.w;
         }
+    }
+}
+
+template <typename CacheElement, int Vector>
+__device__ void load_decode_cache(const Launch& plan, int operand, const CacheElement* source, std::int64_t row,
+                                  int column, float (&output)[Vector]) {
+    if constexpr (std::is_same_v<CacheElement, signed char>) {
+        const auto& scales = plan.inputs[operand + 3];
+        const auto groups = scales.shape[1];
+        const auto group_width = plan.inputs[operand].shape[2] / groups;
+        const auto scale = static_cast<const float*>(address(scales))[row * groups + column / group_width];
+#pragma unroll
+        for (int index = 0; index < Vector; index += 4) {
+            const auto packed = __ldg(reinterpret_cast<const int*>(source + index));
+            const auto* values = reinterpret_cast<const signed char*>(&packed);
+#pragma unroll
+            for (int offset = 0; offset < 4; ++offset) output[index + offset] = values[offset] * scale;
+        }
+    } else {
+        load_decode_vector<CacheElement, Vector>(source, output);
     }
 }
 
@@ -130,15 +159,19 @@ __global__ void decode_partitions(Launch plan, float* partials, std::int64_t hea
     const auto end = min(begin + Partition, keys);
     for (std::int64_t position = begin + warp; position < end; position += Warps) {
         float key_values[Vector], value_values[Vector];
-        load_decode_vector<CacheElement, Vector>(key + position * key_heads * Width + lane * Vector, key_values);
-        load_decode_vector<CacheElement, Vector>(value + position * key_heads * Width + lane * Vector, value_values);
+        const auto row = key_batch * plan.inputs[1].shape[1] + offset + position;
+        const auto column = key_head * Width + lane * Vector;
+        load_decode_cache<CacheElement, Vector>(plan, 1, key + position * key_heads * Width + lane * Vector, row,
+                                                column, key_values);
+        load_decode_cache<CacheElement, Vector>(plan, 2, value + position * key_heads * Width + lane * Vector, row,
+                                                column, value_values);
         float score = 0;
 #pragma unroll
         for (int column = 0; column < Vector; ++column)
             score = fmaf(activation[column], key_values[column], score);
         for (int delta = 16; delta > 0; delta /= 2) score += __shfl_xor_sync(0xffffffff, score, delta);
         score *= scale;
-        if (plan.count == 4) {
+        if (plan.count >= 4) {
             const auto mask_index =
                 broadcast_index((batch * heads + head) * keys + position, score_view, plan.inputs[3]);
             if (plan.inputs[3].type == static_cast<int>(Type::I32) && plan.attribute_count >= 7 &&
@@ -194,22 +227,24 @@ __global__ void decode_partitions(Launch plan, float* partials, std::int64_t hea
 
 template <typename Element, int Width>
 __global__ void decode_merge(Launch plan, const float* partials, std::int64_t partitions) {
+    constexpr int Columns = (Width + 255) / 256;
     const auto* source = partials + static_cast<std::int64_t>(blockIdx.x) * partitions * (Width + 2);
     float maximum = -INFINITY, denominator = 0;
     for (std::int64_t partition = 0; partition < partitions; ++partition)
         maximum = fmaxf(maximum, source[partition * (Width + 2) + Width]);
-    float result[Width / 256]{};
+    float result[Columns]{};
     for (std::int64_t partition = 0; partition < partitions; ++partition) {
         const auto* input = source + partition * (Width + 2);
         const float factor = input[Width] == -INFINITY ? 0.F : __expf(input[Width] - maximum);
         denominator += input[Width + 1] * factor;
 #pragma unroll
-        for (int column = 0; column < Width / 256; ++column)
-            result[column] += input[threadIdx.x + column * 256] * factor;
+        for (int column = 0; column < Columns; ++column)
+            if (threadIdx.x + column * 256 < Width) result[column] += input[threadIdx.x + column * 256] * factor;
     }
 #pragma unroll
-    for (int column = 0; column < Width / 256; ++column) {
-        const float value = result[column] / denominator;
+    for (int column = 0; column < Columns; ++column) {
+        if (threadIdx.x + column * 256 >= Width) continue;
+        const float value = denominator > 0.F ? result[column] / denominator : 0.F;
         auto* out = static_cast<Element*>(plan.output.data) + static_cast<std::int64_t>(blockIdx.x) * Width +
                     threadIdx.x + column * 256;
         if constexpr (std::is_same_v<Element, __nv_bfloat16>)
@@ -459,6 +494,7 @@ auto decode_attention(const Launch& plan, float* partials, std::int64_t batches,
     constexpr int short_partition_size = static_cast<int>(DECODE_ATTENTION_PARTITION_SIZE);
     constexpr int long_partition_size = 32;
     constexpr std::int64_t long_context_threshold = 2048;
+    const bool int8 = plan.inputs[1].type == static_cast<int>(Type::I8);
     const auto dispatch_decode = [&](auto partition_tag, auto tag, auto cache_tag) {
         constexpr int partition_size = decltype(partition_tag)::value;
         const auto partitions = (keys + partition_size - 1) / partition_size;
@@ -471,22 +507,32 @@ auto decode_attention(const Launch& plan, float* partials, std::int64_t batches,
             decode_partitions<Element, head_width, partition_size, CacheElement>
                 <<<grid, 128, 0, stream>>>(plan, partials, heads, key_heads, keys, partitions);
             decode_merge<Element, head_width>
-                <<<static_cast<unsigned int>(batches * heads), 256, 0, stream>>>(plan, partials, partitions);
+                <<<static_cast<unsigned int>(batches * heads), std::min(head_width, 256), 0, stream>>>(plan, partials,
+                                                                                                       partitions);
         };
-        if (width == 256)
+        if (width == 128)
+            launch(std::integral_constant<int, 128>{});
+        else if (width == 256)
             launch(std::integral_constant<int, 256>{});
         else
             launch(std::integral_constant<int, 512>{});
     };
     const auto dispatch_input = [&](auto partition_tag) {
-        if (input_type == static_cast<int>(Type::BF16))
-            dispatch_decode(partition_tag, __nv_bfloat16{}, __nv_bfloat16{});
+        if (input_type == static_cast<int>(Type::BF16)) {
+            if (int8)
+                dispatch_decode(partition_tag, __nv_bfloat16{}, std::int8_t{});
+            else
+                dispatch_decode(partition_tag, __nv_bfloat16{}, __nv_bfloat16{});
+        } else if (int8)
+            dispatch_decode(partition_tag, float{}, std::int8_t{});
         else if (plan.inputs[1].type == static_cast<int>(Type::BF16))
             dispatch_decode(partition_tag, float{}, __nv_bfloat16{});
         else
             dispatch_decode(partition_tag, float{}, float{});
     };
-    if (keys >= long_context_threshold)
+    if (int8)
+        dispatch_input(std::integral_constant<int, static_cast<int>(INT8_ATTENTION_PARTITION_SIZE)>{});
+    else if (keys >= long_context_threshold)
         dispatch_input(std::integral_constant<int, long_partition_size>{});
     else
         dispatch_input(std::integral_constant<int, short_partition_size>{});

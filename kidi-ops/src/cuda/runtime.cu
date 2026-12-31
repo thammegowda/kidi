@@ -1403,17 +1403,21 @@ struct Program::Impl {
             const auto keys =
                 descriptor.attribute_count >= 4 ? descriptor.attributes[3] : descriptor.inputs[1].shape[1];
             const auto head_width = input.shape[2] / descriptor.attributes[0];
-            if (!descriptor.reference_attention && descriptor.inputs[1].type != Type::I8 &&
-                (input.type == Type::BF16 || input.type == Type::F32) &&
-                (descriptor.inputs[1].type == input.type ||
-                 (input.type == Type::F32 && descriptor.inputs[1].type == Type::BF16)) &&
-                descriptor.output.type == input.type &&
-                input.shape[1] == 1 && (head_width == 256 || head_width == 512))
-                attention_partials.reset(allocate(
-                    input.shape[0] * descriptor.attributes[0] *
-                        ((keys + DECODE_ATTENTION_PARTITION_SIZE - 1) / DECODE_ATTENTION_PARTITION_SIZE) *
-                        (head_width + 2) * sizeof(float),
-                    device));
+            const bool int8_decode = descriptor.inputs[1].type == Type::I8 && input.shape[1] == 1 &&
+                                     head_width == 128 && descriptor.input_count == 6 &&
+                                     descriptor.inputs[4].type == Type::F32 && descriptor.inputs[5].type == Type::F32 &&
+                                     descriptor.inputs[1].shape[2] / descriptor.inputs[4].shape[1] == 32;
+            const auto partition = int8_decode ? INT8_ATTENTION_PARTITION_SIZE : DECODE_ATTENTION_PARTITION_SIZE;
+            const bool wide_decode = descriptor.inputs[1].type != Type::I8 &&
+                                     (descriptor.inputs[1].type == input.type ||
+                                      (input.type == Type::F32 && descriptor.inputs[1].type == Type::BF16)) &&
+                                     input.shape[1] == 1 && (head_width == 256 || head_width == 512);
+            if (!descriptor.reference_attention && (input.type == Type::BF16 || input.type == Type::F32) &&
+                descriptor.output.type == input.type && (int8_decode || wide_decode))
+                attention_partials.reset(allocate(input.shape[0] * descriptor.attributes[0] *
+                                                      ((keys + partition - 1) / partition) * (head_width + 2) *
+                                                      sizeof(float),
+                                                  device));
             if (!attention_partials) {
                 attention_launcher = select_parallel_attention(descriptor, keys, head_width, device);
                 if (!attention_launcher)

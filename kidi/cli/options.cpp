@@ -130,6 +130,10 @@ auto add_chat_options(ArgumentParser& parser) -> ArgumentGroup& {
         .dest("profile_ops")
         .metavar("MODE")
         .help("print per-operator times on exit: host (dispatch only) or sync (waits for each operator)");
+    group.add_argument("--log-graph-captures")
+        .dest("log_graph_captures")
+        .action(Action::STORE_TRUE)
+        .help("log CUDA graph capture keys and node counts");
     return group;
 }
 

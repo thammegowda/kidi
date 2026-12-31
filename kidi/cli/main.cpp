@@ -323,10 +323,15 @@ auto load_session(const kidi::cli::Namespace& arguments, const std::filesystem::
                                            "--draft-tokens requires --mtp, --assistant-model, or --prompt-lookup"});
     const auto draft_tokens = arguments.contains("draft_tokens") ? arguments.get<std::size_t>("draft_tokens")
                                                                  : (mtp ? std::size_t{7} : std::size_t{3});
-    if (arguments.contains("profile_ops")) {
-        const auto mode = kidi::ops::parse_profile_mode(arguments.get<std::string>("profile_ops"));
-        if (!mode) return std::unexpected(kidi::Error{kidi::ErrorCode::INVALID_ARGUMENT, "invalid --profile-ops mode"});
-        kidi::ops::set_profile_options({.mode = *mode});
+    if (arguments.contains("profile_ops") || arguments.get<bool>("log_graph_captures")) {
+        auto mode = kidi::ops::ProfileMode::OFF;
+        if (arguments.contains("profile_ops")) {
+            const auto parsed = kidi::ops::parse_profile_mode(arguments.get<std::string>("profile_ops"));
+            if (!parsed)
+                return std::unexpected(kidi::Error{kidi::ErrorCode::INVALID_ARGUMENT, "invalid --profile-ops mode"});
+            mode = *parsed;
+        }
+        kidi::ops::set_profile_options({.mode = mode, .log_graph_captures = arguments.get<bool>("log_graph_captures")});
     }
     if (arguments.contains("metal_prefill_cache_mib"))
         kidi::ops::set_metal_prefill_cache_bytes(std::min(arguments.get<std::size_t>("metal_prefill_cache_mib"),

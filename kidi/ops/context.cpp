@@ -16,6 +16,7 @@
 #include <list>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <atomic>
@@ -730,8 +731,9 @@ Context::Context(tensor::Device device, bool packed_prefill, std::optional<bool>
     impl_->activation_dtype = impl_->backend->activation_dtype(parameter_dtype);
     if (device.profile().host) impl_->compiler = default_compiler;
     const auto accelerator_replay = impl_->compiler && impl_->compiler->captures_prefill();
-    options.enabled =
-        !eager_steps && impl_->backend->supports_replay() && (replay_enabled.value_or(true) || accelerator_replay);
+    const auto* replay_env = std::getenv("KIDI_REPLAY");
+    options.enabled = !eager_steps && (!replay_env || std::string_view(replay_env) != "0") &&
+                      impl_->backend->supports_replay() && (replay_enabled.value_or(true) || accelerator_replay);
     impl_->replays = graph::Session(impl_->compiler ? impl_->compiler : impl_->backend->graph_compiler(), options);
 }
 Context::~Context() = default;
@@ -2127,6 +2129,18 @@ auto Context::slice(const Tensor& input, std::int64_t axis, std::int64_t start, 
     if (input.device() != device()) throw Failure({ErrorCode::INVALID_ARGUMENT, "slice operand device mismatch"});
     auto view = require(input.narrow(axis, start, length));
     if (view.is_contiguous() && (device().profile().offset_views || view.storage_offset() == 0)) return view;
+    // Behind unit axes the rows are adjacent even though the unit axes keep the wider strides, e.g. single-token QKV.
+    // CUDA kernels load 16 bytes at a time, so less aligned slices are still copied.
+    const auto leading =
+        static_cast<std::size_t>(axis < 0 ? axis + static_cast<std::int64_t>(input.dimensions()) : axis);
+    if (device().kind == tensor::DeviceKind::CUDA && input.is_contiguous() &&
+        std::ranges::all_of(input.shape().first(leading), [](const auto extent) { return extent == 1; }) &&
+        static_cast<std::size_t>(view.storage_offset()) * tensor::element_size(input.dtype()) % 16 == 0) {
+        const auto flat = require(input.reshape({static_cast<std::int64_t>(input.numel())}));
+        return require(require(flat.narrow(0, view.storage_offset() - input.storage_offset(),
+                                           static_cast<std::int64_t>(view.numel())))
+                           .reshape(view.shape()));
+    }
     const std::array attributes{axis, start, length};
     return impl_->run({Operation::SLICE, attributes, input.dtype()}, {&input});
 }

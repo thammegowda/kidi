@@ -523,6 +523,16 @@ TEST_F(CudaOpsTest, W8A16ProjectionGroups) {
         const auto scale =
             require(Tensor::from_host({256}, std::span<const float>(std::vector<float>(256, 1.F)), device));
         std::size_t captures = 0;
+        const auto step = [&](std::span<const Tensor> operands) {
+            ++captures;
+            const auto normalized = context.rms_norm(operands[0], scale, 1e-6F);
+            std::vector<Tensor> result;
+            for (std::size_t index = 0; index < weights.size(); ++index)
+                result.push_back(context.rms_norm(
+                    context.packed_linear(normalized, weights[index], proj_scales[index], 8, group_size, 0.F, 0.F),
+                    norm_scales[index], 1e-6F));
+            return result;
+        };
         for (int iteration = 0; iteration < 5; ++iteration) {
             std::array<float, 256> values{};
             for (std::size_t index = 0; index < values.size(); ++index)
@@ -530,18 +540,7 @@ TEST_F(CudaOpsTest, W8A16ProjectionGroups) {
             const auto input = context.cast(
                 require(Tensor::from_host({1, 1, 256}, std::span<const float>(values), device)), DType::BF16);
             const std::array arguments{input};
-            const auto outputs =
-                context.replay("cuda-w8a16-projections", arguments, [&](std::span<const Tensor> operands) {
-                    ++captures;
-                    const auto normalized = context.rms_norm(operands[0], scale, 1e-6F);
-                    std::vector<Tensor> result;
-                    for (std::size_t index = 0; index < weights.size(); ++index)
-                        result.push_back(
-                            context.rms_norm(context.packed_linear(normalized, weights[index], proj_scales[index], 8,
-                                                                   group_size, 0.F, 0.F),
-                                             norm_scales[index], 1e-6F));
-                    return result;
-                });
+            const auto outputs = context.replay("cuda-w8a16-projections", arguments, step);
             const auto normalized = eager.rms_norm(input, scale, 1e-6F);
             for (std::size_t index = 0; index < weights.size(); ++index) {
                 const auto expected = eager.rms_norm(
@@ -552,6 +551,14 @@ TEST_F(CudaOpsTest, W8A16ProjectionGroups) {
             }
         }
         ASSERT_EQ(captures, 2U) << "group_size=" << group_size;
+        const auto input = require(Tensor::zeros({1, 1, 256}, DType::BF16, device));
+        const auto before = kidi::cuda::allocated_bytes(device.index);
+        context.replay("cuda-w8a16-projections-shared", std::array{input}, step);
+        context.replay("cuda-w8a16-projections-shared", std::array{input}, step);
+        const auto fused_bytes = (64 + 128 + 256) * (256 + groups * sizeof(float));
+        const auto after = kidi::cuda::allocated_bytes(device.index);
+        EXPECT_TRUE(after <= before || after - before < fused_bytes / 2)
+            << "distinct graphs must share their fused projection weights";
     }
     // Verify F32 W8A8 sibling projection fusion.
     {
@@ -864,6 +871,88 @@ TEST_F(CudaOpsTest, BfloatFusions) {
     const auto gate = context.slice(input, -1, 0, 32), up = context.slice(input, -1, 32, 32);
     EXPECT_EQ(require(context.gelu_gate(input).copy_to_host()), require(context.gelu_multiply(gate, up).copy_to_host()));
     EXPECT_EQ(require(context.silu_gate(input).copy_to_host()), require(context.silu_multiply(gate, up).copy_to_host()));
+}
+
+// Hidden rows wider than 2,560 columns take the wide register kernel; 8,193 columns take the generic one.
+TEST_F(CudaOpsTest, WideRmsNormMatchesHost) {
+    using namespace kidi;
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    const auto device = tensor::Device::cuda();
+    ops::Context context(device, false, false, DType::BF16);
+    std::mt19937 engine(5);
+    std::uniform_real_distribution<float> distribution(-2.F, 2.F);
+    for (const std::int64_t width : {2560, 2561, 6656, 8192, 8193})
+        for (const auto dtype : {DType::F32, DType::BF16}) {
+            SCOPED_TRACE("width=" + std::to_string(width) + (dtype == DType::BF16 ? " BF16" : " F32"));
+            constexpr std::int64_t ROWS = 3;
+            const auto random = [&](std::int64_t count) {
+                std::vector<float> values(static_cast<std::size_t>(count));
+                for (auto& value : values) value = distribution(engine);
+                return values;
+            };
+            const auto upload = [&](std::vector<std::int64_t> shape, const std::vector<float>& values) {
+                return require(Tensor::from_host(std::move(shape), std::span<const float>(values), device));
+            };
+            const auto host = [&](const Tensor& tensor) {
+                const auto copy = require(context.cast(tensor, DType::F32).to(tensor::Device::cpu()));
+                const auto values = require(copy.data<float>());
+                return std::vector<float>(values.begin(), values.end());
+            };
+            const auto scales = random(width);
+            const auto input = context.cast(upload({1, ROWS, width}, random(ROWS * width)), dtype);
+            const auto residual = context.cast(upload({1, ROWS, width}, random(ROWS * width)), dtype);
+            const auto scale = upload({width}, scales);
+            const auto source = host(input);
+            const auto normalized = context.rms_norm(input, scale, 1e-5F);
+            const auto fused = context.rms_norm_residual(input, scale, residual, 1e-5F);
+            const auto added = context.add(normalized, residual);
+            // The F32 kernel may contract the scale and residual into one fused multiply-add.
+            const auto fused_values = host(fused), added_values = host(added);
+            for (std::size_t index = 0; index < added_values.size(); ++index)
+                ASSERT_NEAR(fused_values[index], added_values[index], dtype == DType::BF16 ? 0.F : 1e-6F) << index;
+            const auto norm = host(normalized);
+            const float tolerance = dtype == DType::BF16 ? 0.02F : 1e-5F;
+            float norm_error = 0;
+            for (std::int64_t row = 0; row < ROWS; ++row) {
+                double sum = 0;
+                for (std::int64_t column = 0; column < width; ++column)
+                    sum += static_cast<double>(source[row * width + column]) * source[row * width + column];
+                const auto inverse = static_cast<float>(1. / std::sqrt(sum / static_cast<double>(width) + 1e-5));
+                for (std::int64_t column = 0; column < width; ++column) {
+                    const auto index = row * width + column;
+                    const float expected = source[index] * inverse * scales[column];
+                    norm_error = std::max(norm_error, std::abs(norm[index] - expected));
+                }
+            }
+            EXPECT_LT(norm_error, tolerance);
+        }
+}
+
+TEST_F(CudaOpsTest, SingleRowSlicesAreAlignedViews) {
+    using namespace kidi;
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    const auto device = tensor::Device::cuda();
+    ops::Context context(device, false, false, DType::BF16);
+    for (const std::int64_t rows : {1, 2}) {
+        std::vector<float> values(static_cast<std::size_t>(rows * 64));
+        std::iota(values.begin(), values.end(), 0.F);
+        const auto input = require(Tensor::from_host({1, rows, 64}, std::span<const float>(values), device));
+        for (const std::int64_t start : {0, 8, 9}) {
+            SCOPED_TRACE("rows=" + std::to_string(rows) + " start=" + std::to_string(start));
+            const auto part = context.slice(input, -1, start, 16);
+            EXPECT_EQ(part.storage_identity() == input.storage_identity(), rows == 1 && start % 4 == 0);
+            EXPECT_TRUE(part.is_contiguous());
+            const auto copy = require(part.to(tensor::Device::cpu()));
+            const auto actual = require(copy.data<float>());
+            for (std::int64_t row = 0; row < rows; ++row)
+                for (std::int64_t column = 0; column < 16; ++column)
+                    ASSERT_EQ(actual[row * 16 + column], values[row * 64 + start + column]);
+        }
+    }
 }
 
 TEST_F(CudaOpsTest, CudaGraph) {

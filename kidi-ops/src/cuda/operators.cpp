@@ -63,24 +63,25 @@ auto updated_operands(const graph::Node& node) -> std::vector<std::size_t> {
 }
 class CudaOperator final : public Operator {
 public:
-    CudaOperator(kidi::cuda::Descriptor descriptor, std::vector<Tensor> constants, Device device)
+    /// `pool` is shared by every operator of a backend. Eager operators run in order on one stream, so a buffer can be
+    /// reused as soon as no tensor refers to it, and repeated layers need no output buffers of their own.
+    CudaOperator(kidi::cuda::Descriptor descriptor, std::vector<Tensor> constants, Device device,
+                 std::shared_ptr<OutputPool> pool)
         : program_(descriptor, device.index),
           constants_(std::move(constants)),
           selected_(
               descriptor.operation == kidi::cuda::Op::GREEDY_TOKEN &&
               (!descriptor.attribute_count || descriptor.attributes[0] == static_cast<int>(ops::TokenOutput::HOST))),
           scatter_(descriptor.operation == kidi::cuda::Op::SCATTER),
-          inplace_first_(descriptor.operation == kidi::cuda::Op::ADD ||
-                         descriptor.operation == kidi::cuda::Op::MULTIPLY ||
-                         descriptor.operation == kidi::cuda::Op::GELU ||
-                         descriptor.operation == kidi::cuda::Op::TANH ||
-                         descriptor.operation == kidi::cuda::Op::STATIC_ROUND ||
-                         descriptor.operation == kidi::cuda::Op::RMS_NORM ||
-                         descriptor.operation == kidi::cuda::Op::LAYER_NORM ||
-                         descriptor.operation == kidi::cuda::Op::SOFTMAX ||
-                         descriptor.operation == kidi::cuda::Op::LOG_SOFTMAX ||
-                         descriptor.operation == kidi::cuda::Op::L2_CLIP),
-          device_(device) {
+          inplace_first_(
+              descriptor.operation == kidi::cuda::Op::ADD || descriptor.operation == kidi::cuda::Op::MULTIPLY ||
+              descriptor.operation == kidi::cuda::Op::GELU || descriptor.operation == kidi::cuda::Op::TANH ||
+              descriptor.operation == kidi::cuda::Op::STATIC_ROUND ||
+              descriptor.operation == kidi::cuda::Op::RMS_NORM || descriptor.operation == kidi::cuda::Op::LAYER_NORM ||
+              descriptor.operation == kidi::cuda::Op::SOFTMAX || descriptor.operation == kidi::cuda::Op::LOG_SOFTMAX ||
+              descriptor.operation == kidi::cuda::Op::L2_CLIP),
+          device_(device),
+          pool_(std::move(pool)) {
         const auto& output = program_.output();
         shape_.assign(output.shape.begin(), output.shape.begin() + output.rank);
         dtype_ = static_cast<tensor::DType>(output.type);
@@ -92,7 +93,7 @@ public:
         }
     }
     auto run(TensorInputs inputs) -> Tensor override {
-        auto output = pool_.acquire(shape_, dtype_, device_);
+        auto output = pool_->acquire(shape_, dtype_, device_);
         run_into(inputs, {&output, 1});
         return selected_ ? require(output.to(Device::cpu())) : output;
     }
@@ -128,15 +129,15 @@ public:
     }
     auto run_pair(TensorInputs inputs) -> std::array<Tensor, 2> override {
         if (!residual_) return {Tensor{}, run(inputs)};
-        auto sum = residual_pool_.acquire(shape_, dtype_, device_);
-        auto normalized = pool_.acquire(shape_, dtype_, device_);
+        auto sum = pool_->acquire(shape_, dtype_, device_);
+        auto normalized = pool_->acquire(shape_, dtype_, device_);
         std::array outputs{sum, normalized};
         run_into(inputs, outputs);
         return outputs;
     }
     auto run_into(TensorInputs inputs, std::span<Tensor> outputs) -> void override {
         if (selected_ && outputs.size() == 1 && outputs[0].device() == Device::cpu()) {
-            auto temporary = pool_.acquire(shape_, dtype_, device_);
+            auto temporary = pool_->acquire(shape_, dtype_, device_);
             run_into(inputs, {&temporary, 1});
             require(outputs[0].copy_from_host(require(temporary.copy_to_host())));
             return;
@@ -160,14 +161,7 @@ public:
             throw ops::Failure({ErrorCode::RUNTIME, error.what()});
         }
     }
-    auto allocations() const -> AllocationStats override {
-        const auto primary = pool_.allocations(), residual = residual_pool_.allocations();
-        return {primary.count + residual.count, primary.bytes + residual.bytes};
-    }
-    auto release_workspaces() -> void override {
-        pool_.clear();
-        residual_pool_.clear();
-    }
+    auto allocations() const -> AllocationStats override { return pool_->allocations(); }
 
 private:
     kidi::cuda::Program program_;
@@ -176,8 +170,7 @@ private:
     tensor::DType dtype_;
     bool selected_, scatter_, inplace_first_;
     Device device_;
-    OutputPool pool_;
-    OutputPool residual_pool_;
+    std::shared_ptr<OutputPool> pool_;
     std::unique_ptr<kidi::cuda::Program> residual_;
 };
 
@@ -234,6 +227,13 @@ struct CudaGraphInput {
     bool direct = false;
 };
 
+struct ProjectionWeights {
+    Tensor values, scales;
+};
+using ProjectionKey = std::tuple<std::vector<std::tuple<const void*, std::int64_t, const void*, std::int64_t>>,
+                                 std::int64_t, tensor::DType>;
+using ProjectionCache = std::map<ProjectionKey, std::weak_ptr<ProjectionWeights>>;
+
 struct CudaUpload {
     int device = 0;
     void* data = nullptr;
@@ -252,7 +252,7 @@ struct CudaUpload {
 class CudaExecutable final : public graph::Executable {
 public:
     CudaExecutable(const graph::Graph& source, Device device, std::vector<std::shared_ptr<CudaGraphInput>> bindings,
-                   std::string key)
+                   std::string key, ProjectionCache& projection_cache)
         : device_(device),
           graph_(source),
           bindings_(std::move(bindings)),
@@ -278,7 +278,7 @@ public:
                 dynamic_bindings_.push_back({require(buffer_view(input)).data, input.nbytes(), table + index});
             }
         }
-        prepare_projections();
+        prepare_projections(projection_cache);
         prepare_scatter_pairs();
         if (projections_.empty()) graph_.plan_intermediates();
         const auto profile = ops::profile_options().mode;
@@ -337,6 +337,7 @@ public:
 
     auto projection_groups() const noexcept -> std::size_t { return projections_.size(); }
     auto scatter_groups() const noexcept -> std::size_t { return scatter_groups_.size(); }
+    auto direct_inputs() const noexcept -> std::size_t { return direct_slots_.size(); }
 
     auto run(std::span<const Tensor> inputs, std::span<Tensor> outputs) -> void override {
         const auto started = std::chrono::steady_clock::now();
@@ -420,7 +421,8 @@ public:
 private:
     struct ProjectionGroup {
         std::vector<std::size_t> nodes;
-        Tensor weight, scales, output;
+        std::shared_ptr<ProjectionWeights> weights;
+        Tensor output;
         bool packed = false;
         std::unique_ptr<kidi::cuda::Program> program;
     };
@@ -428,7 +430,7 @@ private:
         std::array<std::size_t, 2> nodes{};
         std::unique_ptr<kidi::cuda::Program> program;
     };
-    auto prepare_projections() -> void {
+    auto prepare_projections(ProjectionCache& cache) -> void {
         auto nodes = graph_.nodes();
         projection_nodes_.assign(nodes.size(), SIZE_MAX);
         const auto eligible_bf16 = [&](const graph::Node& node) {
@@ -499,8 +501,25 @@ private:
             const auto width = static_cast<std::int64_t>(nodes[first].inputs()[0].size(-1));
             const auto group_size = packed ? nodes[first].attributes[1] : width;
             const auto groups = width / group_size;
-            group.weight = require(Tensor::empty({columns, width}, nodes[first].inputs()[1].dtype(), device_));
-            if (packed) group.scales = require(Tensor::empty({columns, groups}, tensor::DType::F32, device_));
+            std::vector<std::tuple<const void*, std::int64_t, const void*, std::int64_t>> identities;
+            for (const auto index : group.nodes) {
+                const auto& weight = nodes[index].inputs()[1];
+                const auto& scales = packed ? nodes[index].inputs()[2] : Tensor{};
+                identities.emplace_back(weight.storage_identity(), weight.storage_offset(), scales.storage_identity(),
+                                        scales.storage_offset());
+            }
+            auto& cached = cache[{std::move(identities), group_size, nodes[first].inputs()[1].dtype()}];
+            group.weights = cached.lock();
+            const bool fresh = !group.weights;
+            if (!group.weights) {
+                // Graphs own their outputs/programs, but identical source projections share this weight copy.
+                group.weights = std::make_shared<ProjectionWeights>();
+                group.weights->values =
+                    require(Tensor::empty({columns, width}, nodes[first].inputs()[1].dtype(), device_));
+                if (packed)
+                    group.weights->scales = require(Tensor::empty({columns, groups}, tensor::DType::F32, device_));
+                cached = group.weights;
+            }
             auto shape = std::vector<std::int64_t>(nodes[first].outputs()[0].shape().begin(),
                                                    nodes[first].outputs()[0].shape().end());
             shape.back() = columns;
@@ -509,13 +528,15 @@ private:
             for (const auto index : group.nodes) {
                 const auto original = nodes[index].outputs()[0];
                 const auto length = static_cast<std::int64_t>(original.size(-1));
-                const auto elem_bytes = static_cast<std::int64_t>(tensor::element_size(group.weight.dtype()));
-                auto* dst_weight =
-                    static_cast<std::byte*>(require(buffer_view(group.weight)).data) + start * width * elem_bytes;
-                kidi::cuda::copy_device(dst_weight, require(buffer_view(nodes[index].inputs()[1])).data,
-                                        nodes[index].inputs()[1].nbytes(), device_.index);
-                if (packed) {
-                    auto* packed_scales = static_cast<std::byte*>(require(buffer_view(group.scales)).data) +
+                const auto elem_bytes = static_cast<std::int64_t>(tensor::element_size(group.weights->values.dtype()));
+                auto* dst_weight = static_cast<std::byte*>(require(buffer_view(group.weights->values)).data) +
+                                   start * width * elem_bytes;
+                if (fresh) {
+                    kidi::cuda::copy_device(dst_weight, require(buffer_view(nodes[index].inputs()[1])).data,
+                                            nodes[index].inputs()[1].nbytes(), device_.index);
+                }
+                if (packed && fresh) {
+                    auto* packed_scales = static_cast<std::byte*>(require(buffer_view(group.weights->scales)).data) +
                                           start * groups * static_cast<std::int64_t>(sizeof(float));
                     kidi::cuda::copy_device(packed_scales, require(buffer_view(nodes[index].inputs()[2])).data,
                                             nodes[index].inputs()[2].nbytes(), device_.index);
@@ -540,8 +561,8 @@ private:
                 descriptor.operation = kidi::cuda::Op::PACKED_LINEAR;
                 descriptor.input_count = 3;
                 descriptor.inputs[0] = view(nodes[first].inputs()[0]);
-                descriptor.inputs[1] = view(group.weight);
-                descriptor.inputs[2] = view(group.scales);
+                descriptor.inputs[1] = view(group.weights->values);
+                descriptor.inputs[2] = view(group.weights->scales);
                 descriptor.output.type = static_cast<kidi::cuda::Type>(nodes[first].outputs()[0].dtype());
                 descriptor.attribute_count = 3;
                 descriptor.attributes[0] = 8;
@@ -552,7 +573,7 @@ private:
                 descriptor.operation = kidi::cuda::Op::LINEAR;
                 descriptor.input_count = 2;
                 descriptor.inputs[0] = view(nodes[first].inputs()[0]);
-                descriptor.inputs[1] = view(group.weight);
+                descriptor.inputs[1] = view(group.weights->values);
                 descriptor.output.type = kidi::cuda::Type::BF16;
                 descriptor.attribute_count = 1;
                 descriptor.attributes[0] = 1;
@@ -685,10 +706,11 @@ private:
             auto& group = projections_[projection_nodes_[index]];
             if (group.nodes.front() == index) {
                 if (group.packed) {
-                    const std::array bindings{view(node.inputs()[0]), view(group.weight), view(group.scales)};
+                    const std::array bindings{view(node.inputs()[0]), view(group.weights->values),
+                                              view(group.weights->scales)};
                     group.program->run(bindings.data(), 3, require(buffer_view(group.output)).data);
                 } else {
-                    const std::array bindings{view(node.inputs()[0]), view(group.weight)};
+                    const std::array bindings{view(node.inputs()[0]), view(group.weights->values)};
                     group.program->run(bindings.data(), 2, require(buffer_view(group.output)).data);
                 }
             }
@@ -927,6 +949,7 @@ public:
         if (source.nodes().empty() || key.starts_with("gemma4_prefill:") ||
             std::ranges::any_of(source.inputs(), [&](const auto& input) { return input.device() != device_; }))
             return nullptr;
+        std::erase_if(projection_weights_, [](const auto& entry) { return entry.second.expired(); });
         for (std::size_t index = 0; index < source.nodes().size(); ++index) {
             const auto& node = source.nodes()[index];
             if (node.mode == graph::Mode::IN_PLACE &&
@@ -949,6 +972,7 @@ public:
             const auto& input = source.inputs()[index];
             // `updated`: an operation writes this input as a side effect, so the write must reach the caller's tensor.
             bool direct = false, supported = true, updated = false;
+            bool position = input.dtype() == tensor::DType::I32 && input.numel() == 1, position_used = false;
             for (const auto& node : source.nodes()) {
                 if (node.mode == graph::Mode::IN_PLACE && node.sources[node.input_count].index == index) direct = true;
                 // Pointer tables are read, not written, so only real state operands need the caller's tensor.
@@ -960,6 +984,15 @@ public:
                 for (std::size_t operand = 0; operand < node.input_count; ++operand) {
                     const auto& origin = node.sources[operand];
                     if (origin.kind != graph::Source::Kind::INPUT || origin.index != index) continue;
+                    if (position) {
+                        position_used = true;
+                        if (!((node.operation == Operation::QUANTIZE_CACHE && operand == 1) ||
+                              (node.operation == Operation::SCATTER && operand == 2) ||
+                              (node.operation == Operation::SCATTER_KV && operand == 4) ||
+                              (node.operation == Operation::ATTENTION && operand == 3 &&
+                               node.inputs()[0].size(1) == 1)))
+                            position = false;
+                    }
                     if ((node.operation != Operation::SCATTER && node.operation != Operation::SCATTER_KV &&
                          node.operation != Operation::ATTENTION && node.operation != Operation::RELATIVE_ATTENTION &&
                          node.operation != Operation::SHORT_CONVOLUTION &&
@@ -974,7 +1007,7 @@ public:
                 return output.storage_identity() == input.storage_identity();
             });
             if (updated && (!supported || exported)) return nullptr;
-            if (direct && supported && !exported) {
+            if ((direct || (position && position_used)) && supported && !exported) {
                 auto binding = std::make_shared<CudaGraphInput>();
                 binding->value = input;
                 binding->direct = true;
@@ -993,7 +1026,8 @@ public:
             }
             bindings.push_back(std::move(binding));
         }
-        auto executable = std::make_unique<CudaExecutable>(source, device_, std::move(bindings), std::string(key));
+        auto executable = std::make_unique<CudaExecutable>(source, device_, std::move(bindings), std::string(key),
+                                                           projection_weights_);
         // Parsed by benchmarks/cuda/compare_gemma.py.
         if (ops::profile_options().log_graph_captures) {
             const auto timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1002,13 +1036,15 @@ public:
             std::cerr << "kidi_cuda_graph|key=" << key << "|nodes=" << source.nodes().size()
                       << "|projection_groups=" << executable->projection_groups()
                       << "|scatter_groups=" << executable->scatter_groups()
-                      << "|capture=completed|steady_ns=" << timestamp << '\n';
+                      << "|capture=completed|steady_ns=" << timestamp
+                      << "|direct_inputs=" << executable->direct_inputs() << '\n';
         }
         return executable;
     }
 
 private:
     Device device_;
+    ProjectionCache projection_weights_;
     using Layout = std::tuple<std::size_t, tensor::DType, std::vector<std::int64_t>>;
     std::map<Layout, std::weak_ptr<CudaGraphInput>> inputs_;
 };
@@ -1095,6 +1131,7 @@ public:
     }
     auto release_cached_buffers() -> void override {
         staging_.clear();
+        outputs_->clear();
         std::erase_if(constants_, [](const auto& entry) { return entry.second.second.owns_unique_storage(); });
     }
     auto activation_dtype(tensor::DType parameters) const noexcept -> tensor::DType override {
@@ -1128,7 +1165,7 @@ public:
             constants[index] = found->second.second;
         }
         try {
-            return std::make_unique<CudaOperator>(descriptor, std::move(constants), device_);
+            return std::make_unique<CudaOperator>(descriptor, std::move(constants), device_, outputs_);
         } catch (const std::exception& error) {
             throw ops::Failure({ErrorCode::UNSUPPORTED, error.what()});
         }
@@ -1220,6 +1257,7 @@ private:
     using ConstantKey = std::tuple<const void*, std::int64_t, tensor::DType, std::vector<std::int64_t>>;
     std::map<ConstantKey, std::pair<Tensor, Tensor>> constants_;
     OutputPool staging_;
+    std::shared_ptr<OutputPool> outputs_ = std::make_shared<OutputPool>();
     std::vector<std::unique_ptr<CudaUpload>> uploads_;
 };
 } // namespace
