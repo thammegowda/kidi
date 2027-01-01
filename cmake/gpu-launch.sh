@@ -8,6 +8,7 @@
 #                               allocated; without an allocation it runs CMD unchanged.
 #   --min-sm N                  optional leading flag; drops GPUs whose compute capability is
 #                               below SM N (e.g. 80), since the build has no kernels for them.
+# KIDI_TEST_EMULATOR, when set, is a command prefix that runs CMD, such as `sde64 -spr --`.
 # Visible GPUs are the caller's CUDA_VISIBLE_DEVICES list, or all nvidia-smi GPUs when unset.
 set -e
 min_sm=0
@@ -64,4 +65,4 @@ if [ "$count" -gt 0 ] && [ "$total" -gt 0 ]; then
     done
     [ -n "$selected" ] && export CUDA_VISIBLE_DEVICES="$selected"
 fi
-exec "$@"
+exec $KIDI_TEST_EMULATOR "$@"

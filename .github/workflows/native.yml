@@ -147,8 +147,29 @@ jobs:
           key: native-ccache-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.cache-id }}-${{ github.sha }}
 
       - name: Run native unit tests
-        # These runners have no GPUs; the CUDA-labeled tests require GPU resources.
-        run: ctest --test-dir build-ci --output-on-failure --no-tests=error -LE cuda
+        # These runners have no GPUs; the CUDA-labeled tests require GPU resources. On x64, SIMD tests run separately.
+        env:
+          EXCLUDED_LABELS: ${{ runner.os == 'Linux' && runner.arch == 'X64' && 'cuda|simd' || 'cuda' }}
+        run: ctest --test-dir build-ci --output-on-failure --no-tests=error -LE "$EXCLUDED_LABELS"
+
+      # Hosted x64 runners do not always have AVX-512, which quantized models and HNSW search need.
+      - name: Install Intel SDE
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        env:
+          SDE_URL: https://downloadmirror.intel.com/934942/sde-external-10.17.0-2026-12-02-lin.tar.xz
+          SDE_SHA256: 3e09681a4580a9385fb9446b949797ac2a36478aa0af6486ccab96481361035c
+        run: |
+          curl -fsSL --retry 3 "$SDE_URL" -o "$RUNNER_TEMP/sde.tar.xz"
+          echo "$SDE_SHA256  $RUNNER_TEMP/sde.tar.xz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/sde"
+          tar -xJf "$RUNNER_TEMP/sde.tar.xz" -C "$RUNNER_TEMP/sde" --strip-components=1
+
+      - name: Run SIMD tests on an emulated Sapphire Rapids CPU
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        timeout-minutes: 15
+        run: |
+          export KIDI_TEST_EMULATOR="$RUNNER_TEMP/sde/sde64 -spr --"
+          ctest --test-dir build-ci --output-on-failure --no-tests=error -L simd -LE cuda
 
       - name: Install Python wheel
         shell: bash
