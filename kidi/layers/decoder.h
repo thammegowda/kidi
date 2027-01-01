@@ -20,6 +20,7 @@ class RmsNormImpl : public Module {
 public:
     RmsNormImpl(std::int32_t width, float epsilon, bool learned = true, bool quantized = false);
     auto forward(ops::Context& context, const Tensor& input) const -> Tensor;
+    auto forward_sigmoid_gate(ops::Context& context, const Tensor& input, const Tensor& gate) const -> Tensor;
     /// This normalization as a projection prologue, so a following projection can fuse it.
     auto prologue() const -> ops::ProjectionPrologue;
     auto forward_rotary(ops::Context& context, const Tensor& input, const Tensor& cosine, const Tensor& sine) const

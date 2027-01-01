@@ -30,6 +30,7 @@ struct WebController {
     AgentSettings defaults;
     AgentSettings persisted;
     AgentSettings active;
+    std::vector<ModelProfile> model_profiles;
     std::vector<McpServerInfo> mcp_servers;
     std::function<Result<void>(AgentSession&, SessionOptions&, const AgentSettings& next, bool reload_provider,
                                bool connect_now)>

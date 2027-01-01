@@ -34,6 +34,8 @@ public:
                std::int32_t packed_bits = 0, bool quantized_bias = false, std::int32_t group_size = 0);
     ~LinearImpl();
     auto forward(ops::Context&, const Tensor&) const -> Tensor;
+    auto forward_stream_mix(ops::Context&, const Tensor& input, const Tensor& normed, std::int64_t streams) const
+        -> Tensor;
     /// Applies `prologue` to the input first; packed projections may fuse it into their activation quantization.
     auto forward(ops::Context&, const Tensor&, const ops::ProjectionPrologue& prologue) const -> Tensor;
     /// Returns I32 [rows] token IDs; an indexed head is approximate and does not materialize vocabulary logits.

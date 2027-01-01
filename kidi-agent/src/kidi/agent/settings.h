@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,6 +24,7 @@ struct ModelChoice {
     std::vector<std::string> kv_cache_precisions;
     std::string default_precision;
     std::string default_kv_cache_precision;
+    std::vector<std::string> reasoning_efforts;
     bool supports_mtp = false;
     bool supports_vision = false;
 };
@@ -58,6 +60,11 @@ auto default_settings_path() -> std::filesystem::path;
 
 /// Derives base settings from the active `AgentConfig` (`agent.yaml` or `--config`).
 auto default_agent_settings(const AgentConfig& config, std::int32_t default_threads = 0) -> AgentSettings;
+
+/// Uses the package's first effort as default; a different configured effort remains explicit.
+auto effective_reasoning_effort(const AgentSettings& current, const AgentSettings& defaults,
+                                std::span<const ModelProfile> models) -> std::string;
+auto model_reasoning_efforts(std::string_view model, std::span<const ModelProfile> models) -> std::vector<std::string>;
 
 /// Loads sparse user overrides from JSON; returns an empty object when the file does not exist.
 auto load_user_settings(const std::filesystem::path& path = default_settings_path()) -> Result<Json>;
@@ -95,6 +102,6 @@ auto settings_choices_json() -> Json;
 
 /// Formats a human-readable summary of `current` vs `defaults` (marking overridden entries with `*`).
 auto format_settings(const AgentSettings& current, const AgentSettings& defaults,
-                     const std::filesystem::path& path = {}) -> std::string;
+                     const std::filesystem::path& path = {}, std::string_view effective_reasoning = {}) -> std::string;
 
 } // namespace kidi::agent

@@ -298,20 +298,12 @@ if(KIDI_BUILD_BENCHMARKS)
     endif()
 endif()
 
-set(KIDI_CHECKPOINT_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/generated/checkpoint")
-file(MAKE_DIRECTORY "${KIDI_CHECKPOINT_GENERATED}")
-kidi_embed_text(
-    "${CMAKE_CURRENT_SOURCE_DIR}/kidi/checkpoint/packages.jsonl"
-    "${KIDI_CHECKPOINT_GENERATED}/packages_jsonl.h"
-    KIDI_PACKAGE_SPECS_JSONL
-)
+include(cmake/packages.cmake)
 
 target_include_directories(kidi
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<INSTALL_INTERFACE:include>
-    PRIVATE
-        "${KIDI_CHECKPOINT_GENERATED}"
 )
 
 target_compile_features(kidi PUBLIC cxx_std_23)
@@ -322,6 +314,7 @@ target_link_libraries(kidi
         yaml-cpp::yaml-cpp
         nlohmann_json::nlohmann_json
     PRIVATE
+        kidi::checkpoint_packages
         uni-algo::uni-algo
         tokenizerpp
         TahomaVision::Vision

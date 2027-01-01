@@ -7,6 +7,7 @@
 #include <vector>
 #include <yaml-cpp/yaml.h>
 
+#include "kidi/checkpoint/packages.h"
 #include "kidi/core/error.h"
 
 namespace kidi::checkpoint {

@@ -10,8 +10,20 @@
 namespace kidi::cuda {
 namespace {
 
-__device__ auto read_cache(const Launch& plan, int operand, std::int64_t row, std::int64_t column) -> float {
+__device__ auto read_cache(const Launch& plan, int operand, std::int64_t row, std::int64_t column, std::int64_t batch)
+    -> float {
     const auto& cache = plan.inputs[operand];
+    if (is_table(cache)) {
+        const auto width = plan.inputs[0].shape[2] / (plan.attributes[0] / plan.attributes[1]);
+        const auto index = row * width + column;
+        if (plan.count == 6) {
+            const auto& scales = plan.inputs[operand + 3];
+            const auto group = plan.attributes[7];
+            return request_base<const signed char>(cache, batch)[index] *
+                   request_base<const float>(scales, batch)[row * (width / group) + column / group];
+        }
+        return __bfloat162float(request_base<const __nv_bfloat16>(cache, batch)[index]);
+    }
     const auto value = read(cache, row * cache.shape[2] + column);
     if (plan.count != 6 || cache.type != static_cast<int>(Type::I8)) return value;
     const auto& scales = plan.inputs[operand + 3];
@@ -32,9 +44,10 @@ __global__ void attention_scores(Launch plan, float* scores, std::int64_t heads,
     float value = 0;
     for (std::int64_t column = 0; column < width; ++column)
         value += read(plan.inputs[0], (batch * queries + query) * heads * width + head * width + column) *
-                 read_cache(plan, 1, (plan.inputs[1].shape[0] == 1 ? 0 : batch) * plan.inputs[1].shape[1] + key +
-                                         (plan.attribute_count >= 3 ? plan.attributes[2] : 0),
-                            (head / (heads / key_heads)) * width + column);
+                 read_cache(plan, 1,
+                            (plan.inputs[1].shape[0] == 1 ? 0 : batch) * plan.inputs[1].shape[1] + key +
+                                (plan.attribute_count >= 3 ? plan.attributes[2] : 0),
+                            (head / (heads / key_heads)) * width + column, batch);
     value *= plan.epsilon > 0 ? plan.epsilon : rsqrtf(static_cast<float>(width));
     if (plan.count >= 4) {
         View score_view{};
@@ -67,9 +80,10 @@ __global__ void attention_values(Launch plan, const float* scores, std::int64_t 
     float value = 0;
     for (std::int64_t key = 0; key < keys; ++key)
         value += scores[((batch * heads + head) * queries + query) * keys + key] *
-                 read_cache(plan, 2, (plan.inputs[2].shape[0] == 1 ? 0 : batch) * plan.inputs[2].shape[1] + key +
-                                         (plan.attribute_count >= 3 ? plan.attributes[2] : 0),
-                            head / (heads / key_heads) * width + column);
+                 read_cache(plan, 2,
+                            (plan.inputs[2].shape[0] == 1 ? 0 : batch) * plan.inputs[2].shape[1] + key +
+                                (plan.attribute_count >= 3 ? plan.attributes[2] : 0),
+                            head / (heads / key_heads) * width + column, batch);
     write(plan.output, index, value);
 }
 
@@ -113,12 +127,15 @@ __device__ void load_decode_vector(const Element* source, float (&output)[Vector
 
 template <typename CacheElement, int Vector>
 __device__ void load_decode_cache(const Launch& plan, int operand, const CacheElement* source, std::int64_t row,
-                                  int column, float (&output)[Vector]) {
+                                  int column, std::int64_t batch, float (&output)[Vector]) {
     if constexpr (std::is_same_v<CacheElement, signed char>) {
         const auto& scales = plan.inputs[operand + 3];
-        const auto groups = scales.shape[1];
-        const auto group_width = plan.inputs[operand].shape[2] / groups;
-        const auto scale = static_cast<const float*>(address(scales))[row * groups + column / group_width];
+        const auto group_width =
+            is_table(scales) ? plan.attributes[7] : plan.inputs[operand].shape[2] / scales.shape[1];
+        const auto groups = is_table(scales)
+                                ? (plan.inputs[0].shape[2] / (plan.attributes[0] / plan.attributes[1])) / group_width
+                                : scales.shape[1];
+        const auto scale = request_base<const float>(scales, batch)[row * groups + column / group_width];
 #pragma unroll
         for (int index = 0; index < Vector; index += 4) {
             const auto packed = __ldg(reinterpret_cast<const int*>(source + index));
@@ -140,12 +157,14 @@ __global__ void decode_partitions(Launch plan, float* partials, std::int64_t hea
     const auto batch = static_cast<std::int64_t>(blockIdx.x), head = static_cast<std::int64_t>(blockIdx.y);
     const auto key_head = head / (heads / key_heads);
     const auto offset = plan.attribute_count >= 3 ? plan.attributes[2] : 0;
-    const auto key_batch = plan.inputs[1].shape[0] == 1 ? 0 : batch;
+    // Caches are one tensor, or U64 tables with one cache address per batch row.
+    const auto first_row =
+        (is_table(plan.inputs[1]) || plan.inputs[1].shape[0] == 1 ? 0 : batch * plan.inputs[1].shape[1]) + offset;
     const auto* query = static_cast<const Element*>(plan.inputs[0].data) + (batch * heads + head) * Width;
-    const auto* key = static_cast<const CacheElement*>(address(plan.inputs[1])) +
-                      (key_batch * plan.inputs[1].shape[1] + offset) * key_heads * Width + key_head * Width;
-    const auto* value = static_cast<const CacheElement*>(address(plan.inputs[2])) +
-                        (key_batch * plan.inputs[2].shape[1] + offset) * key_heads * Width + key_head * Width;
+    const auto* key =
+        request_base<const CacheElement>(plan.inputs[1], batch) + (first_row * key_heads + key_head) * Width;
+    const auto* value =
+        request_base<const CacheElement>(plan.inputs[2], batch) + (first_row * key_heads + key_head) * Width;
     float activation[Vector], accumulated[Vector]{}, maximum = -INFINITY, denominator = 0;
     load_decode_vector<Element, Vector>(query + lane * Vector, activation);
     const float scale = plan.epsilon > 0 ? plan.epsilon : rsqrtf(static_cast<float>(Width));
@@ -156,15 +175,22 @@ __global__ void decode_partitions(Launch plan, float* partials, std::int64_t hea
     score_view.shape[2] = 1;
     score_view.shape[3] = keys;
     const auto begin = static_cast<std::int64_t>(blockIdx.z) * Partition;
-    const auto end = min(begin + Partition, keys);
+    auto end = min(begin + Partition, keys);
+    if (plan.count >= 4 && plan.inputs[3].type == static_cast<int>(Type::I32) && plan.attribute_count >= 7 &&
+        plan.attributes[5] == 1) {
+        // Rows after the query are never visible, and a shorter request's cache may not even have them.
+        const auto query_position = static_cast<const std::int32_t*>(
+            address(plan.inputs[3]))[broadcast_index((batch * heads + head) * keys, score_view, plan.inputs[3])];
+        end = min(end, query_position + 1 - offset);
+    }
     for (std::int64_t position = begin + warp; position < end; position += Warps) {
         float key_values[Vector], value_values[Vector];
-        const auto row = key_batch * plan.inputs[1].shape[1] + offset + position;
+        const auto row = first_row + position;
         const auto column = key_head * Width + lane * Vector;
         load_decode_cache<CacheElement, Vector>(plan, 1, key + position * key_heads * Width + lane * Vector, row,
-                                                column, key_values);
+                                                column, batch, key_values);
         load_decode_cache<CacheElement, Vector>(plan, 2, value + position * key_heads * Width + lane * Vector, row,
-                                                column, value_values);
+                                                column, batch, value_values);
         float score = 0;
 #pragma unroll
         for (int column = 0; column < Vector; ++column)
@@ -494,7 +520,8 @@ auto decode_attention(const Launch& plan, float* partials, std::int64_t batches,
     constexpr int short_partition_size = static_cast<int>(DECODE_ATTENTION_PARTITION_SIZE);
     constexpr int long_partition_size = 32;
     constexpr std::int64_t long_context_threshold = 2048;
-    const bool int8 = plan.inputs[1].type == static_cast<int>(Type::I8);
+    const bool int8 =
+        plan.inputs[1].type == static_cast<int>(Type::I8) || (is_table(plan.inputs[1]) && plan.count == 6);
     const auto dispatch_decode = [&](auto partition_tag, auto tag, auto cache_tag) {
         constexpr int partition_size = decltype(partition_tag)::value;
         const auto partitions = (keys + partition_size - 1) / partition_size;
@@ -525,7 +552,7 @@ auto decode_attention(const Launch& plan, float* partials, std::int64_t batches,
                 dispatch_decode(partition_tag, __nv_bfloat16{}, __nv_bfloat16{});
         } else if (int8)
             dispatch_decode(partition_tag, float{}, std::int8_t{});
-        else if (plan.inputs[1].type == static_cast<int>(Type::BF16))
+        else if (is_table(plan.inputs[1]) || plan.inputs[1].type == static_cast<int>(Type::BF16))
             dispatch_decode(partition_tag, float{}, __nv_bfloat16{});
         else
             dispatch_decode(partition_tag, float{}, float{});

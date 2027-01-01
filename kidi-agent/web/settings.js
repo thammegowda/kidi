@@ -150,6 +150,19 @@ function supportedKvFor(id) {
   return currentState?.choices?.kv_cache_precision ?? ['auto', 'fp32', 'bf16', 'int8', 'vq3d', 'vq4d'];
 }
 
+function effortOptionsFor(id) {
+  const profile = findModelProfile(id);
+  if ((id || currentState?.managed) && profile?.reasoning_efforts?.length) return ['', ...profile.reasoning_efforts];
+  return currentState?.choices?.reasoning_effort ?? [''];
+}
+
+function fillEffort(select, id, value) {
+  const profile = findModelProfile(id);
+  fillSelect(select, effortOptionsFor(id), v => v || (profile?.reasoning_efforts?.[0]
+    ? `default (${profile.reasoning_efforts[0]})` : 'default'));
+  select.value = value ?? '';
+}
+
 function syncDialogPrecisionOptions(modelId, preserveCurrent = true) {
   const precisions = supportedPrecisionsFor(modelId);
   const kvs = supportedKvFor(modelId);
@@ -171,6 +184,12 @@ function syncDialogPrecisionOptions(modelId, preserveCurrent = true) {
   } else if (mtpRadio && currentState?.managed) {
     mtpRadio.disabled = false;
   }
+}
+
+function syncDialogEffort(modelId) {
+  const current = currentState?.active.reasoning_effort ?? '';
+  const options = effortOptionsFor(modelId);
+  fillEffort(setEffort, modelId, options.includes(current) ? current : '');
 }
 
 function fillSelect(select, values, labelFn = v => v) {
@@ -226,7 +245,7 @@ function updateTopbarAndComposer(state) {
   const overrideCount = Object.keys(state.overrides ?? {}).length;
   settingsModifiedDot.hidden = overrideCount === 0;
 
-  quickEffort.value = a.reasoning_effort ?? '';
+  fillEffort(quickEffort, a.model, state.effective_reasoning_effort ?? a.reasoning_effort ?? '');
   const tempVal = Number(a.temperature ?? 0.6);
   const tempKey = String(Number(tempVal.toFixed(2)));
   let matched = false;
@@ -432,9 +451,7 @@ function populateDialog(state) {
   }
   syncDialogPrecisionOptions(a.model ?? '', true);
 
-  fillSelect(setEffort, c.reasoning_effort ?? ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
-    v => v === '' ? 'default (from agent.yaml)' : v);
-  setEffort.value = a.reasoning_effort ?? '';
+  fillEffort(setEffort, a.model, state.effective_reasoning_effort ?? a.reasoning_effort ?? '');
   const temp = Number(a.temperature ?? 0.6);
   setTempRange.value = String(temp);
   setTemp.value = String(Number(temp.toFixed(2)));
@@ -482,7 +499,8 @@ function collectPatch() {
   }
   const patch = {
     permissions: setPermissions.value,
-    reasoning_effort: setEffort.value,
+    reasoning_effort: setEffort.value === currentState?.effective_reasoning_effort
+      ? currentState.active.reasoning_effort : setEffort.value,
     temperature: Number(setTemp.value),
     max_tokens: Number(setMaxTokens.value),
     system_prompt: promptArea.value,
@@ -594,10 +612,12 @@ for (const tab of dialog.querySelectorAll('.settings-tabs [role=tab]')) {
 setModelSelect.addEventListener('change', () => {
   setModel.value = setModelSelect.value;
   syncDialogPrecisionOptions(setModel.value.trim(), true);
+  syncDialogEffort(setModel.value.trim());
   updateSaveButtons();
 });
 setModel.addEventListener('change', () => {
   syncDialogPrecisionOptions(setModel.value.trim(), true);
+  syncDialogEffort(setModel.value.trim());
   updateSaveButtons();
 });
 quickPrecision.addEventListener('change', async () => {

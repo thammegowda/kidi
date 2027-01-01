@@ -9,6 +9,7 @@
 #include "kidi/runtime/operator.h"
 #include "kidi/tensor/backend.h"
 #include "kidi/checkpoint/config.h"
+#include "kidi/checkpoint/packages.h"
 
 #include <bit>
 #include <cmath>
@@ -539,7 +540,8 @@ auto Generator::load_with_packing(const std::filesystem::path& directory, ModelL
                                                              .group_size = group_size,
                                                              .packed_prefill = options.packed_prefill,
                                                              .precision = precision,
-                                                             .format = format});
+                                                             .format = format,
+                                                             .context_size = options.context_size});
                 !bound)
                 return std::unexpected(std::move(bound.error()));
         }
@@ -737,8 +739,8 @@ auto Generator::memory() const -> GeneratorMemory {
     return result;
 }
 auto Generator::user_prompt(std::string_view prompt) const -> std::string {
-    return require(
-        tokenizer_.format_chat(nlohmann::ordered_json::array({{{"role", "user"}, {"content", std::string(prompt)}}})));
+    const auto messages = nlohmann::ordered_json::array({{{"role", "user"}, {"content", std::string(prompt)}}});
+    return require(format_text_chat(tokenizer_, messages, chat_template_args(nlohmann::ordered_json::object())));
 }
 auto Generator::require_immediate_tokens() const -> void {
     if (model_->device().profile().deferred_transfers())
@@ -1129,7 +1131,8 @@ auto Generator::enqueue_with_images(const std::string& prompt, GenerationOptions
 auto Generator::enqueue_chat(std::span<const text::ChatMessage> messages, GenerationOptions options)
     -> Result<std::uint64_t> {
     try {
-        return enqueue_with_images(require(tokenizer_.format_chat(messages)), std::move(options), {});
+        return enqueue_with_images(require(tokenizer_.format_chat(messages, default_chat_template_args())),
+                                   std::move(options), {});
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
     } catch (const std::exception& error) {
@@ -1138,13 +1141,57 @@ auto Generator::enqueue_chat(std::span<const text::ChatMessage> messages, Genera
 }
 auto Generator::chat_prompt_tokens(std::span<const text::ChatMessage> messages) const -> Result<std::size_t> {
     try {
-        return require(tokenizer_.encode(require(tokenizer_.format_chat(messages)))).size();
+        return require(tokenizer_.encode(require(tokenizer_.format_chat(messages, default_chat_template_args()))))
+            .size();
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
     } catch (const std::exception& error) {
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, error.what()});
     }
 }
+
+auto Generator::default_chat_template_args() const -> nlohmann::ordered_json {
+    const auto efforts = checkpoint::package_reasoning_efforts(config_["model"]["type"].as<std::string>());
+    return chat_template_args(efforts.empty() || std::ranges::contains(efforts, "on")
+                                  ? nlohmann::ordered_json{{"enable_thinking", false}}
+                                  : nlohmann::ordered_json::object());
+}
+
+auto Generator::chat_template_args(const nlohmann::ordered_json& supplied) const -> nlohmann::ordered_json {
+    const auto efforts = checkpoint::package_reasoning_efforts(config_["model"]["type"].as<std::string>());
+    if (efforts.empty() || (!supplied.is_object() && !supplied.is_null())) return supplied;
+    auto args = supplied.is_null() ? nlohmann::ordered_json::object() : supplied;
+    const auto effort = args.find("reasoning_effort");
+    const auto thinking = args.find("enable_thinking");
+    const bool boolean = std::ranges::contains(efforts, "on");
+    const bool explicit_effort = effort != args.end() && !effort->is_null();
+    const bool explicit_thinking = thinking != args.end() && !thinking->is_null();
+    if (explicit_thinking && !thinking->is_boolean())
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "enable_thinking must be a boolean"});
+    if (explicit_effort && effort->is_number() && !boolean && std::ranges::contains(efforts, "none")) return args;
+    if (explicit_effort && !effort->is_string())
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "reasoning_effort must be a string"});
+    auto value = checkpoint::normalize_reasoning_effort(efforts, explicit_effort ? effort->get<std::string>() : "");
+    if (explicit_effort && !std::ranges::contains(efforts, value))
+        throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "unsupported reasoning_effort: " + value});
+    if (boolean) {
+        if (!explicit_effort && !explicit_thinking) return args;
+        if (explicit_effort && explicit_thinking && thinking->get<bool>() != (value == "on"))
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "conflicting enable_thinking and reasoning_effort"});
+        args.erase("reasoning_effort");
+        if (!explicit_thinking) args["enable_thinking"] = value == "on";
+    } else if (explicit_thinking && !thinking->get<bool>() && !explicit_effort) {
+        if (std::ranges::contains(efforts, "off")) args["reasoning_effort"] = "off";
+        if (std::ranges::contains(efforts, "none")) args["reasoning_effort"] = "none";
+    } else {
+        if (explicit_thinking && std::ranges::contains(efforts, "off") && !std::ranges::contains(efforts, "none") &&
+            thinking->get<bool>() == (value == "off"))
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "conflicting enable_thinking and reasoning_effort"});
+        args["reasoning_effort"] = value;
+    }
+    return args;
+}
+
 auto Generator::enqueue_chat(const nlohmann::ordered_json& messages, GenerationOptions options,
                              const nlohmann::ordered_json& template_args) -> Result<std::uint64_t> {
     try {
@@ -1153,7 +1200,7 @@ auto Generator::enqueue_chat(const nlohmann::ordered_json& messages, GenerationO
             check_image_request(options);
             add_image(std::move(encoded), options, batch);
         });
-        auto prompt = require(format_text_chat(tokenizer_, expanded, template_args));
+        auto prompt = require(format_text_chat(tokenizer_, expanded, chat_template_args(template_args)));
         return enqueue_with_images(prompt, std::move(options), std::move(batch));
     } catch (const ops::Failure& error) {
         return std::unexpected(error.error());
@@ -1175,7 +1222,7 @@ auto Generator::chat_prompt_tokens(const nlohmann::ordered_json& messages, const
             const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size());
             counts.push_back(require(model_->image_tokens(bytes, {options.image_tokens, options.image_max_pixels})));
         });
-        const auto prompt = require(format_text_chat(tokenizer_, expanded, template_args));
+        const auto prompt = require(format_text_chat(tokenizer_, expanded, chat_template_args(template_args)));
         if (counts.empty()) return require(tokenizer_.encode(prompt)).size();
         return require(tokenizer_.encode_multimodal(prompt, image_token_spec(config_), counts)).ids.size();
     } catch (const ops::Failure& error) {

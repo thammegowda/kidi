@@ -1,87 +1,15 @@
 #include "kidi/checkpoint/config.h"
 // Imports model and generation metadata from checkpoint files, independently of the inference backend.
 #include "kidi/checkpoint/ggml/reader.h"
-#include "packages_jsonl.h"
 
 #include <algorithm>
 #include <fstream>
-#include <sstream>
 #include <span>
 #include <string>
 #include <string_view>
 
 namespace kidi::checkpoint {
 namespace {
-
-struct PackageSpec {
-    std::string model_type;
-    std::string type;
-    std::string task;
-    std::string model_key;
-    std::string fallback;
-    std::string metal_match, metal_precision;
-    std::string vision_placeholder, vision_prefix, vision_suffix;
-    std::vector<std::string> aliases;
-    std::vector<std::string> requires_keys;
-    std::vector<std::string> copy_keys;
-    std::vector<std::string> files;
-    std::vector<std::string> sidecars;
-    std::vector<std::string> stop_tokens;
-    std::vector<std::string> examples;
-};
-
-auto string_list(const YAML::Node& node) -> std::vector<std::string> {
-    std::vector<std::string> result;
-    if (!node || !node.IsSequence()) return result;
-    for (const auto& entry : node)
-        if (entry.IsScalar()) result.push_back(entry.as<std::string>());
-    return result;
-}
-
-auto package_specs() -> const std::vector<PackageSpec>& {
-    static const std::vector<PackageSpec> specs = [] {
-        std::vector<PackageSpec> parsed;
-        std::istringstream stream{std::string(KIDI_PACKAGE_SPECS_JSONL)};
-        std::string line;
-        while (std::getline(stream, line)) {
-            if (line.empty() || line.find_first_not_of(" \t\r") == std::string::npos) continue;
-            const auto node = YAML::Load(line);
-            PackageSpec spec;
-            spec.model_type = node["model_type"].as<std::string>();
-            spec.type = node["type"] ? node["type"].as<std::string>() : spec.model_type;
-            if (node["task"]) spec.task = node["task"].as<std::string>();
-            if (node["model_key"]) spec.model_key = node["model_key"].as<std::string>();
-            if (node["fallback"]) spec.fallback = node["fallback"].as<std::string>();
-            if (const auto vision = node["vision_tokens"]; vision && vision.IsMap()) {
-                spec.vision_placeholder = vision["placeholder"].as<std::string>("");
-                spec.vision_prefix = vision["prefix"].as<std::string>("");
-                spec.vision_suffix = vision["suffix"].as<std::string>("");
-            }
-            if (const auto metal = node["metal_precision"]; metal && metal.IsMap()) {
-                spec.metal_match = metal["name"].as<std::string>();
-                spec.metal_precision = metal["precision"].as<std::string>();
-            }
-            spec.aliases = string_list(node["aliases"]);
-            spec.requires_keys = string_list(node["requires"]);
-            spec.copy_keys = string_list(node["copy"]);
-            spec.files = string_list(node["files"]);
-            spec.sidecars = string_list(node["sidecars"]);
-            spec.stop_tokens = string_list(node["stop_tokens"]);
-            spec.examples = string_list(node["examples"]);
-            parsed.push_back(std::move(spec));
-        }
-        return parsed;
-    }();
-    return specs;
-}
-
-auto find_package_spec(std::string_view type) -> const PackageSpec* {
-    for (const auto& spec : package_specs())
-        if (spec.model_type == type) return &spec;
-    for (const auto& spec : package_specs())
-        if (std::ranges::contains(spec.aliases, type)) return &spec;
-    return nullptr;
-}
 
 auto config_key_for(std::string_view filename) -> std::string {
     const auto base = std::filesystem::path(filename).filename().string();
@@ -361,6 +289,7 @@ auto load_config(const std::filesystem::path& path) -> Result<YAML::Node> {
         if (!config["model"]["max_position_embeddings"] && config["model"]["model_max_length"])
             config["model"]["max_position_embeddings"] = YAML::Clone(config["model"]["model_max_length"]);
         config["model"]["type"] = spec->type;
+        for (const auto& effort : spec->reasoning_efforts) config["model"]["reasoning_efforts"].push_back(effort);
 
         for (const auto& key : spec->copy_keys)
             if (manifest[key] && !manifest[key].IsNull()) config[key] = YAML::Clone(manifest[key]);

@@ -32,10 +32,10 @@ __device__ __forceinline__ std::uint32_t convert_int8_pair_to_bfloat2(std::uint1
     return reinterpret_cast<const std::uint32_t&>(result);
 }
 
-template <int TileRows, int TileCols>
+template <int TileRows, int TileCols, int Stages>
 struct alignas(16) W8Shared {
-    __nv_bfloat16 activations[W8Stages][TileRows][W8Depth];
-    std::int8_t parameters[W8Stages][TileCols][W8WeightStride];
+    __nv_bfloat16 activations[Stages][TileRows][W8Depth];
+    std::int8_t parameters[Stages][TileCols][W8WeightStride];
 };
 
 template <int TileRows, int Threads>
@@ -64,12 +64,12 @@ __device__ void stage_w8a16_weights(std::int8_t (*shared)[W8WeightStride], const
     }
 }
 
-template <int TileRows, int TileCols, int MWarps, int NWarps, bool Grouped>
+template <int TileRows, int TileCols, int MWarps, int NWarps, bool Grouped, int Stages>
 __global__ void __launch_bounds__(MWarps * NWarps * 32)
     pipelined_w8a16_gemm(int rows, int columns, int width, int group_size, const __nv_bfloat16* __restrict__ input,
                          const std::int8_t* __restrict__ weights, const float* __restrict__ scales, void* output) {
     extern __shared__ __align__(16) unsigned char dynamic_shared[];
-    auto& shared = *reinterpret_cast<W8Shared<TileRows, TileCols>*>(dynamic_shared);
+    auto& shared = *reinterpret_cast<W8Shared<TileRows, TileCols, Stages>*>(dynamic_shared);
     constexpr int Threads = MWarps * NWarps * 32;
     constexpr int WarpRows = TileRows / MWarps, RowMmas = WarpRows / 16, ColMmas = (TileCols / NWarps) / 8;
     const int row_start = blockIdx.y * TileRows, col_start = blockIdx.x * TileCols;
@@ -103,7 +103,7 @@ __global__ void __launch_bounds__(MWarps * NWarps * 32)
             if constexpr (Grouped) totals[mi][ni].clear();
         }
 
-    for (int tile = 0; tile < W8Stages - 1; ++tile) {
+    for (int tile = 0; tile < Stages - 1; ++tile) {
         if (tile < tiles) {
             stage_w8a16_activations<TileRows, Threads>(shared.activations[tile], input, rows, width, row_start,
                                                        (start + tile) * W8Depth);
@@ -115,7 +115,7 @@ __global__ void __launch_bounds__(MWarps * NWarps * 32)
 
     const int sub = lane >> 3, sub_row = (sub & 1) * 8 + (lane & 7), sub_col = sub >> 1;
     for (int tile = 0; tile < tiles; ++tile) {
-        const int next = tile + W8Stages - 1, next_slot = next % W8Stages;
+        const int next = tile + Stages - 1, next_slot = next % Stages;
         if (next < tiles) {
             stage_w8a16_activations<TileRows, Threads>(shared.activations[next_slot], input, rows, width, row_start,
                                                        (start + next) * W8Depth);
@@ -123,9 +123,9 @@ __global__ void __launch_bounds__(MWarps * NWarps * 32)
                                                    (start + next) * W8Depth);
         }
         ptx::cp_async_fence();
-        ptx::cp_async_wait<W8Stages - 1>();
+        ptx::cp_async_wait<Stages - 1>();
         __syncthreads();
-        const int slot = tile % W8Stages;
+        const int slot = tile % Stages;
 
 #pragma unroll
         for (int step = 0; step < 4; ++step) {
@@ -205,22 +205,28 @@ __global__ void __launch_bounds__(MWarps * NWarps * 32)
 #pragma unroll
     for (int ni = 0; ni < ColMmas; ++ni) {
         const int c0 = col_start + warp_n * (TileCols / NWarps) + ni * 8 + tid * 2;
-        if (c0 + 1 >= columns) continue;
+        if (c0 >= columns) continue;
+        const bool pair = c0 + 1 < columns;
         const float s0 = Grouped ? 1.F : scales[c0];
-        const float s1 = Grouped ? 1.F : scales[c0 + 1];
+        const float s1 = Grouped || !pair ? 1.F : scales[c0 + 1];
+        // With an odd column count, such as an output head over a tokenizer vocabulary, rows may start misaligned.
+        const auto store = [&](int row, float first, float second) {
+            const auto index = static_cast<std::int64_t>(row) * columns + c0;
+            if (pair && index % 2 == 0) {
+                *reinterpret_cast<__nv_bfloat162*>(destination + index) =
+                    __halves2bfloat162(__float2bfloat16(first * s0), __float2bfloat16(second * s1));
+            } else {
+                destination[index] = __float2bfloat16(first * s0);
+                if (pair) destination[index + 1] = __float2bfloat16(second * s1);
+            }
+        };
 #pragma unroll
         for (int mi = 0; mi < RowMmas; ++mi) {
             const auto& src = Grouped ? totals[mi][ni] : accumulators[mi][ni];
             const int r0 = row_start + warp_m * WarpRows + mi * 16 + group_lane;
             const int r1 = r0 + 8;
-            if (r0 < rows) {
-                *reinterpret_cast<__nv_bfloat162*>(destination + static_cast<std::int64_t>(r0) * columns + c0) =
-                    __halves2bfloat162(__float2bfloat16(src[0] * s0), __float2bfloat16(src[1] * s1));
-            }
-            if (r1 < rows) {
-                *reinterpret_cast<__nv_bfloat162*>(destination + static_cast<std::int64_t>(r1) * columns + c0) =
-                    __halves2bfloat162(__float2bfloat16(src[2] * s0), __float2bfloat16(src[3] * s1));
-            }
+            if (r0 < rows) store(r0, src[0], src[1]);
+            if (r1 < rows) store(r1, src[2], src[3]);
         }
     }
 }
@@ -471,6 +477,88 @@ __global__ void __launch_bounds__(BFLOAT_THREADS)
     }
 }
 
+constexpr int MixRows = 32, MixColumns = 64, MixDepth = 32, MixThreads = 128;
+
+template <int Rows, bool Gates = false>
+__device__ void stage_stream_mix(Bfloat (*shared)[MixDepth], const Bfloat* input, int rows, int width, int origin,
+                                 int depth) {
+#pragma unroll
+    for (int item = threadIdx.x; item < Rows * (MixDepth / 8); item += MixThreads) {
+        const int row = item / (MixDepth / 8), chunk = item % (MixDepth / 8);
+        const int at = origin + row;
+        // The checkpoint is stream-major; interleave gate rows in the tile without repacking the weights.
+        const int source_row = Gates ? at % 4 * (rows / 4) + at / 4 : at;
+        const bool valid = at < rows && depth + chunk * 8 < width;
+        const auto* source = valid ? input + static_cast<std::int64_t>(source_row) * width + depth + chunk * 8 : input;
+        ptx::cp_async_zfill_16<false>(&shared[row][(chunk ^ (row & 3)) * 8], source, valid);
+    }
+}
+
+__global__ void __launch_bounds__(MixThreads)
+    bfloat_stream_mix_tile(int rows, int columns, int width, const Bfloat* input, const Bfloat* weights,
+                           const Bfloat* streams, Bfloat* output) {
+    __shared__ __align__(16) Bfloat activations[2][MixRows][MixDepth], parameters[2][MixColumns][MixDepth];
+    const int row_start = blockIdx.y * MixRows, col_start = blockIdx.x * MixColumns;
+    const int hidden = columns / 4, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int warp_m = warp / 2 * 16, warp_n = warp % 2 * 32;
+    const int sub_row = lane & 15, sub_col = lane >> 4;
+    BfloatC acc[4];
+#pragma unroll
+    for (auto& frag : acc) frag.clear();
+
+    const auto stage = [&](int slot, int depth) {
+        stage_stream_mix<MixRows>(activations[slot], input, rows, width, row_start, depth);
+        stage_stream_mix<MixColumns, true>(parameters[slot], weights, columns, width, col_start, depth);
+    };
+    stage(0, 0);
+    ptx::cp_async_fence();
+    for (int depth = 0; depth < width; depth += MixDepth) {
+        const int slot = (depth / MixDepth) & 1;
+        if (depth + MixDepth < width) stage(slot ^ 1, depth + MixDepth);
+        ptx::cp_async_fence();
+        ptx::cp_async_wait<1>();
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < MixDepth / 16; ++k) {
+            BfloatA a;
+            const int a_row = warp_m + sub_row;
+            ptx::ldmatrix_x4<false>(a, &activations[slot][a_row][((k * 2 + sub_col) ^ (a_row & 3)) * 8]);
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                BfloatA b;
+                const int b_row = warp_n + n * 16 + sub_row;
+                ptx::ldmatrix_x4<false>(b, &parameters[slot][b_row][((k * 2 + sub_col) ^ (b_row & 3)) * 8]);
+                const BfloatB left{{b[0], b[2]}}, right{{b[1], b[3]}};
+                ptx::mma_bf16_m16n8k16(acc[n * 2], a, left, acc[n * 2]);
+                ptx::mma_bf16_m16n8k16(acc[n * 2 + 1], a, right, acc[n * 2 + 1]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Adjacent lanes own two gate pairs for one channel. Only the even lane writes the mixed result.
+#pragma unroll
+    for (int n = 0; n < 4; ++n) {
+        const int channel = (col_start + warp_n + n * 8 + (lane & 3) * 2) / 4;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int row = row_start + warp_m + (lane >> 2) + 8 * half;
+            const float a = acc[n][2 * half], b = acc[n][2 * half + 1];
+            const float c = __shfl_xor_sync(0xffffffffU, a, 1), d = __shfl_xor_sync(0xffffffffU, b, 1);
+            if ((lane & 1) || row >= rows || channel >= hidden) continue;
+            const float gates[]{a, b, c, d};
+            const auto* normed = streams + static_cast<std::int64_t>(row) * columns + channel;
+            float result = 0.F;
+#pragma unroll
+            for (int stream = 0; stream < 4; ++stream) {
+                const auto gate = __bfloat162float(__float2bfloat16(gates[stream]));
+                result = fmaf(1.F / (1.F + expf(-gate)), __bfloat162float(normed[stream * hidden]), result);
+            }
+            output[static_cast<std::int64_t>(row) * hidden + channel] = __float2bfloat16(result);
+        }
+    }
+}
+
 __global__ void sum_bfloat_partials(const float* partials, Bfloat* output, std::size_t elements, int slices) {
     const auto index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= elements) return;
@@ -503,14 +591,15 @@ __global__ void sum_float_partials(const float* workspace, float* output, std::s
 
 } // namespace
 
-template <int TileRows, int TileCols, int MWarps, int NWarps, bool Grouped>
+template <int TileRows, int TileCols, int MWarps, int NWarps, bool Grouped, int Stages = W8Stages>
 void run_w8a16(dim3 grid, cudaStream_t stream, int rows, int columns, int width, int group_size,
                const __nv_bfloat16* activations, const std::int8_t* parameters, const float* scales, void* target) {
-    constexpr int smem = static_cast<int>(sizeof(W8Shared<TileRows, TileCols>));
-    auto* kernel = pipelined_w8a16_gemm<TileRows, TileCols, MWarps, NWarps, Grouped>;
+    constexpr int smem = static_cast<int>(sizeof(W8Shared<TileRows, TileCols, Stages>));
+    auto* kernel = pipelined_w8a16_gemm<TileRows, TileCols, MWarps, NWarps, Grouped, Stages>;
     if constexpr (smem >= (48 << 10)) {
         const auto status =
-            allow_shared_memory<pipelined_w8a16_gemm<TileRows, TileCols, MWarps, NWarps, Grouped>>(smem, stream);
+            allow_shared_memory<pipelined_w8a16_gemm<TileRows, TileCols, MWarps, NWarps, Grouped, Stages>>(smem,
+                                                                                                           stream);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     }
     kernel<<<grid, static_cast<unsigned int>(MWarps * NWarps * 32), smem, stream>>>(
@@ -525,7 +614,8 @@ auto dense_gemm_slices(int rows, int columns, int width, int multiprocessors, bo
     if (tiles >= multiprocessors) return 1;
     const std::size_t workspace_budget = (bfloat && rows > 32 ? 8 : 2) * 1024 * 1024;
     const auto workspace_slices = static_cast<int>(workspace_budget / (rows * columns * sizeof(float)));
-    const int max_slices = (bfloat && rows > 16 && columns <= 512) ? 8 : 4;
+    // Small outputs over wide rows have few tiles, so depth slices supply the parallelism.
+    const int max_slices = bfloat && columns <= 512 && width >= 4096 ? 32 : bfloat && rows > 16 && columns <= 512 ? 8 : 4;
     return std::max(1,
                     std::min({max_slices, width / 256, (2 * multiprocessors + tiles - 1) / tiles, workspace_slices}));
 }
@@ -572,12 +662,30 @@ auto bfloat_gemm(int rows, int columns, int width, const void* input, const void
         throw std::runtime_error(std::string("CUDA: BF16 GEMM failed: ") + cudaGetErrorString(status));
 }
 
+auto bfloat_stream_mix_gemm(int rows, int columns, int width, const void* input, const void* weights,
+                            const void* streams, void* output, cudaStream_t stream) -> void {
+    const dim3 grid(static_cast<unsigned>(1 + (columns - 1) / MixColumns),
+                    static_cast<unsigned>(1 + (rows - 1) / MixRows));
+    bfloat_stream_mix_tile<<<grid, MixThreads, 0, stream>>>(
+        rows, columns, width, static_cast<const Bfloat*>(input), static_cast<const Bfloat*>(weights),
+        static_cast<const Bfloat*>(streams), static_cast<Bfloat*>(output));
+}
+
 auto w8a16_gemm(int rows, int columns, int width, int group_size, const void* input, const void* weights,
-                const float* scales, void* output, cudaStream_t stream, void* workspace, int slices) -> void {
+                const float* scales, void* output, cudaStream_t stream, void* workspace, int slices, int major)
+    -> void {
     const auto* activations = static_cast<const __nv_bfloat16*>(input);
     const auto* parameters = static_cast<const std::int8_t*>(weights);
     const bool grouped = group_size < width;
     const int active_slices = workspace ? std::max(1, slices) : 1;
+    // Two stages keep the wide tile below the shared memory limit for two resident blocks on SM8x.
+    if (major == 8 && !grouped && active_slices == 1 && rows >= 256 && columns >= 2048 && width >= 2048) {
+        const dim3 grid(1 + (columns - 1) / 128, 1 + (rows - 1) / 64);
+        run_w8a16<64, 128, 1, 4, false, 2>(grid, stream, rows, columns, width, group_size, activations, parameters,
+                                           scales, output);
+        check(cudaGetLastError());
+        return;
+    }
     const bool wide = active_slices == 1 && columns >= 4096;
     const bool small_m = rows <= 16;
     const int tile_rows = small_m ? 16 : 64;

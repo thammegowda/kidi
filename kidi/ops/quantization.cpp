@@ -26,18 +26,19 @@ auto pack_storage(tensor::DType dtype) -> cpu::Rows::Storage {
     throw Failure({ErrorCode::INVALID_ARGUMENT, "packed weights require F16, BF16 or F32 input"});
 }
 
-auto weight_value(const std::byte* source, tensor::DType dtype, std::size_t index) -> float {
-    if (dtype == tensor::DType::F32) return reinterpret_cast<const float*>(source)[index];
-    const auto raw = reinterpret_cast<const std::uint16_t*>(source)[index];
-    return dtype == tensor::DType::BF16 ? std::bit_cast<float>(static_cast<std::uint32_t>(raw) << 16)
-                                        : checkpoint::ggml::detail::fp16_to_fp32(raw);
-}
-
 auto decode_e4m3(std::uint8_t byte) -> float {
     const int exponent = (byte >> 3) & 15, mantissa = byte & 7;
     if (exponent == 15 && mantissa == 7) return std::numeric_limits<float>::quiet_NaN();
     const auto value = exponent ? std::ldexp(1.F + mantissa / 8.F, exponent - 7) : mantissa / 512.F;
     return byte & 128 ? -value : value;
+}
+
+auto weight_value(const std::byte* source, tensor::DType dtype, std::size_t index) -> float {
+    if (dtype == tensor::DType::F32) return reinterpret_cast<const float*>(source)[index];
+    if (dtype == tensor::DType::E4M3) return decode_e4m3(std::to_integer<std::uint8_t>(source[index]));
+    const auto raw = reinterpret_cast<const std::uint16_t*>(source)[index];
+    return dtype == tensor::DType::BF16 ? std::bit_cast<float>(static_cast<std::uint32_t>(raw) << 16)
+                                        : checkpoint::ggml::detail::fp16_to_fp32(raw);
 }
 
 auto e4m3_code(float value) -> std::uint8_t {
@@ -279,7 +280,7 @@ auto nvfp4_global_scale(const tensor::Tensor& weight) -> Result<float> {
         if (!weight.defined() || weight.dimensions() != 2 || !weight.is_contiguous() || !weight.is_host_accessible() ||
             !weight.numel())
             throw Failure({ErrorCode::INVALID_ARGUMENT, "NVFP4 global scale requires a host matrix"});
-        (void)pack_storage(weight.dtype());
+        if (weight.dtype() != tensor::DType::E4M3) (void)pack_storage(weight.dtype());
         const auto source = require(std::as_const(weight).host_bytes());
         const auto rows = weight.size(0), width = weight.size(1);
         std::vector<float> maxima(rows, 0.F);
@@ -304,7 +305,7 @@ auto pack_nvfp4(const tensor::Tensor& weight, std::optional<float> global_scale)
         if (!weight.defined() || weight.dimensions() != 2 || !weight.is_contiguous() || !weight.is_host_accessible() ||
             !weight.size(0) || !weight.size(1) || weight.size(1) % 16)
             throw Failure({ErrorCode::INVALID_ARGUMENT, "NVFP4 requires a host matrix with width divisible by 16"});
-        (void)pack_storage(weight.dtype());
+        if (weight.dtype() != tensor::DType::E4M3) (void)pack_storage(weight.dtype());
         const auto global = global_scale ? *global_scale : require(nvfp4_global_scale(weight));
         if (!std::isfinite(global) || global <= 0.F)
             throw Failure({ErrorCode::INVALID_ARGUMENT, "NVFP4 global scale must be finite and positive"});

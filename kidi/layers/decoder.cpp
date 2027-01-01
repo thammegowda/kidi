@@ -46,6 +46,9 @@ auto RmsNormImpl::weight() const -> const Tensor& {
 auto RmsNormImpl::forward(ops::Context& context, const Tensor& input) const -> Tensor {
     return context.rms_norm(input, weight(), epsilon_);
 }
+auto RmsNormImpl::forward_sigmoid_gate(ops::Context& context, const Tensor& input, const Tensor& gate) const -> Tensor {
+    return context.rms_norm_sigmoid_gate(input, weight(), gate, epsilon_);
+}
 auto RmsNormImpl::prologue() const -> ops::ProjectionPrologue {
     return {.kind = ops::ProjectionPrologue::Kind::RMS_NORM, .scale = &weight(), .epsilon = epsilon_};
 }

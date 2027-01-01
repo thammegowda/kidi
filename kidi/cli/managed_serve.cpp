@@ -4,6 +4,7 @@
 
 #include "kidi/checkpoint/config.h"
 #include "kidi/checkpoint/hub.h"
+#include "kidi/checkpoint/packages.h"
 #include "kidi/core/files.h"
 #include "kidi/log/log.h"
 #include "kidi/agent/chat/transport.h"
@@ -191,7 +192,9 @@ auto list_available_models() -> std::vector<agent::ModelChoice> {
                     continue;
                 }
                 const auto id = "@" + owner_name + "/" + repo_name;
-                if (seen.insert(id).second) models.push_back({.id = id, .group = family.empty() ? "cached" : family, .cached = true});
+                if (seen.insert(id).second)
+                    models.push_back({.id = id, .group = family.empty() ? "cached" : family, .cached = true,
+                                      .reasoning_efforts = checkpoint::package_reasoning_efforts(family)});
             }
         }
     }
@@ -200,10 +203,12 @@ auto list_available_models() -> std::vector<agent::ModelChoice> {
         for (const auto& example : group.examples) {
             if (const auto found = std::ranges::find(models, example, &agent::ModelChoice::id); found != models.end()) {
                 found->group = group.type;
+                found->reasoning_efforts = checkpoint::package_reasoning_efforts(group.type);
                 continue;
             }
             seen.insert(example);
-            models.push_back({example, group.type, static_cast<bool>(hub.resolve(example))});
+            models.push_back({.id = example, .group = group.type, .cached = static_cast<bool>(hub.resolve(example)),
+                              .reasoning_efforts = checkpoint::package_reasoning_efforts(group.type)});
         }
     }
     return models;

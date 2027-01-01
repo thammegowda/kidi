@@ -169,6 +169,29 @@ TEST(AgentProvider, SendsReasoningEffortExceptForSummaries) {
     EXPECT_EQ(requests[2]["reasoning_effort"], "none");
 }
 
+TEST(AgentProvider, SummariesUseTheModelsNativeOffSpelling) {
+    std::vector<Json> requests;
+    auto provider = completion_provider({.model = "qwen4", .reasoning_effort = "low"},
+                                        [&](const ChatClientOptions&, std::string payload, std::stop_token,
+                                            std::string_view route) -> Result<std::string> {
+                                            requests.push_back(Json::parse(payload));
+                                            if (route == "/chat/context")
+                                                return std::string(R"({"prompt_tokens":1,"context_tokens":4096})");
+                                            return response({{"role", "assistant"}, {"content", "ok"}}).dump();
+                                        });
+    ASSERT_TRUE(provider);
+    ASSERT_TRUE((*provider)({}, {}, {}));
+    ASSERT_TRUE(provider->context({}, {}, {}));
+    ASSERT_TRUE(provider->summary_context({}, {}));
+    ASSERT_TRUE(provider->summarize({}, 200, {}));
+    ASSERT_EQ(requests.size(), 4);
+    EXPECT_EQ(requests[0]["reasoning_effort"], "low");
+    EXPECT_EQ(requests[1]["reasoning_effort"], "low");
+    EXPECT_EQ(requests[2]["reasoning_effort"], "off");
+    EXPECT_EQ(requests[3]["reasoning_effort"], "off");
+    EXPECT_EQ(requests[3]["chat_template_kwargs"]["enable_thinking"], false);
+}
+
 class ChatClientTest : public testing::Test {
 protected:
     httplib::Server server_;

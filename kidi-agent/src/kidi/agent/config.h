@@ -52,7 +52,7 @@ struct AgentConfig {
         float temperature = 0, top_p = 1;
         std::size_t top_k = 0;
     } sampling;
-    // Sent as the request's reasoning_effort when nonempty; summaries always use "none".
+    // Optional fallback for models without package-defined reasoning efforts.
     std::string reasoning_effort;
     SpeechConfig speech;
     std::vector<ModelProfile> models;

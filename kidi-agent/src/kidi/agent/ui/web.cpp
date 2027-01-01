@@ -741,6 +741,7 @@ private:
                                   {"kv_cache_precisions", choice.kv_cache_precisions},
                                   {"default_precision", choice.default_precision},
                                   {"default_kv_cache_precision", choice.default_kv_cache_precision},
+                                  {"reasoning_efforts", choice.reasoning_efforts},
                                   {"supports_mtp", choice.supports_mtp},
                                   {"supports_vision", choice.supports_vision}});
             }
@@ -767,9 +768,12 @@ private:
                            {"enabled", enabled},
                            {"default_enabled", server.default_enabled}});
         }
+        const auto effort =
+            effective_reasoning_effort(controller_.active, controller_.defaults, controller_.model_profiles);
         return JsonValue{
             {"active", settings_to_json(controller_.active)},
             {"defaults", settings_to_json(controller_.defaults)},
+            {"effective_reasoning_effort", effort},
             {"overrides", diff_settings(controller_.active, controller_.defaults)},
             {"system_prompt", controller_.active.system_prompt},
             {"default_system_prompt", controller_.defaults.system_prompt},
@@ -783,7 +787,7 @@ private:
             {"grants", std::move(grants)},
             {"formatted",
              format_settings(controller_.active, controller_.defaults,
-                             controller_.save_enabled ? controller_.settings_path : std::filesystem::path{})},
+                             controller_.save_enabled ? controller_.settings_path : std::filesystem::path{}, effort)},
         };
     }
 

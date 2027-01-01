@@ -14,6 +14,7 @@
 
 #include "kidi/checkpoint/config.h"
 #include "kidi/checkpoint/prepare.h"
+#include "kidi/checkpoint/packages.h"
 #include "kidi/checkpoint/weights.h"
 #include "tests/kidi/checkpoint/package_test.h"
 
@@ -266,6 +267,45 @@ TEST(PackageExamplesTest, ListsExampleIdsByTask) {
     const auto chat = kidi::checkpoint::package_examples("chat");
     EXPECT_FALSE(chat.empty());
     EXPECT_TRUE(std::ranges::all_of(chat, [](const auto& entry) { return entry.task == "chat"; }));
+}
+
+TEST_F(ConfigTest, ReasoningEffortsComeFromPackagesWithFirstAsDefault) {
+    using namespace kidi::checkpoint;
+    const std::vector<std::string> qwen{"low", "high", "xhigh", "off"};
+    const auto* spec = find_package_spec("qwen4_moe");
+    ASSERT_NE(spec, nullptr);
+    EXPECT_EQ(spec, find_package_spec("qwen4"));
+    EXPECT_EQ(spec->reasoning_efforts, qwen);
+    EXPECT_EQ(spec->default_reasoning_effort(), "low");
+    const auto* inkling_spec = find_package_spec("inkling2");
+    ASSERT_NE(inkling_spec, nullptr);
+    EXPECT_EQ(inkling_spec->default_reasoning_effort(), "high");
+    const auto* whisper_spec = find_package_spec("whisper");
+    ASSERT_NE(whisper_spec, nullptr);
+    EXPECT_TRUE(whisper_spec->default_reasoning_effort().empty());
+    EXPECT_EQ(package_reasoning_efforts("qwen4_moe"), qwen);
+    EXPECT_EQ(package_reasoning_efforts("qwen4"), qwen);
+    EXPECT_EQ(package_reasoning_efforts("@nvidia/Qwen4-35B-A3B-NVFP4"), qwen);
+    EXPECT_EQ(package_reasoning_efforts("/cache/Qwen4-35B-A3B-NVFP4/"), qwen);
+    EXPECT_TRUE(package_reasoning_efforts("@another/Qwen4-35B-A3B-NVFP4").empty());
+    EXPECT_EQ(normalize_reasoning_effort(qwen, {}), "low");
+    EXPECT_EQ(normalize_reasoning_effort(qwen, "none"), "off");
+    EXPECT_EQ(normalize_reasoning_effort(qwen, "off"), "off");
+    const auto inkling = package_reasoning_efforts("inkling2");
+    EXPECT_EQ(normalize_reasoning_effort(inkling, {}), "high");
+    EXPECT_EQ(normalize_reasoning_effort(inkling, "off"), "none");
+    EXPECT_EQ(normalize_reasoning_effort(inkling, "max"), "max");
+    const auto boolean = package_reasoning_efforts("gemma4_text");
+    EXPECT_EQ(boolean, (std::vector<std::string>{"off", "on"}));
+    EXPECT_EQ(package_reasoning_efforts("qwen3_5"), boolean);
+    EXPECT_TRUE(package_reasoning_efforts("whisper").empty());
+    EXPECT_TRUE(std::ranges::contains(package_reasoning_efforts(), "on"));
+
+    write_hub_files(true);
+    write(directory / "config.json", R"({"model_type":"gemma4_text","hidden_size":16})");
+    const auto loaded = load_config(directory);
+    ASSERT_TRUE(loaded) << loaded.error().message;
+    EXPECT_EQ((*loaded)["model"]["reasoning_efforts"].as<std::vector<std::string>>(), boolean);
 }
 
 } // namespace

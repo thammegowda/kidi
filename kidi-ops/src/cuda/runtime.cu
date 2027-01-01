@@ -6,6 +6,8 @@
 #include "cuda/projection.h"
 #include "cuda/dense_gemm.h"
 #include "cuda/int8_gemm.h"
+#include "cuda/delta_rule.h"
+#include "cuda/stream_ops.h"
 #include "cuda/vq_experts.h"
 
 #include <cuda_profiler_api.h>
@@ -121,6 +123,7 @@ int minimum_inputs(const Descriptor& descriptor) {
             return 6;
         case Op::LAYER_NORM:
         case Op::RMS_NORM_RESIDUAL:
+        case Op::RMS_NORM_SIGMOID_GATE:
         case Op::ROTARY:
         case Op::PACKED_LINEAR:
         case Op::ATTENTION:
@@ -135,9 +138,10 @@ int minimum_inputs(const Descriptor& descriptor) {
             return 5;
         case Op::RESIDUAL_MIX:
         case Op::DEQUANTIZE_EXPERTS:
-        case Op::ROUTE_EXPERTS:
         case Op::BLEND_PROLOGUE:
             return 2;
+        case Op::ROUTE_EXPERTS:
+            return 1;
         case Op::RELATIVE_ATTENTION:
             return 6;
         case Op::RESIDUAL_NORM:
@@ -214,16 +218,17 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
             break;
         }
         case Op::ROUTE_EXPERTS: {
-            const auto& bias = descriptor.inputs[1];
+            const bool softmax = count == 1;
             const auto top = descriptor.attributes[0];
             float scale;
             const auto scale_bits = static_cast<std::int32_t>(descriptor.attributes[1]);
             std::memcpy(&scale, &scale_bits, sizeof(scale));
-            fail(descriptor.attribute_count != 2 || count != 2 || input.rank != 2 ||
+            fail(descriptor.attribute_count != 2 || count > 2 || input.rank != 2 ||
                      (input.type != Type::F32 && input.type != Type::BF16) || input.shape[1] <= 0 ||
-                     input.shape[1] > 1024 || bias.type != Type::F32 ||
-                     bias.elements() != static_cast<std::size_t>(input.shape[1]) || top <= 0 ||
-                     top > input.shape[1] || !std::isfinite(scale),
+                     input.shape[1] > 1024 ||
+                     (!softmax && (descriptor.inputs[1].type != Type::F32 ||
+                                   descriptor.inputs[1].elements() != static_cast<std::size_t>(input.shape[1]))) ||
+                     top <= 0 || top > input.shape[1] || !std::isfinite(scale),
                  "expert routing");
             output.rank = 3;
             output.shape = {input.shape[0], top, 2};
@@ -261,16 +266,22 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
             const auto format = descriptor.attributes[3];
             const bool fp8 = format == 1, gated = descriptor.attributes[0] != 0;
             const auto group = descriptor.attributes[4], has_global = descriptor.attributes[5];
-            fail(descriptor.attribute_count != 7 || format < 0 || format > 2 || descriptor.attributes[0] < 0 ||
-                     descriptor.attributes[0] > 1 || has_global < 0 || has_global > 1 || count != 4 + has_global ||
-                     input.rank != (gated ? 2 : 3) || (input.type != Type::F32 && input.type != Type::BF16) ||
-                     values.rank != 3 || values.type != (fp8 ? Type::E4M3 : Type::U8) || values.shape[0] <= 0 ||
-                     values.shape[1] <= 0 || (gated && values.shape[1] % 2),
+            const bool scale_lut = format == 0 && has_global == 1 && count == 6;
+            const bool tiled = descriptor.attribute_count == 8 && descriptor.attributes[7] == 1;
+            fail((descriptor.attribute_count != 7 && !tiled) || format < 0 || format > 2 ||
+                     descriptor.attributes[0] < 0 || descriptor.attributes[0] > 1 || has_global < 0 || has_global > 1 ||
+                     (!scale_lut && count != 4 + has_global) || input.rank != (gated ? 2 : 3) ||
+                     (input.type != Type::F32 && input.type != Type::BF16) || values.rank != 3 ||
+                     values.type != (fp8 ? Type::E4M3 : Type::U8) || values.shape[0] <= 0 || values.shape[1] <= 0 ||
+                     (gated && values.shape[1] % 2),
                  "expert projection values");
             const auto width = input.shape[input.rank - 1];
+            fail(tiled && (!scale_lut || width % 64 || values.shape[1] % 64 || descriptor.attributes[6] != 4),
+                 "tiled NVFP4 expert projection");
             const bool byte_scale = scales.type == Type::U8 && format != 2;
             fail(group <= 0 || group % 16 || width % group || width % (fp8 ? 16 : 32) ||
-                     values.shape[2] != width / (fp8 ? 1 : 2) || scales.rank != 3 || scales.shape[0] != values.shape[0] || scales.shape[1] != values.shape[1] ||
+                     values.shape[2] != width / (fp8 ? 1 : 2) || scales.rank != 3 ||
+                     scales.shape[0] != values.shape[0] || scales.shape[1] != values.shape[1] ||
                      scales.shape[2] != width / group ||
                      (!byte_scale && scales.type != Type::E4M3 && scales.type != Type::F32 &&
                       scales.type != Type::F16 && scales.type != Type::BF16),
@@ -279,6 +290,12 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
                 fail(descriptor.inputs[3].type != Type::F32 ||
                          descriptor.inputs[3].elements() != static_cast<std::size_t>(values.shape[0]),
                      "expert projection global scales");
+            if (scale_lut) {
+                const auto& lookup = descriptor.inputs[4];
+                fail(lookup.type != Type::BF16 || lookup.rank != 2 || lookup.shape[0] != values.shape[0] ||
+                         lookup.shape[1] != 256 || group != 16 || (scales.type != Type::E4M3 && !byte_scale),
+                     "expert projection scale lookup");
+            }
             fail(routes.type != Type::F32 || routes.rank != 3 || routes.shape[0] != input.shape[0] ||
                      routes.shape[2] != 2 || routes.shape[1] <= 0 || routes.shape[1] > 32 ||
                      (!gated && routes.shape[1] != input.shape[1]),
@@ -383,21 +400,31 @@ void infer_fused(Descriptor& descriptor, Type requested_type) {
             const auto& weight = descriptor.inputs[1];
             const auto& state = descriptor.inputs[2];
             const auto channels = input.shape[input.rank - 1];
+            const bool table =
+                state.type == Type::U64 && state.rank == 1 && state.elements() * channels == input.elements();
             fail(count != 3 || input.rank < 2 || weight.rank != 2 || weight.shape[0] != channels ||
-                     weight.shape[1] < 2 || state.rank != 2 || state.type != Type::F32 ||
-                     state.shape[0] != weight.shape[1] - 1 || state.shape[1] != channels,
+                     weight.shape[1] < 2 ||
+                     (!table && (state.rank != 2 || state.type != Type::F32 || state.shape[0] != weight.shape[1] - 1 ||
+                                 state.shape[1] != channels)),
                  "causal convolution geometry");
             output.type = Type::F32;
             break;
         }
         case Op::GATED_DELTA_RULE: {
             const auto& state = descriptor.inputs[5];
-            const auto key_heads = descriptor.attribute_count == 1 ? descriptor.attributes[0] : 0;
-            const auto value_heads = state.shape[0], key_width = state.shape[1], value_width = state.shape[2];
+            fail(count != 6 || descriptor.attribute_count != 3 || input.rank < 2 || input.type != Type::F32,
+                 "gated delta rule operands");
+            const auto key_heads = descriptor.attributes[0], value_heads = descriptor.attributes[1],
+                       key_width = descriptor.attributes[2];
+            fail(key_heads <= 0 || value_heads <= 0 || value_heads % key_heads || key_width <= 0 || key_width > 256,
+                 "gated delta rule heads");
+            const auto values = input.shape[input.rank - 1] - 2 * key_heads * key_width;
+            const auto value_width = values / value_heads;
             const auto tokens = input.rank ? static_cast<std::int64_t>(input.elements() / input.shape[input.rank - 1]) : 0;
-            fail(count != 6 || input.rank < 2 || state.rank != 3 || state.type != Type::F32 || key_heads <= 0 ||
-                     value_heads % key_heads || key_width > 256 ||
-                     input.shape[input.rank - 1] != 2 * key_heads * key_width + value_heads * value_width ||
+            const bool table = state.type == Type::U64 && state.rank == 1 && state.shape[0] == tokens;
+            fail(values <= 0 || values % value_heads ||
+                     (!table && (state.rank != 3 || state.type != Type::F32 || state.shape[0] != value_heads ||
+                                 state.shape[1] != key_width || state.shape[2] != value_width)) ||
                      static_cast<std::int64_t>(descriptor.inputs[1].elements()) != tokens * value_heads ||
                      descriptor.inputs[2].elements() != descriptor.inputs[1].elements() ||
                      static_cast<std::int64_t>(descriptor.inputs[3].elements()) != value_heads ||
@@ -550,6 +577,26 @@ void validate_attention(const Descriptor& descriptor) {
     const std::int64_t heads = count >= 1 ? descriptor.attributes[0] : 0;
     const std::int64_t key_heads = count >= 2 ? descriptor.attributes[1] : heads;
     const std::int64_t offset = count >= 3 ? descriptor.attributes[2] : 0;
+    if (key.type == Type::U64) {
+        // Batched decode: one cache address per single-token query row and optional INT8 scale addresses.
+        const auto rows = query.shape[0];
+        if ((descriptor.input_count != 4 && descriptor.input_count != 6) || count < 7 || query.rank != 3 ||
+            query.shape[1] != 1 || heads <= 0 || key_heads <= 0 || heads % key_heads || query.shape[2] % heads ||
+            key.rank != 1 || key.shape[0] != rows || value.type != Type::U64 || value.rank != 1 ||
+            value.shape[0] != rows || offset != 0 || descriptor.attributes[3] <= 0 || descriptor.attributes[5] != 1 ||
+            descriptor.inputs[3].type != Type::I32 || descriptor.inputs[3].rank != 4 ||
+            static_cast<std::int64_t>(descriptor.inputs[3].elements()) != rows || descriptor.inputs[3].shape[0] != rows)
+            throw std::runtime_error("CUDA: invalid batched attention geometry");
+        if (descriptor.input_count == 6) {
+            const auto& key_scales = descriptor.inputs[4];
+            const auto& value_scales = descriptor.inputs[5];
+            if (key_scales.type != Type::U64 || value_scales.type != Type::U64 || key_scales.rank != 1 ||
+                value_scales.rank != 1 || key_scales.shape[0] != rows || value_scales.shape[0] != rows || count < 8 ||
+                descriptor.attributes[7] != 32 || (query.shape[2] / heads) % 32)
+                throw std::runtime_error("CUDA: invalid batched INT8 attention scales");
+        }
+        return;
+    }
     if (descriptor.input_count > 6 || descriptor.input_count == 5 || query.rank != 3 || key.rank != 3 ||
         value.rank != 3 || heads <= 0 ||
         key_heads <= 0 || heads % key_heads || query.shape[2] % heads ||
@@ -560,12 +607,14 @@ void validate_attention(const Descriptor& descriptor) {
     if (descriptor.input_count == 6) {
         const auto& key_scales = descriptor.inputs[4];
         const auto& value_scales = descriptor.inputs[5];
-        if (key.type != Type::I8 || value.type != Type::I8 || descriptor.inputs[3].type != Type::I32 ||
-            count < 7 || descriptor.attributes[5] != 1 || key_scales.type != Type::F32 ||
+        const auto mask = descriptor.inputs[3].type;
+        const bool valid_mask = mask == Type::F32 || mask == Type::BF16 || mask == Type::F16 ||
+                                (mask == Type::I32 && count >= 7 && descriptor.attributes[5] == 1);
+        if (key.type != Type::I8 || value.type != Type::I8 || !valid_mask || key_scales.type != Type::F32 ||
             value_scales.type != Type::F32 || key_scales.rank != 2 || value_scales.rank != 2 ||
-            key_scales.shape[0] < key.shape[1] || value_scales.shape[0] < key.shape[1] ||
-            key_scales.shape[1] <= 0 || key_scales.shape[1] != value_scales.shape[1] ||
-            key.shape[2] % key_scales.shape[1] || key.shape[2] / key_scales.shape[1] > 32)
+            key_scales.shape[0] < key.shape[1] || value_scales.shape[0] < key.shape[1] || key_scales.shape[1] <= 0 ||
+            key_scales.shape[1] != value_scales.shape[1] || key.shape[2] % key_scales.shape[1] ||
+            key.shape[2] / key_scales.shape[1] > 32)
             throw std::runtime_error("CUDA: invalid dynamic INT8 attention scales");
     } else if (key.type == Type::I8 || value.type == Type::I8) {
         throw std::runtime_error("CUDA: INT8 attention requires dynamic scales");
@@ -600,10 +649,18 @@ void infer(Descriptor& descriptor) {
                 if ((descriptor.operation == Op::BLOCK_SCALED_LINEAR || descriptor.operation == Op::EXPERT_LINEAR) &&
                     (index == 1 || index == 2))
                     break;
+                if (descriptor.operation == Op::NGRAM_LOOKUP && (index == 2 || index == 4)) break;
                 throw std::runtime_error("CUDA: E4M3 input requires expert dequantization");
+            case Type::I64:
+                if (descriptor.operation == Op::NGRAM_LOOKUP && index == 3) break;
+                throw std::runtime_error("CUDA: I64 input requires n-gram lookup");
             case Type::U64:
                 if ((descriptor.operation == Op::SHORT_CONVOLUTION && index == 1) ||
                     (descriptor.operation == Op::SCATTER_KV && index < 2) ||
+                    (descriptor.operation == Op::CAUSAL_CONVOLUTION && index == 2) ||
+                    (descriptor.operation == Op::GATED_DELTA_RULE && index == 5) ||
+                    (descriptor.operation == Op::NGRAM_LOOKUP && index == 1) ||
+                    (descriptor.operation == Op::ATTENTION && (index == 1 || index == 2 || index == 4 || index == 5)) ||
                     (descriptor.operation == Op::QUANTIZE_CACHE && (index == 2 || index == 3)) ||
                     (descriptor.operation == Op::RELATIVE_ATTENTION &&
                      (index == 1 || index == 2 || index == 7 || index == 8)))
@@ -646,11 +703,48 @@ void infer(Descriptor& descriptor) {
         case Op::RESIDUAL_NORM:
         case Op::SOFTMAX:
         case Op::LOG_SOFTMAX:
-        case Op::ROTARY:
         case Op::GELU_MULTIPLY:
         case Op::SILU_MULTIPLY:
-        case Op::SIGMOID_MULTIPLY:
         case Op::SNAKE:
+            break;
+        case Op::RMS_NORM_SIGMOID_GATE: {
+            const auto& scale = descriptor.inputs[1];
+            const auto& gate = descriptor.inputs[2];
+            if (descriptor.input_count != 3 || descriptor.attribute_count || input.rank < 1 ||
+                input.type != Type::F32 || input.shape[input.rank - 1] <= 0 || input.shape[input.rank - 1] > 256 ||
+                scale.type != Type::F32 || scale.rank != 1 || scale.shape[0] != input.shape[input.rank - 1] ||
+                gate.rank != input.rank || gate.shape != input.shape ||
+                (gate.type != Type::F32 && gate.type != Type::BF16) || !std::isfinite(descriptor.epsilon) ||
+                descriptor.epsilon <= 0.F)
+                throw std::runtime_error("CUDA: invalid sigmoid-gated RMS normalization");
+            output.type = gate.type;
+            break;
+        }
+        case Op::SIGMOID_MULTIPLY:
+            if (descriptor.attribute_count) {
+                const auto width = descriptor.attributes[0];
+                const auto& value = descriptor.inputs[1];
+                if (descriptor.attribute_count != 1 || descriptor.input_count != 2 || input.rank != 2 ||
+                    value.rank != 2 || value.type != input.type || value.shape != input.shape || width <= 0 ||
+                    width > input.shape[1])
+                    throw std::runtime_error("CUDA: invalid sigmoid multiply prefix");
+                output.shape[1] = width;
+            }
+            break;
+        case Op::ROTARY:
+            if (descriptor.attribute_count) {
+                const auto width = descriptor.attributes[0];
+                if (descriptor.attribute_count != 1 || descriptor.input_count != 3 || input.rank != 4 ||
+                    (input.type != Type::F32 && input.type != Type::BF16) || width <= 0 || width % 2 ||
+                    width > input.shape[3])
+                    throw std::runtime_error("CUDA: invalid partial rotary geometry");
+                for (int index = 1; index < 3; ++index) {
+                    const auto& angle = descriptor.inputs[index];
+                    if (angle.type != Type::F32 || angle.rank != 4 || angle.shape[0] != 1 ||
+                        angle.shape[1] != input.shape[1] || angle.shape[2] != 1 || angle.shape[3] != width / 2)
+                        throw std::runtime_error("CUDA: invalid partial rotary frequency table");
+                }
+            }
             break;
         case Op::ATTENTION:
             validate_attention(descriptor);
@@ -798,6 +892,13 @@ void infer(Descriptor& descriptor) {
             break;
         case Op::DIFFUSION_UPDATE:
             output.type = Type::I32;
+            break;
+        case Op::STREAM_NORM:
+        case Op::STREAM_MIX:
+        case Op::STREAM_ADD:
+        case Op::NGRAM_LOOKUP:
+        case Op::NGRAM_GATE:
+            infer_stream_operation(descriptor, requested_type);
             break;
         case Op::RESIDUAL_MIX:
         case Op::SHORT_CONVOLUTION:
@@ -1251,17 +1352,26 @@ struct Program::Impl {
                                        : 0;
         const auto width = convolution ? input.shape[2] * descriptor.attributes[0] : last_width;
         const bool bfloat = input.type == Type::BF16;
+        const bool prefill_split = bfloat && rows > 256 && rows <= 1024 && width >= 4096;
         if (!descriptor.reference_projection && (operation == Op::LINEAR || operation == Op::MATMUL) &&
             descriptor.input_count == 2 && (bfloat || input.type == Type::F32) &&
             descriptor.inputs[1].type == input.type && descriptor.output.type == input.type &&
             descriptor.inputs[1].rank == 2 && descriptor.attribute_count && descriptor.attributes[0] && width > 0 &&
-            width <= INT32_MAX && width % (bfloat ? 8 : 4) == 0 && rows <= 256) {
+            width <= INT32_MAX && width % (bfloat ? 8 : 4) == 0 && (rows <= 256 || prefill_split)) {
             const auto output_columns = descriptor.output.shape[descriptor.output.rank - 1];
-            if (output_columns > 0 && output_columns <= 4096 && output_columns % 8 == 0) {
+            // BF16 split-K stores scalar partials, including unaligned tails such as the 260-column down + inject.
+            if (output_columns > 0 && output_columns <= 4096 &&
+                (output_columns % 8 == 0 || (bfloat && output_columns > 64))) {
                 const auto& properties = dense_device(device);
                 if (properties.major >= 8) {
-                    dense_slices = dense_gemm_slices(static_cast<int>(rows), static_cast<int>(output_columns),
-                                                     static_cast<int>(width), properties.multiprocessors, bfloat);
+                    if (!prefill_split) {
+                        dense_slices = dense_gemm_slices(static_cast<int>(rows), static_cast<int>(output_columns),
+                                                         static_cast<int>(width), properties.multiprocessors, bfloat);
+                    } else if (properties.major == 8 && output_columns > 64 && output_columns <= 512 &&
+                               ((rows + 63) / 64) * ((output_columns + 63) / 64) <= properties.multiprocessors) {
+                        // A narrow BF16 prefill with one wave leaves headroom for a second depth slice.
+                        dense_slices = 2;
+                    }
                     if (dense_slices > 1) {
                         const auto bytes = descriptor.output.elements() * dense_slices * sizeof(float);
                         if (descriptor.projection_cache)
@@ -1374,6 +1484,13 @@ struct Program::Impl {
                 else
                     scratch.reset(allocate(bytes, device));
             }
+        } else if (operation == Op::GATED_DELTA_RULE) {
+            if (const auto bytes = delta_rule_workspace_bytes(descriptor)) {
+                if (descriptor.projection_cache)
+                    shared_workspace = descriptor.projection_cache->workspace(device, bytes);
+                else
+                    scratch.reset(allocate(bytes, device));
+            }
         } else if (operation == Op::DIFFUSION_UPDATE) {
             scratch.reset(allocate(input.elements() * sizeof(float), device));
         } else if (operation == Op::GREEDY_TOKEN && input.shape[input.rank - 1] > 4096) {
@@ -1382,23 +1499,28 @@ struct Program::Impl {
                 device));
         } else if (operation == Op::ATTENTION) {
             if ((descriptor.inputs[1].type != Type::F32 && descriptor.inputs[1].type != Type::BF16 &&
-                 descriptor.inputs[1].type != Type::I8) ||
+                 descriptor.inputs[1].type != Type::I8 && descriptor.inputs[1].type != Type::U64) ||
                 descriptor.inputs[2].type != descriptor.inputs[1].type)
                 throw std::runtime_error("CUDA: quantized KV attention not yet supported");
             const auto keys =
                 descriptor.attribute_count >= 4 ? descriptor.attributes[3] : descriptor.inputs[1].shape[1];
             const auto head_width = input.shape[2] / descriptor.attributes[0];
-            const bool int8_decode = descriptor.inputs[1].type == Type::I8 && input.shape[1] == 1 &&
-                                     head_width == 128 && descriptor.input_count == 6 &&
-                                     descriptor.inputs[4].type == Type::F32 && descriptor.inputs[5].type == Type::F32 &&
-                                     descriptor.inputs[1].shape[2] / descriptor.inputs[4].shape[1] == 32;
+            const bool table = descriptor.inputs[1].type == Type::U64;
+            const bool int8_decode =
+                (descriptor.inputs[1].type == Type::I8 || table) && input.shape[1] == 1 &&
+                (head_width == 128 || head_width == 256 || head_width == 512) && descriptor.input_count == 6 &&
+                (table ? descriptor.inputs[4].type == Type::U64 && descriptor.inputs[5].type == Type::U64
+                       : descriptor.inputs[4].type == Type::F32 && descriptor.inputs[5].type == Type::F32 &&
+                             descriptor.inputs[1].shape[2] / descriptor.inputs[4].shape[1] == 32);
             const auto partition = int8_decode ? INT8_ATTENTION_PARTITION_SIZE : DECODE_ATTENTION_PARTITION_SIZE;
-            const bool wide_decode = descriptor.inputs[1].type != Type::I8 &&
+            if (table && head_width != 128 && head_width != 256 && head_width != 512)
+                throw std::runtime_error("CUDA: batched attention requires 128, 256 or 512 channels per head");
+            const bool wide_decode = !table && descriptor.inputs[1].type != Type::I8 &&
                                      (descriptor.inputs[1].type == input.type ||
                                       (input.type == Type::F32 && descriptor.inputs[1].type == Type::BF16)) &&
                                      input.shape[1] == 1 && (head_width == 256 || head_width == 512);
             if (!descriptor.reference_attention && (input.type == Type::BF16 || input.type == Type::F32) &&
-                descriptor.output.type == input.type && (int8_decode || wide_decode))
+                descriptor.output.type == input.type && (int8_decode || wide_decode || table))
                 attention_partials.reset(allocate(input.shape[0] * descriptor.attributes[0] *
                                                       ((keys + partition - 1) / partition) * (head_width + 2) *
                                                       sizeof(float),
@@ -1472,7 +1594,7 @@ struct Program::Impl {
 Program::Program(Descriptor descriptor, int device) : impl_(std::make_unique<Impl>(descriptor, device)) {}
 Program::~Program() = default;
 const Tensor& Program::output() const { return impl_->descriptor.output; }
-void Program::run(const Tensor* inputs, int count, void* output) {
+void Program::run(const Tensor* inputs, int count, void* output, float* updated_streams) {
     DeviceScope scope(impl_->device);
     const auto& descriptor = impl_->descriptor;
     if (count != descriptor.input_count) throw std::runtime_error("CUDA: input count changed");
@@ -1502,14 +1624,18 @@ void Program::run(const Tensor* inputs, int count, void* output) {
     if (!launch.elements) return;
     if (!output) throw std::runtime_error("CUDA: null output pointer");
     const auto operation = descriptor.operation;
+    if ((operation == Op::STREAM_NORM && count == 4) != (updated_streams != nullptr))
+        throw std::runtime_error("CUDA: unexpected stream norm output count");
     const bool relocated =
         launch.output.binding ||
         std::any_of(launch.inputs, launch.inputs + count, [](const View& tensor) { return tensor.binding != nullptr; });
     if (relocated && operation != Op::SCATTER && operation != Op::SCATTER_KV &&
-        !(operation == Op::ATTENTION && descriptor.inputs[0].shape[1] == 1) &&
-        operation != Op::RELATIVE_ATTENTION && operation != Op::QUANTIZE_CACHE &&
-        operation != Op::SHORT_CONVOLUTION)
-        throw std::runtime_error("CUDA: relocated operands are only supported by scatter and single-query attention");
+        !(operation == Op::ATTENTION && descriptor.inputs[0].shape[1] == 1) && operation != Op::RELATIVE_ATTENTION &&
+        operation != Op::QUANTIZE_CACHE && operation != Op::SHORT_CONVOLUTION && operation != Op::CAUSAL_CONVOLUTION &&
+        operation != Op::GATED_DELTA_RULE && operation != Op::NGRAM_LOOKUP)
+        throw std::runtime_error(
+            "CUDA: relocated operands are only supported by cache, state and single-query "
+            "attention operations");
     if (operation == Op::CONV1D || operation == Op::SNAKE_CONV1D || operation == Op::SNAKE_QUANTIZED_LINEAR) {
         const bool convolution = operation != Op::SNAKE_QUANTIZED_LINEAR;
         const bool snake = operation != Op::CONV1D;
@@ -1571,8 +1697,8 @@ void Program::run(const Tensor* inputs, int count, void* output) {
             impl_->project(launch);
         }
     } else if (operation == Op::RMS_NORM || operation == Op::RMS_NORM_RESIDUAL || operation == Op::RMS_ROTARY ||
-               operation == Op::LAYER_NORM || operation == Op::RESIDUAL_NORM || operation == Op::SOFTMAX ||
-               operation == Op::LOG_SOFTMAX) {
+               operation == Op::RMS_NORM_SIGMOID_GATE || operation == Op::LAYER_NORM ||
+               operation == Op::RESIDUAL_NORM || operation == Op::SOFTMAX || operation == Op::LOG_SOFTMAX) {
         normalize(launch, operation, execution_stream);
     } else if (operation == Op::SCATTER && output == inputs[0].data) {
         const auto bytes = [](Type type) -> std::size_t {
@@ -1645,10 +1771,14 @@ void Program::run(const Tensor* inputs, int count, void* output) {
         diffusion_candidates(launch, execution_stream);
     } else if (operation == Op::DIFFUSION_UPDATE) {
         diffusion_update(launch, static_cast<float*>(impl_->scratch.get()), execution_stream);
+    } else if (operation == Op::GATED_DELTA_RULE) {
+        delta_rule(launch, impl_->shared_workspace ? impl_->shared_workspace.get() : impl_->scratch.get(),
+                   execution_stream);
+    } else if (is_stream_operation(operation)) {
+        stream_operation(launch, operation, execution_stream, updated_streams);
     } else if (operation == Op::RESIDUAL_MIX || operation == Op::SHORT_CONVOLUTION || operation == Op::L2_CLIP ||
-               operation == Op::CAUSAL_CONVOLUTION || operation == Op::GATED_DELTA_RULE ||
-               operation == Op::RELATIVE_ATTENTION || operation == Op::QUANTIZE_CACHE ||
-               operation == Op::DEQUANTIZE_EXPERTS ||
+               operation == Op::CAUSAL_CONVOLUTION || operation == Op::RELATIVE_ATTENTION ||
+               operation == Op::QUANTIZE_CACHE || operation == Op::DEQUANTIZE_EXPERTS ||
                operation == Op::BLOCK_SCALED_LINEAR || operation == Op::ROUTE_EXPERTS ||
                operation == Op::BLEND_PROLOGUE || operation == Op::BLEND_EPILOGUE) {
         fused_operation(launch, operation, execution_stream,

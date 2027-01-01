@@ -183,8 +183,8 @@ TEST_F(FusedMetalTest, GatedDeltaNetOperatorsMatchCpu) {
         const auto mixed_gpu = gpu.causal_convolution_silu(input_gpu, weight_gpu, history_gpu);
         expect_close(mixed_gpu, mixed, 1e-5F);
         expect_close(history_gpu, history, 0.F);
-        expect_close(gpu.gated_delta_rule(mixed_gpu, a_gpu, b_gpu, a_log_gpu, dt_bias_gpu, recurrent_gpu, KEY_HEADS),
-                     cpu.gated_delta_rule(mixed, a, b, a_log, dt_bias, recurrent, KEY_HEADS), 1e-4F);
+        expect_close(gpu.gated_delta_rule(mixed_gpu, a_gpu, b_gpu, a_log_gpu, dt_bias_gpu, recurrent_gpu, KEY_HEADS, KEY_WIDTH),
+                     cpu.gated_delta_rule(mixed, a, b, a_log, dt_bias, recurrent, KEY_HEADS, KEY_WIDTH), 1e-4F);
         expect_close(recurrent_gpu, recurrent, 1e-4F);
     }
 }

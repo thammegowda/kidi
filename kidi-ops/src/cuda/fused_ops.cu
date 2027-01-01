@@ -161,6 +161,16 @@ __device__ void chunk_dot(const uint4& chunk, const float2* x, float* partial) {
     if (FORMAT == 0) partial[0] *= 16384.F, partial[1] *= 16384.F;
 }
 
+// Packed NVFP4 tile: [64-row tile][32-value depth tile][row][16 bytes].
+__device__ auto nvfp4_tile_offset(int row, int column, int width) -> std::size_t {
+    return (static_cast<std::size_t>(row / 64) * width + column) * 32 + (row % 64) * 16;
+}
+
+// Scale tiles use the 64-value pipeline depth: four E4M3 bytes per output row.
+__device__ auto nvfp4_scale_tile_offset(int row, int column, int width) -> std::size_t {
+    return (static_cast<std::size_t>(row / 64) * width + (column & ~63) + row % 64) * 4 + (column % 64) / 16;
+}
+
 // Decode GEMV over block-scaled weights. Each warp computes ROWS consecutive outputs of one token (for gated
 // weights, ROWS interleaved gate/up row pairs read in place), so every activation chunk is loaded and converted once
 // and reused for all rows. Each lane loads 16 weight bytes per row at a time (32 FP4/INT4 or 16 FP8 values) and
@@ -231,15 +241,21 @@ __device__ void block_scaled_warp_gemv(const Launch& plan, std::int64_t first_ou
         const int offset = row * width + column;
         uint4 weights[LINES];
 #pragma unroll
-        for (int line = 0; line < LINES; ++line)
-            weights[line] = __ldg(
-                reinterpret_cast<const uint4*>(expert_values + ((offset + line * width) >> BYTES_PER_VALUE_SHIFT)));
+        for (int line = 0; line < LINES; ++line) {
+            auto chunk = static_cast<std::size_t>((offset + line * width) >> BYTES_PER_VALUE_SHIFT);
+            if constexpr (ROUTED && FORMAT == 0)
+                if (plan.attribute_count == 8) chunk = nvfp4_tile_offset(row + line, column, width);
+            weights[line] = __ldg(reinterpret_cast<const uint4*>(expert_values + chunk));
+        }
         float scales[LINES][2];
 #pragma unroll
         for (int line = 0; line < LINES; ++line) {
             const int index = offset + line * width;
             if constexpr (SCALE == 0) {
-                const auto pair = __ldg(reinterpret_cast<const unsigned short*>(expert_scales + (index >> 4)));
+                auto scale_offset = static_cast<std::size_t>(index >> 4);
+                if constexpr (ROUTED && FORMAT == 0)
+                    if (plan.attribute_count == 8) scale_offset = nvfp4_scale_tile_offset(row + line, column, width);
+                const auto pair = __ldg(reinterpret_cast<const unsigned short*>(expert_scales + scale_offset));
                 const auto raw = __nv_cvt_fp8x2_to_halfraw2(pair, __NV_E4M3);
                 const auto decoded = __half22float2(*reinterpret_cast<const __half2*>(&raw));
                 scales[line][0] = decoded.x * global, scales[line][1] = decoded.y * global;
@@ -332,11 +348,13 @@ __global__ void __launch_bounds__(GEMV_WARPS * 32, 6) block_scaled_block_gemv(co
 }
 
 // One warp per token: sigmoid scores, biased top-k selection, then weights normalized over the selected scores.
+// Without a bias input, experts are ranked by logit and weighted by softmax over the selected logits.
 __global__ void route_experts(const __grid_constant__ Launch plan) {
     const auto token = static_cast<std::int64_t>(blockIdx.x);
     const int lane = threadIdx.x;
     const auto experts = plan.inputs[0].shape[1], top = plan.attributes[0];
-    if (experts <= 128 && top <= 32) {
+    const bool softmax = plan.count == 1;
+    if (experts <= 128 && top <= 32 && !softmax) {
         float s[4], b[4];
         const auto* bias = static_cast<const float*>(address(plan.inputs[1]));
 #pragma unroll
@@ -395,11 +413,12 @@ __global__ void route_experts(const __grid_constant__ Launch plan) {
     }
     __shared__ float scores[1024], biased[1024];
     for (auto expert = lane; expert < experts; expert += 32) {
-        scores[expert] = 1.F / (1.F + expf(-read(plan.inputs[0], token * experts + expert)));
-        biased[expert] = scores[expert] + read(plan.inputs[1], expert);
+        const auto logit = read(plan.inputs[0], token * experts + expert);
+        scores[expert] = softmax ? logit : 1.F / (1.F + expf(-logit));
+        biased[expert] = softmax ? logit : scores[expert] + read(plan.inputs[1], expert);
     }
     __syncwarp();
-    float total = 0;
+    float total = 0, largest = 0;
     for (std::int64_t slot = 0; slot < top; ++slot) {
         float best = -INFINITY;
         int index = static_cast<int>(experts);
@@ -412,8 +431,10 @@ __global__ void route_experts(const __grid_constant__ Launch plan) {
         }
         if (lane == 0) {
             write(plan.output, (token * top + slot) * 2, static_cast<float>(index));
-            write(plan.output, (token * top + slot) * 2 + 1, scores[index]);
-            total += scores[index];
+            if (slot == 0) largest = scores[index];
+            const auto score = softmax ? expf(scores[index] - largest) : scores[index];
+            write(plan.output, (token * top + slot) * 2 + 1, score);
+            total += score;
             biased[index] = -INFINITY;
         }
         __syncwarp();
@@ -744,9 +765,9 @@ constexpr int MARLIN_K = 64;
 constexpr int MARLIN_STAGES = 3;
 constexpr int MARLIN_THREADS = 128;
 
-template <int FORMAT, int M_TILE, int N_TILE>
+template <int FORMAT, int M_TILE, int N_TILE, bool TILED = false>
 struct MarlinMoeShared {
-    static constexpr int B_STRIDE = FORMAT == 0 ? 48 : 80;
+    static constexpr int B_STRIDE = TILED ? 32 : FORMAT == 0 ? 48 : 80;
     __align__(16) __nv_bfloat16 a[MARLIN_STAGES][M_TILE][MARLIN_K];
     __align__(16) unsigned char b[MARLIN_STAGES][N_TILE][B_STRIDE];
     __align__(16) unsigned s[MARLIN_STAGES][N_TILE];
@@ -807,22 +828,28 @@ __global__ void sort_routes_blocks(const __grid_constant__ Launch plan, int* act
     }
 }
 
-template <int FORMAT, int M_TILE, int N_TILE>
-__device__ __forceinline__ void marlin_issue_stage(MarlinMoeShared<FORMAT, M_TILE, N_TILE>& shared, int stage,
+template <int FORMAT, int M_TILE, int N_TILE, bool TILED>
+__device__ __forceinline__ void marlin_issue_stage(MarlinMoeShared<FORMAT, M_TILE, N_TILE, TILED>& shared, int stage,
                                                    const __nv_bfloat16* input, const unsigned char* values,
-                                                   const unsigned char* scales, std::int64_t row0, int width,
-                                                   int shift, int k0, bool scales_aligned4) {
+                                                   const unsigned char* scales, std::int64_t row0, int width, int shift,
+                                                   int k0, bool scales_aligned4) {
     const int t = static_cast<int>(threadIdx.x);
 #pragma unroll
     for (int item = t; item < M_TILE * 8; item += MARLIN_THREADS) {
         const int r = item >> 3;
         const int c = item & 7;
         const int src_row = shared.source[r];
-        const void* src_ptr =
-            src_row >= 0 ? input + static_cast<std::int64_t>(src_row) * width + k0 + c * 8 : nullptr;
+        const void* src_ptr = src_row >= 0 ? input + static_cast<std::int64_t>(src_row) * width + k0 + c * 8 : nullptr;
         ptx::cp_async_zfill_16<false>(&shared.a[stage][r][(c ^ (r & 7)) * 8], src_ptr, src_row >= 0);
     }
-    if constexpr (FORMAT == 0) {
+    if constexpr (TILED) {
+#pragma unroll
+        for (int item = t; item < N_TILE * 2; item += MARLIN_THREADS) {
+            const int r = item % N_TILE, h = item / N_TILE;
+            const auto* src = values + nvfp4_tile_offset(static_cast<int>(row0) + r, k0 + h * 32, width);
+            ptx::cp_async_zfill_16<true>(reinterpret_cast<unsigned char*>(&shared.b[stage]) + item * 16, src, true);
+        }
+    } else if constexpr (FORMAT == 0) {
 #pragma unroll
         for (int item = t; item < N_TILE * 2; item += MARLIN_THREADS) {
             const int r = item >> 1;
@@ -841,13 +868,15 @@ __device__ __forceinline__ void marlin_issue_stage(MarlinMoeShared<FORMAT, M_TIL
     }
     if (t < N_TILE) {
         const auto* src_s = scales + (row0 + t) * (width >> shift) + (k0 >> shift);
-        if constexpr (FORMAT == 0) {
+        if constexpr (TILED) {
+            ptx::cp_async_4(&shared.s[stage][t],
+                            scales + nvfp4_scale_tile_offset(static_cast<int>(row0) + t, k0, width));
+        } else if constexpr (FORMAT == 0) {
             if (scales_aligned4) {
                 ptx::cp_async_4(&shared.s[stage][t], src_s);
             } else {
                 shared.s[stage][t] = static_cast<unsigned>(src_s[0]) | (static_cast<unsigned>(src_s[1]) << 8) |
-                                     (static_cast<unsigned>(src_s[2]) << 16) |
-                                     (static_cast<unsigned>(src_s[3]) << 24);
+                                     (static_cast<unsigned>(src_s[2]) << 16) | (static_cast<unsigned>(src_s[3]) << 24);
             }
         } else {
             unsigned packed = static_cast<unsigned>(src_s[0]);
@@ -862,11 +891,12 @@ __device__ __forceinline__ void marlin_issue_stage(MarlinMoeShared<FORMAT, M_TIL
     }
 }
 
-template <bool GATED, int FORMAT, int M_TILE, int N_TILE>
+template <bool GATED, int FORMAT, int M_TILE, int N_TILE, bool SCALE_LUT, bool TILED>
 __device__ __forceinline__ void marlin_block_scaled_tile(const Launch& plan,
-                                                         MarlinMoeShared<FORMAT, M_TILE, N_TILE>& shared,
+                                                         MarlinMoeShared<FORMAT, M_TILE, N_TILE, TILED>& shared,
                                                          const unsigned char* values, const unsigned char* scales,
-                                                         float global, std::int64_t row0, int count, float* partial) {
+                                                         float global, std::int64_t row0, int count, float* partial,
+                                                         const __nv_bfloat16* scale_lut) {
     constexpr int M_TILES = M_TILE / 16;
     constexpr int WARPS = MARLIN_THREADS / 32;
     constexpr int N_WARP_TILES = (N_TILE / WARPS) / 8;
@@ -923,12 +953,24 @@ __device__ __forceinline__ void marlin_block_scaled_tile(const Launch& plan,
                 const int b_row = n_base + n_tile * 8 + group;
                 ptx::Fragment<unsigned, 2> b_frag;
                 if constexpr (FORMAT == 0) {
-                    const uint2 raw = *reinterpret_cast<const uint2*>(&shared.b[stage][b_row][kk * 8]);
+                    const auto* packed = TILED ? reinterpret_cast<const unsigned char*>(&shared.b[stage]) +
+                                                     ((kk / 2) * N_TILE + b_row) * 16 + (kk % 2) * 8
+                                               : &shared.b[stage][b_row][kk * 8];
+                    const uint2 raw = *reinterpret_cast<const uint2*>(packed);
                     const unsigned byte_lo = (raw.x >> (8 * tid4)) & 0xFFU;
                     const unsigned byte_hi = (raw.y >> (8 * tid4)) & 0xFFU;
                     const unsigned s_byte = (shared.s[stage][b_row] >> (8 * kk)) & 0xFFU;
-                    const auto s_half = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(s_byte), __NV_E4M3);
-                    const float s_scaled = __half2float(*reinterpret_cast<const __half*>(&s_half)) * global;
+                    const auto s_bf162 = [&] {
+                        if constexpr (SCALE_LUT) {
+                            const auto factor = scale_lut[s_byte];
+                            return __halves2bfloat162(factor, factor);
+                        } else {
+                            const auto half =
+                                __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(s_byte), __NV_E4M3);
+                            const float scaled = __half2float(*reinterpret_cast<const __half*>(&half)) * global;
+                            return __float2bfloat162_rn(scaled);
+                        }
+                    }();
 
                     const unsigned p0 = (byte_lo & 0x0FU) | ((byte_lo & 0xF0U) << 12);
                     const unsigned p1 = (byte_hi & 0x0FU) | ((byte_hi & 0xF0U) << 12);
@@ -936,7 +978,6 @@ __device__ __forceinline__ void marlin_block_scaled_tile(const Launch& plan,
                     const unsigned h1 = ((p1 & 0x00080008U) << 12) | ((p1 & 0x00070007U) << 6);
                     constexpr unsigned bf16_bias_126 = 0x7E807E80U;
                     const __nv_bfloat162 bias_reg = *reinterpret_cast<const __nv_bfloat162*>(&bf16_bias_126);
-                    const __nv_bfloat162 s_bf162 = __float2bfloat162_rn(s_scaled);
                     const __nv_bfloat162 bf0 =
                         __hmul2(__hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h0), bias_reg), s_bf162);
                     const __nv_bfloat162 bf1 =
@@ -1016,15 +1057,12 @@ __device__ __forceinline__ void marlin_block_scaled_tile(const Launch& plan,
     }
 }
 
-// Grid (weight-row tiles, active M_TILE blocks): each block processes one active expert tile directly from
-// compact shared memory via cp.async + register dequantization + mma.sync.m16n8k16.
-template <bool GATED, int FORMAT, int M_TILE, int N_TILE>
-__global__ void __launch_bounds__(MARLIN_THREADS)
-    marlin_expert_tile_gemm(const __grid_constant__ Launch plan, const int* active_blocks, const MoeBlock* blocks_in,
-                            const int* routes_by_expert, float* partial) {
-    const int tile_idx = static_cast<int>(blockIdx.y);
-    if (tile_idx >= *active_blocks) return;
-    __shared__ MarlinMoeShared<FORMAT, M_TILE, N_TILE> shared;
+template <bool GATED, int FORMAT, int M_TILE, int N_TILE, bool SCALE_LUT, bool TILED>
+__device__ __forceinline__ void marlin_expert_tile(const Launch& plan, const MoeBlock* blocks_in,
+                                                   const int* routes_by_expert, float* partial, int tile_idx,
+                                                   int column_tile,
+                                                   MarlinMoeShared<FORMAT, M_TILE, N_TILE, TILED>& shared,
+                                                   __nv_bfloat16* scale_lut) {
     const MoeBlock blk = blocks_in[tile_idx];
     const int expert = blk.expert_and_count >> 8;
     const int count = blk.expert_and_count & 0xFF;
@@ -1042,6 +1080,11 @@ __global__ void __launch_bounds__(MARLIN_THREADS)
         static_cast<const unsigned char*>(address(plan.inputs[2])) + (expert_elements >> plan.attributes[6]);
     const float global = plan.attributes[5] ? read(plan.inputs[3], expert) : 1.F;
 
+    if constexpr (SCALE_LUT) {
+        const auto* source = static_cast<const __nv_bfloat16*>(address(plan.inputs[4])) + expert * 256;
+        if (threadIdx.x < 256 * sizeof(__nv_bfloat16) / sizeof(uint4))
+            reinterpret_cast<uint4*>(scale_lut)[threadIdx.x] = reinterpret_cast<const uint4*>(source)[threadIdx.x];
+    }
     if (threadIdx.x < M_TILE) {
         const int route = static_cast<int>(threadIdx.x) < count ? routes_by_expert[start + threadIdx.x] : -1;
         shared.source[threadIdx.x] = route < 0 ? -1 : GATED ? route / slots : route;
@@ -1049,9 +1092,29 @@ __global__ void __launch_bounds__(MARLIN_THREADS)
         shared.routing[threadIdx.x] = GATED && route >= 0 ? route_data[route * 2 + 1] : 1.F;
     }
     __syncthreads();
-    marlin_block_scaled_tile<GATED, FORMAT, M_TILE, N_TILE>(
-        plan, shared, values, scales, global, static_cast<std::int64_t>(blockIdx.x) * N_TILE, count,
-        GATED ? nullptr : partial);
+    marlin_block_scaled_tile<GATED, FORMAT, M_TILE, N_TILE, SCALE_LUT, TILED>(
+        plan, shared, values, scales, global, static_cast<std::int64_t>(column_tile) * N_TILE, count,
+        GATED ? nullptr : partial, scale_lut);
+}
+
+// The packed prefill path lets one block consume several active tiles; short decode uses one CTA per tile.
+template <bool GATED, int FORMAT, int M_TILE, int N_TILE, bool SCALE_LUT = false, bool TILED = false>
+__global__ void __launch_bounds__(MARLIN_THREADS)
+    marlin_expert_tile_gemm(const __grid_constant__ Launch plan, const int* active_blocks, const MoeBlock* blocks_in,
+                            const int* routes_by_expert, float* partial) {
+    __shared__ MarlinMoeShared<FORMAT, M_TILE, N_TILE, TILED> shared;
+    __shared__ __align__(16) __nv_bfloat16 scale_lut[SCALE_LUT ? 256 : 1];
+    if constexpr (TILED && GATED && M_TILE == MARLIN_M_LARGE) {
+        const int columns = plan.inputs[1].shape[1] / N_TILE, total = *active_blocks * columns;
+        for (int tile = blockIdx.x; tile < total; tile += gridDim.x) {
+            marlin_expert_tile<GATED, FORMAT, M_TILE, N_TILE, SCALE_LUT, TILED>(
+                plan, blocks_in, routes_by_expert, partial, tile / columns, tile % columns, shared, scale_lut);
+            __syncthreads();
+        }
+    } else if (blockIdx.y < *active_blocks) {
+        marlin_expert_tile<GATED, FORMAT, M_TILE, N_TILE, SCALE_LUT, TILED>(plan, blocks_in, routes_by_expert, partial,
+                                                                            blockIdx.y, blockIdx.x, shared, scale_lut);
+    }
 }
 
 // Sums [tokens, slots, rows] partial projections over slots, in slot order.
@@ -2687,16 +2750,22 @@ __global__ void __launch_bounds__(BLEND_THREADS) blend_epilogue(const __grid_con
 }
 
 /// Depthwise causal convolution with SiLU over input [..., tokens, channels] and weight [channels, kernel]; rows
-/// before token 0 come from the F32 `state` [kernel - 1, channels], oldest first.
+/// before token 0 come from the F32 `state` [kernel - 1, channels], oldest first. A U64 [tokens] `state` holds one
+/// such address per token instead: every token then continues its own request.
 __global__ void causal_convolution(const __grid_constant__ Launch plan) {
     const std::size_t index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= plan.elements) return;
-    const auto channels = plan.inputs[2].shape[1], kernel = plan.inputs[1].shape[1], history = kernel - 1;
+    const auto channels = plan.inputs[1].shape[0], kernel = plan.inputs[1].shape[1], history = kernel - 1;
     const auto token = static_cast<std::int64_t>(index / channels), channel = static_cast<std::int64_t>(index % channels);
-    const auto* state = static_cast<const float*>(address(plan.inputs[2]));
+    const auto* state = request_base<float>(plan.inputs[2], token);
+    const bool batched = plan.inputs[2].type == static_cast<int>(Type::U64);
     float sum = 0;
     for (std::int64_t tap = 0; tap < kernel; ++tap) {
-        const auto source = token - history + tap;
+        if (batched && tap == history) {
+            sum += read(plan.inputs[1], channel * kernel + tap) * read(plan.inputs[0], index);
+            break;
+        }
+        const auto source = batched ? tap - history : token - history + tap;
         const float value = source < 0 ? state[(history + source) * channels + channel]
                                        : read(plan.inputs[0], source * channels + channel);
         sum += read(plan.inputs[1], channel * kernel + tap) * value;
@@ -2704,82 +2773,53 @@ __global__ void causal_convolution(const __grid_constant__ Launch plan) {
     write(plan.output, index, sum / (1.F + expf(-sum)));
 }
 
-/// Keeps the last kernel - 1 convolution inputs in `state`; runs after causal_convolution has read it.
-__global__ void causal_convolution_state(const __grid_constant__ Launch plan) {
-    const auto channels = plan.inputs[2].shape[1], history = plan.inputs[2].shape[0];
-    const auto channel = static_cast<std::int64_t>(blockIdx.x * blockDim.x + threadIdx.x);
+// Four adjacent prefill tokens share the same weights and a rolling window of four inputs.
+constexpr int CONV_TOKEN_TILE = 4;
+__global__ void causal_convolution_bfloat4(const __grid_constant__ Launch plan, std::int64_t rows) {
+    const auto channels = plan.inputs[1].shape[0];
+    const auto channel = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (channel >= channels) return;
-    const auto tokens = static_cast<std::int64_t>(plan.elements) / channels;
-    auto* state = static_cast<float*>(address(plan.inputs[2]));
-    // Ascending rows only read later rows, which are still unmodified.
-    for (std::int64_t row = 0; row < history; ++row) {
-        const auto source = tokens - history + row;
-        state[row * channels + channel] = source < 0 ? state[(history + source) * channels + channel]
-                                                     : read(plan.inputs[0], source * channels + channel);
+    const auto first = static_cast<std::int64_t>(blockIdx.y) * CONV_TOKEN_TILE;
+    const auto* input = static_cast<const __nv_bfloat16*>(address(plan.inputs[0])) + channel;
+    const auto* state = static_cast<const float*>(address(plan.inputs[2])) + channel;
+    auto* output = static_cast<float*>(address(plan.output)) + channel;
+    const auto w = static_cast<const float4*>(address(plan.inputs[1]))[channel];
+    const auto read_row = [&](std::int64_t row) {
+        return row < 0 ? state[(row + 3) * channels] : __bfloat162float(input[row * channels]);
+    };
+    float x0 = read_row(first - 3), x1 = read_row(first - 2), x2 = read_row(first - 1);
+#pragma unroll
+    for (int i = 0; i < CONV_TOKEN_TILE; ++i) {
+        const auto row = first + i;
+        if (row >= rows) break;
+        const float x3 = __bfloat162float(input[row * channels]);
+        float sum = fmaf(w.x, x0, 0.F);
+        sum = fmaf(w.y, x1, sum);
+        sum = fmaf(w.z, x2, sum);
+        sum = fmaf(w.w, x3, sum);
+        output[row * channels] = sum / (1.F + expf(-sum));
+        x0 = x1;
+        x1 = x2;
+        x2 = x3;
     }
 }
 
-/// Gated DeltaNet recurrence (see cpu::gated_delta_rule). Each warp owns 32 value columns of one value head and
-/// keeps their state columns in registers across tokens; columns update independently.
-template <int MAX_KEY_WIDTH>
-__global__ void __launch_bounds__(32) gated_delta_rule(const __grid_constant__ Launch plan) {
-    __shared__ float query[MAX_KEY_WIDTH], key[MAX_KEY_WIDTH];
-    const auto& state_view = plan.inputs[5];
-    const auto value_heads = state_view.shape[0], key_width = state_view.shape[1], value_width = state_view.shape[2];
-    const auto key_heads = plan.attributes[0];
-    const auto head = static_cast<std::int64_t>(blockIdx.x);
-    const auto lane = static_cast<std::int64_t>(threadIdx.x);
-    const auto column = static_cast<std::int64_t>(blockIdx.y) * 32 + lane;
-    const bool active = column < value_width;
-    const auto key_dim = key_heads * key_width, stride = 2 * key_dim + value_heads * value_width;
-    const auto key_offset = head / (value_heads / key_heads) * key_width;
-    const auto tokens = plan.output.shape[1];
-    auto* state = static_cast<float*>(address(state_view)) + head * key_width * value_width;
-    float s[MAX_KEY_WIDTH];
-#pragma unroll
-    for (int i = 0; i < MAX_KEY_WIDTH; ++i) s[i] = active && i < key_width ? state[i * value_width + column] : 0.F;
-    const float rate = expf(read(plan.inputs[3], head)), bias = read(plan.inputs[4], head);
-    const float query_scale = rsqrtf(static_cast<float>(key_width));
-    for (std::int64_t token = 0; token < tokens; ++token) {
-        const auto row = token * stride;
-        float query_sum = 0, key_sum = 0;
-        for (auto i = lane; i < key_width; i += 32) {
-            const float q = read(plan.inputs[0], row + key_offset + i);
-            const float k = read(plan.inputs[0], row + key_dim + key_offset + i);
-            query[i] = q;
-            key[i] = k;
-            query_sum += q * q;
-            key_sum += k * k;
-        }
-        query_sum = warp_sum(query_sum);
-        key_sum = warp_sum(key_sum);
-        __syncwarp();
-        const float query_norm = query_scale * rsqrtf(query_sum + 1e-6F), key_norm = rsqrtf(key_sum + 1e-6F);
-        const float x = read(plan.inputs[1], token * value_heads + head) + bias;
-        const float decay = expf(-rate * (x > 20.F ? x : log1pf(expf(x))));
-        const float beta = 1.F / (1.F + expf(-read(plan.inputs[2], token * value_heads + head)));
-        if (active) {
-            float delta = 0;
-#pragma unroll
-            for (int i = 0; i < MAX_KEY_WIDTH; ++i)
-                if (i < key_width) delta += s[i] * key[i];
-            delta = (read(plan.inputs[0], row + 2 * key_dim + head * value_width + column) - decay * delta * key_norm) *
-                    beta * key_norm;
-            float out = 0;
-#pragma unroll
-            for (int i = 0; i < MAX_KEY_WIDTH; ++i)
-                if (i < key_width) {
-                    s[i] = s[i] * decay + key[i] * delta;
-                    out += s[i] * query[i];
-                }
-            write(plan.output, (token * value_heads + head) * value_width + column, out * query_norm);
-        }
-        __syncwarp();
+/// Keeps the last kernel - 1 convolution inputs in `state`; runs after causal_convolution has read it.
+__global__ void causal_convolution_state(const __grid_constant__ Launch plan) {
+    const auto channels = plan.inputs[1].shape[0], history = plan.inputs[1].shape[1] - 1;
+    const auto index = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto rows = static_cast<std::int64_t>(plan.elements) / channels;
+    const bool batched = plan.inputs[2].type == static_cast<int>(Type::U64);
+    if (index >= (batched ? rows : 1) * channels) return;
+    const auto request = index / channels, channel = index % channels, tokens = batched ? 1 : rows;
+    auto* state = request_base<float>(plan.inputs[2], request);
+    // Ascending rows only read later rows, which are still unmodified.
+    for (std::int64_t row = 0; row < history; ++row) {
+        const auto source = tokens - history + row;
+        state[row * channels + channel] = source < 0
+                                              ? state[(history + source) * channels + channel]
+                                              : read(plan.inputs[0], (request + source) * channels + channel);
     }
-    if (active)
-#pragma unroll
-        for (int i = 0; i < MAX_KEY_WIDTH; ++i)
-            if (i < key_width) state[i * value_width + column] = s[i];
 }
 
 } // namespace kernel
@@ -2885,23 +2925,45 @@ struct DenseTiles {
 
 template <bool GATED, int FORMAT>
 struct MarlinExpertTiles {
+    template <int M, int N>
+    static auto tile(dim3 grid, cudaStream_t stream, const Launch& plan, const int* active_blocks,
+                     const kernel::MoeBlock* blocks_in, const int* routes, float* partial) -> void {
+        if constexpr (FORMAT == 0) {
+            if (plan.attribute_count == 8) {
+                if constexpr (GATED && M == kernel::MARLIN_M_LARGE)
+                    grid = dim3(3 * dense_device(current_device()).multiprocessors);
+                kernel::marlin_expert_tile_gemm<GATED, FORMAT, M, N, true, true>
+                    <<<grid, kernel::MARLIN_THREADS, 0, stream>>>(plan, active_blocks, blocks_in, routes, partial);
+                return;
+            }
+        }
+        if constexpr (FORMAT == 0) {
+            if (plan.count == 6 && aligned(plan.inputs[4])) {
+                kernel::marlin_expert_tile_gemm<GATED, FORMAT, M, N, true>
+                    <<<grid, kernel::MARLIN_THREADS, 0, stream>>>(plan, active_blocks, blocks_in, routes, partial);
+                return;
+            }
+        }
+        kernel::marlin_expert_tile_gemm<GATED, FORMAT, M, N>
+            <<<grid, kernel::MARLIN_THREADS, 0, stream>>>(plan, active_blocks, blocks_in, routes, partial);
+    }
     static auto launch(dim3 grid, cudaStream_t stream, const Launch& plan, int m_tile, int n_tile,
-                       const int* active_blocks, const kernel::MoeBlock* blocks_in, const int* routes,
-                       float* partial) -> void {
+                       const int* active_blocks, const kernel::MoeBlock* blocks_in, const int* routes, float* partial)
+        -> void {
         if (n_tile == kernel::MARLIN_N_LARGE) {
             if (m_tile == kernel::MARLIN_M_LARGE)
-                kernel::marlin_expert_tile_gemm<GATED, FORMAT, kernel::MARLIN_M_LARGE, kernel::MARLIN_N_LARGE>
-                    <<<grid, kernel::MARLIN_THREADS, 0, stream>>>(plan, active_blocks, blocks_in, routes, partial);
+                tile<kernel::MARLIN_M_LARGE, kernel::MARLIN_N_LARGE>(grid, stream, plan, active_blocks, blocks_in,
+                                                                     routes, partial);
             else
-                kernel::marlin_expert_tile_gemm<GATED, FORMAT, kernel::MARLIN_M_SMALL, kernel::MARLIN_N_LARGE>
-                    <<<grid, kernel::MARLIN_THREADS, 0, stream>>>(plan, active_blocks, blocks_in, routes, partial);
+                tile<kernel::MARLIN_M_SMALL, kernel::MARLIN_N_LARGE>(grid, stream, plan, active_blocks, blocks_in,
+                                                                     routes, partial);
         } else {
             if (m_tile == kernel::MARLIN_M_LARGE)
-                kernel::marlin_expert_tile_gemm<GATED, FORMAT, kernel::MARLIN_M_LARGE, kernel::MARLIN_N_SMALL>
-                    <<<grid, kernel::MARLIN_THREADS, 0, stream>>>(plan, active_blocks, blocks_in, routes, partial);
+                tile<kernel::MARLIN_M_LARGE, kernel::MARLIN_N_SMALL>(grid, stream, plan, active_blocks, blocks_in,
+                                                                     routes, partial);
             else
-                kernel::marlin_expert_tile_gemm<GATED, FORMAT, kernel::MARLIN_M_SMALL, kernel::MARLIN_N_SMALL>
-                    <<<grid, kernel::MARLIN_THREADS, 0, stream>>>(plan, active_blocks, blocks_in, routes, partial);
+                tile<kernel::MARLIN_M_SMALL, kernel::MARLIN_N_SMALL>(grid, stream, plan, active_blocks, blocks_in,
+                                                                     routes, partial);
         }
     }
 };
@@ -2945,6 +3007,8 @@ auto expert_workspace_bytes(std::int64_t tokens, std::int64_t slots, std::int64_
 }
 
 auto expert_linear(const Launch& plan, void* workspace, cudaStream_t stream) -> void {
+    if (plan.attribute_count == 8 && (!aligned(plan.inputs[2]) || !aligned(plan.inputs[4])))
+        throw std::runtime_error("CUDA: tiled NVFP4 scale buffers must be 16-byte aligned");
     const auto format = workspace ? tile_format(plan) : -1;
     if (format < 0) {
         if (!chunked_gemv(plan))
@@ -3291,22 +3355,20 @@ auto fused_operation(const Launch& plan, Op operation, cudaStream_t stream, void
         case Op::SILU_GATE:
             kernel::softcapped_silu_gate<<<blocks(plan.elements, 256), 256, 0, stream>>>(plan);
             break;
-        case Op::CAUSAL_CONVOLUTION:
-            kernel::causal_convolution<<<blocks(plan.elements, 256), 256, 0, stream>>>(plan);
-            kernel::causal_convolution_state<<<blocks(plan.inputs[2].shape[1], 256), 256, 0, stream>>>(plan);
-            break;
-        case Op::GATED_DELTA_RULE: {
-            const auto key_width = plan.inputs[5].shape[1];
-            const dim3 grid(static_cast<unsigned>(plan.inputs[5].shape[0]),
-                            static_cast<unsigned>((plan.inputs[5].shape[2] + 31) / 32));
-            if (key_width <= 32)
-                kernel::gated_delta_rule<32><<<grid, 32, 0, stream>>>(plan);
-            else if (key_width <= 64)
-                kernel::gated_delta_rule<64><<<grid, 32, 0, stream>>>(plan);
-            else if (key_width <= 128)
-                kernel::gated_delta_rule<128><<<grid, 32, 0, stream>>>(plan);
-            else
-                kernel::gated_delta_rule<256><<<grid, 32, 0, stream>>>(plan);
+        case Op::CAUSAL_CONVOLUTION: {
+            const auto channels = plan.inputs[1].shape[0];
+            const auto rows = static_cast<std::int64_t>(plan.elements) / channels;
+            const bool batched = is_table(plan.inputs[2]);
+            if (!batched && rows >= 16 && rows <= 65535 * kernel::CONV_TOKEN_TILE && channels >= 2048 &&
+                plan.inputs[0].type == static_cast<int>(Type::BF16) &&
+                plan.inputs[1].type == static_cast<int>(Type::F32) && plan.inputs[1].shape[1] == 4 &&
+                aligned(plan.inputs[1]) && dense_device(current_device()).major == 8) {
+                const dim3 grid(blocks(channels, 256), blocks(rows, kernel::CONV_TOKEN_TILE));
+                kernel::causal_convolution_bfloat4<<<grid, 256, 0, stream>>>(plan, rows);
+            } else {
+                kernel::causal_convolution<<<blocks(plan.elements, 256), 256, 0, stream>>>(plan);
+            }
+            kernel::causal_convolution_state<<<blocks(batched ? plan.elements : channels, 256), 256, 0, stream>>>(plan);
             break;
         }
         case Op::BLEND_PROLOGUE:

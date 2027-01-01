@@ -50,6 +50,7 @@ Every model directory (local or `<hub_cache>/<owner>/<repo>/`) stores `config.js
 |---|---|---|---|---|
 | `TEXT_GENERATION` | `gemma4` (HF `gemma4` or `gemma4_text`) | `Gemma4Impl` (+ optional `Gemma4VisionImpl`, `Gemma4AssistantImpl`) | `config.json`, `model.safetensors`, `tokenizer.json`, optional `lm_head.hnsw` | `kv_proj`, `gate_up_proj` (`q_proj` separate for QAT scales & shared KV) |
 | `TEXT_GENERATION` | `qwen3_5` (HF `qwen3_5` or `qwen3_5_text`) | `Qwen3_5Impl` (CPU, CUDA, Metal; hybrid Gated DeltaNet + gated full attention, M-RoPE) + optional `Qwen3_5VisionImpl` (images) | `config.json`, `model.safetensors` or `model.safetensors.index.json` + shards, `tokenizer.json`, `tokenizer_config.json` | `in_proj` (GDN qkv/z/b/a), `qkv_proj`, `gate_up_proj` |
+| `TEXT_GENERATION` | `qwen4_moe` (HF `qwen4_moe` or `qwen4_moe_text`) | `Qwen4Impl` (CUDA; extends `Qwen3_5Impl` with hyper-connected residual streams, routed NVFP4 experts, indexed full attention and n-gram embeddings) + optional `Qwen3_5VisionImpl` | `config.json`, `model.safetensors.index.json` + shards, `tokenizer-compat/tokenizer.json`, `tokenizer_config.json` | `in_proj` (GDN qkv/z/b/a), `qkv_proj`, `shared_expert.gate_up_proj` |
 | *(Backbone LLM)* | `qwen3` | `Qwen3Impl` | Embedded under `llm_config` or standalone `config.json` + `model.safetensors` | `qkv_proj`, `gate_up_proj` |
 | `TRANSLATION` | `rtg_transformer_nmt` | `TransformerImpl` | `config.json`, `model.safetensors`, `tokenizer.src.json`, `tokenizer.tgt.json` | `qkv` (self-attn), `source` (`kv` cross-attn) |
 | `SPEECH_RECOGNITION` | `whisper` | `WhisperImpl` | `config.json`, `model.safetensors` (or GGML `.bin`), `tokenizer.json`, `preprocessor_config.json`, `generation_config.json` | `qkv_proj` (self-attn), `kv_proj` (cross-attn) |
@@ -77,6 +78,43 @@ checkpoint has a vision encoder but no native audio encoder. Image soft tokens u
 (`mrope_positions`/`mrope_tables`); a request's `image_tokens` (default 280) caps the resized image at
 `image_tokens * 32 * 32` pixels, a tighter bound than Transformers' 16.7M-pixel default. The 65,536-pixel minimum
 is a target, but the token cap takes priority when the budget is small or rounding prevents satisfying both.
+On CUDA, Qwen3.5 and Qwen4 apply partial RoPE in one pass that rotates the head prefix and preserves the tail.
+
+Qwen4 runs NVIDIA's `@nvidia/Qwen4-35B-A3B-NVFP4` checkpoint on CUDA; other devices and unquantized experts are
+rejected. Routed experts always use their 4-bit checkpoint weights (E2M1 values, E4M3 scales for groups of 16 and one
+FP32 factor per expert) with unquantized activations. `checkpoint` precision keeps the remaining projections in BF16;
+`q8` packs the larger ones to INT8. The n-gram table uses the routed experts' NVFP4 format regardless of dense
+precision. Kidi converts the FP8 checkpoint shards in bounded chunks at load, storing an E4M3 scale per 16 E2M1
+values (about 10.7 GiB total). GPU lookup dequantizes only the chosen rows into the activation dtype. Explicit
+contexts above 524,288 store the same packed table in CPU memory and stage the gathered rows; decode then runs
+eagerly. CUDA `auto` KV uses dynamic INT8 for `checkpoint` and `q8` (group-32 F32 scales); explicit `-k bf16`
+preserves BF16 KV, and `-q bf16` defaults to BF16 KV. The token indexer's separate auxiliary keys remain BF16.
+To reserve a 512K INT8 KV cache for one request, use
+`--context-size 524288 --cache-tokens 524288 --max-active 1` with `serve` or `generate`. The INT8 reservation was
+verified on an RTX A6000 with `-q checkpoint` and a short prompt, not a full 512K prefill.
+For `kidi agent`, `--context-size 524288` sets the managed server budget. Full attention sees every token up to
+`indexer_budget` (2048); beyond it, each full-attention layer selects token groups on the host, which costs one GPU
+synchronization per layer and step. The tokenizer is read
+from `tokenizer-compat/` because the root tokenizer is a tiktoken model. The checkpoint's MTP module is ignored.
+Qwen4 serving uses 1,024-token CUDA prefill chunks by default instead of Qwen3.5's 512. The larger step reuses
+routed expert weights across more tokens at the cost of more temporary GPU memory.
+On SM8x CUDA devices, large per-channel W8A16 prefill projections use a two-stage pipeline to fit more blocks
+in shared memory. The checkpoint weights, BF16 activations and short decode kernels are unchanged.
+Narrow BF16 down-and-inject projections can split the depth across two CUDA blocks when the prefill grid would
+otherwise occupy at most one wave of blocks. The partials are summed in FP32 before the BF16 output is written.
+Qwen4 fuses each block's hyper-connection down and inject weights at load. The SiLU and residual-add kernels
+consume the corresponding columns of the combined projection without copying them out.
+In BF16 prefill, the hyper-connection up projection applies sigmoid and mixes the normalized streams in its
+CUDA GEMM epilogue, without storing the full gate tensor. Short decode steps keep the vector projection path.
+One CUDA kernel applies the pending FP32 residual update and produces RMS-normalized rows, both inside a block and at
+the next block's entrance. The n-gram layer materializes the update before changing the streams. Gated DeltaNet fuses
+the output cast, RMS normalization, and sigmoid gate for CUDA head widths up to 256, keeping the same rounding.
+Grouped gate/up and down projections look up BF16 scale factors prepared per expert at load. This replaces repeated
+FP8 scale conversions without expanding the packed NVFP4 weights or changing the single-row kernels.
+Aligned routed expert weights and scales are tiled at load without keeping a second copy. Large gate/up prefill steps
+reuse a fixed grid of CUDA blocks across the active expert tiles; decode keeps its short-step launch strategy.
+On SM8x, long BF16 Gated DeltaNet prefill steps reuse a four-token convolution window in registers before writing FP32
+outputs. The recurrence and convolution history are unchanged.
 
 ### Quantized export
 
@@ -394,8 +432,13 @@ To remove a model, delete `kidi/model/<name>/`, its tests in `tests/kidi/model/<
    host transfer, a transpose, or a step that is not captured (`--log-graph-captures` on CUDA).
 4. **Test** against reference logits: prefill, decode, rewind, and one exported format.
 
+Chat packages can register `reasoning_efforts`: the first label is the default, and the agent and inference server use
+the same list. `off`/`on` models map those labels to `enable_thinking`; models with a native `none` or `off` accept
+the other spelling as an alias.
+
 Two rules keep this true, checked by the `ModelBoundaries` test: shared code never includes a model's folder, and one
-model never includes another's. Code that two models need moves to `kidi/layers` or `kidi/model`.
+model never includes another's unless an explicit precursor dependency is listed in `cmake/check_models.cmake`.
+Qwen4 may include Qwen3.5 to share code; other shared code belongs in `kidi/layers` or `kidi/model`.
 
 Two models are not fully self-contained. `Transcriber` and `kidi/audio/whisper.*` implement Whisper's features and
 decoding loop, and the web UI and agent speech settings name OmniVoice.

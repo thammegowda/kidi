@@ -5,6 +5,7 @@
 #include "kidi/agent/ui/terminal.h"
 #include "kidi/agent/transcript.h"
 #include "kidi/agent/tools/workspace.h"
+#include "kidi/checkpoint/packages.h"
 #if defined(KIDI_AGENT_WEB)
 #include "kidi/agent/ui/web.h"
 #endif
@@ -63,11 +64,13 @@ auto configure_parser(cli::ArgumentParser& parser, bool managed) -> void {
         .dest("max_tokens")
         .default_value<std::size_t>(16384)
         .help("token limit for one model reply, including reasoning and tool arguments");
+    const auto efforts = checkpoint::package_reasoning_efforts();
+    std::vector<std::string_view> effort_choices(efforts.begin(), efforts.end());
     parser.add_argument("--reasoning-effort")
         .dest("reasoning_effort")
         .default_value(std::string{})
-        .choices({"none", "minimal", "low", "medium", "high", "xhigh"})
-        .help("thinking effort for model replies (default: the agent config's reasoning_effort)");
+        .choices(effort_choices)
+        .help("thinking effort for model replies (default: first label in packages.jsonl)");
     parser.add_argument("--temperature")
         .default_value<double>(-1)
         .help("sampling temperature; 0 is greedy (default: the agent config's sampling.temperature)");
@@ -170,12 +173,13 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
     const auto base_url = arguments.contains("base_url") ? arguments.get<std::string>("base_url") : std::string{};
     const auto build_chat = [&](const AgentSettings& s) -> chat::ChatClientOptions {
         chat::ChatClientOptions opts{
-            .model = managed ? s.runtime.model : (s.runtime.model.empty() ? std::string("kidi-local") : s.runtime.model),
+            .model =
+                managed ? s.runtime.model : (s.runtime.model.empty() ? std::string("kidi-local") : s.runtime.model),
             .max_tokens = s.max_tokens,
             .temperature = s.temperature,
             .top_p = config->sampling.top_p,
             .top_k = config->sampling.top_k,
-            .reasoning_effort = s.reasoning_effort,
+            .reasoning_effort = effective_reasoning_effort(s, defaults, config->models),
             .timeout = std::chrono::milliseconds(timeout_ms),
         };
         if (!base_url.empty()) opts.base_url = base_url;
@@ -261,6 +265,7 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                 .kv_cache_precisions = profile.kv_cache_precisions,
                 .default_precision = profile.default_precision,
                 .default_kv_cache_precision = profile.default_kv_cache_precision,
+                .reasoning_efforts = model_reasoning_efforts(profile.id, config_models),
                 .supports_mtp = profile.supports_mtp,
                 .supports_vision = profile.supports_vision,
             };
@@ -316,6 +321,7 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
             .defaults = defaults,
             .persisted = persisted,
             .active = active,
+            .model_profiles = config->models,
         };
         for (const auto& [name, server] : config->mcp_servers) {
             std::string target;
@@ -655,7 +661,8 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                                    TerminalTone::WARNING);
             };
             if (line == "/settings") {
-                terminal.write(format_settings(active, defaults, save_enabled ? settings_path : std::filesystem::path{}),
+                terminal.write(format_settings(active, defaults, save_enabled ? settings_path : std::filesystem::path{},
+                                               effective_reasoning_effort(active, defaults, config->models)),
                                TerminalTone::CONTEXT);
                 continue;
             }

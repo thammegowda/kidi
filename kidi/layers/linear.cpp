@@ -253,6 +253,14 @@ auto LinearImpl::forward(ops::Context& context, const Tensor& input, const ops::
     return context.linear(input, weight_, bias(), transpose_);
 }
 
+auto LinearImpl::forward_stream_mix(ops::Context& context, const Tensor& input, const Tensor& normed,
+                                    std::int64_t streams) const -> Tensor {
+    if (!transpose_ || has_bias_ || packed_bits_ || qstate_ || !block_weights_.empty())
+        throw ops::Failure({ErrorCode::UNSUPPORTED, "stream mixing requires a transposed dense linear without bias"});
+    if (!weight_.defined()) throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "linear state has not been initialized"});
+    return context.stream_project_mix(input, weight_, normed, streams);
+}
+
 auto LinearImpl::select(ops::Context& context, const Tensor& query, ops::TokenOutput output) const -> Tensor {
     if (!hnsw_) return context.greedy_token(forward(context, query), output);
     check_hnsw_binding();

@@ -1014,20 +1014,19 @@ TEST(AgentWebService, SettingsPermissionsToolsJobsAndSessionsRpc) {
         .defaults = defaults,
         .persisted = defaults,
         .active = defaults,
-        .mcp_servers = {{.name = "playwright",
-                         .transport = "stdio",
-                         .target = "npx @playwright/mcp",
-                         .default_enabled = true}},
-        .apply_settings =
-            [make_tools_fn](AgentSession& live_session, SessionOptions& opts, const AgentSettings& next,
-                            bool reload_provider, bool) -> Result<void> {
+        .model_profiles = config->models,
+        .mcp_servers =
+            {{.name = "playwright", .transport = "stdio", .target = "npx @playwright/mcp", .default_enabled = true}},
+        .apply_settings = [make_tools_fn, defaults, models = config->models](
+                              AgentSession& live_session, SessionOptions& opts, const AgentSettings& next,
+                              bool reload_provider, bool) -> Result<void> {
             auto next_perms = permissions_for_mode(next.permissions);
             if (!next_perms) return std::unexpected(next_perms.error());
             auto next_chat = opts.chat;
             next_chat.model = next.runtime.model;
             next_chat.temperature = next.temperature;
             next_chat.max_tokens = next.max_tokens;
-            next_chat.reasoning_effort = next.reasoning_effort;
+            next_chat.reasoning_effort = effective_reasoning_effort(next, defaults, models);
             if (auto updated = live_session.update_chat(next_chat, reload_provider); !updated) return updated;
             live_session.update_permissions(next.permissions, *next_perms);
             live_session.update_tools(make_tools_fn, {});
@@ -1037,8 +1036,7 @@ TEST(AgentWebService, SettingsPermissionsToolsJobsAndSessionsRpc) {
             opts.run.permissions = *next_perms;
             return {};
         },
-        .reload_server =
-            [&](AgentSession&) -> Result<void> {
+        .reload_server = [&](AgentSession&) -> Result<void> {
             ++reload_count;
             server_stopped = false;
             return {};
@@ -1056,6 +1054,7 @@ TEST(AgentWebService, SettingsPermissionsToolsJobsAndSessionsRpc) {
                                    .kv_cache_precisions = m.kv_cache_precisions,
                                    .default_precision = m.default_precision,
                                    .default_kv_cache_precision = m.default_kv_cache_precision,
+                                   .reasoning_efforts = model_reasoning_efforts(m.id, models),
                                    .supports_mtp = m.supports_mtp,
                                    .supports_vision = m.supports_vision});
                 }
@@ -1096,6 +1095,22 @@ TEST(AgentWebService, SettingsPermissionsToolsJobsAndSessionsRpc) {
     const auto got = service->call("settings.get");
     ASSERT_TRUE(got) << got.error().message;
     ASSERT_TRUE((*got)["models"].is_array() && !(*got)["models"].empty());
+    const auto& models = (*got)["models"];
+    const auto qwen =
+        std::ranges::find_if(models, [](const Json& item) { return item["id"] == "@nvidia/Qwen4-35B-A3B-NVFP4"; });
+    ASSERT_NE(qwen, models.end());
+    EXPECT_EQ((*qwen)["reasoning_efforts"], (Json{"low", "high", "xhigh", "off"}));
+    EXPECT_EQ((*qwen)["default_precision"], "checkpoint");
+    EXPECT_EQ((*qwen)["default_kv_cache_precision"], "int8");
+
+    const auto qwen_settings = service->call(
+        "settings.update", {{"key", "model"}, {"value", "@nvidia/Qwen4-35B-A3B-NVFP4"}, {"apply_now", false}});
+    ASSERT_TRUE(qwen_settings);
+    EXPECT_TRUE((*qwen_settings)["active"]["reasoning_effort"].get<std::string>().empty());
+    EXPECT_EQ((*qwen_settings)["effective_reasoning_effort"], "low");
+    EXPECT_FALSE((*qwen_settings)["overrides"].contains("reasoning_effort"));
+    EXPECT_NE((*qwen_settings)["formatted"].get<std::string>().find("model default"), std::string::npos);
+    ASSERT_TRUE(service->call("settings.reset", {{"key", "model"}, {"apply_now", false}}));
     EXPECT_EQ((*got)["active"]["permissions"], "ask");
     EXPECT_EQ((*got)["mcp_servers"][0]["name"], "playwright");
     EXPECT_EQ((*got)["mcp_servers"][0]["enabled"], true);

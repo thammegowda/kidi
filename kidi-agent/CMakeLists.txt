@@ -31,6 +31,8 @@ if(NOT TARGET yaml-cpp::yaml-cpp)
     add_subdirectory("${KIDI_AGENT_ROOT}/kidi-libs/yaml-cpp" "${CMAKE_CURRENT_BINARY_DIR}/yaml-cpp" EXCLUDE_FROM_ALL)
 endif()
 
+include("${KIDI_AGENT_ROOT}/cmake/packages.cmake")
+
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/agent.yaml")
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/agent.yaml" KIDI_AGENT_YAML)
 configure_file(src/kidi/agent/default_config.h.in generated/default_config.h @ONLY)
@@ -67,7 +69,7 @@ add_library(kidi::agent ALIAS kidi_agent)
 target_compile_features(kidi_agent PUBLIC cxx_std_23)
 target_include_directories(kidi_agent PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" "${KIDI_AGENT_ROOT}")
 target_include_directories(kidi_agent PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_link_libraries(kidi_agent PUBLIC nlohmann_json::nlohmann_json liteapp::workspace liteapp::process PRIVATE yaml-cpp::yaml-cpp kidi::files)
+target_link_libraries(kidi_agent PUBLIC nlohmann_json::nlohmann_json liteapp::workspace liteapp::process PRIVATE yaml-cpp::yaml-cpp kidi::files kidi::checkpoint_packages)
 
 add_library(kidi_agent_http src/kidi/agent/chat/http.cpp)
 add_library(kidi::agent_http ALIAS kidi_agent_http)

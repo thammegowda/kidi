@@ -312,6 +312,60 @@ TEST(AgentSettings, SparsePersistenceAndValidation) {
     EXPECT_TRUE(inkling->supports_mtp);
 }
 
+TEST(AgentSettings, Qwen4UsesItsSupportedDefaultWithoutOverridingAnExplicitEffort) {
+    const auto config = default_agent_config();
+    ASSERT_TRUE(config);
+    const auto defaults = default_agent_settings(*config);
+    EXPECT_TRUE(defaults.reasoning_effort.empty());
+    const auto qwen = std::ranges::find(config->models, "@nvidia/Qwen4-35B-A3B-NVFP4", &ModelProfile::id);
+    ASSERT_NE(qwen, config->models.end());
+    EXPECT_EQ(model_reasoning_efforts(qwen->id, config->models),
+              (std::vector<std::string>{"low", "high", "xhigh", "off"}));
+    EXPECT_EQ(qwen->default_precision, "checkpoint");
+    EXPECT_EQ(qwen->default_kv_cache_precision, "int8");
+    EXPECT_TRUE(std::ranges::contains(qwen->precisions, "q8"));
+    EXPECT_TRUE(std::ranges::contains(qwen->precisions, "bf16"));
+    EXPECT_FALSE(std::ranges::contains(qwen->precisions, "nvfp4"));
+    EXPECT_TRUE(std::ranges::contains(qwen->kv_cache_precisions, "int8"));
+    EXPECT_TRUE(std::ranges::contains(qwen->kv_cache_precisions, "bf16"));
+    EXPECT_TRUE(qwen->supports_vision);
+    EXPECT_TRUE(std::ranges::contains(settings_choices_json()["reasoning_effort"], "off"));
+
+    AgentSettings active = defaults;
+    active.runtime.model = qwen->id;
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, config->models), "low");
+    EXPECT_NE(format_settings(active, defaults, {}, "low").find("low"), std::string::npos);
+    EXPECT_TRUE(diff_settings(active, defaults).contains("model"));
+    EXPECT_FALSE(diff_settings(active, defaults).contains("reasoning_effort"));
+
+    active.runtime.model = "/tmp/cache/Qwen4-35B-A3B-NVFP4/";
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, config->models), "low");
+    active.reasoning_effort = "high";
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, config->models), "high");
+    ASSERT_TRUE(validate_settings(active));
+    active.reasoning_effort = "none";
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, config->models), "off");
+    ASSERT_TRUE(validate_settings(active));
+    active.reasoning_effort = "off";
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, config->models), "off");
+    active.reasoning_effort = "medium";
+    EXPECT_FALSE(validate_settings(active));
+    active.reasoning_effort = defaults.reasoning_effort;
+    active.runtime.model = "@Qwen/Qwen3.5-4B";
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, config->models), "off");
+    EXPECT_EQ(model_reasoning_efforts(active.runtime.model, config->models), (std::vector<std::string>{"off", "on"}));
+    active.runtime.model = "@thinkingmachines/Inkling-2-Mini";
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, config->models), "high");
+    active.reasoning_effort = "off";
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, config->models), "none");
+    active.reasoning_effort = defaults.reasoning_effort;
+    active.runtime.model = "@another/Qwen4-35B-A3B-NVFP4";
+    EXPECT_TRUE(effective_reasoning_effort(active, defaults, config->models).empty());
+    EXPECT_TRUE(model_reasoning_efforts(active.runtime.model, config->models).empty());
+    active.runtime.model.clear();
+    EXPECT_TRUE(effective_reasoning_effort(active, defaults, config->models).empty());
+}
+
 TEST(AgentConfig, MissingFileIsAnError) {
     const auto result = load_agent_config("/nonexistent/kidi-agent-agent-config.yaml");
     ASSERT_FALSE(result);

@@ -24,6 +24,8 @@ add_library(kidi_ops_cuda_runtime STATIC
     elementwise.cu
     fused_ops.cu
     attention.cu
+    stream_ops.cu
+    delta_rule.cu
     projection.cu
     int8_gemm.cu
     dense_gemm.cu

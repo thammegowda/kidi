@@ -474,15 +474,18 @@ struct Context::Impl {
             }
         }
         if (spec.operation == Operation::ROTARY) {
-            invalid(input.dimensions() != 4 || !floating(input.dtype()) || input.size(3) % 2,
-                    "rotary expects FP32 [batch, sequence, heads, even width]");
+            invalid(input.dimensions() != 4 || !floating(input.dtype()),
+                    "rotary expects floating-point [batch, sequence, heads, width]");
+            const auto width = spec.attributes.empty() ? input.size(3) : static_cast<std::size_t>(spec.attributes[0]);
+            invalid(!width || width > input.size(3) || width % 2, "invalid rotary width");
             for (std::size_t index = 1; index < 3; ++index)
                 invalid(inputs[index].dimensions() != 4 || inputs[index].dtype() != tensor::DType::F32 ||
                             inputs[index].size(0) != 1 || inputs[index].size(1) != input.size(1) ||
-                            inputs[index].size(2) != 1 || inputs[index].size(3) != input.size(3) / 2,
+                            inputs[index].size(2) != 1 || inputs[index].size(3) != width / 2,
                         "rotary frequency shape or dtype mismatch");
         }
-        if (spec.operation == Operation::ATTENTION) {
+        // Batched attention takes U64 tables of cache addresses; the backend checks those.
+        if (spec.operation == Operation::ATTENTION && inputs[1].dtype() != tensor::DType::U64) {
             const auto& key = inputs[1];
             const auto& value = inputs[2];
             const auto heads = spec.attributes[0];
@@ -500,7 +503,9 @@ struct Context::Impl {
                 const auto dtype = inputs[index].dtype();
                 const auto cache_operand = index == 1 || index == 2;
                 const auto position_operand = index == 3 && dtype == tensor::DType::I32 && causal_positions;
-                invalid(!floating(dtype) && !position_operand &&
+                const auto cuda_mask = index == 3 && device.kind == tensor::DeviceKind::CUDA &&
+                                       (dtype == tensor::DType::BF16 || dtype == tensor::DType::F16);
+                invalid(!floating(dtype) && !position_operand && !cuda_mask &&
                             !(cache_operand &&
                               (dtype == tensor::DType::I8 || device_profile.accepts_cache(input.dtype(), dtype))),
                         "attention expects floating tensors with a backend-supported key/value cache dtype");
@@ -508,7 +513,12 @@ struct Context::Impl {
             invalid(key.dtype() != value.dtype(), "attention key and value must share a dtype");
             const bool dynamic_byte_cache = key.dtype() == tensor::DType::I8 && inputs.size() == 6 &&
                                             spec.quantization[0].scales.empty() && spec.quantization[1].scales.empty();
-            invalid(dynamic_byte_cache && !causal_positions, "dynamic INT8 attention requires causal query positions");
+            const bool cuda_mask =
+                device.kind == tensor::DeviceKind::CUDA && inputs.size() >= 4 &&
+                (inputs[3].dtype() == tensor::DType::F32 || inputs[3].dtype() == tensor::DType::BF16 ||
+                 inputs[3].dtype() == tensor::DType::F16);
+            invalid(dynamic_byte_cache && !causal_positions && !cuda_mask,
+                    "dynamic INT8 attention requires causal query positions or a CUDA float mask");
             if (key.dtype() == tensor::DType::I8 && !dynamic_byte_cache) {
                 invalid(!device_profile.int8_cache_tokens, "INT8 attention requires a supported backend");
                 const auto head_width = key.size(2) / key_heads;
@@ -1358,14 +1368,26 @@ auto Context::silu_gate(const Tensor& gate_up, float gate_cap, float up_cap, con
         return impl_->run({Operation::SILU_GATE, attributes, gate_up.dtype()}, {&gate_up, &row_weights});
     return impl_->run({Operation::SILU_GATE, attributes, gate_up.dtype()}, {&gate_up});
 }
-auto Context::sigmoid_multiply(const Tensor& gate, const Tensor& value) -> Tensor {
-    if (!gate.defined() || !value.defined() || !std::ranges::equal(gate.shape(), value.shape()) ||
+auto Context::rms_norm_sigmoid_gate(const Tensor& input, const Tensor& scale, const Tensor& gate, float epsilon)
+    -> Tensor {
+    if (device().kind != tensor::DeviceKind::CUDA)
+        throw Failure({ErrorCode::UNSUPPORTED, "fused sigmoid-gated RMS normalization requires CUDA"});
+    return impl_->run({Operation::RMS_NORM_SIGMOID_GATE, {}, gate.dtype(), epsilon}, {&input, &scale, &gate});
+}
+
+auto Context::sigmoid_multiply(const Tensor& gate, const Tensor& value, std::int64_t width) -> Tensor {
+    const bool scalar = device().kind == tensor::DeviceKind::CUDA && value.defined() && value.numel() == 1;
+    if (!gate.defined() || !value.defined() || (!scalar && !std::ranges::equal(gate.shape(), value.shape())) ||
         gate.device() != device() || value.device() != device())
         throw Failure({ErrorCode::INVALID_ARGUMENT, "sigmoid multiply requires same-shaped operands"});
+    if (width && device().kind != tensor::DeviceKind::CUDA)
+        throw Failure({ErrorCode::UNSUPPORTED, "sigmoid multiply row prefixes require CUDA"});
     if (device().kind != tensor::DeviceKind::CPU) {
-        if (gate.dtype() != value.dtype())
+        if (gate.dtype() != value.dtype() && !scalar)
             throw Failure({ErrorCode::INVALID_ARGUMENT, "sigmoid multiply requires matching dtypes"});
-        return impl_->run({Operation::SIGMOID_MULTIPLY, {}, gate.dtype()}, {&gate, &value});
+        const std::array attributes{width};
+        return impl_->run({Operation::SIGMOID_MULTIPLY, std::span(attributes).first(width ? 1 : 0), gate.dtype()},
+                          {&gate, &value});
     }
     const auto gates = cpu_floats(*this, gate);
     const auto values = cpu_floats(*this, value);
@@ -1378,10 +1400,19 @@ auto Context::sigmoid_multiply(const Tensor& gate, const Tensor& value) -> Tenso
         });
     });
 }
+namespace {
+/// One per-request state address per token instead of a single request's state.
+auto state_table(const Tensor& state) -> bool {
+    return state.device().kind == tensor::DeviceKind::CUDA && state.dtype() == tensor::DType::U64 &&
+           state.dimensions() == 1;
+}
+} // namespace
+
 auto Context::causal_convolution_silu(const Tensor& input, const Tensor& weight, Tensor& state) -> Tensor {
     if (!input.defined() || input.dimensions() < 2 || weight.dimensions() != 2 || weight.size(0) != input.size(-1) ||
-        !weight.size(1) || state.dtype() != tensor::DType::F32 || state.dimensions() != 2 ||
-        state.size(0) + 1 != weight.size(1) || state.size(1) != input.size(-1) || !state.is_contiguous() ||
+        !weight.size(1) || !state.is_contiguous() ||
+        (!state_table(state) && (state.dtype() != tensor::DType::F32 || state.dimensions() != 2 ||
+                                 state.size(0) + 1 != weight.size(1) || state.size(1) != input.size(-1))) ||
         input.device() != device() || state.device() != device())
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid causal convolution operands"});
     if (device().kind != tensor::DeviceKind::CPU)
@@ -1397,21 +1428,25 @@ auto Context::causal_convolution_silu(const Tensor& input, const Tensor& weight,
     });
 }
 auto Context::gated_delta_rule(const Tensor& mixed, const Tensor& a, const Tensor& b, const Tensor& a_log,
-                               const Tensor& dt_bias, Tensor& state, std::int64_t key_heads) -> Tensor {
-    if (!mixed.defined() || mixed.dimensions() < 2 || state.dtype() != tensor::DType::F32 || state.dimensions() != 3 ||
-        !state.is_contiguous() || key_heads <= 0)
+                               const Tensor& dt_bias, Tensor& state, std::int64_t key_heads, std::int64_t key_width)
+    -> Tensor {
+    const auto value_heads = static_cast<std::int64_t>(a_log.numel());
+    if (!mixed.defined() || mixed.dimensions() < 2 || !state.is_contiguous() || key_heads <= 0 || key_width <= 0 ||
+        !value_heads || value_heads % key_heads)
         throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid gated delta rule operands"});
-    const auto value_heads = static_cast<std::int64_t>(state.size(0));
-    const auto key_width = static_cast<std::int64_t>(state.size(1));
-    const auto value_width = static_cast<std::int64_t>(state.size(2));
     const auto tokens = static_cast<std::int64_t>(mixed.numel() / mixed.size(-1));
-    if (static_cast<std::int64_t>(mixed.size(-1)) != 2 * key_heads * key_width + value_heads * value_width ||
-        value_heads % key_heads || a.numel() != static_cast<std::size_t>(tokens * value_heads) ||
-        b.numel() != a.numel() || a_log.numel() != static_cast<std::size_t>(value_heads) ||
-        dt_bias.numel() != a_log.numel())
+    const auto values = static_cast<std::int64_t>(mixed.size(-1)) - 2 * key_heads * key_width;
+    const auto value_width = values / value_heads;
+    const bool matching_state =
+        state_table(state) ? static_cast<std::int64_t>(state.numel()) == tokens
+                           : state.dtype() == tensor::DType::F32 &&
+                                 std::ranges::equal(state.shape(), std::array{value_heads, key_width, value_width});
+    if (values <= 0 || values % value_heads || !matching_state ||
+        a.numel() != static_cast<std::size_t>(tokens * value_heads) || b.numel() != a.numel() ||
+        a_log.numel() != static_cast<std::size_t>(value_heads) || dt_bias.numel() != a_log.numel())
         throw Failure({ErrorCode::INVALID_ARGUMENT, "gated delta rule operand shapes do not match its state"});
     if (device().kind != tensor::DeviceKind::CPU) {
-        const std::array<std::int64_t, 1> attributes{key_heads};
+        const std::array attributes{key_heads, value_heads, key_width};
         return impl_->run({Operation::GATED_DELTA_RULE, attributes, tensor::DType::F32},
                           {&mixed, &a, &b, &a_log, &dt_bias, &state});
     }
@@ -1427,6 +1462,68 @@ auto Context::gated_delta_rule(const Tensor& mixed, const Tensor& a, const Tenso
                                      biases.data(), shape, recurrent, output);
     });
 }
+namespace {
+auto require_stream_backend(tensor::Device device) -> void {
+    if (device.kind != tensor::DeviceKind::CUDA)
+        throw Failure({ErrorCode::UNSUPPORTED, "residual streams and n-gram embeddings require CUDA"});
+}
+} // namespace
+
+auto Context::stream_norm(const Tensor& streams, const Tensor& weight, float epsilon, float scale) -> Tensor {
+    require_stream_backend(device());
+    const std::array<std::int64_t, 1> attributes{std::bit_cast<std::int32_t>(scale)};
+    return impl_->run({Operation::STREAM_NORM, attributes, activation_dtype(), epsilon}, {&streams, &weight});
+}
+auto Context::stream_add_norm(const Tensor& streams, const Tensor& update, const Tensor& shares, const Tensor& weight,
+                              float epsilon, float scale) -> std::array<Tensor, 2> {
+    require_stream_backend(device());
+    const std::array<std::int64_t, 1> attributes{std::bit_cast<std::int32_t>(scale)};
+    Tensor updated;
+    auto normed = impl_->run({Operation::STREAM_NORM, attributes, activation_dtype(), epsilon},
+                             {&streams, &weight, &update, &shares}, &updated);
+    return {std::move(updated), std::move(normed)};
+}
+auto Context::stream_mix(const Tensor& gate, const Tensor& normed, std::int64_t streams) -> Tensor {
+    require_stream_backend(device());
+    const std::array attributes{streams};
+    return impl_->run({Operation::STREAM_MIX, attributes, activation_dtype()}, {&gate, &normed});
+}
+auto Context::stream_project_mix(const Tensor& low, const Tensor& weight, const Tensor& normed, std::int64_t streams)
+    -> Tensor {
+    require_stream_backend(device());
+    // Keep the vector path for short decode steps to avoid a sparsely filled tensor-core tile.
+    if (streams != 4 || activation_dtype() != tensor::DType::BF16 || low.dtype() != tensor::DType::BF16 ||
+        weight.dtype() != tensor::DType::BF16 || normed.dtype() != tensor::DType::BF16 || low.dimensions() != 2 ||
+        low.size(0) < 32 || low.size(1) % 8 || low.storage_offset() % 8 || weight.storage_offset() % 8)
+        return stream_mix(linear(low, weight, {}, true), normed, streams);
+    const std::array attributes{streams};
+    return impl_->run({Operation::STREAM_MIX, attributes, activation_dtype()}, {&low, &weight, &normed});
+}
+auto Context::stream_add(const Tensor& streams, const Tensor& update, const Tensor& shares) -> Tensor {
+    require_stream_backend(device());
+    return impl_->run({Operation::STREAM_ADD, {}, tensor::DType::F32}, {&streams, &update, &shares});
+}
+auto Context::ngram_lookup(const Tensor& tokens, Tensor& history, const Tensor& table, const Tensor& parameters,
+                           NgramHash hash, const Tensor& scales) -> Tensor {
+    require_stream_backend(device());
+    if (scales.defined()) {
+        if (table.dimensions() != 2)
+            throw Failure({ErrorCode::INVALID_ARGUMENT, "NVFP4 n-gram table requires rank-two packed rows"});
+        const auto width = hash.row_width ? hash.row_width : static_cast<std::int64_t>(table.size(1)) * 2;
+        const std::array<std::int64_t, 4> attributes{hash.size, hash.eos, std::bit_cast<std::int32_t>(hash.scale),
+                                                     width};
+        return impl_->run({Operation::NGRAM_LOOKUP, attributes, activation_dtype()},
+                          {&tokens, &history, &table, &parameters, &scales});
+    }
+    const std::array<std::int64_t, 3> attributes{hash.size, hash.eos, std::bit_cast<std::int32_t>(hash.scale)};
+    return impl_->run({Operation::NGRAM_LOOKUP, attributes, activation_dtype()},
+                      {&tokens, &history, &table, &parameters});
+}
+auto Context::ngram_gate(const Tensor& keys, const Tensor& queries, const Tensor& values) -> Tensor {
+    require_stream_backend(device());
+    return impl_->run({Operation::NGRAM_GATE, {}, tensor::DType::F32}, {&keys, &queries, &values});
+}
+
 auto Context::gated_feed_forward(const Tensor& input, const Tensor& gate_up_weight, const Tensor& gate_up_scales,
                                  const Tensor& down_weight, const Tensor& down_scales, std::int32_t bits,
                                  std::int32_t input_size, std::int32_t intermediate_size, float gate_up_input_scale,
@@ -1467,6 +1564,7 @@ auto Context::dequantize_experts(const Tensor& values, const Tensor& scales, con
 }
 
 auto Context::block_scaled_linear(const Tensor& input, const BlockScaledWeight& weight) -> Tensor {
+    if (weight.nvfp4_tiled) throw Failure({ErrorCode::INVALID_ARGUMENT, "tiled NVFP4 requires routed experts"});
     const auto attributes = block_scaled_attributes(weight);
     const runtime::OperatorSpec spec{Operation::BLOCK_SCALED_LINEAR, attributes, input.dtype()};
     if (vq_dim(weight.format)) {
@@ -1480,6 +1578,7 @@ auto Context::block_scaled_linear(const Tensor& input, const BlockScaledWeight& 
 
 auto Context::block_scaled_silu(const Tensor& input, const BlockScaledWeight& weight, const Tensor& row_weights,
                                 float gate_cap, float up_cap) -> Tensor {
+    if (weight.nvfp4_tiled) throw Failure({ErrorCode::INVALID_ARGUMENT, "tiled NVFP4 requires routed experts"});
     const auto attributes = block_scaled_attributes(weight, true, gate_cap, up_cap);
     const runtime::OperatorSpec spec{Operation::BLOCK_SCALED_LINEAR, attributes, input.dtype()};
     return weight.global.defined()
@@ -1495,21 +1594,46 @@ auto Context::route_experts(const Tensor& logits, const Tensor& bias, std::int32
     return impl_->run({Operation::ROUTE_EXPERTS, attributes, tensor::DType::F32}, {&logits, &bias});
 }
 
+auto Context::route_experts_softmax(const Tensor& logits, std::int32_t top) -> Tensor {
+    if (device().kind != tensor::DeviceKind::CUDA)
+        throw Failure({ErrorCode::UNSUPPORTED, "softmax expert routing requires CUDA"});
+    const std::array<std::int64_t, 2> attributes{top, std::bit_cast<std::int32_t>(1.F)};
+    return impl_->run({Operation::ROUTE_EXPERTS, attributes, tensor::DType::F32}, {&logits});
+}
+
 namespace {
-auto check_expert_backend(tensor::Device device, BlockScaledFormat format) -> void {
+auto check_expert_backend(tensor::Device device, const BlockScaledWeight& weight) -> void {
+    const auto format = weight.format;
+    if (weight.nvfp4_tiled && !weight.nvfp4_scale_lut.defined())
+        throw Failure({ErrorCode::INVALID_ARGUMENT, "tiled NVFP4 requires a scale lookup table"});
+    if (weight.nvfp4_scale_lut.defined() && (format != BlockScaledFormat::NVFP4 || !weight.global.defined()))
+        throw Failure({ErrorCode::INVALID_ARGUMENT, "NVFP4 scale lookup requires global expert scales"});
     const bool vq = format == BlockScaledFormat::VQ3D || format == BlockScaledFormat::VQ4D;
     if (device.kind == tensor::DeviceKind::CUDA ||
         (vq && (device.kind == tensor::DeviceKind::CPU || device.kind == tensor::DeviceKind::A_GPU)))
         return;
     throw Failure({ErrorCode::UNSUPPORTED, "unsupported routed expert format for this backend"});
 }
+
+auto expert_attributes(const BlockScaledWeight& weight, bool gated = false, float gate_cap = 0.F, float up_cap = 0.F)
+    -> std::array<std::int64_t, 8> {
+    const auto base = block_scaled_attributes(weight, gated, gate_cap, up_cap);
+    std::array<std::int64_t, 8> attributes{};
+    std::ranges::copy(base, attributes.begin());
+    attributes.back() = weight.nvfp4_tiled;
+    return attributes;
+}
 } // namespace
 
 auto Context::expert_silu(const Tensor& input, const BlockScaledWeight& weight, const Tensor& routes, float gate_cap,
                           float up_cap) -> Tensor {
-    check_expert_backend(device(), weight.format);
-    const auto attributes = block_scaled_attributes(weight, true, gate_cap, up_cap);
-    const runtime::OperatorSpec spec{Operation::EXPERT_LINEAR, attributes, input.dtype()};
+    check_expert_backend(device(), weight);
+    const auto attributes = expert_attributes(weight, true, gate_cap, up_cap);
+    const runtime::OperatorSpec spec{Operation::EXPERT_LINEAR, std::span(attributes).first(7 + weight.nvfp4_tiled),
+                                     input.dtype()};
+    if (weight.nvfp4_scale_lut.defined())
+        return impl_->run(spec,
+                          {&input, &weight.values, &weight.scales, &weight.global, &weight.nvfp4_scale_lut, &routes});
     if (vq_dim(weight.format)) {
         if (!weight.codebook.defined())
             throw Failure({ErrorCode::INVALID_ARGUMENT, "VQ expert_silu requires a checkpoint codebook"});
@@ -1521,10 +1645,14 @@ auto Context::expert_silu(const Tensor& input, const BlockScaledWeight& weight, 
 
 auto Context::expert_linear(const Tensor& input, const BlockScaledWeight& weight, const Tensor& routes,
                             std::optional<tensor::DType> output_dtype) -> Tensor {
-    check_expert_backend(device(), weight.format);
-    const auto attributes = block_scaled_attributes(weight);
+    check_expert_backend(device(), weight);
+    const auto attributes = expert_attributes(weight);
     const auto dtype = output_dtype.value_or(tensor::DType::F32);
-    const runtime::OperatorSpec spec{Operation::EXPERT_LINEAR, attributes, dtype};
+    const runtime::OperatorSpec spec{Operation::EXPERT_LINEAR, std::span(attributes).first(7 + weight.nvfp4_tiled),
+                                     dtype};
+    if (weight.nvfp4_scale_lut.defined())
+        return impl_->run(spec,
+                          {&input, &weight.values, &weight.scales, &weight.global, &weight.nvfp4_scale_lut, &routes});
     if (vq_dim(weight.format)) {
         if (!weight.codebook.defined())
             throw Failure({ErrorCode::INVALID_ARGUMENT, "VQ expert_linear requires a checkpoint codebook"});
@@ -1879,8 +2007,18 @@ auto Context::static_round(const Tensor& input, float scale) -> Tensor {
     if (scale == 0) return input;
     return impl_->run({Operation::STATIC_ROUND, {}, input.dtype(), scale}, {&input});
 }
-auto Context::rotary(const Tensor& input, const Tensor& cosine, const Tensor& sine) -> Tensor {
-    return impl_->run({Operation::ROTARY, {}, input.dtype()}, {&input, &cosine, &sine});
+auto Context::rotary(const Tensor& input, const Tensor& cosine, const Tensor& sine, std::int64_t width) -> Tensor {
+    if (!width) return impl_->run({Operation::ROTARY, {}, input.dtype()}, {&input, &cosine, &sine});
+    if (input.dimensions() != 4 || width < 0 || width % 2 || static_cast<std::size_t>(width) > input.size(3))
+        throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid rotary width"});
+    const auto tail = static_cast<std::int64_t>(input.size(3)) - width;
+    if (!tail) return rotary(input, cosine, sine);
+    if (device().kind != tensor::DeviceKind::CUDA) {
+        const auto prefix = rotary(slice(input, 3, 0, width), cosine, sine);
+        return concat(std::array{prefix, slice(input, 3, width, tail)}, 3);
+    }
+    const std::array attributes{width};
+    return impl_->run({Operation::ROTARY, attributes, input.dtype()}, {&input, &cosine, &sine});
 }
 auto Context::grouped_query_attention(const Tensor& query, const Tensor& key, const Tensor& value, std::int32_t heads,
                                       std::int32_t key_value_heads, const Tensor& mask, float scale,
@@ -1891,8 +2029,19 @@ auto Context::grouped_query_attention(const Tensor& query, const Tensor& key, co
         mask.size(-1) > key.size(1) - key_start)
         throw Failure({ErrorCode::INVALID_ARGUMENT, "grouped attention requires a mask and positive scale"});
     validate_attention_quantization(key, device(), key_quantization, value_quantization);
-    if (key.dtype() == tensor::DType::I8 && key_quantization.dynamic_scales.defined())
-        throw Failure({ErrorCode::UNSUPPORTED, "dynamic INT8 attention requires grouped_query_attention_causal"});
+    if (key.dtype() == tensor::DType::I8 && key_quantization.dynamic_scales.defined()) {
+        if (device().kind != tensor::DeviceKind::CUDA ||
+            (mask.dtype() != tensor::DType::F32 && mask.dtype() != tensor::DType::BF16 &&
+             mask.dtype() != tensor::DType::F16))
+            throw Failure({ErrorCode::UNSUPPORTED, "dynamic INT8 masked attention requires CUDA and a float mask"});
+        const auto key_length = !key_start && mask.size(-1) == 1 ? key.size(1) : mask.size(-1);
+        const bool parity_math = impl_->precision == core::InferencePrecision::QAT_FP32;
+        const std::array<std::int64_t, 5> attributes{heads, key_value_heads, key_start,
+                                                     static_cast<std::int64_t>(key_length), parity_math};
+        return impl_->run(
+            {Operation::ATTENTION, attributes, query.dtype(), scale},
+            {&query, &key, &value, &mask, &key_quantization.dynamic_scales, &value_quantization.dynamic_scales});
+    }
     const auto key_length = !key_start && mask.size(-1) == 1 ? key.size(1) : mask.size(-1);
     const auto parity_math = impl_->precision == core::InferencePrecision::QAT_FP32;
     const std::array<std::int64_t, 5> attributes{heads, key_value_heads, key_start,
@@ -1929,6 +2078,38 @@ auto Context::grouped_query_attention_causal(const Tensor& query, const Tensor& 
     spec.quantization = {{{key_quantization.scales, key_quantization.zero_points, key_quantization.block_size},
                           {value_quantization.scales, value_quantization.zero_points, value_quantization.block_size}}};
     return impl_->run(spec, {&query, &key, &value, &query_positions});
+}
+auto Context::grouped_query_attention_batched(const Tensor& query, const Tensor& keys, const Tensor& values,
+                                              std::int32_t heads, std::int32_t key_value_heads,
+                                              const Tensor& query_positions, std::int64_t cache_rows, float scale,
+                                              const BlockwiseQuantization& key_quantization,
+                                              const BlockwiseQuantization& value_quantization) -> Tensor {
+    if (device().kind != tensor::DeviceKind::CUDA)
+        throw Failure({ErrorCode::UNSUPPORTED, "batched attention over request caches requires CUDA"});
+    const auto rows = static_cast<std::int64_t>(query.size(1)), width = static_cast<std::int64_t>(query.size(2));
+    const auto& key_scales = key_quantization.dynamic_scales;
+    const auto& value_scales = value_quantization.dynamic_scales;
+    const bool quantized = key_scales.defined() || value_scales.defined();
+    if (quantized &&
+        (!key_scales.defined() || !value_scales.defined() || keys.dtype() != tensor::DType::U64 ||
+         values.dtype() != tensor::DType::U64 || key_scales.dtype() != tensor::DType::U64 ||
+         value_scales.dtype() != tensor::DType::U64 || key_scales.dimensions() != 1 || value_scales.dimensions() != 1 ||
+         key_scales.size(0) != static_cast<std::size_t>(rows) ||
+         value_scales.size(0) != static_cast<std::size_t>(rows) || key_quantization.block_size != 32 ||
+         value_quantization.block_size != 32 || !key_quantization.scales.empty() || !value_quantization.scales.empty()))
+        throw Failure({ErrorCode::INVALID_ARGUMENT, "invalid batched INT8 attention scale tables"});
+    const std::array<std::int64_t, 8> attributes{
+        heads, key_value_heads, 0, cache_rows, 0, 1, 0, static_cast<std::int64_t>(key_quantization.block_size)};
+    const auto queries = reshape(query, {rows, 1, width});
+    const auto positions = reshape(query_positions, {rows, 1, 1, 1});
+    const auto attrs = std::span(attributes).first(quantized ? 8 : 7);
+    if (quantized)
+        return reshape(impl_->run({Operation::ATTENTION, attrs, query.dtype(), scale},
+                                  {&queries, &keys, &values, &positions, &key_scales, &value_scales}),
+                       {1, rows, width});
+    return reshape(
+        impl_->run({Operation::ATTENTION, attrs, query.dtype(), scale}, {&queries, &keys, &values, &positions}),
+        {1, rows, width});
 }
 auto Context::blend_prologue(const Tensor& destination, const Tensor& message, float epsilon,
                              std::optional<tensor::DType> output_dtype) -> Tensor {

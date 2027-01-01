@@ -2,6 +2,7 @@
 
 #include "kidi/core/files.h"
 #include "kidi/core/precision.h"
+#include "kidi/checkpoint/packages.h"
 
 #include <algorithm>
 #include <array>
@@ -27,8 +28,6 @@ constexpr std::size_t MAX_DRAFT_TOKENS = 16;
 
 constexpr std::array<std::string_view, 5> PERMISSION_MODES{"none", "read-only", "ask", "workspace-write",
                                                            "full-access"};
-constexpr std::array<std::string_view, 6> REASONING_EFFORTS{"none", "minimal", "low", "medium", "high", "xhigh"};
-
 auto invalid(std::string message) -> std::unexpected<Error> {
     return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, std::move(message)});
 }
@@ -109,6 +108,16 @@ auto is_runtime_key(std::string_view key) -> bool {
            key == "draft-tokens";
 }
 
+auto model_profile(std::string_view model, std::span<const ModelProfile> models) -> const ModelProfile* {
+    const auto path = std::filesystem::path(model).lexically_normal();
+    const auto name = path.has_filename() ? path.filename().string() : path.parent_path().filename().string();
+    for (const auto& profile : models)
+        if (profile.id == model || (!model.starts_with('@') && profile.id.starts_with('@') &&
+                                    name == std::filesystem::path(profile.id).filename().string()))
+            return &profile;
+    return nullptr;
+}
+
 } // namespace
 
 auto default_settings_path() -> std::filesystem::path {
@@ -133,6 +142,23 @@ auto default_agent_settings(const AgentConfig& config, std::int32_t default_thre
     settings.system_prompt = config.system_prompt;
     for (const auto& [name, server] : config.mcp_servers) settings.mcp_enabled.emplace(name, server.enabled);
     return settings;
+}
+
+auto model_reasoning_efforts(std::string_view model, std::span<const ModelProfile> models) -> std::vector<std::string> {
+    if (model.empty()) return {};
+    auto efforts = checkpoint::package_reasoning_efforts(model);
+    if (!efforts.empty()) return efforts;
+    const auto* profile = model_profile(model, models);
+    return profile ? checkpoint::package_reasoning_efforts(profile->family) : std::vector<std::string>{};
+}
+
+auto effective_reasoning_effort(const AgentSettings& current, const AgentSettings& defaults,
+                                std::span<const ModelProfile> models) -> std::string {
+    const auto efforts = model_reasoning_efforts(current.runtime.model, models);
+    if (efforts.empty()) return current.reasoning_effort;
+    if (current.reasoning_effort == defaults.reasoning_effort)
+        return checkpoint::normalize_reasoning_effort(efforts, {});
+    return checkpoint::normalize_reasoning_effort(efforts, current.reasoning_effort);
 }
 
 auto permissions_for_mode(std::string_view mode) -> Result<Permissions> {
@@ -161,9 +187,19 @@ auto validate_settings(const AgentSettings& settings) -> Result<void> {
     if (settings.runtime.draft_tokens > MAX_DRAFT_TOKENS)
         return invalid("draft-tokens must be between 0 (default) and 16");
     if (const auto perm = permissions_for_mode(settings.permissions); !perm) return std::unexpected(perm.error());
-    if (!settings.reasoning_effort.empty() &&
-        std::ranges::find(REASONING_EFFORTS, settings.reasoning_effort) == REASONING_EFFORTS.end())
-        return invalid("reasoning-effort must be one of: none, minimal, low, medium, high, xhigh");
+    if (!settings.reasoning_effort.empty()) {
+        auto efforts = checkpoint::package_reasoning_efforts(settings.runtime.model);
+        if (efforts.empty()) efforts = checkpoint::package_reasoning_efforts();
+        const auto effort = checkpoint::normalize_reasoning_effort(efforts, settings.reasoning_effort);
+        if (!std::ranges::contains(efforts, effort)) {
+            std::string list;
+            for (const auto& label : efforts) {
+                if (!list.empty()) list += ", ";
+                list += label;
+            }
+            return invalid("reasoning-effort must be one of: " + list);
+        }
+    }
     if (!std::isfinite(settings.temperature) || settings.temperature < 0.F || settings.temperature > 2.F)
         return invalid("temperature must be in [0, 2]");
     if (settings.max_tokens == 0) return invalid("max-tokens must be positive");
@@ -481,7 +517,8 @@ auto settings_choices_json() -> Json {
     Json permissions = Json::array();
     for (const auto mode : PERMISSION_MODES) permissions.push_back(std::string(mode));
     Json efforts = Json::array({""});
-    for (const auto effort : REASONING_EFFORTS) efforts.push_back(std::string(effort));
+    for (const auto& effort : checkpoint::package_reasoning_efforts())
+        efforts.push_back(effort);
     return Json{
         {"precision", std::move(precisions)},
         {"kv_cache_precision", std::move(kv_precisions)},
@@ -491,8 +528,8 @@ auto settings_choices_json() -> Json {
     };
 }
 
-auto format_settings(const AgentSettings& current, const AgentSettings& defaults,
-                     const std::filesystem::path& path) -> std::string {
+auto format_settings(const AgentSettings& current, const AgentSettings& defaults, const std::filesystem::path& path,
+                     std::string_view effective_reasoning) -> std::string {
     std::ostringstream out;
     const auto row = [&](std::string_view key, const std::string& value, bool modified,
                          std::string_view note = {}) {
@@ -525,8 +562,10 @@ auto format_settings(const AgentSettings& current, const AgentSettings& defaults
 
     out << "Behavior (instant):\n";
     row("permissions", current.permissions, current.permissions != defaults.permissions);
-    row("effort", current.reasoning_effort.empty() ? "default" : current.reasoning_effort,
-        current.reasoning_effort != defaults.reasoning_effort);
+    const auto effort = effective_reasoning.empty() ? std::string_view(current.reasoning_effort) : effective_reasoning;
+    row("effort", effort.empty() ? "default" : std::string(effort),
+        current.reasoning_effort != defaults.reasoning_effort,
+        effort != current.reasoning_effort ? "model default" : std::string_view{});
     row("temperature", fmt_float(current.temperature), std::abs(current.temperature - defaults.temperature) > 1e-6F);
     row("max-tokens", std::to_string(current.max_tokens), current.max_tokens != defaults.max_tokens);
     row("system-prompt",

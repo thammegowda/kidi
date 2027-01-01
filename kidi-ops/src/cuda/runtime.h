@@ -63,7 +63,13 @@ enum class Op {
     BLEND_EPILOGUE,
     SIGMOID_MULTIPLY,
     CAUSAL_CONVOLUTION,
-    GATED_DELTA_RULE
+    GATED_DELTA_RULE,
+    STREAM_NORM,
+    STREAM_MIX,
+    STREAM_ADD,
+    NGRAM_LOOKUP,
+    NGRAM_GATE,
+    RMS_NORM_SIGMOID_GATE
 };
 
 // Optional work a PACKED_LINEAR applies to its input inside the activation quantization (attributes[3]).
@@ -175,7 +181,7 @@ public:
     Program(const Program&) = delete;
     Program& operator=(const Program&) = delete;
     const Tensor& output() const;
-    void run(const Tensor* inputs, int count, void* output);
+    void run(const Tensor* inputs, int count, void* output, float* updated_streams = nullptr);
 
 private:
     struct Impl;

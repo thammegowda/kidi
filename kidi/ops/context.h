@@ -57,7 +57,8 @@ struct BlockwiseQuantization {
     std::vector<float> scales;
     std::vector<std::int32_t> zero_points;
     std::size_t block_size = 0;
-    /// Per-position F32 group scales [capacity, key_heads * groups_per_head] for dynamically quantized KV caches.
+    /// Per-position F32 group scales [capacity, key_heads * groups_per_head] for dynamically quantized KV caches;
+    /// CUDA batched decode uses U64 [requests] tables of those scale buffers.
     Tensor dynamic_scales;
 };
 
@@ -189,7 +190,16 @@ public:
                                         std::int64_t window, float scale = 1.F, std::int64_t key_start = 0,
                                         const BlockwiseQuantization& key_quantization = {},
                                         const BlockwiseQuantization& value_quantization = {}) -> Tensor;
-    auto rotary(const Tensor& input, const Tensor& cosine, const Tensor& sine) -> Tensor;
+    /// Batched CUDA decode: row r of `query` [1, rows, heads * width] attends to positions <= query_positions[r] (I32
+    /// [rows]) of its own request. `keys` and `values` are U64 [rows] tables of BF16 or INT8 cache addresses; INT8
+    /// also needs U64 scale tables in `key_quantization` and `value_quantization`. No position may reach `cache_rows`.
+    auto grouped_query_attention_batched(const Tensor& query, const Tensor& keys, const Tensor& values,
+                                         std::int32_t heads, std::int32_t key_value_heads,
+                                         const Tensor& query_positions, std::int64_t cache_rows, float scale,
+                                         const BlockwiseQuantization& key_quantization = {},
+                                         const BlockwiseQuantization& value_quantization = {}) -> Tensor;
+    /// Rotates the first `width` channels of each head, preserving the tail. Zero rotates the full head.
+    auto rotary(const Tensor& input, const Tensor& cosine, const Tensor& sine, std::int64_t width = 0) -> Tensor;
     auto linear(const Tensor& input, const Tensor& weight, const Tensor& bias, bool transpose_weight = false,
                 std::optional<tensor::DType> output_dtype = std::nullopt) -> Tensor;
     auto quantized_linear(const Tensor& input, const Tensor& weight, const Tensor& scale, const Tensor& bias,
@@ -208,17 +218,23 @@ public:
     auto gelu_gate(const Tensor& gate_up) -> Tensor;
     auto silu_gate(const Tensor& gate_up, float gate_cap = 0.F, float up_cap = 0.F, const Tensor& row_weights = {})
         -> Tensor;
-    /// value * sigmoid(gate) for same-shaped operands. CPU only.
-    auto sigmoid_multiply(const Tensor& gate, const Tensor& value) -> Tensor;
+    /// value * sigmoid(gate) for same-shaped operands. On CUDA, `value` may also be one element.
+    /// On CUDA, nonzero `width` applies the operation only to the prefix of each rank-two row.
+    auto sigmoid_multiply(const Tensor& gate, const Tensor& value, std::int64_t width = 0) -> Tensor;
+    /// CUDA: casts FP32 input to the gate dtype, applies RMSNorm, then multiplies by sigmoid(gate).
+    /// The matching input and gate rows must have at most 256 channels.
+    auto rms_norm_sigmoid_gate(const Tensor& input, const Tensor& scale, const Tensor& gate, float epsilon) -> Tensor;
     /// Depthwise causal convolution + SiLU of `input` [..., tokens, channels] with `weight` [channels, kernel];
-    /// `state` (F32 [kernel - 1, channels]) supplies earlier rows and is advanced in place. Returns F32. CPU only.
+    /// `state` (F32 [kernel - 1, channels]) supplies earlier rows and is advanced in place. Returns F32.
+    /// On CUDA, a U64 [tokens] `state` table of per-request addresses decodes one token per request instead.
     auto causal_convolution_silu(const Tensor& input, const Tensor& weight, Tensor& state) -> Tensor;
     /// Gated DeltaNet recurrence (see cpu::gated_delta_rule) over `mixed` [..., tokens, 2 * key_heads * key_width +
     /// value_heads * value_width] with `a`/`b` [..., tokens, value_heads] and per-head `a_log`/`dt_bias`. `state`
     /// (F32 [value_heads, key_width, value_width]) is advanced in place. Returns F32 [1, tokens, value_heads *
-    /// value_width]. CPU only.
+    /// value_width]. On CUDA, a U64 [tokens] `state` table of per-request addresses decodes one token per request.
     auto gated_delta_rule(const Tensor& mixed, const Tensor& a, const Tensor& b, const Tensor& a_log,
-                          const Tensor& dt_bias, Tensor& state, std::int64_t key_heads) -> Tensor;
+                          const Tensor& dt_bias, Tensor& state, std::int64_t key_heads, std::int64_t key_width)
+        -> Tensor;
     /// Expands NVFP4 (U8, E4M3 block scales and FP32 expert scales) or MXFP8 (E4M3, U8 exponents) to
     /// BF16 [experts, rows, columns] for reference comparisons. Native inference does not expand or rearrange weights.
     auto dequantize_experts(const Tensor& values, const Tensor& scales, const Tensor& global = {},
@@ -237,6 +253,9 @@ public:
     /// CUDA top-k routing without a host round trip: ranks sigmoid(logits) + bias and normalizes the selected
     /// sigmoid scores to sum to `scale`. Returns [tokens, top, 2] FP32 rows of (expert index, routing weight).
     auto route_experts(const Tensor& logits, const Tensor& bias, std::int32_t top, float scale) -> Tensor;
+    /// Same result layout for softmax routers: the top logits, weighted by their softmax renormalized to sum to 1.
+    /// CUDA only.
+    auto route_experts_softmax(const Tensor& logits, std::int32_t top) -> Tensor;
     /// Routed gate/up projection over stacked experts (values [experts, rows, packed]): CUDA block-scaled formats or
     /// CPU/Metal VQ3D/VQ4D. Reads each selected expert's interleaved gate/up row pairs in place. Returns
     /// [tokens, slots, rows / 2] activations that include the softcapped SiLU gate and routing weight. The global
@@ -247,6 +266,37 @@ public:
     /// activations; returns [tokens, rows] summed over slots (FP32 by default, or BF16 when requested).
     auto expert_linear(const Tensor& input, const BlockScaledWeight& weight, const Tensor& routes,
                        std::optional<tensor::DType> output_dtype = {}) -> Tensor;
+    /// Hyper-connected residual streams, F32 [tokens, streams, hidden]. CUDA only.
+    /// RMS-normalizes every stream row, scales it by `weight` [streams * hidden] and the constant `scale`, and returns
+    /// [tokens, streams * hidden] in the activation dtype.
+    auto stream_norm(const Tensor& streams, const Tensor& weight, float epsilon, float scale) -> Tensor;
+    /// Returns the updated FP32 streams and their flattened RMS-normalized rows, in that order.
+    auto stream_add_norm(const Tensor& streams, const Tensor& update, const Tensor& shares, const Tensor& weight,
+                         float epsilon, float scale) -> std::array<Tensor, 2>;
+    /// Sums sigmoid(gate) * normed over the streams of two [tokens, streams * hidden] tensors: [1, tokens, hidden].
+    auto stream_mix(const Tensor& gate, const Tensor& normed, std::int64_t streams) -> Tensor;
+    /// Projects `low` through a transposed weight and mixes the normalized residual streams.
+    auto stream_project_mix(const Tensor& low, const Tensor& weight, const Tensor& normed, std::int64_t streams)
+        -> Tensor;
+    /// Returns streams + 2 * sigmoid(shares[token, stream]) * update[token].
+    /// Uses the last `streams.size(1)` logits in each row of `shares`.
+    auto stream_add(const Tensor& streams, const Tensor& update, const Tensor& shares) -> Tensor;
+    /// Hashed n-gram embeddings. CUDA only.
+    struct NgramHash {
+        std::int64_t size, eos;
+        float scale;                ///< FP32 global factor for the resident table.
+        std::int64_t row_width = 0; ///< Unpadded NVFP4 row width; zero uses all packed columns.
+    };
+    /// Hashes each I32 token with up to size - 1 predecessors and concatenates one table row per head. The table is
+    /// E4M3 [rows, width], or U8 [rows, padded_width / 2] with E4M3 [rows, padded_width / 16] for NVFP4.
+    /// `parameters` (I64) holds `size` multipliers, then every head's row count, then every head's first
+    /// row. `history` (I32 [size - 1]) keeps the latest tokens relative to EOS, so zeros mean no context; it is
+    /// advanced in place. A U64 [tokens] `history` table of addresses decodes one token per request.
+    auto ngram_lookup(const Tensor& tokens, Tensor& history, const Tensor& table, const Tensor& parameters,
+                      NgramHash hash, const Tensor& scales = {}) -> Tensor;
+    /// Scales `values` [tokens, hidden] for each stream by a sigmoid of the signed root of its key/query similarity.
+    /// Keys and queries are [tokens, streams * hidden]; returns F32 [tokens, streams, hidden].
+    auto ngram_gate(const Tensor& keys, const Tensor& queries, const Tensor& values) -> Tensor;
     auto gated_feed_forward(const Tensor& input, const Tensor& gate_up_weight, const Tensor& gate_up_scales,
                             const Tensor& down_weight, const Tensor& down_scales, std::int32_t bits,
                             std::int32_t input_size, std::int32_t intermediate_size, float gate_up_input_scale,

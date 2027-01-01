@@ -31,7 +31,7 @@ __global__ void pointwise(Launch plan) {
     if (plan.operation == static_cast<int>(Op::SILU_MULTIPLY))
         result = left / (1 + expf(-left)) * read(plan.inputs[1], index);
     if (plan.operation == static_cast<int>(Op::SIGMOID_MULTIPLY))
-        result = read(plan.inputs[1], index) / (1 + expf(-left));
+        result = read(plan.inputs[1], broadcast_index(index, plan.output, plan.inputs[1])) / (1 + expf(-left));
     if (plan.operation == static_cast<int>(Op::ROTARY)) {
         const auto width = plan.output.shape[3], half = width / 2;
         const auto column = index % width;
@@ -46,6 +46,30 @@ __global__ void pointwise(Launch plan) {
         result = fabsf(alpha) < 1e-9f ? left : left + sine * sine / (alpha + 1e-9f);
     }
     write(plan.output, index, result);
+}
+
+template <typename Element>
+__global__ void partial_rotary(const __grid_constant__ Launch plan) {
+    const auto index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= plan.elements) return;
+    const auto head_width = static_cast<std::size_t>(plan.output.shape[3]);
+    const auto row = index / head_width, column = index % head_width;
+    const auto width = static_cast<std::size_t>(plan.attributes[0]);
+    const auto* input = static_cast<const Element*>(address(plan.inputs[0]));
+    auto* output = static_cast<Element*>(address(plan.output));
+    if (column >= width) {
+        output[index] = input[index];
+        return;
+    }
+    const auto half = width / 2;
+    const auto sequence = row / plan.output.shape[2] % plan.output.shape[1];
+    const bool first = column < half;
+    const auto angle = sequence * half + (first ? column : column - half);
+    const auto* cosine = static_cast<const float*>(address(plan.inputs[1]));
+    const auto* sine = static_cast<const float*>(address(plan.inputs[2]));
+    const float left = static_cast<float>(input[index]);
+    const float paired = static_cast<float>(input[first ? index + half : index - half]);
+    output[index] = static_cast<Element>(left * cosine[angle] + (first ? -paired : paired) * sine[angle]);
 }
 
 __global__ void gated_activation(Launch plan) {
@@ -251,10 +275,21 @@ __global__ void dense_rms_normalize(Launch plan) {
     }
 }
 
-// RMS norm + rotary for one head row (width = 32 * Values) per warp. Head rows are too short to fill a
-// 256-thread block, so dense_rms_normalize would be latency bound. Lane l holds columns l + 32 * j; the sum
-// replays dense_rms_normalize's reduction tree exactly (thread l + 32w owns j = w + 8k), keeping results
-// bit-identical.
+// Lane l holds columns l + 32*j. Reproduce the block RMS reduction, where thread l + 32*w owns j = w + 8*k.
+template <int Values>
+__device__ float warp_rms_square_sum(const float (&values)[Values]) {
+    float partial[8]{};
+#pragma unroll
+    for (int w = 0; w < Values && w < 8; ++w) {
+#pragma unroll
+        for (int j = w; j < Values; j += 8) partial[w] = fmaf(values[j], values[j], partial[w]);
+        for (int delta = 16; delta > 0; delta /= 2) partial[w] += __shfl_down_sync(0xffffffff, partial[w], delta);
+    }
+    return ((partial[0] + partial[4]) + (partial[2] + partial[6])) +
+           ((partial[1] + partial[5]) + (partial[3] + partial[7]));
+}
+
+// Eight independent head rows per block avoid a block-wide reduction on each short row.
 template <typename Element, int Values>
 __global__ void warp_rms_rotary(Launch plan, unsigned int rows) {
     const auto row = static_cast<std::int64_t>(blockIdx.x) * 8 + threadIdx.x / 32;
@@ -263,18 +298,10 @@ __global__ void warp_rms_rotary(Launch plan, unsigned int rows) {
     const int lane = threadIdx.x % 32;
     const auto* input = static_cast<const Element*>(plan.inputs[0].data) + row * width;
     const auto* scale = static_cast<const float*>(plan.inputs[1].data);
-    float values[Values], partial[8];
+    float values[Values];
 #pragma unroll
     for (int j = 0; j < Values; ++j) values[j] = static_cast<float>(input[lane + 32 * j]);
-#pragma unroll
-    for (int w = 0; w < 8; ++w) {
-        partial[w] = 0;
-#pragma unroll
-        for (int j = w; j < Values; j += 8) partial[w] = fmaf(values[j], values[j], partial[w]);
-        for (int delta = 16; delta > 0; delta /= 2) partial[w] += __shfl_down_sync(0xffffffff, partial[w], delta);
-    }
-    const float sum = ((partial[0] + partial[4]) + (partial[2] + partial[6])) +
-                      ((partial[1] + partial[5]) + (partial[3] + partial[7]));
+    const float sum = warp_rms_square_sum(values);
     const float inverse = __shfl_sync(0xffffffff, rsqrtf(sum / static_cast<float>(width) + plan.epsilon), 0);
     const auto sequence = row / plan.output.shape[2] % plan.output.shape[1];
     const auto* cosine = static_cast<const float*>(plan.inputs[2].data) + sequence * half;
@@ -288,9 +315,44 @@ __global__ void warp_rms_rotary(Launch plan, unsigned int rows) {
         const float paired =
             static_cast<float>(static_cast<Element>(values[partner] * inverse * scale[partner_column]));
         const auto angle = column % half;
-        output[column] = static_cast<Element>(normalized * cosine[angle] +
-                                              (column < half ? -paired : paired) * sine[angle]);
+        output[column] =
+            static_cast<Element>(normalized * cosine[angle] + (column < half ? -paired : paired) * sine[angle]);
     }
+}
+
+template <typename Element, int Width>
+__global__ void rms_norm_sigmoid_gate(const __grid_constant__ Launch plan, unsigned int rows) {
+    const auto row = static_cast<std::int64_t>(blockIdx.x) * 8 + threadIdx.x / 32;
+    if (row >= rows) return;
+    const auto width = Width ? Width : plan.output.shape[plan.output.rank - 1];
+    const auto lane = threadIdx.x % 32;
+    const auto* input = static_cast<const float*>(address(plan.inputs[0])) + row * width;
+    const auto* scale = static_cast<const float*>(address(plan.inputs[1]));
+    const auto* gate = static_cast<const Element*>(address(plan.inputs[2])) + row * width;
+    auto* output = static_cast<Element*>(address(plan.output)) + row * width;
+    float values[Width ? Width / 32 : 8];
+#pragma unroll
+    for (int i = 0; i < (Width ? Width / 32 : 8); ++i) {
+        const auto column = lane + 32 * i;
+        values[i] = column < width ? static_cast<float>(static_cast<Element>(input[column])) : 0.F;
+    }
+    const float sum = warp_rms_square_sum(values);
+    const float inverse = __shfl_sync(0xffffffff, rsqrtf(sum / static_cast<float>(width) + plan.epsilon), 0);
+#pragma unroll
+    for (int i = 0; i < (Width ? Width / 32 : 8); ++i) {
+        const auto column = lane + 32 * i;
+        if (column >= width) continue;
+        const float normed = static_cast<float>(static_cast<Element>(values[i] * inverse * scale[column]));
+        output[column] = static_cast<Element>(normed / (1.F + expf(-static_cast<float>(gate[column]))));
+    }
+}
+
+template <typename Element>
+void launch_rms_norm_sigmoid_gate(const Launch& plan, unsigned int rows, cudaStream_t stream) {
+    if (plan.output.shape[plan.output.rank - 1] == 128)
+        rms_norm_sigmoid_gate<Element, 128><<<(rows + 7) / 8, 256, 0, stream>>>(plan, rows);
+    else
+        rms_norm_sigmoid_gate<Element, 0><<<(rows + 7) / 8, 256, 0, stream>>>(plan, rows);
 }
 
 template <typename Element, typename OutputElement, Op Operation>
@@ -646,7 +708,14 @@ auto token_candidate_bytes() -> std::size_t { return sizeof(kernel::TokenCandida
 
 auto pointwise(const Launch& plan, cudaStream_t stream) -> void {
     const auto blocks = static_cast<unsigned int>((plan.elements + 255) / 256);
-    kernel::pointwise<<<blocks, 256, 0, stream>>>(plan);
+    if (plan.operation == static_cast<int>(Op::ROTARY) && plan.attribute_count) {
+        if (plan.output.type == static_cast<int>(Type::BF16))
+            kernel::partial_rotary<__nv_bfloat16><<<blocks, 256, 0, stream>>>(plan);
+        else
+            kernel::partial_rotary<float><<<blocks, 256, 0, stream>>>(plan);
+    } else {
+        kernel::pointwise<<<blocks, 256, 0, stream>>>(plan);
+    }
 }
 
 auto gated_activation(const Launch& plan, cudaStream_t stream) -> void {
@@ -666,7 +735,12 @@ auto fold_convolution(const Launch& plan, cudaStream_t stream) -> void {
 
 auto normalize(const Launch& plan, Op operation, cudaStream_t stream) -> void {
     const auto rows = static_cast<unsigned int>(plan.elements / plan.output.shape[plan.output.rank - 1]);
-    if (plan.output.type == static_cast<int>(Type::BF16)) {
+    if (operation == Op::RMS_NORM_SIGMOID_GATE) {
+        if (plan.output.type == static_cast<int>(Type::BF16))
+            kernel::launch_rms_norm_sigmoid_gate<__nv_bfloat16>(plan, rows, stream);
+        else
+            kernel::launch_rms_norm_sigmoid_gate<float>(plan, rows, stream);
+    } else if (plan.output.type == static_cast<int>(Type::BF16)) {
         if (!kernel::dense_rms<__nv_bfloat16>(plan, operation, rows, stream))
             kernel::normalize<true><<<rows, 256, 0, stream>>>(plan);
     } else if (plan.output.type != static_cast<int>(Type::F32) ||
