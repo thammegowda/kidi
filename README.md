@@ -12,6 +12,11 @@ vision models in desktop, browser and Android apps.
 [OpenAI-Compatible Server](#openai-compatible-server) | [Performance](#performance) | [Also in Kidi](#also-in-kidi) |
 [Developer Guide](README-dev.md)
 
+> [!WARNING]
+> Kidi is an experimental, educational project for learning about LLMs, agentic AI, and embedded deployments.
+> It is provided as-is, with no warranty; use it at your own risk. The code evolves quickly, and features and
+> interfaces may change without notice.
+
 ---
 
 ## Quick Start
