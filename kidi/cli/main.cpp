@@ -306,15 +306,17 @@ auto load_session(const kidi::cli::Namespace& arguments, const std::filesystem::
     const auto started = std::chrono::steady_clock::now();
     kidi::log::info("loading {} (precision={}, kv_cache={})", directory.string(),
                          arguments.get<std::string>("precision"), arguments.get<std::string>("kv_cache_precision"));
-    auto loaded = kidi::inference::Generator::load(directory, {.device = device,
-                                                               .precision = *precision,
-                                                               .kv_cache_precision = *kv_cache_precision,
-                                                               .packed_prefill = arguments.get<bool>("packed_prefill"),
-                                                               .dense_lm_head = arguments.get<bool>("dense_lm_head"),
-                                                               .assistant_model = assistant_directory,
-                                                               .prompt_lookup = prompt_lookup,
-                                                               .mtp = mtp,
-                                                               .draft_tokens = draft_tokens});
+    auto loaded =
+        kidi::inference::Generator::load(directory, {.device = device,
+                                                     .precision = *precision,
+                                                     .kv_cache_precision = *kv_cache_precision,
+                                                     .packed_prefill = arguments.get<bool>("packed_prefill"),
+                                                     .dense_lm_head = arguments.get<bool>("dense_lm_head"),
+                                                     .assistant_model = assistant_directory,
+                                                     .prompt_lookup = prompt_lookup,
+                                                     .mtp = mtp,
+                                                     .draft_tokens = draft_tokens,
+                                                     .context_size = arguments.get<std::size_t>("context_size")});
     if (!loaded) return std::unexpected(std::move(loaded.error()));
     const auto load_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
@@ -386,8 +388,8 @@ auto generate_chat(const kidi::cli::Namespace& arguments, const std::filesystem:
                 auto request_options = options;
                 if (request.contains("max_tokens"))
                     request_options.maximum_new_tokens = request["max_tokens"].get<std::size_t>();
-                auto template_args = request.value("template_args", nlohmann::ordered_json::object());
-                if (!request.contains("template_args")) template_args["enable_thinking"] = false;
+                auto template_args = request.contains("template_args") ? request["template_args"]
+                                                                       : generator.default_chat_template_args();
                 auto queued = generator.enqueue_chat(request["messages"], request_options, template_args);
                 if (!queued) {
                     kidi::log::error("input line {}: {}", line_number, queued.error().message);

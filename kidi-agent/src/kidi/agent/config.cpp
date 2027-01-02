@@ -196,16 +196,14 @@ auto parse_models(const Json& models) -> Result<std::vector<ModelProfile>> {
     for (const auto& entry : models) {
         if (auto valid = fields(entry, {"id"},
                                 {"name", "family", "description", "precisions", "kv_cache_precisions",
-                                 "default_precision", "default_kv_cache_precision", "supports_mtp",
-                                 "supports_vision"});
+                                 "default_precision", "default_kv_cache_precision", "supports_mtp", "supports_vision"});
             !valid)
             return std::unexpected(valid.error());
         if (!nonempty_string(entry["id"])) return invalid("models[].id must be a nonempty string");
         ModelProfile profile;
         profile.id = entry["id"].get<std::string>();
         if (!seen.insert(profile.id).second) return invalid("duplicate model id: " + profile.id);
-        for (const auto* field :
-             {"name", "family", "description", "default_precision", "default_kv_cache_precision"}) {
+        for (const auto* field : {"name", "family", "description", "default_precision", "default_kv_cache_precision"}) {
             if (entry.contains(field) && !nonempty_string(entry[field]))
                 return invalid("models[" + profile.id + "]." + field + " must be a nonempty string");
         }

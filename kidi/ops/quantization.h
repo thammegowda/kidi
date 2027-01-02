@@ -17,8 +17,11 @@ enum class BlockScaledFormat { NVFP4, MXFP8, INT4, VQ3D, VQ4D };
 struct BlockScaledWeight {
     BlockScaledFormat format;
     tensor::Tensor values, scales, global;
-    std::int32_t group_size = 0; // 0 selects NVFP4:16, MXFP8:32, symmetric INT4:128, VQ3D:48, VQ4D:64.
-    tensor::Tensor codebook;     // Required for VQ formats: F32 [128, 4] with trailing lanes zero-padded.
+    std::int32_t group_size = 0;         // 0 selects NVFP4:16, MXFP8:32, symmetric INT4:128, VQ3D:48, VQ4D:64.
+    tensor::Tensor codebook;             // Required for VQ formats: F32 [128, 4] with trailing lanes zero-padded.
+    tensor::Tensor nvfp4_scale_lut = {}; // Optional BF16 [experts, 256] factors for grouped NVFP4 projections.
+    // Routed experts only: depth-first tiles of 64 rows, with 32 input values or 4 scale bytes per row.
+    bool nvfp4_tiled = false;
 };
 constexpr auto vq_dim(BlockScaledFormat format) noexcept -> std::int32_t {
     if (format == BlockScaledFormat::VQ3D) return 3;

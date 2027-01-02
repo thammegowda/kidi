@@ -56,6 +56,43 @@ test('parsePartialTool extracts path, append flag, and unescaped streaming conte
   assert.equal(xml.preview, 'const a = 1;');
 });
 
+test('agent settings keep model reasoning defaults implicit unless changed', async () => {
+  const source = await readFile(path.join(WEB_DIR, 'settings.js'), 'utf8');
+  const html = await readFile(path.join(WEB_DIR, 'index.html'), 'utf8');
+  assert.match(html, /<select id="quick-effort">/);
+  const setEffort = {value: 'low'};
+  const context = {
+    currentState: {managed: false, active: {reasoning_effort: 'medium'}, effective_reasoning_effort: 'low'},
+    form: {querySelector: () => ({value: 'off'})},
+    mcpList: {querySelectorAll: () => []},
+    setPermissions: {value: 'ask'}, setEffort, setTemp: {value: '0.6'}, setMaxTokens: {value: '16384'},
+    promptArea: {value: ''},
+  };
+  runInNewContext(source.slice(source.indexOf('function collectPatch()'), source.indexOf('function runtimeDirty()')),
+    context);
+  assert.equal(context.collectPatch().reasoning_effort, 'medium');
+  setEffort.value = 'high';
+  assert.equal(context.collectPatch().reasoning_effort, 'high');
+  setEffort.value = 'off';
+  assert.equal(context.collectPatch().reasoning_effort, 'off');
+
+  const options = {
+    currentState: {managed: true, models: [
+      {id: 'qwen4', reasoning_efforts: ['low', 'high', 'xhigh', 'off']},
+      {id: 'gemma4', reasoning_efforts: ['off', 'on']},
+    ]},
+    fillSelect: (select, values, label) => { select.options = values.map(v => [v, label(v)]); },
+  };
+  runInNewContext(source.slice(source.indexOf('function findModelProfile('), source.indexOf('function syncDialogPrecisionOptions(')),
+    options);
+  assert.deepEqual(Array.from(options.effortOptionsFor('qwen4')), ['', 'low', 'high', 'xhigh', 'off']);
+  const select = {};
+  options.fillEffort(select, 'qwen4', 'low');
+  assert.equal(select.value, 'low');
+  assert.deepEqual(Array.from(select.options[0]), ['', 'default (low)']);
+  assert.deepEqual(Array.from(options.effortOptionsFor('gemma4')), ['', 'off', 'on']);
+});
+
 async function readManifest() {
   const raw = await readFile(path.join(WEB_DIR, 'assets.txt'), 'utf8');
   const entries = new Map();

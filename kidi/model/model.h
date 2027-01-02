@@ -51,6 +51,7 @@ struct RuntimeQuantization {
     bool packed_prefill = false;
     core::InferencePrecision precision = core::InferencePrecision::CHECKPOINT;
     std::optional<ops::WeightFormat> format;
+    std::size_t context_size = 0; // Load-time placement hint; zero leaves the model's default unchanged.
 };
 
 /// Base class for all top-level inference models.

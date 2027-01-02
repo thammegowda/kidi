@@ -88,7 +88,7 @@ def cmd_prepare_prompts(args: argparse.Namespace) -> int:
 
     if args.limit_per_direction < 0:
         raise ValueError("limit must be nonnegative")
-    tok_path = args.model_dir / "tokenizer.json"
+    tok_path = args.tokenizer or args.model_dir / "tokenizer.json"
     tok = Tokenizer.from_file(str(tok_path))
     items = load_wmt25_items()
     if args.limit_per_direction:
@@ -123,6 +123,8 @@ def cmd_prepare_prompts(args: argparse.Namespace) -> int:
             }
             if args.inkling2:
                 req["template_args"] = {"reasoning_effort": "none"}
+            if args.no_thinking:
+                req["template_args"] = {"enable_thinking": False}
             f.write(json.dumps(req, ensure_ascii=False) + "\n")
 
     meta_path = args.out.with_suffix(".meta.json")
@@ -138,6 +140,8 @@ def cmd_prepare_prompts(args: argparse.Namespace) -> int:
 
 
 def cmd_generate(args: argparse.Namespace) -> int:
+    if args.raw and args.profile:
+        raise ValueError("--profile cannot be combined with --raw")
     import sacrebleu
 
     if args.profile and args.max_active != 1:
@@ -188,9 +192,12 @@ def cmd_generate(args: argparse.Namespace) -> int:
         cmd.extend(["--prefill-chunk-size", str(args.prefill_chunk_size)])
     if args.profile:
         cmd.append("--profile")
-    print(f"[generate] {args.system}: running {' '.join(cmd)}", flush=True)
+    print(f"[generate] {args.system}: {'scoring ' + str(args.raw) if args.raw else 'running ' + ' '.join(cmd)}", flush=True)
     t0 = time.time()
-    subprocess.run(cmd, check=True)
+    if args.raw:
+        raw_out = args.raw
+    else:
+        subprocess.run(cmd, check=True)
     wall = time.time() - t0
 
     raw_rows = [json.loads(l) for l in raw_out.read_text(encoding="utf-8").splitlines() if l.strip()]
@@ -264,9 +271,9 @@ def cmd_generate(args: argparse.Namespace) -> int:
         "gpu": args.gpu,
         "max_active": args.max_active,
         "count": len(items),
-        "wall_seconds": round(wall, 2),
+        "wall_seconds": None if args.raw else round(wall, 2),
         "total_gen_tokens": total_gen_tokens,
-        "tokens_per_sec": round(total_gen_tokens / max(wall, 1e-6), 1),
+        "tokens_per_sec": None if args.raw else round(total_gen_tokens / max(wall, 1e-6), 1),
         "empty_outputs": empty_count,
         "cap_hits": cap_hits,
         "chrf2_macro": chrf_macro,
@@ -471,6 +478,8 @@ def main() -> int:
     p_prep.add_argument("--model-dir", type=pathlib.Path, required=True)
     p_prep.add_argument("--out", type=pathlib.Path, required=True)
     p_prep.add_argument("--inkling2", action="store_true")
+    p_prep.add_argument("--no-thinking", action="store_true", help="ask the chat template to disable reasoning")
+    p_prep.add_argument("--tokenizer", type=pathlib.Path, help="tokenizer.json when it is not in the model directory")
     p_prep.add_argument("--limit-per-direction", type=int, default=0)
 
     p_gen = sub.add_parser("generate")
@@ -487,6 +496,7 @@ def main() -> int:
     p_gen.add_argument("--kv-cache-precision", choices=["auto", "fp32", "bf16", "int8", "vq3d", "vq4d"])
     p_gen.add_argument("--prefill-chunk-size", type=int, default=0)
     p_gen.add_argument("--profile", action="store_true")
+    p_gen.add_argument("--raw", type=pathlib.Path, help="score these existing outputs instead of running Kidi")
 
     p_ana = sub.add_parser("analyze")
     p_ana.add_argument("--runs-dir", type=pathlib.Path, required=True)

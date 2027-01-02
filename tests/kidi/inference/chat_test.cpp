@@ -132,6 +132,14 @@ TEST_F(ChatTest, PromptsAndStopTokens) {
       "properties":{"delta":{},"alpha":{}}}}}]})");
     const auto count = require(generator.chat_prompt_tokens(messages, args));
     EXPECT_EQ(count, 7) << "structured prompt token count is incorrect";
+    auto effort_args = args;
+    effort_args.erase("enable_thinking");
+    for (const auto& [effort, expected] : {std::pair{"off", 6}, {"none", 6}, {"on", 7}}) {
+        effort_args["reasoning_effort"] = effort;
+        EXPECT_EQ(require(generator.chat_prompt_tokens(messages, effort_args)), expected);
+    }
+    effort_args["reasoning_effort"] = "medium";
+    EXPECT_FALSE(generator.chat_prompt_tokens(messages, effort_args));
     {
         kidi::server::ChatEngine engine(generator);
         const auto context = require(engine.context(messages, args, options));

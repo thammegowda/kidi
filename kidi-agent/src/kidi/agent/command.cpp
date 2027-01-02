@@ -5,6 +5,7 @@
 #include "kidi/agent/ui/terminal.h"
 #include "kidi/agent/transcript.h"
 #include "kidi/agent/tools/workspace.h"
+#include "kidi/checkpoint/packages.h"
 #if defined(KIDI_AGENT_WEB)
 #include "kidi/agent/ui/web.h"
 #endif
@@ -63,11 +64,13 @@ auto configure_parser(cli::ArgumentParser& parser, bool managed) -> void {
         .dest("max_tokens")
         .default_value<std::size_t>(16384)
         .help("token limit for one model reply, including reasoning and tool arguments");
+    const auto efforts = checkpoint::package_reasoning_efforts();
+    std::vector<std::string_view> effort_choices(efforts.begin(), efforts.end());
     parser.add_argument("--reasoning-effort")
         .dest("reasoning_effort")
         .default_value(std::string{})
-        .choices({"none", "minimal", "low", "medium", "high", "xhigh"})
-        .help("thinking effort for model replies (default: the agent config's reasoning_effort)");
+        .choices(effort_choices)
+        .help("thinking effort for model replies (default: first label in packages.jsonl)");
     parser.add_argument("--temperature")
         .default_value<double>(-1)
         .help("sampling temperature; 0 is greedy (default: the agent config's sampling.temperature)");
@@ -107,7 +110,7 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
         std::cerr << "kidi-agent: warning: ignoring " << settings_path.string() << ": "
                   << terminal_text(loaded.error().message) << '\n';
     } else if (!loaded->empty()) {
-        if (auto applied = apply_settings_patch(persisted, *loaded, defaults); !applied) {
+        if (auto applied = apply_settings_patch(persisted, *loaded, defaults, config->models); !applied) {
             std::cerr << "kidi-agent: warning: ignoring invalid user settings in " << settings_path.string() << ": "
                       << terminal_text(applied.error().message) << '\n';
             persisted = defaults;
@@ -143,8 +146,10 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
     if (arguments.contains("draft_tokens") && arguments.is_provided("draft_tokens"))
         active.runtime.draft_tokens = arguments.get<std::size_t>("draft_tokens");
     if (arguments.is_provided("permissions")) active.permissions = arguments.get<std::string>("permissions");
-    if (arguments.is_provided("reasoning_effort"))
+    if (arguments.is_provided("reasoning_effort")) {
         active.reasoning_effort = arguments.get<std::string>("reasoning_effort");
+        active.reasoning_effort_overridden = true;
+    }
     if (arguments.is_provided("temperature")) {
         const auto temperature = arguments.get<double>("temperature");
         if (temperature < 0 || temperature > 2) {
@@ -157,7 +162,7 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
     if (arguments.is_provided("system")) {
         if (const auto& system = arguments.get<std::string>("system"); !system.empty()) active.system_prompt = system;
     }
-    if (auto valid = validate_settings(active); !valid) {
+    if (auto valid = validate_settings(active, defaults, config->models); !valid) {
         std::cerr << "kidi-agent: " << terminal_text(valid.error().message) << '\n';
         return 1;
     }
@@ -170,12 +175,13 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
     const auto base_url = arguments.contains("base_url") ? arguments.get<std::string>("base_url") : std::string{};
     const auto build_chat = [&](const AgentSettings& s) -> chat::ChatClientOptions {
         chat::ChatClientOptions opts{
-            .model = managed ? s.runtime.model : (s.runtime.model.empty() ? std::string("kidi-local") : s.runtime.model),
+            .model =
+                managed ? s.runtime.model : (s.runtime.model.empty() ? std::string("kidi-local") : s.runtime.model),
             .max_tokens = s.max_tokens,
             .temperature = s.temperature,
             .top_p = config->sampling.top_p,
             .top_k = config->sampling.top_k,
-            .reasoning_effort = s.reasoning_effort,
+            .reasoning_effort = effective_reasoning_effort(s, defaults, config->models),
             .timeout = std::chrono::milliseconds(timeout_ms),
         };
         if (!base_url.empty()) opts.base_url = base_url;
@@ -261,6 +267,7 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                 .kv_cache_precisions = profile.kv_cache_precisions,
                 .default_precision = profile.default_precision,
                 .default_kv_cache_precision = profile.default_kv_cache_precision,
+                .reasoning_efforts = model_reasoning_efforts(profile.id, config_models),
                 .supports_mtp = profile.supports_mtp,
                 .supports_vision = profile.supports_vision,
             };
@@ -316,6 +323,7 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
             .defaults = defaults,
             .persisted = persisted,
             .active = active,
+            .model_profiles = config->models,
         };
         for (const auto& [name, server] : config->mcp_servers) {
             std::string target;
@@ -650,12 +658,13 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
             };
             const auto persist_settings = [&]() {
                 if (!save_enabled) return;
-                if (auto saved = save_user_settings(persisted, defaults, settings_path); !saved)
+                if (auto saved = save_user_settings(persisted, defaults, settings_path, config->models); !saved)
                     terminal.write("Warning: could not save settings: " + terminal_text(saved.error().message) + "\n",
                                    TerminalTone::WARNING);
             };
             if (line == "/settings") {
-                terminal.write(format_settings(active, defaults, save_enabled ? settings_path : std::filesystem::path{}),
+                terminal.write(format_settings(active, defaults, save_enabled ? settings_path : std::filesystem::path{},
+                                               effective_reasoning_effort(active, defaults, config->models)),
                                TerminalTone::CONTEXT);
                 continue;
             }
@@ -721,7 +730,12 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                 }
                 AgentSettings next = active;
                 bool runtime_changed = false;
-                if (auto res = set_setting(next, defaults, "model", chosen, &runtime_changed); !res) {
+                if (auto res = set_setting(next, defaults, "model", chosen, &runtime_changed, config->models); !res) {
+                    terminal.write(terminal_text(res.error().message) + "\n", TerminalTone::ERROR);
+                    continue;
+                }
+                auto next_persisted = persisted;
+                if (auto res = set_setting(next_persisted, defaults, "model", chosen, nullptr, config->models); !res) {
                     terminal.write(terminal_text(res.error().message) + "\n", TerminalTone::ERROR);
                     continue;
                 }
@@ -730,7 +744,7 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                                    TerminalTone::ERROR);
                     continue;
                 }
-                (void)set_setting(persisted, defaults, "model", chosen);
+                persisted = std::move(next_persisted);
                 persist_settings();
                 terminal.write("Switched model to " +
                                    terminal_text(session->status().model.empty() ? chosen : session->status().model) +
@@ -749,7 +763,12 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                 const auto value = rest.substr(sep + 1);
                 AgentSettings next = active;
                 bool runtime_changed = false;
-                if (auto res = set_setting(next, defaults, key, value, &runtime_changed); !res) {
+                if (auto res = set_setting(next, defaults, key, value, &runtime_changed, config->models); !res) {
+                    terminal.write(terminal_text(res.error().message) + "\n", TerminalTone::ERROR);
+                    continue;
+                }
+                auto next_persisted = persisted;
+                if (auto res = set_setting(next_persisted, defaults, key, value, nullptr, config->models); !res) {
                     terminal.write(terminal_text(res.error().message) + "\n", TerminalTone::ERROR);
                     continue;
                 }
@@ -757,7 +776,7 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                     terminal.write(terminal_text(applied.error().message) + "\n", TerminalTone::ERROR);
                     continue;
                 }
-                (void)set_setting(persisted, defaults, key, value);
+                persisted = std::move(next_persisted);
                 persist_settings();
                 std::string note = save_enabled ? "Saved " : "Set ";
                 note += terminal_text(key) + "=" + terminal_text(value);
@@ -769,7 +788,12 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                 const auto key = line.size() > 16 ? std::string_view(line).substr(16) : std::string_view{};
                 AgentSettings next = active;
                 bool runtime_changed = false;
-                if (auto res = reset_setting(next, defaults, key, &runtime_changed); !res) {
+                if (auto res = reset_setting(next, defaults, key, &runtime_changed, config->models); !res) {
+                    terminal.write(terminal_text(res.error().message) + "\n", TerminalTone::ERROR);
+                    continue;
+                }
+                auto next_persisted = persisted;
+                if (auto res = reset_setting(next_persisted, defaults, key, nullptr, config->models); !res) {
                     terminal.write(terminal_text(res.error().message) + "\n", TerminalTone::ERROR);
                     continue;
                 }
@@ -777,7 +801,7 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                     terminal.write(terminal_text(applied.error().message) + "\n", TerminalTone::ERROR);
                     continue;
                 }
-                (void)reset_setting(persisted, defaults, key);
+                persisted = std::move(next_persisted);
                 persist_settings();
                 std::string msg = key.empty() ? "Restored all settings to defaults" : ("Restored " + terminal_text(key));
                 if (runtime_changed && managed) msg += " (applies on next turn, or run /reload now)";
@@ -845,7 +869,7 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                     session->revoke_grants();
                 } else if (!arg.empty()) {
                     AgentSettings next = active;
-                    if (auto res = set_setting(next, defaults, "permissions", arg); !res) {
+                    if (auto res = set_setting(next, defaults, "permissions", arg, nullptr, config->models); !res) {
                         terminal.write(terminal_text(res.error().message) + "\n", TerminalTone::ERROR);
                         continue;
                     }
@@ -853,7 +877,7 @@ auto agent_command(const cli::Namespace& arguments, ProviderFactory create_provi
                         terminal.write(terminal_text(applied.error().message) + "\n", TerminalTone::ERROR);
                         continue;
                     }
-                    (void)set_setting(persisted, defaults, "permissions", arg);
+                    (void)set_setting(persisted, defaults, "permissions", arg, nullptr, config->models);
                     persist_settings();
                 }
                 auto result = "Permission mode: " + session->mode() + "\nSession-approved tools:";

@@ -53,6 +53,8 @@ public:
     auto decode_delta(std::span<const std::int32_t> ids, std::string& emitted, bool final = false) const
         -> Result<std::string>;
     auto format_chat(std::span<const ChatMessage> messages) const -> Result<std::string>;
+    auto format_chat(std::span<const ChatMessage> messages, const nlohmann::ordered_json& template_args) const
+        -> Result<std::string>;
     /// Renders structured messages and template arguments without imposing a thinking default.
     auto format_chat(const nlohmann::ordered_json& messages,
                      const nlohmann::ordered_json& template_args = nlohmann::ordered_json::object(),

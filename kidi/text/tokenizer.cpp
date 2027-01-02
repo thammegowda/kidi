@@ -122,6 +122,11 @@ auto Tokenizer::load(const std::filesystem::path& path, const TemplateFiles& tem
 }
 
 auto Tokenizer::format_chat(std::span<const ChatMessage> messages) const -> Result<std::string> {
+    return format_chat(messages, {{"enable_thinking", false}});
+}
+
+auto Tokenizer::format_chat(std::span<const ChatMessage> messages, const nlohmann::ordered_json& template_args) const
+    -> Result<std::string> {
     if (messages.empty() || messages.back().role != "user")
         return std::unexpected(Error{ErrorCode::INVALID_ARGUMENT, "messages must end with a user turn"});
     nlohmann::ordered_json conversation = nlohmann::ordered_json::array();
@@ -133,7 +138,7 @@ auto Tokenizer::format_chat(std::span<const ChatMessage> messages) const -> Resu
                 Error{ErrorCode::INVALID_ARGUMENT, "supported roles: initial system/developer, user, assistant"});
         conversation.push_back({{"role", message.role}, {"content", message.content}});
     }
-    return format_chat(conversation, {{"enable_thinking", false}});
+    return format_chat(conversation, template_args);
 }
 
 auto Tokenizer::format_chat(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& template_args,

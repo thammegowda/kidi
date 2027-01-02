@@ -120,6 +120,141 @@ TEST_F(CudaOpsTest, DequantizeExpertsMatchesCheckpoint) {
         }
 }
 
+TEST_F(CudaOpsTest, Nvfp4ExpertScaleLookupMatchesRawScales) {
+    using namespace kidi;
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    const auto device = tensor::Device::cuda();
+    ops::Context context(device, false, false, DType::BF16);
+    constexpr std::int64_t EXPERTS = 3, ROWS = 128, WIDTH = 256, SLOTS = 2;
+    constexpr std::array<std::uint8_t, 7> codes{0x00, 0x01, 0x2C, 0x38, 0x3C, 0x4A, 0x7E};
+    constexpr std::array decoded{0.F, 1.F / 512.F, 0.375F, 1.F, 1.5F, 5.F, 448.F};
+    constexpr std::array globals{0.013F, 0.027F, 0.041F};
+    std::vector<std::uint8_t> packed(EXPERTS * ROWS * WIDTH / 2), scales(EXPERTS * ROWS * WIDTH / 16);
+    for (std::size_t index = 0; index < packed.size(); ++index) packed[index] = (index * 137 + index / 13) % 256;
+    for (std::size_t index = 0; index < scales.size(); ++index) scales[index] = codes[index % codes.size()];
+    const ops::BlockScaledWeight raw{
+        ops::BlockScaledFormat::NVFP4,
+        require(Tensor::from_bytes({EXPERTS, ROWS, WIDTH / 2}, DType::U8, std::as_bytes(std::span(packed)), device)),
+        require(Tensor::from_bytes({EXPERTS, ROWS, WIDTH / 16}, DType::E4M3, std::as_bytes(std::span(scales)), device)),
+        require(Tensor::from_host({EXPERTS}, std::span<const float>(globals), device)), 16};
+    std::array<float, EXPERTS * 256> factors{};
+    for (std::int64_t expert = 0; expert < EXPERTS; ++expert)
+        for (std::size_t i = 0; i < codes.size(); ++i) factors[expert * 256 + codes[i]] = decoded[i] * globals[expert];
+    auto prepared = raw;
+    prepared.nvfp4_scale_lut =
+        context.cast(require(Tensor::from_host({EXPERTS, 256}, std::span<const float>(factors), device)), DType::BF16);
+    auto tiled = prepared;
+    const auto tile_bank = [&](const std::vector<std::uint8_t>& input, std::int64_t pitch, int chunk, DType dtype) {
+        std::vector<std::uint8_t> packed_tiles;
+        packed_tiles.reserve(input.size());
+        for (std::int64_t tile = 0; tile < EXPERTS * ROWS; tile += 64)
+            for (std::int64_t depth = 0; depth < pitch; depth += chunk)
+                for (std::int64_t row = tile; row < tile + 64; ++row) {
+                    const auto begin = input.begin() + row * pitch + depth;
+                    packed_tiles.insert(packed_tiles.end(), begin, begin + chunk);
+                }
+        return require(
+            Tensor::from_bytes({EXPERTS, ROWS, pitch}, dtype, std::as_bytes(std::span(packed_tiles)), device));
+    };
+    tiled.values = tile_bank(packed, WIDTH / 2, 16, DType::U8);
+    tiled.scales = tile_bank(scales, WIDTH / 16, 4, DType::E4M3);
+    tiled.nvfp4_tiled = true;
+    for (const std::int64_t tokens : {1, 16, 256}) {
+        SCOPED_TRACE(tokens);
+        std::vector<float> values(tokens * SLOTS * WIDTH), routes(tokens * SLOTS * 2);
+        for (std::size_t index = 0; index < values.size(); ++index)
+            values[index] = (static_cast<int>(index * 17 % 37) - 18) * 0.00390625F;
+        for (std::int64_t row = 0; row < tokens; ++row)
+            for (std::int64_t slot = 0; slot < SLOTS; ++slot) {
+                const auto offset = (row * SLOTS + slot) * 2;
+                routes[offset] = static_cast<float>((row + slot) % EXPERTS);
+                routes[offset + 1] = slot ? 0.375F : 0.625F;
+            }
+        const auto input = context.cast(
+            require(Tensor::from_host({tokens, WIDTH}, std::span<const float>(values).first(tokens * WIDTH), device)),
+            DType::BF16);
+        const auto routing = require(Tensor::from_host({tokens, SLOTS, 2}, std::span<const float>(routes), device));
+        const auto expected = context.expert_silu(input, raw, routing, 30.F, 30.F);
+        const auto actual = context.expert_silu(input, prepared, routing, 30.F, 30.F);
+        EXPECT_EQ(require(actual.copy_to_host()), require(expected.copy_to_host()));
+        EXPECT_EQ(require(context.expert_silu(input, tiled, routing, 30.F, 30.F).copy_to_host()),
+                  require(expected.copy_to_host()));
+        const auto down_input = context.cast(
+            require(Tensor::from_host({tokens, SLOTS, WIDTH}, std::span<const float>(values), device)), DType::BF16);
+        const auto down_expected = require(context.expert_linear(down_input, raw, routing).copy_to_host());
+        EXPECT_EQ(require(context.expert_linear(down_input, prepared, routing).copy_to_host()), down_expected);
+        EXPECT_EQ(require(context.expert_linear(down_input, tiled, routing).copy_to_host()), down_expected);
+    }
+}
+
+TEST_F(CudaOpsTest, Nvfp4NgramPackingAndLookup) {
+    using namespace kidi;
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    const auto device = tensor::Device::cuda();
+    ops::Context context(device, false, false, DType::BF16);
+    constexpr std::array<std::uint8_t, 8> codes{0, 0x30, 0x38, 0x3c, 0x40, 0x44, 0x48, 0x4c};
+    std::array<std::uint8_t, 64> values{};
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        const auto code = codes[i % codes.size()];
+        values[i] = code ? (code + 8 * (i / 16)) | (i & 1 ? 0x80 : 0) : 0;
+    }
+    const auto table = require(Tensor::from_bytes({2, 32}, DType::E4M3, std::as_bytes(std::span(values))));
+    constexpr float GLOBAL = 1.F / 6.F;
+    const auto packed = context.pack_weight_format(table, ops::WeightFormat::NVFP4, 16, GLOBAL).block.value();
+    const auto ids = require(Tensor::from_host({2}, std::span<const std::int32_t>(std::array{0, 1}), device));
+    const auto parameters =
+        require(Tensor::from_host({4}, std::span<const std::int64_t>(std::array<std::int64_t, 4>{1, 0, 2, 0}), device));
+    auto raw_history = require(Tensor::zeros({1}, DType::I32, device));
+    auto packed_history = require(Tensor::zeros({1}, DType::I32, device));
+    const auto reference = context.ngram_lookup(ids, raw_history, require(table.to(device)), parameters, {2, 9, 1.F});
+    const auto result =
+        context.ngram_lookup(ids, packed_history, packed.values, parameters, {2, 9, GLOBAL}, packed.scales);
+    EXPECT_EQ(require(result.copy_to_host()), require(reference.copy_to_host()));
+    EXPECT_EQ(require(packed_history.copy_to_host()), require(raw_history.copy_to_host()));
+
+    constexpr std::array<std::uint8_t, 16> scale_codes{0x38, 0x3c, 0x40, 0x44, 0x48, 0x80, 0xb8, 0,
+                                                       0x38, 0x3c, 0x40, 0x44, 0x48, 0x80, 0xb8, 0};
+    const auto source = require(Tensor::from_bytes({1, 16}, DType::E4M3, std::as_bytes(std::span(scale_codes))));
+    constexpr float INFERRED_GLOBAL = 4.F / (6.F * 448.F);
+    EXPECT_FLOAT_EQ(require(ops::nvfp4_global_scale(source)), INFERRED_GLOBAL);
+    const auto inferred = context.pack_weight_format(source, ops::WeightFormat::NVFP4, 16).block.value();
+    const auto explicit_scale =
+        context.pack_weight_format(source, ops::WeightFormat::NVFP4, 16, INFERRED_GLOBAL).block.value();
+    EXPECT_EQ(require(inferred.values.copy_to_host()), require(explicit_scale.values.copy_to_host()));
+    EXPECT_EQ(require(inferred.scales.copy_to_host()), require(explicit_scale.scales.copy_to_host()));
+    EXPECT_EQ(require(inferred.global.copy_to_host()), require(explicit_scale.global.copy_to_host()));
+}
+
+TEST_F(CudaOpsTest, TiledCausalConvolutionPreservesOutputAndHistory) {
+    using namespace kidi;
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    const auto device = tensor::Device::cuda();
+    ops::Context context(device, false, false, DType::BF16);
+    constexpr std::int64_t CHANNELS = 2048, TOKENS = 19;
+    const auto data = [&](std::vector<std::int64_t> shape, int seed) {
+        const auto count = std::accumulate(shape.begin(), shape.end(), std::int64_t{1}, std::multiplies{});
+        std::vector<float> values(count);
+        for (std::size_t i = 0; i < values.size(); ++i)
+            values[i] = (static_cast<int>((i * 19 + i / 7 + seed) % 127) - 63) * .017F;
+        return require(Tensor::from_host(std::move(shape), std::span<const float>(values), device));
+    };
+    const auto weight = data({CHANNELS, 4}, 1);
+    auto state = data({3, CHANNELS}, 2), reference_state = data({3, CHANNELS}, 2);
+    for (int step = 0; step < 2; ++step) {
+        const auto input = context.cast(data({1, TOKENS, CHANNELS}, 3 + step), DType::BF16);
+        const auto expected = context.causal_convolution_silu(context.cast(input, DType::F32), weight, reference_state);
+        const auto actual = context.causal_convolution_silu(input, weight, state);
+        EXPECT_EQ(require(actual.copy_to_host()), require(expected.copy_to_host())) << "step=" << step;
+        EXPECT_EQ(require(state.copy_to_host()), require(reference_state.copy_to_host())) << "step=" << step;
+    }
+}
+
 TEST_F(CudaOpsTest, PackWeightMatchesHost) {
     using namespace kidi;
     using ops::require;
@@ -609,6 +744,143 @@ TEST_F(CudaOpsTest, W8A16ProjectionGroups) {
     }
 }
 
+// The CPU implementation is the reference, for outputs and for the state carried into the next call.
+TEST_F(CudaOpsTest, GatedDeltaRuleMatchesCpu) {
+    using namespace kidi;
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    const auto device = tensor::Device::cuda();
+    ops::Context cuda(device), cpu;
+    constexpr std::int64_t key_heads = 2, value_heads = 4;
+    const auto host = [](std::vector<std::int64_t> shape, float scale, int seed) {
+        std::int64_t count = 1;
+        for (const auto extent : shape) count *= extent;
+        std::vector<float> values(count);
+        for (std::int64_t index = 0; index < count; ++index)
+            values[index] = static_cast<float>((index * 7919 + seed * 104729) % 2003 - 1001) / 1001.F * scale;
+        return require(Tensor::from_host(std::move(shape), std::span<const float>(values)));
+    };
+    const auto expect_near = [](const Tensor& actual, const Tensor& expected, float tolerance = 2e-4F) {
+        const auto a = require(actual.copy_to_host()), e = require(expected.copy_to_host());
+        ASSERT_EQ(a.size(), e.size());
+        const auto* x = reinterpret_cast<const float*>(a.data());
+        const auto* y = reinterpret_cast<const float*>(e.data());
+        float peak = 0.F;
+        const auto count = a.size() / sizeof(float);
+        for (std::size_t index = 0; index < count; ++index) peak = std::max(peak, std::abs(y[index]));
+        for (std::size_t index = 0; index < count; ++index)
+            ASSERT_NEAR(x[index], y[index], tolerance * peak) << "element " << index;
+    };
+    const auto a_log = host({value_heads}, 1.F, 1), dt_bias = host({value_heads}, 1.F, 2);
+    const auto a_log_gpu = require(a_log.to(device)), dt_bias_gpu = require(dt_bias.to(device));
+    for (const auto& [key_width, value_width] :
+         {std::pair<std::int64_t, std::int64_t>{8, 8}, {48, 100}, {128, 128}, {200, 64}}) {
+        SCOPED_TRACE(key_width);
+        const auto width = 2 * key_heads * key_width + value_heads * value_width;
+        const auto step = [&](std::int64_t tokens, int seed) {
+            return std::array{host({1, tokens, width}, 1.F, seed), host({1, tokens, value_heads}, 2.F, seed + 1),
+                              host({1, tokens, value_heads}, 3.F, seed + 2)};
+        };
+        const auto fresh = [&] { return require(Tensor::zeros({value_heads, key_width, value_width}, DType::F32)); };
+        auto expected_state = fresh(), state = require(fresh().to(device));
+        // Long steps run in chunks of 64 tokens on BF16 tensor cores, short ones token by token.
+        for (const std::int64_t tokens : {150, 1, 16, 64, 37}) {
+            const float tolerance = tokens >= 32 ? 2e-2F : 2e-4F;
+            const auto inputs = step(tokens, static_cast<int>(tokens));
+            const auto expected = cpu.gated_delta_rule(inputs[0], inputs[1], inputs[2], a_log, dt_bias, expected_state,
+                                                       key_heads, key_width);
+            const auto actual = cuda.gated_delta_rule(require(inputs[0].to(device)), require(inputs[1].to(device)),
+                                                      require(inputs[2].to(device)), a_log_gpu, dt_bias_gpu, state,
+                                                      key_heads, key_width);
+            expect_near(actual, expected, tolerance);
+            expect_near(state, expected_state, tolerance);
+            state = require(expected_state.to(device)); // Rounding must not build up from step to step.
+        }
+        // Batched decode: every row advances its own state through an address table.
+        constexpr std::int64_t rows = 3;
+        const auto inputs = step(rows, 11);
+        std::vector<Tensor> states;
+        std::vector<std::uint64_t> addresses;
+        for (std::int64_t row = 0; row < rows; ++row) {
+            states.push_back(
+                require(host({value_heads, key_width, value_width}, 0.1F, static_cast<int>(row)).to(device)));
+            addresses.push_back(cuda.device_address(states.back()));
+        }
+        auto table = require(Tensor::from_host({rows}, std::span<const std::uint64_t>(addresses), device));
+        const auto batched =
+            cuda.gated_delta_rule(require(inputs[0].to(device)), require(inputs[1].to(device)),
+                                  require(inputs[2].to(device)), a_log_gpu, dt_bias_gpu, table, key_heads, key_width);
+        for (std::int64_t row = 0; row < rows; ++row) {
+            auto alone = host({value_heads, key_width, value_width}, 0.1F, static_cast<int>(row));
+            const auto of = [&](const Tensor& all) { return cpu.slice(all, 1, row, 1); };
+            const auto expected = cpu.gated_delta_rule(of(inputs[0]), of(inputs[1]), of(inputs[2]), a_log, dt_bias,
+                                                       alone, key_heads, key_width);
+            expect_near(cuda.slice(batched, 1, row, 1), expected);
+            expect_near(states[row], alone);
+        }
+    }
+}
+
+TEST_F(CudaOpsTest, PrefillProjectionsMatchSingleRows) {
+    using namespace kidi;
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    const auto device = tensor::Device::cuda();
+    ops::Context context(device, false, false, DType::BF16);
+    const auto check = [&](std::int64_t rows, std::int64_t columns, std::int64_t width, bool packed, bool exact) {
+        SCOPED_TRACE(testing::Message() << rows << "x" << columns << "x" << width << " packed=" << packed);
+        std::vector<float> activations(rows * width), scales(columns), dense(columns * width);
+        std::vector<std::int8_t> codes(columns * width);
+        for (std::size_t i = 0; i < activations.size(); ++i)
+            activations[i] = (static_cast<int>((i % width * 17 + i / width % 2) % 31) - 15) / 64.F;
+        for (std::size_t i = 0; i < codes.size(); ++i) {
+            codes[i] = static_cast<std::int8_t>(static_cast<int>(i % 17) - 8);
+            scales[i / width] = (i / width % 5 + 1) / 128.F;
+            dense[i] = codes[i] * scales[i / width];
+        }
+        const auto input = context.cast(
+            require(Tensor::from_host({rows, width}, std::span<const float>(activations), device)), DType::BF16);
+        const auto weight = context.cast(
+            require(Tensor::from_host({columns, width}, std::span<const float>(dense), device)), DType::BF16);
+        const auto packed_weight =
+            require(Tensor::from_bytes({columns, width}, DType::U8, std::as_bytes(std::span(codes)), device));
+        const auto steps = require(Tensor::from_host({columns, 1}, std::span<const float>(scales), device));
+        const auto project = [&](const Tensor& x) {
+            return packed ? context.packed_linear(x, packed_weight, steps, 8, width)
+                          : context.linear(x, weight, {}, true);
+        };
+        const auto full = require(project(input).copy_to_host());
+        const std::array first{require(project(context.slice(input, 0, 0, 1)).copy_to_host()),
+                               require(project(context.slice(input, 0, 1, 1)).copy_to_host())};
+        const auto pitch = first[0].size();
+        ASSERT_EQ(full.size(), rows * pitch);
+        for (std::int64_t row = 0; row < rows; ++row) {
+            const auto actual = std::span(full).subspan(row * pitch, pitch);
+            const auto& expected = first[row % 2];
+            if (exact) {
+                ASSERT_TRUE(std::ranges::equal(actual, expected)) << "row=" << row;
+            } else {
+                const auto a = reinterpret_cast<const std::uint16_t*>(actual.data());
+                const auto e = reinterpret_cast<const std::uint16_t*>(expected.data());
+                const auto value = [](std::uint16_t bits) {
+                    return std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16);
+                };
+                for (std::int64_t col = 0; col < columns; ++col)
+                    ASSERT_NEAR(value(a[col]), value(e[col]), .01F * std::max(1.F, std::abs(value(e[col]))))
+                        << "row=" << row << " col=" << col;
+            }
+        }
+    };
+    check(1024, 260, 8192, false, true);
+    check(257, 2113, 2048, true, true);
+    for (const std::int64_t columns : {1, 4, 131, 5001}) {
+        check(21, columns, 512, false, false);
+        check(21, columns, 512, true, false);
+    }
+}
+
 // A fused RMS-norm or GELU-gate prologue must quantize exactly like the separate operation it replaces.
 TEST_F(CudaOpsTest, ProjectionPrologues) {
     SCOPED_TRACE("CUDA fused projection prologue changed output");
@@ -825,6 +1097,113 @@ TEST_F(CudaOpsTest, GreedyPartitions) {
                 const auto actual = require(selected.data<std::int32_t>());
                 ASSERT_EQ(actual[0], -1) << "width=" << width << " positive_infinity=" << positive_infinity;
                 ASSERT_EQ(actual[1], -1) << "width=" << width << " positive_infinity=" << positive_infinity;
+            }
+        }
+    }
+}
+
+TEST_F(CudaOpsTest, PartialRotaryMatchesSplitAndConcat) {
+    using namespace kidi;
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    const auto device = tensor::Device::cuda();
+    ops::Context context(device, false, false, DType::BF16);
+    constexpr std::int64_t WIDTH = 13, ROTARY = 8;
+    std::array<float, 2 * 3 * 4 * WIDTH> values;
+    std::array<float, 3 * ROTARY / 2> cosines, sines;
+    for (std::size_t index = 0; index < values.size(); ++index)
+        values[index] = (static_cast<int>(index * 17 % 97) - 49) * 0.017F;
+    for (std::size_t index = 0; index < cosines.size(); ++index) {
+        const auto angle = static_cast<float>(index) * 0.13F;
+        cosines[index] = std::cos(angle);
+        sines[index] = std::sin(angle);
+    }
+    const auto input = require(Tensor::from_host({2, 3, 4, WIDTH}, std::span<const float>(values), device));
+    const auto cosine = require(Tensor::from_host({1, 3, 1, ROTARY / 2}, std::span<const float>(cosines), device));
+    const auto sine = require(Tensor::from_host({1, 3, 1, ROTARY / 2}, std::span<const float>(sines), device));
+    for (const auto dtype : {DType::F32, DType::BF16}) {
+        const auto x = context.cast(input, dtype);
+        const auto rotated = context.rotary(context.slice(x, 3, 0, ROTARY), cosine, sine);
+        const auto reference = context.concat(std::array{rotated, context.slice(x, 3, ROTARY, WIDTH - ROTARY)}, 3);
+        const auto actual = context.rotary(x, cosine, sine, ROTARY);
+        ASSERT_EQ(actual.dtype(), dtype);
+        ASSERT_TRUE(std::ranges::equal(actual.shape(), x.shape()));
+        EXPECT_EQ(require(actual.copy_to_host()), require(reference.copy_to_host()));
+    }
+    EXPECT_THROW(context.rotary(input, cosine, sine, ROTARY - 2), ops::Failure);
+}
+
+TEST_F(CudaOpsTest, Qwen4HyperFusions) {
+    using namespace kidi;
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    const auto device = tensor::Device::cuda();
+    ops::Context context(device, false, false, DType::BF16);
+    const auto data = [&](std::vector<std::int64_t> shape, int seed, float step = .017F) {
+        const auto count = std::accumulate(shape.begin(), shape.end(), std::int64_t{1}, std::multiplies{});
+        std::vector<float> values(count);
+        for (std::size_t index = 0; index < values.size(); ++index)
+            values[index] = (static_cast<int>((index * 17 + seed * 13) % 127) - 63) * step;
+        return require(Tensor::from_host(std::move(shape), std::span<const float>(values), device));
+    };
+    {
+        SCOPED_TRACE("projection consumers");
+        const auto projected = data({3, 5}, 1), update = data({1, 3, 2}, 2);
+        const auto streams = require(Tensor::zeros({3, 2, 2}, DType::F32, device));
+        for (const auto dtype : {DType::F32, DType::BF16}) {
+            const auto combined = context.cast(projected, dtype);
+            const auto low = context.slice(combined, -1, 0, 3), shares = context.slice(combined, -1, 3, 2);
+            EXPECT_EQ(require(context.sigmoid_multiply(combined, combined, 3).copy_to_host()),
+                      require(context.sigmoid_multiply(low, low).copy_to_host()));
+            EXPECT_EQ(require(context.stream_add(streams, update, combined).copy_to_host()),
+                      require(context.stream_add(streams, update, shares).copy_to_host()));
+        }
+    }
+    {
+        SCOPED_TRACE("projected stream mix");
+        constexpr std::int64_t STREAMS = 4, HIDDEN = 19, RANK = 256;
+        const auto weight = context.cast(data({STREAMS * HIDDEN, RANK}, 1), DType::BF16);
+        for (const std::int64_t rows : {1, 65}) {
+            const auto low = context.cast(data({rows, RANK}, 2), DType::BF16);
+            const auto normed = context.cast(data({rows, STREAMS * HIDDEN}, 3), DType::BF16);
+            const auto expected = context.stream_mix(context.linear(low, weight, {}, true), normed, STREAMS);
+            const auto actual = context.stream_project_mix(low, weight, normed, STREAMS);
+            ASSERT_EQ(actual.dtype(), DType::BF16);
+            ASSERT_TRUE(std::ranges::equal(actual.shape(), std::array{std::int64_t{1}, rows, HIDDEN}));
+            EXPECT_EQ(require(actual.copy_to_host()), require(expected.copy_to_host()));
+        }
+    }
+    constexpr float EPSILON = 1e-6F, SCALE = .5F;
+    {
+        SCOPED_TRACE("stream add and norm");
+        for (const auto dtype : {DType::F32, DType::BF16}) {
+            ops::Context context(device, false, false, dtype);
+            const auto shares = context.cast(data({3, 5}, 1), dtype);
+            for (const std::int64_t hidden : {259, 2048}) {
+                const auto streams = data({3, 2, hidden}, 2), weight = data({2 * hidden}, 3);
+                const auto update = context.cast(data({1, 3, hidden}, 4), dtype);
+                const auto expected = context.stream_add(streams, update, shares);
+                const auto expected_norm = context.stream_norm(expected, weight, EPSILON, SCALE);
+                const auto [updated, norm] = context.stream_add_norm(streams, update, shares, weight, EPSILON, SCALE);
+                ASSERT_EQ(updated.dtype(), DType::F32);
+                ASSERT_EQ(norm.dtype(), dtype);
+                EXPECT_EQ(require(updated.copy_to_host()), require(expected.copy_to_host()));
+                EXPECT_EQ(require(norm.copy_to_host()), require(expected_norm.copy_to_host()));
+            }
+        }
+    }
+    {
+        SCOPED_TRACE("RMS norm and sigmoid gate");
+        for (const std::int64_t width : {128, 193}) {
+            const auto input = data({1, 3, 5, width}, 1), scale = data({width}, 2), logits = data({1, 3, 5, width}, 3);
+            for (const auto dtype : {DType::F32, DType::BF16}) {
+                const auto gate = context.cast(logits, dtype);
+                const auto expected =
+                    context.sigmoid_multiply(gate, context.rms_norm(context.cast(input, dtype), scale, EPSILON));
+                EXPECT_EQ(require(context.rms_norm_sigmoid_gate(input, scale, gate, EPSILON).copy_to_host()),
+                          require(expected.copy_to_host()));
             }
         }
     }
@@ -2068,5 +2447,129 @@ TEST_F(CudaOpsTest, Int8AttentionFlashHead128) { check_int8_attention_head128(60
 TEST_F(CudaOpsTest, Int8AttentionDecodeHead128) {
     check_int8_attention_head128(1536, 0, 0);
     check_int8_attention_head128(1536, 256, 512);
+}
+
+TEST_F(CudaOpsTest, Int8BatchedAttentionHead256MatchesSeparateAndMaskedCaches) {
+    using namespace kidi;
+    using ops::require;
+    using tensor::DType;
+    using tensor::Tensor;
+    constexpr std::int64_t REQUESTS = 3, HEADS = 16, KV_HEADS = 2, WIDTH = 256, KV = KV_HEADS * WIDTH, ROWS = 320;
+    constexpr std::array<std::int32_t, REQUESTS> positions{9, 64, 299};
+    const auto device = tensor::Device::cuda();
+    ops::Context context(device, false, false, DType::BF16), cpu(tensor::Device::cpu(), false, false, DType::F32);
+    const auto data = [](std::int64_t rows, std::int64_t width, float phase) {
+        std::vector<float> values(static_cast<std::size_t>(rows * width));
+        for (std::size_t i = 0; i < values.size(); ++i) values[i] = std::sin(static_cast<float>(i) * .13F + phase);
+        return values;
+    };
+    const auto upload = [&](std::vector<std::int64_t> shape, std::span<const float> values, tensor::Device target) {
+        return require(Tensor::from_host(std::move(shape), values, target));
+    };
+    const auto floats = [&](const Tensor& value) {
+        const auto host = require(context.cast(value, DType::F32).to(tensor::Device::cpu()));
+        const auto data = require(host.data<float>());
+        return std::vector<float>(data.begin(), data.end());
+    };
+    const auto near = [](std::span<const float> actual, std::span<const float> expected, float tolerance) {
+        ASSERT_EQ(actual.size(), expected.size());
+        for (std::size_t c = 0; c < actual.size(); ++c) EXPECT_NEAR(actual[c], expected[c], tolerance) << "col=" << c;
+    };
+    std::array<Tensor, REQUESTS> keys, values, key_scales, value_scales;
+    std::array<std::uint64_t, REQUESTS> key_addresses{}, value_addresses{}, key_scale_addresses{},
+        value_scale_addresses{};
+    const auto key_updates = data(REQUESTS, KV, 3.F), value_updates = data(REQUESTS, KV, 4.F);
+    const auto query_data = data(REQUESTS, HEADS * WIDTH, 5.F);
+    const auto query = context.cast(upload({1, REQUESTS, HEADS * WIDTH}, query_data, device), DType::BF16);
+    const auto pos = require(Tensor::from_host({REQUESTS}, std::span<const std::int32_t>(positions), device));
+    std::vector<std::int32_t> all_positions(static_cast<std::size_t>(ROWS));
+    std::iota(all_positions.begin(), all_positions.end(), 0);
+    const auto all = require(Tensor::from_host({ROWS}, std::span<const std::int32_t>(all_positions), device));
+    for (std::size_t r = 0; r < REQUESTS; ++r) {
+        keys[r] = require(Tensor::zeros({1, ROWS, KV}, DType::I8, device));
+        values[r] = require(Tensor::zeros({1, ROWS, KV}, DType::I8, device));
+        key_scales[r] = require(Tensor::zeros({ROWS, KV / 32}, DType::F32, device));
+        value_scales[r] = require(Tensor::zeros({ROWS, KV / 32}, DType::F32, device));
+        const auto k = context.cast(upload({ROWS, KV_HEADS, WIDTH}, data(ROWS, KV, r + .2F), device), DType::BF16);
+        const auto v = context.cast(upload({ROWS, KV_HEADS, WIDTH}, data(ROWS, KV, r + .7F), device), DType::BF16);
+        context.quantize_cache_(keys[r], key_scales[r], k, all);
+        context.quantize_cache_(values[r], value_scales[r], v, all);
+        key_addresses[r] = context.device_address(keys[r]);
+        value_addresses[r] = context.device_address(values[r]);
+        key_scale_addresses[r] = context.device_address(key_scales[r]);
+        value_scale_addresses[r] = context.device_address(value_scales[r]);
+    }
+    const auto table = [&](const auto& addresses) {
+        return require(Tensor::from_host({REQUESTS}, std::span<const std::uint64_t>(addresses), device));
+    };
+    auto key_table = table(key_addresses), value_table = table(value_addresses);
+    auto key_scale_table = table(key_scale_addresses), value_scale_table = table(value_scale_addresses);
+    const auto k_updates = context.cast(upload({REQUESTS, KV_HEADS, WIDTH}, key_updates, device), DType::BF16);
+    const auto v_updates = context.cast(upload({REQUESTS, KV_HEADS, WIDTH}, value_updates, device), DType::BF16);
+    context.quantize_cache_(key_table, key_scale_table, k_updates, pos);
+    context.quantize_cache_(value_table, value_scale_table, v_updates, pos);
+    const auto scale = 1.F / std::sqrt(float(WIDTH));
+    const ops::BlockwiseQuantization kq{.block_size = 32, .dynamic_scales = key_scale_table};
+    const ops::BlockwiseQuantization vq{.block_size = 32, .dynamic_scales = value_scale_table};
+    const auto batched = context.grouped_query_attention_batched(query, key_table, value_table, HEADS, KV_HEADS, pos,
+                                                                 ROWS, scale, kq, vq);
+    const auto actual = floats(batched);
+    const auto fallback = context.grouped_query_attention_batched(
+        context.cast(query, DType::F16), key_table, value_table, HEADS, KV_HEADS, pos, ROWS, scale, kq, vq);
+    near(actual, floats(fallback), .01F);
+    for (std::size_t r = 0; r < REQUESTS; ++r) {
+        SCOPED_TRACE(r);
+        const auto single =
+            context.cast(upload({1, 1, HEADS * WIDTH},
+                                std::span<const float>(query_data).subspan(r * HEADS * WIDTH, HEADS * WIDTH), device),
+                         DType::BF16);
+        const auto position =
+            require(Tensor::from_host({1, 1, 1, 1}, std::span<const std::int32_t>(positions).subspan(r, 1), device));
+        const ops::BlockwiseQuantization single_kq{.block_size = 32, .dynamic_scales = key_scales[r]};
+        const ops::BlockwiseQuantization single_vq{.block_size = 32, .dynamic_scales = value_scales[r]};
+        const auto separate = context.grouped_query_attention_causal(single, keys[r], values[r], HEADS, KV_HEADS,
+                                                                     position, 0, scale, 0, single_kq, single_vq);
+        const auto row = std::span(actual).subspan(r * HEADS * WIDTH, HEADS * WIDTH);
+        near(row, floats(separate), 1e-5F);
+        std::vector<std::uint16_t> mask_values(static_cast<std::size_t>(ROWS), 0xff80);
+        std::fill_n(mask_values.begin(), positions[r] + 1, 0);
+        const auto mask =
+            require(Tensor::from_bytes({1, 1, 1, ROWS}, DType::BF16, std::as_bytes(std::span(mask_values)), device));
+        const auto masked = context.grouped_query_attention(single, keys[r], values[r], HEADS, KV_HEADS, mask, scale, 0,
+                                                            single_kq, single_vq);
+        near(row, floats(masked), .01F);
+        const auto key_cpu = require(keys[r].to(tensor::Device::cpu()));
+        const auto value_cpu = require(values[r].to(tensor::Device::cpu()));
+        const auto key_scales_cpu = require(key_scales[r].to(tensor::Device::cpu()));
+        const auto value_scales_cpu = require(value_scales[r].to(tensor::Device::cpu()));
+        const ops::BlockwiseQuantization cpu_kq{.block_size = 32, .dynamic_scales = key_scales_cpu};
+        const ops::BlockwiseQuantization cpu_vq{.block_size = 32, .dynamic_scales = value_scales_cpu};
+        const auto cpu_position = require(position.to(tensor::Device::cpu()));
+        const auto expected =
+            cpu.grouped_query_attention_causal(cpu.cast(require(single.to(tensor::Device::cpu())), DType::F32), key_cpu,
+                                               value_cpu, HEADS, KV_HEADS, cpu_position, 0, scale, 0, cpu_kq, cpu_vq);
+        near(row, require(expected.data<float>()), .02F);
+    }
+
+    std::array<Tensor, REQUESTS> bf16_keys, bf16_values;
+    std::array<std::uint64_t, REQUESTS> bf16_key_addresses{}, bf16_value_addresses{};
+    for (std::size_t r = 0; r < REQUESTS; ++r) {
+        bf16_keys[r] = require(Tensor::zeros({1, ROWS, KV}, DType::BF16, device));
+        bf16_values[r] = require(Tensor::zeros({1, ROWS, KV}, DType::BF16, device));
+        const auto k = context.cast(upload({1, ROWS, KV}, data(ROWS, KV, r + .2F), device), DType::BF16);
+        const auto v = context.cast(upload({1, ROWS, KV}, data(ROWS, KV, r + .7F), device), DType::BF16);
+        context.copy_slice_(bf16_keys[r], k, 1, 0);
+        context.copy_slice_(bf16_values[r], v, 1, 0);
+        bf16_key_addresses[r] = context.device_address(bf16_keys[r]);
+        bf16_value_addresses[r] = context.device_address(bf16_values[r]);
+    }
+    const auto bf16_key_table = table(bf16_key_addresses), bf16_value_table = table(bf16_value_addresses);
+    context.scatter_kv_batched_(bf16_key_table, bf16_value_table, require(k_updates.reshape({1, REQUESTS, KV})),
+                                require(v_updates.reshape({1, REQUESTS, KV})), pos, ROWS);
+    const auto bf16 = context.grouped_query_attention_batched(query, bf16_key_table, bf16_value_table, HEADS, KV_HEADS,
+                                                              pos, ROWS, scale);
+    const auto bf16_fallback = context.grouped_query_attention_batched(
+        context.cast(query, DType::F16), bf16_key_table, bf16_value_table, HEADS, KV_HEADS, pos, ROWS, scale);
+    near(floats(bf16), floats(bf16_fallback), .01F);
 }
 } // namespace

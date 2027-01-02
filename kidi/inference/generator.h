@@ -119,6 +119,8 @@ struct ModelLoadOptions {
     bool prompt_lookup = false;
     bool mtp = false;
     std::size_t draft_tokens = 3;
+    /// Explicit context size, when known at load time, for model-specific memory placement.
+    std::size_t context_size = 0;
 };
 
 class Generator {
@@ -145,6 +147,7 @@ public:
     auto enqueue_chat(std::span<const text::ChatMessage> messages, GenerationOptions options = {})
         -> Result<std::uint64_t>;
     auto chat_prompt_tokens(std::span<const text::ChatMessage> messages) const -> Result<std::size_t>;
+    auto default_chat_template_args() const -> nlohmann::ordered_json;
     /// Structured chat in OpenAI form; user messages may hold image_url parts with base64 data URLs.
     auto enqueue_chat(const nlohmann::ordered_json& messages, GenerationOptions options = {},
                       const nlohmann::ordered_json& template_args = nlohmann::ordered_json::object())
@@ -206,6 +209,7 @@ private:
         std::vector<CachedImage> images;
     };
     auto check_image_request(const GenerationOptions& options) const -> void;
+    auto chat_template_args(const nlohmann::ordered_json& args) const -> nlohmann::ordered_json;
     // Encodes one image (or reuses its cached embeddings) and returns its soft-token count.
     auto add_image(std::string encoded, const GenerationOptions& options, ImageBatch& batch) -> std::size_t;
     auto enqueue_with_images(const std::string& prompt, GenerationOptions options, ImageBatch batch) -> std::uint64_t;

@@ -45,9 +45,8 @@ sampling:
   top_p: 0.95
   top_k: 20
 
-# Thinking effort sent with each reply request; --reasoning-effort overrides it, and removing it lets the chat
-# template decide. Inkling-2 defaults to high, where it can deliberate past --max-tokens before acting.
-reasoning_effort: medium
+# The first reasoning_efforts label in packages.jsonl is the model default; --reasoning-effort overrides it.
+# Set reasoning_effort here only to provide a fallback for unregistered models.
 
 # Dictation and read-aloud in the web UI (--web): Hub models downloaded and loaded on first use, on the device that
 # --backend selects. Remove an entry to disable that feature.
@@ -124,6 +123,16 @@ models:
     description: Capable 4B multimodal thinking & tool-calling model
     precisions: [auto, checkpoint, q8, q4, bf16]
     kv_cache_precisions: [auto, int8, bf16]
+    supports_vision: true
+
+  - id: "@nvidia/Qwen4-35B-A3B-NVFP4"
+    name: Qwen4 35B A3B (NVFP4)
+    family: qwen4_moe
+    description: 35B-total / 3B-active MoE with native NVFP4 routed experts and n-grams (CUDA)
+    precisions: [auto, checkpoint, q8, bf16]
+    kv_cache_precisions: [auto, int8, bf16]
+    default_precision: checkpoint
+    default_kv_cache_precision: int8
     supports_vision: true
 
 # MCP servers, by name: remote Streamable HTTP (`url`) or local stdio (`command`). `include` picks the tools the

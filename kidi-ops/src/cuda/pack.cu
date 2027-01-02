@@ -1,3 +1,4 @@
+#include "cuda/block_float.cuh"
 #include "cuda/launch.h"
 
 #include <cfloat>
@@ -10,6 +11,7 @@ __device__ constexpr float MSE_FRACS[9] = {1.F, .96F, .92F, .88F, .84F, .80F, .7
 __device__ float read_weight(const void* weight, Type type, std::int64_t offset) {
     if (type == Type::F32) return static_cast<const float*>(weight)[offset];
     if (type == Type::BF16) return __bfloat162float(static_cast<const __nv_bfloat16*>(weight)[offset]);
+    if (type == Type::E4M3) return decode_e4m3(static_cast<const std::uint8_t*>(weight)[offset]);
     return __half2float(static_cast<const __half*>(weight)[offset]);
 }
 
@@ -209,10 +211,14 @@ __global__ void pack_nvfp4_groups(const void* weight, Type type, std::int64_t ro
     float maximum = 0.F;
     for (int column = 0; column < 16; ++column) {
         const auto value = read_weight(weight, type, begin + column);
-        if (!isfinite(value)) { atomicExch(failed, 1); return; }
+        if (!isfinite(value)) {
+            atomicExch(failed, 1);
+            return;
+        }
         maximum = fmaxf(maximum, fabsf(value));
     }
-    const auto code = e4m3_code(maximum / (6.F * global));
+    const auto code = type == Type::E4M3 ? __nv_cvt_float_to_fp8(maximum / (6.F * global), __NV_SATFINITE, __NV_E4M3)
+                                         : e4m3_code(maximum / (6.F * global));
     scales[index] = static_cast<std::uint8_t>(code);
     const int exponent = (code >> 3) & 15, mantissa = code & 7;
     const float scale = exponent ? ldexpf(1.F + mantissa / 8.F, exponent - 7) : mantissa / 512.F;

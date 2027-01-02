@@ -1,4 +1,5 @@
 #include "kidi/agent/chat/transport.h"
+#include "kidi/checkpoint/packages.h"
 
 #include <algorithm>
 #include <limits>
@@ -90,7 +91,8 @@ auto encode_request(const ChatClientOptions& options, std::span<const Message> m
         if (sample && options.top_p < 1) request["top_p"] = options.top_p;
         if (sample && options.top_k) request["top_k"] = options.top_k;
         if (summary) {
-            request["reasoning_effort"] = "none";
+            request["reasoning_effort"] =
+                checkpoint::normalize_reasoning_effort(checkpoint::package_reasoning_efforts(options.model), "none");
             request["chat_template_kwargs"] = {{"enable_thinking", false}};
         } else if (!options.reasoning_effort.empty()) {
             request["reasoning_effort"] = options.reasoning_effort;

@@ -556,10 +556,12 @@ __global__ void bfloat_vector_2warp(const __grid_constant__ Launch plan, std::in
     }
 }
 
+/// One block per output value, for single rows or outputs too narrow for tensor-core tiles.
 __global__ void bfloat_vector_block(const __grid_constant__ Launch plan, std::int64_t width) {
     __shared__ float partial[4];
-    const auto column = static_cast<std::int64_t>(blockIdx.x);
-    const auto* input = static_cast<const __nv_bfloat16*>(plan.inputs[0].data);
+    const auto columns = plan.output.shape[plan.output.rank - 1];
+    const auto row = static_cast<std::int64_t>(blockIdx.x) / columns, column = blockIdx.x % columns;
+    const auto* input = static_cast<const __nv_bfloat16*>(plan.inputs[0].data) + row * width;
     const auto* weight = static_cast<const __nv_bfloat16*>(plan.inputs[1].data) + column * width;
     float sums[4]{};
     for (std::int64_t contraction = threadIdx.x * 4; contraction < width; contraction += 128 * 4) {
@@ -588,7 +590,7 @@ __global__ void bfloat_vector_block(const __grid_constant__ Launch plan, std::in
         for (int delta = 16; delta > 0; delta /= 2) sum += __shfl_down_sync(0xffffffff, sum, delta);
         if (lane == 0) {
             if (plan.count == 3) sum += read(plan.inputs[2], column);
-            static_cast<__nv_bfloat16*>(plan.output.data)[column] = __float2bfloat16(sum);
+            static_cast<__nv_bfloat16*>(plan.output.data)[blockIdx.x] = __float2bfloat16(sum);
         }
     }
 }
@@ -925,12 +927,20 @@ auto execute_matrix(const Launch& plan, int device, bool optimized, void* worksp
             return;
         }
     }
+    constexpr std::int64_t NARROW_COLUMNS = 64;
+    if (optimized && bfloat && plan.count == 2 && right.rank == 2 && plan.attribute_count && plan.attributes[0] &&
+        columns > 0 && columns <= NARROW_COLUMNS && columns % 8 && width > 0 && width % 8 == 0 &&
+        plan.elements <= INT32_MAX && reinterpret_cast<std::uintptr_t>(left.data) % 16 == 0 &&
+        reinterpret_cast<std::uintptr_t>(right.data) % 16 == 0) {
+        kernel::bfloat_vector_block<<<static_cast<unsigned int>(plan.elements), 128, 0, stream>>>(plan, width);
+        return;
+    }
     (void)device;
     (void)workspace;
     (void)slices;
     const bool fp32 = left.type == static_cast<int>(Type::F32) && right.type == static_cast<int>(Type::F32) &&
                       plan.output.type == static_cast<int>(Type::F32);
-    if (optimized && (fp32 || (bfloat && plan.count == 2 && width % 8 == 0 && columns % 8 == 0)) && right.rank == 2 &&
+    if (optimized && (fp32 || (bfloat && plan.count == 2 && width % 8 == 0)) && right.rank == 2 &&
         plan.attribute_count && plan.attributes[0] && width > 0 && width <= INT32_MAX && columns > 0 &&
         columns <= INT32_MAX && plan.elements / columns <= INT32_MAX &&
         reinterpret_cast<std::uintptr_t>(left.data) % 16 == 0 &&
@@ -1128,12 +1138,15 @@ auto w8a16_projection(const Launch& plan, int device, bool reference_projection,
     (void)dense_slices;
     if (!reference_projection && aligned && rows > 4 && rows <= INT32_MAX && width > 0 && width <= INT32_MAX &&
         width % 64 == 0 && group_size > 0 && group_size % 64 == 0 && width % group_size == 0 && output_columns > 0 &&
-        output_columns <= INT32_MAX && output_columns % 8 == 0 && dense_device(device).major >= 8) {
-        w8a16_gemm(static_cast<int>(rows), static_cast<int>(output_columns), static_cast<int>(width),
-                   static_cast<int>(group_size), plan.inputs[0].data, plan.inputs[1].data,
-                   static_cast<const float*>(plan.inputs[2].data), plan.output.data, stream,
-                   shared_workspace ? shared_workspace : scratch, dense_slices);
-        return;
+        output_columns <= INT32_MAX && (output_columns % 8 == 0 || dense_slices <= 1)) {
+        const auto major = dense_device(device).major;
+        if (major >= 8) {
+            w8a16_gemm(static_cast<int>(rows), static_cast<int>(output_columns), static_cast<int>(width),
+                       static_cast<int>(group_size), plan.inputs[0].data, plan.inputs[1].data,
+                       static_cast<const float*>(plan.inputs[2].data), plan.output.data, stream,
+                       shared_workspace ? shared_workspace : scratch, dense_slices, major);
+            return;
+        }
     }
     kernel::w8a16_matrix<<<blocks, 256, 0, stream>>>(plan);
 }

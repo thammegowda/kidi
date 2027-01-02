@@ -32,6 +32,8 @@ static_assert(static_cast<int>(Operation::RELATIVE_ATTENTION) ==
 static_assert(static_cast<int>(Operation::BLEND_PROLOGUE) == static_cast<int>(kidi::cuda::Op::BLEND_PROLOGUE));
 static_assert(static_cast<int>(Operation::BLEND_EPILOGUE) == static_cast<int>(kidi::cuda::Op::BLEND_EPILOGUE));
 static_assert(static_cast<int>(Operation::GATED_DELTA_RULE) == static_cast<int>(kidi::cuda::Op::GATED_DELTA_RULE));
+static_assert(static_cast<int>(Operation::RMS_NORM_SIGMOID_GATE) ==
+              static_cast<int>(kidi::cuda::Op::RMS_NORM_SIGMOID_GATE));
 static_assert(static_cast<int>(tensor::DType::E5M2) == static_cast<int>(kidi::cuda::Type::E5M2));
 
 auto view(const Tensor& tensor, bool bind = true) -> kidi::cuda::Tensor {
@@ -57,6 +59,12 @@ auto updated_operands(const graph::Node& node) -> std::vector<std::size_t> {
             return {0, 1};
         case Operation::QUANTIZE_CACHE:
             return {2, 3};
+        case Operation::CAUSAL_CONVOLUTION:
+            return {2};
+        case Operation::GATED_DELTA_RULE:
+            return {5};
+        case Operation::NGRAM_LOOKUP:
+            return {1};
         default:
             return {};
     }
@@ -90,6 +98,9 @@ public:
             sum.operation = kidi::cuda::Op::ADD;
             sum.input_count = 2;
             residual_ = std::make_unique<kidi::cuda::Program>(sum, device.index);
+        } else if (descriptor.operation == kidi::cuda::Op::STREAM_NORM && descriptor.input_count == 4) {
+            const auto& streams = descriptor.inputs[0];
+            fused_residual_shape_.assign(streams.shape.begin(), streams.shape.begin() + streams.rank);
         }
     }
     auto run(TensorInputs inputs) -> Tensor override {
@@ -128,8 +139,9 @@ public:
         return destination;
     }
     auto run_pair(TensorInputs inputs) -> std::array<Tensor, 2> override {
-        if (!residual_) return {Tensor{}, run(inputs)};
-        auto sum = pool_->acquire(shape_, dtype_, device_);
+        const bool fused = !fused_residual_shape_.empty();
+        if (!residual_ && !fused) return {Tensor{}, run(inputs)};
+        auto sum = pool_->acquire(fused ? fused_residual_shape_ : shape_, fused ? tensor::DType::F32 : dtype_, device_);
         auto normalized = pool_->acquire(shape_, dtype_, device_);
         std::array outputs{sum, normalized};
         run_into(inputs, outputs);
@@ -144,19 +156,27 @@ public:
         }
         if (inputs.size() != constants_.size())
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "CUDA operand count changed after preparation"});
-        if ((outputs.size() != 1 && !(residual_ && outputs.size() == 2)) ||
+        const bool fused = !fused_residual_shape_.empty();
+        if ((fused ? outputs.size() != 2 : outputs.size() != 1 && !(residual_ && outputs.size() == 2)) ||
             std::ranges::any_of(outputs, [&](const auto& output) { return output.device() != device_; }))
-            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "CUDA output belongs to a different device"});
-        for (const auto& output : outputs)
-            if (output.dtype() != dtype_ || !std::ranges::equal(output.shape(), shape_))
+            throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "CUDA output count or device changed after preparation"});
+        const auto validate = [](const Tensor& output, const auto& shape, tensor::DType dtype) {
+            if (output.dtype() != dtype || !std::ranges::equal(output.shape(), shape))
                 throw ops::Failure(
                     {ErrorCode::INVALID_ARGUMENT, "CUDA output shape or dtype changed after preparation"});
+        };
+        validate(outputs.back(), shape_, dtype_);
+        if (outputs.size() == 2)
+            validate(outputs[0], fused ? fused_residual_shape_ : shape_, fused ? tensor::DType::F32 : dtype_);
         std::array<kidi::cuda::Tensor, kidi::cuda::MAX_INPUTS> bindings{};
         for (std::size_t index = 0; index < inputs.size(); ++index)
             bindings[index] = view(constants_[index].defined() ? constants_[index] : inputs[index]);
         try {
-            if (outputs.size() == 2) residual_->run(bindings.data(), 2, require(buffer_view(outputs[0])).data);
-            program_.run(bindings.data(), static_cast<int>(inputs.size()), require(buffer_view(outputs.back())).data);
+            if (!fused && outputs.size() == 2)
+                residual_->run(bindings.data(), 2, require(buffer_view(outputs[0])).data);
+            auto* updated_streams = fused ? static_cast<float*>(require(buffer_view(outputs[0])).data) : nullptr;
+            program_.run(bindings.data(), static_cast<int>(inputs.size()), require(buffer_view(outputs.back())).data,
+                         updated_streams);
         } catch (const std::exception& error) {
             throw ops::Failure({ErrorCode::RUNTIME, error.what()});
         }
@@ -167,6 +187,7 @@ private:
     kidi::cuda::Program program_;
     std::vector<Tensor> constants_;
     std::vector<std::int64_t> shape_;
+    std::vector<std::int64_t> fused_residual_shape_;
     tensor::DType dtype_;
     bool selected_, scatter_, inplace_first_;
     Device device_;
@@ -313,10 +334,11 @@ public:
         check_cuda(cudaStreamWaitEvent(resources_->stream, resources_->before, 0));
         const kidi::cuda::StreamScope stream(resources_->stream);
         copy_inputs(source.inputs());
-        // Warmup runs newly fused projection groups before capture; when none were fused, every node just ran during
-        // capture recording, and re-running would mutate direct convolution ring buffers a second time for T > 1.
+        // Every node already ran while the step was recorded, and running one again could advance a recurrent state
+        // twice. Only programs fused here are new. Fused projections write scratch buffers, so they can run once before
+        // capture; fused scatters would overwrite live caches.
         if (!projections_.empty()) {
-            execute_nodes();
+            warm_projections();
             check_cuda(cudaStreamSynchronize(resources_->stream));
         }
         check_cuda(cudaStreamBeginCapture(resources_->stream, cudaStreamCaptureModeThreadLocal));
@@ -716,6 +738,10 @@ private:
             }
         }
     }
+    auto warm_projections() -> void {
+        const kidi::cuda::BindingScope bindings(dynamic_bindings_.data(), dynamic_bindings_.size());
+        for (const auto& group : projections_) run_node(group.nodes.front());
+    }
     auto execute_nodes() -> void {
         const kidi::cuda::BindingScope bindings(dynamic_bindings_.data(), dynamic_bindings_.size());
         cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
@@ -788,7 +814,7 @@ private:
                                   : std::size_t{0};
             const bool uses_shared_workspace =
                 op == Operation::EXPERT_LINEAR || op == Operation::RELATIVE_ATTENTION || op == Operation::LINEAR ||
-                op == Operation::MATMUL || op == Operation::GREEDY_TOKEN ||
+                op == Operation::MATMUL || op == Operation::GREEDY_TOKEN || op == Operation::GATED_DELTA_RULE ||
                 ((op == Operation::PACKED_LINEAR || op == Operation::QUANTIZED_LINEAR) && rows > 4 &&
                  node.inputs()[0].size(-1) % 64 == 0);
             if (uses_shared_workspace) add_unique(step.writes, shared_workspace_key);
@@ -957,9 +983,6 @@ public:
                  node.sources[node.input_count].kind != graph::Source::Kind::INPUT))
                 return nullptr;
             if (node.operation == Operation::GREEDY_TOKEN && index + 1 != source.nodes().size()) return nullptr;
-            // These update their recurrent state input in place, which graph input bindings would not preserve.
-            if (node.operation == Operation::CAUSAL_CONVOLUTION || node.operation == Operation::GATED_DELTA_RULE)
-                return nullptr;
         }
         for (const auto& output : source.outputs())
             if (output.device() != device_ &&
@@ -993,7 +1016,10 @@ public:
                                node.inputs()[0].size(1) == 1)))
                             position = false;
                     }
-                    if ((node.operation != Operation::SCATTER && node.operation != Operation::SCATTER_KV &&
+                    const bool recurrent = (node.operation == Operation::CAUSAL_CONVOLUTION && operand == 2) ||
+                                           (node.operation == Operation::GATED_DELTA_RULE && operand == 5) ||
+                                           (node.operation == Operation::NGRAM_LOOKUP && operand == 1);
+                    if ((!recurrent && node.operation != Operation::SCATTER && node.operation != Operation::SCATTER_KV &&
                          node.operation != Operation::ATTENTION && node.operation != Operation::RELATIVE_ATTENTION &&
                          node.operation != Operation::SHORT_CONVOLUTION &&
                          node.operation != Operation::QUANTIZE_CACHE) ||
@@ -1223,7 +1249,7 @@ public:
         if (!weight.defined() || weight.dimensions() != 2 || !weight.is_contiguous() || !weight.size(0) ||
             !weight.size(1) || weight.size(1) % 16 ||
             (weight.dtype() != tensor::DType::F32 && weight.dtype() != tensor::DType::BF16 &&
-             weight.dtype() != tensor::DType::F16))
+             weight.dtype() != tensor::DType::F16 && weight.dtype() != tensor::DType::E4M3))
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid CUDA NVFP4 geometry"});
         const auto source = weight.device() == device_ ? weight : require(weight.to(device_));
         const auto rows = static_cast<std::int64_t>(weight.size(0)), width = static_cast<std::int64_t>(weight.size(1));

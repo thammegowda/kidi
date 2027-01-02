@@ -312,6 +312,126 @@ TEST(AgentSettings, SparsePersistenceAndValidation) {
     EXPECT_TRUE(inkling->supports_mtp);
 }
 
+TEST(AgentSettings, Qwen4UsesItsSupportedDefaultWithoutOverridingAnExplicitEffort) {
+    const auto config = default_agent_config();
+    ASSERT_TRUE(config);
+    const auto defaults = default_agent_settings(*config);
+    EXPECT_TRUE(defaults.reasoning_effort.empty());
+    const auto qwen = std::ranges::find(config->models, "@nvidia/Qwen4-35B-A3B-NVFP4", &ModelProfile::id);
+    ASSERT_NE(qwen, config->models.end());
+    EXPECT_EQ(model_reasoning_efforts(qwen->id, config->models),
+              (std::vector<std::string>{"low", "high", "xhigh", "off"}));
+    EXPECT_EQ(qwen->default_precision, "checkpoint");
+    EXPECT_EQ(qwen->default_kv_cache_precision, "int8");
+    EXPECT_TRUE(std::ranges::contains(qwen->precisions, "q8"));
+    EXPECT_TRUE(std::ranges::contains(qwen->precisions, "bf16"));
+    EXPECT_FALSE(std::ranges::contains(qwen->precisions, "nvfp4"));
+    EXPECT_TRUE(std::ranges::contains(qwen->kv_cache_precisions, "int8"));
+    EXPECT_TRUE(std::ranges::contains(qwen->kv_cache_precisions, "bf16"));
+    EXPECT_TRUE(qwen->supports_vision);
+    EXPECT_TRUE(std::ranges::contains(settings_choices_json()["reasoning_effort"], "off"));
+
+    AgentSettings active = defaults;
+    active.runtime.model = qwen->id;
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, config->models), "low");
+    EXPECT_NE(format_settings(active, defaults, {}, "low").find("low"), std::string::npos);
+    EXPECT_TRUE(diff_settings(active, defaults).contains("model"));
+    EXPECT_FALSE(diff_settings(active, defaults).contains("reasoning_effort"));
+
+    active.runtime.model = "/tmp/cache/Qwen4-35B-A3B-NVFP4/";
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, config->models), "low");
+    active.reasoning_effort_overridden = true;
+    active.reasoning_effort = "high";
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, config->models), "high");
+    ASSERT_TRUE(validate_settings(active, defaults, config->models));
+    active.reasoning_effort = "none";
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, config->models), "off");
+    ASSERT_TRUE(validate_settings(active, defaults, config->models));
+    active.reasoning_effort = "off";
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, config->models), "off");
+    active.reasoning_effort = "medium";
+    EXPECT_FALSE(validate_settings(active, defaults, config->models));
+    active.reasoning_effort = defaults.reasoning_effort;
+    active.reasoning_effort_overridden = false;
+    active.runtime.model = "@Qwen/Qwen3.5-4B";
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, config->models), "off");
+    EXPECT_EQ(model_reasoning_efforts(active.runtime.model, config->models), (std::vector<std::string>{"off", "on"}));
+    active.runtime.model = "@thinkingmachines/Inkling-2-Mini";
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, config->models), "high");
+    active.reasoning_effort = "off";
+    active.reasoning_effort_overridden = true;
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, config->models), "none");
+    active.reasoning_effort = defaults.reasoning_effort;
+    active.reasoning_effort_overridden = false;
+    active.runtime.model = "@another/Qwen4-35B-A3B-NVFP4";
+    EXPECT_TRUE(effective_reasoning_effort(active, defaults, config->models).empty());
+    EXPECT_TRUE(model_reasoning_efforts(active.runtime.model, config->models).empty());
+    active.runtime.model.clear();
+    EXPECT_TRUE(effective_reasoning_effort(active, defaults, config->models).empty());
+}
+
+TEST(AgentSettings, FallbackProvenanceSurvivesUpdatesAndPersistence) {
+    auto config = default_agent_config();
+    ASSERT_TRUE(config);
+    config->reasoning_effort = "medium";
+    config->models.push_back(ModelProfile{.id = "@custom/model", .family = "qwen4"});
+    const auto defaults = default_agent_settings(*config);
+    const auto models = std::span(config->models);
+    auto active = defaults;
+    active.runtime.model = "@custom/model";
+    ASSERT_TRUE(validate_settings(active, defaults, models));
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, models), "low");
+    EXPECT_FALSE(diff_settings(active, defaults).contains("reasoning_effort"));
+
+    const auto before = active;
+    EXPECT_FALSE(set_setting(active, defaults, "effort", "medium", nullptr, models));
+    EXPECT_EQ(active, before);
+    EXPECT_FALSE(apply_settings_patch(active, {{"reasoning_effort", "medium"}}, defaults, models));
+    EXPECT_EQ(active, before);
+    auto cli = active;
+    cli.reasoning_effort = "medium";
+    cli.reasoning_effort_overridden = true;
+    EXPECT_FALSE(validate_settings(cli, defaults, models));
+    EXPECT_FALSE(save_user_settings(cli, defaults,
+                                    std::filesystem::current_path() / "kidi-invalid-settings-test.json", models));
+
+    active.runtime.model = "@unknown/model";
+    ASSERT_TRUE(set_setting(active, defaults, "effort", "medium", nullptr, models));
+    EXPECT_TRUE(active.reasoning_effort_overridden);
+    EXPECT_EQ(diff_settings(active, defaults)["reasoning_effort"], "medium");
+    EXPECT_FALSE(set_setting(active, defaults, "model", "@custom/model", nullptr, models));
+    EXPECT_EQ(active.runtime.model, "@unknown/model");
+
+    const auto path = std::filesystem::current_path() / "kidi-settings-provenance-test.json";
+    std::filesystem::remove(path);
+    ASSERT_TRUE(save_user_settings(active, defaults, path, models));
+    auto patch = load_user_settings(path);
+    ASSERT_TRUE(patch);
+    EXPECT_EQ((*patch)["reasoning_effort"], "medium");
+    auto restored = defaults;
+    ASSERT_TRUE(apply_settings_patch(restored, *patch, defaults, models));
+    EXPECT_EQ(restored, active);
+    std::filesystem::remove(path);
+
+    auto round_trip = defaults;
+    ASSERT_TRUE(apply_settings_patch(round_trip, settings_to_json(active), defaults, models));
+    EXPECT_EQ(round_trip, active);
+    EXPECT_FALSE(apply_settings_patch(round_trip, {{"reasoning_effort_overridden", "bad"}}, defaults, models));
+    EXPECT_FALSE(apply_settings_patch(round_trip, {{"reasoning_effort_overridden", false}}, defaults, models));
+    ASSERT_TRUE(reset_setting(active, defaults, "effort", nullptr, models));
+    EXPECT_FALSE(active.reasoning_effort_overridden);
+    EXPECT_FALSE(diff_settings(active, defaults).contains("reasoning_effort"));
+    ASSERT_TRUE(set_setting(active, defaults, "model", "@custom/model", nullptr, models));
+    ASSERT_TRUE(apply_settings_patch(round_trip, settings_to_json(active), defaults, models));
+    EXPECT_EQ(round_trip, active);
+    ASSERT_TRUE(apply_settings_patch(active, {{"model", "@unknown/model"}, {"reasoning_effort", "medium"}},
+                                     defaults, models));
+    ASSERT_TRUE(apply_settings_patch(active, {{"model", "@custom/model"}, {"reasoning_effort", nullptr}},
+                                     defaults, models));
+    EXPECT_EQ(effective_reasoning_effort(active, defaults, models), "low");
+    EXPECT_FALSE(active.reasoning_effort_overridden);
+}
+
 TEST(AgentConfig, MissingFileIsAnError) {
     const auto result = load_agent_config("/nonexistent/kidi-agent-agent-config.yaml");
     ASSERT_FALSE(result);

@@ -22,6 +22,20 @@ are downloaded through the Kidi model hub on first use.
 `--backend auto` prefers CUDA, then Metal, then CPU; `--backend ynnpack` forces CPU and `--backend cuda:INDEX` selects
 a GPU. The command is built by default on Linux and macOS (`KIDI_BUILD_AGENT=OFF` disables it).
 
+### Qwen4 on CUDA
+
+```bash
+./build-release-cuda/kidi agent -m @nvidia/Qwen4-35B-A3B-NVFP4 -d cuda:0
+```
+
+The default `auto` precision resolves to `checkpoint`: NVFP4 routed experts and n-grams, with BF16 dense
+projections and BF16 activations. `auto` KV cache resolves to INT8 for `checkpoint` and `q8`; use `-k bf16` to
+keep full-precision KV. `-q bf16` defaults to BF16 KV. The token indexer's separate auxiliary keys stay BF16.
+The agent uses Qwen4's package default `low`; `--reasoning-effort high` or `xhigh` overrides it. `off` disables
+thinking (`none` is also accepted). `-q q8` keeps the same
+NVFP4 experts and n-grams while packing larger dense projections to INT8 with BF16 activations. The checkpoint also
+supports image input.
+
 ### Inkling-2-Mini
 
 ```bash
@@ -221,7 +235,8 @@ sampling:
   temperature: 0.6   # 0 = greedy; range [0, 2]
   top_p: 0.95
   top_k: 20
-reasoning_effort: medium   # none, minimal, low, medium, high or xhigh; omit to let the chat template choose
+# Optional fallback for unregistered models; package models use their first reasoning_efforts label.
+# reasoning_effort: medium
 tools:
   - name: inspect
     handler: read_file
@@ -252,9 +267,12 @@ Arguments outside `parameters` are rejected unless the schema sets `additionalPr
 disable tools (`tools: []` for none). `prompts.tools` is appended to the system prompt only when tools are offered
 (never with `--permissions none`), `prompts.continue` is sent once if the model replies silently after tool results,
 and `prompts.compact` enables compaction. Without `sampling:` decoding is greedy; `--temperature` overrides
-the configured temperature, and compaction summaries are always greedy. `reasoning_effort` is sent with every reply
-request (`--reasoning-effort` overrides it; summaries use `none`). Inkling-2 thinks at `high` when it is unset and can
-deliberate past the reply limit before acting, so the embedded config uses `medium`. `--max-tokens` (default 16384)
+the configured temperature, and compaction summaries are always greedy. The first `reasoning_efforts` label in
+`kidi/checkpoint/packages.jsonl` is the model default, including for model profiles that identify a registered family.
+The config's `reasoning_effort` is a fallback for unregistered models. Explicit CLI or settings overrides are validated
+for the selected model and saved even when equal to that fallback; resetting the setting restores the model default.
+Summaries use `none`, mapped to `off` where needed. Gemma 4 and Qwen3.5 offer `off`/`on`; Inkling-2 defaults to `high` and can
+deliberate past the reply limit before acting. `--max-tokens` (default 16384)
 limits one reply, including reasoning and tool arguments such as a whole file passed to `write_file`.
 
 The default tools prompt asks for a minimal working skeleton followed by small, testable edits, rather than one
