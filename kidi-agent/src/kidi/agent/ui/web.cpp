@@ -826,7 +826,8 @@ private:
                 runtime_pending_ = true;
             if (controller_.save_enabled && !controller_.settings_path.empty()) {
                 if (auto saved =
-                        save_user_settings(controller_.persisted, controller_.defaults, controller_.settings_path);
+                        save_user_settings(controller_.persisted, controller_.defaults, controller_.settings_path,
+                                           controller_.model_profiles);
                     !saved) {
                     save_warning = saved.error().message;
                 }
@@ -857,8 +858,9 @@ private:
             const std::lock_guard lock(settings_mutex_);
             next = controller_.active;
             next_persisted = controller_.persisted;
-            if (auto r = apply_settings_patch(next, patch, controller_.defaults); !r) return failure(r.error());
-            if (auto r = apply_settings_patch(next_persisted, patch, controller_.defaults); !r)
+            if (auto r = apply_settings_patch(next, patch, controller_.defaults, controller_.model_profiles); !r)
+                return failure(r.error());
+            if (auto r = apply_settings_patch(next_persisted, patch, controller_.defaults, controller_.model_profiles); !r)
                 return failure(r.error());
             runtime_changed = next.runtime != controller_.active.runtime;
         }
@@ -873,9 +875,12 @@ private:
             const std::lock_guard lock(settings_mutex_);
             next = controller_.active;
             next_persisted = controller_.persisted;
-            if (auto r = set_setting(next, controller_.defaults, key, value, &runtime_changed); !r)
+            if (auto r = set_setting(next, controller_.defaults, key, value, &runtime_changed,
+                                     controller_.model_profiles); !r)
                 return failure(r.error());
-            (void)set_setting(next_persisted, controller_.defaults, key, value);
+            if (auto r = set_setting(next_persisted, controller_.defaults, key, value, nullptr,
+                                     controller_.model_profiles); !r)
+                return failure(r.error());
         }
         return commit_settings(next, next_persisted, runtime_changed, apply_now);
     }
@@ -887,9 +892,12 @@ private:
             const std::lock_guard lock(settings_mutex_);
             next = controller_.active;
             next_persisted = controller_.persisted;
-            if (auto r = reset_setting(next, controller_.defaults, key, &runtime_changed); !r)
+            if (auto r = reset_setting(next, controller_.defaults, key, &runtime_changed,
+                                       controller_.model_profiles); !r)
                 return failure(r.error());
-            (void)reset_setting(next_persisted, controller_.defaults, key);
+            if (auto r = reset_setting(next_persisted, controller_.defaults, key, nullptr,
+                                       controller_.model_profiles); !r)
+                return failure(r.error());
         }
         return commit_settings(next, next_persisted, runtime_changed, apply_now);
     }

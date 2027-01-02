@@ -329,6 +329,23 @@ TEST_F(AgentTerminal, BackgroundsAndStopsACommand) {
     finish();
 }
 
+TEST_F(AgentTerminal, ConfiguredFallbackResolvesBeforeStartupValidation) {
+    const auto config = root_ / "agent.yaml";
+    std::ofstream(config) << "version: 1\nprompts: {system: Hi}\nreasoning_effort: medium\ntools: []\n";
+    start(false, {"--config", config.string(), "--model", "@nvidia/Qwen4-35B-A3B-NVFP4", "-p", "hello"});
+    finish();
+    EXPECT_NE(output_text_.find("echo: hello"), std::string::npos);
+}
+
+TEST_F(AgentTerminal, ExplicitCliEffortMatchingFallbackIsValidated) {
+    const auto config = root_ / "agent.yaml";
+    std::ofstream(config) << "version: 1\nprompts: {system: Hi}\nreasoning_effort: medium\ntools: []\n";
+    start(false, {"--config", config.string(), "--model", "@nvidia/Qwen4-35B-A3B-NVFP4",
+                  "--reasoning-effort", "medium", "-p", "hello"});
+    finish(1);
+    EXPECT_NE(output_text_.find("reasoning-effort must be one of"), std::string::npos);
+}
+
 // TODO: restore these timing-dependent terminal tests once they can run deterministically on macOS and Linux CI:
 // - Ctrl-C while an approved `run_command` child is blocked (needed a sleep to let the child start first).
 // - The live "Processing N prompt tokens <seconds>" timer advancing while the model is busy.
@@ -993,8 +1010,9 @@ TEST(AgentWebService, SettingsPermissionsToolsJobsAndSessionsRpc) {
         }
     } cleanup{temp};
 
-    const auto config = default_agent_config();
+    auto config = default_agent_config();
     ASSERT_TRUE(config) << config.error().message;
+    config->reasoning_effort = "medium";
     const auto defaults = default_agent_settings(*config, 4);
     const auto settings_path = temp / "cache" / "settings.json";
     auto perms = permissions_for_mode("ask");
@@ -1106,11 +1124,22 @@ TEST(AgentWebService, SettingsPermissionsToolsJobsAndSessionsRpc) {
     const auto qwen_settings = service->call(
         "settings.update", {{"key", "model"}, {"value", "@nvidia/Qwen4-35B-A3B-NVFP4"}, {"apply_now", false}});
     ASSERT_TRUE(qwen_settings);
-    EXPECT_TRUE((*qwen_settings)["active"]["reasoning_effort"].get<std::string>().empty());
+    EXPECT_EQ((*qwen_settings)["active"]["reasoning_effort"], "medium");
     EXPECT_EQ((*qwen_settings)["effective_reasoning_effort"], "low");
     EXPECT_FALSE((*qwen_settings)["overrides"].contains("reasoning_effort"));
     EXPECT_NE((*qwen_settings)["formatted"].get<std::string>().find("model default"), std::string::npos);
+    EXPECT_FALSE(service->call("settings.update", {{"key", "effort"}, {"value", "medium"}}));
+    EXPECT_FALSE(service->call("settings.update", {{"patch", {{"reasoning_effort", "medium"}}}}));
     ASSERT_TRUE(service->call("settings.reset", {{"key", "model"}, {"apply_now", false}}));
+    const auto explicit_fallback = service->call("settings.update", {{"key", "effort"}, {"value", "medium"}});
+    ASSERT_TRUE(explicit_fallback);
+    EXPECT_EQ((*explicit_fallback)["overrides"]["reasoning_effort"], "medium");
+    const auto saved_fallback = load_user_settings(settings_path);
+    ASSERT_TRUE(saved_fallback);
+    EXPECT_EQ((*saved_fallback)["reasoning_effort"], "medium");
+    EXPECT_FALSE(service->call("settings.update",
+                               {{"key", "model"}, {"value", "@nvidia/Qwen4-35B-A3B-NVFP4"}}));
+    ASSERT_TRUE(service->call("settings.reset", {{"key", "effort"}}));
     EXPECT_EQ((*got)["active"]["permissions"], "ask");
     EXPECT_EQ((*got)["mcp_servers"][0]["name"], "playwright");
     EXPECT_EQ((*got)["mcp_servers"][0]["enabled"], true);

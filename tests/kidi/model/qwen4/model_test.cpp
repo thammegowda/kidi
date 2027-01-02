@@ -225,6 +225,41 @@ TEST_P(Qwen4Test, BatchedDecodeMatchesSeparateRequests) {
     }
 }
 
+TEST_P(Qwen4Test, BatchingTracksAllocatedCacheLayoutAcrossPrecisionChanges) {
+    using kidi::core::KVCachePrecision;
+    using State = kidi::model::LanguageModelState;
+    const auto create = [&](KVCachePrecision precision, std::size_t capacity) {
+        model->set_kv_cache_precision(precision);
+        return require(model->create_state(capacity));
+    };
+    std::vector<std::unique_ptr<State>> batch, separate;
+    for (const auto precision : {KVCachePrecision::INT8, KVCachePrecision::BF16}) {
+        for (const auto capacity : {16U, 32U, 64U}) {
+            batch.push_back(create(precision, capacity));
+            separate.push_back(create(precision, capacity));
+        }
+    }
+    const auto run = [&](std::array<std::size_t, 3> indices, std::size_t token) {
+        std::array<State*, 3> states{};
+        std::array<std::int32_t, 3> inputs{}, expected{};
+        for (std::size_t row = 0; row < indices.size(); ++row) {
+            states[row] = batch[indices[row]].get();
+            inputs[row] = tokens[token + row];
+            expected[row] = require(model->forward_token(std::span(inputs).subspan(row, 1), *separate[indices[row]]));
+        }
+        EXPECT_EQ(require(model->forward_batch_tokens(inputs, states)),
+                  (std::vector<std::int32_t>{expected.begin(), expected.end()}));
+    };
+    // Neither padding nor replay keys may consult this now-invalid model setting.
+    model->set_kv_cache_precision(KVCachePrecision::FP32);
+    run({0, 1, 2}, 0);
+    run({3, 4, 5}, 1);
+    run({0, 1, 2}, 2);
+    run({0, 3, 1}, 3);
+    for (std::size_t row = 0; row < batch.size(); ++row)
+        EXPECT_LT(max_difference(step(*batch[row], 7, 1), step(*separate[row], 7, 1)), tolerance()) << row;
+}
+
 INSTANTIATE_TEST_SUITE_P(Cuda, Qwen4Test, ::testing::Values(DType::F32, DType::BF16),
                          [](const auto& parameter) { return std::string(kidi::tensor::to_string(parameter.param)); });
 

@@ -33,6 +33,9 @@ struct Qwen3_5State : LanguageModelState {
     auto attach_embeddings(std::vector<EmbeddingSpan> spans) -> Result<void> override;
 };
 
+/// Identifies the per-layer decode layout, excluding the capacity-dependent cache row count.
+auto qwen3_5_state_layout(const Qwen3_5State& state) -> std::string;
+
 /// Qwen3.5 text decoder (`qwen3_5`): Gated DeltaNet linear-attention layers interleaved with gated full
 /// attention. Runs on CPU, CUDA and Metal; on accelerators, load-time Q4/Q8 replaces projection weights with packed
 /// device weights. Vision soft tokens arrive as attached embedding spans; linear-attention states make rewind possible

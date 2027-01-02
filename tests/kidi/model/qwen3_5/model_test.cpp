@@ -60,6 +60,36 @@ TEST(Qwen3_5ParityTest, NonFiniteValuesFailComparison) {
     }
 }
 
+TEST(Qwen3_5StateLayoutTest, TracksEveryLayerAndIgnoresCacheCapacity) {
+    using kidi::model::Qwen3_5State;
+    using kidi::tensor::DType;
+    using kidi::tensor::Tensor;
+    Qwen3_5State first;
+    first.layers.resize(2);
+    first.layers[0].convolution = require(Tensor::zeros({2, 8}, DType::F32));
+    auto& cache = first.layers[1].cache;
+    cache.key = require(Tensor::zeros({1, 8, 16}, DType::I8));
+    cache.value = require(Tensor::zeros({1, 8, 16}, DType::I8));
+    cache.key_quantization.dynamic_scales = require(Tensor::zeros({8, 2}, DType::F32));
+    cache.value_quantization.dynamic_scales = require(Tensor::zeros({8, 2}, DType::F32));
+    auto second = Qwen3_5State{};
+    second.layers = first.layers;
+    second.layers[1].cache.key = require(Tensor::zeros({1, 32, 16}, DType::I8));
+    second.layers[1].cache.value = require(Tensor::zeros({1, 32, 16}, DType::I8));
+    second.layers[1].cache.key_quantization.dynamic_scales = require(Tensor::zeros({32, 2}, DType::F32));
+    second.layers[1].cache.value_quantization.dynamic_scales = require(Tensor::zeros({32, 2}, DType::F32));
+    const auto layout = kidi::model::qwen3_5_state_layout(first);
+    EXPECT_EQ(layout, kidi::model::qwen3_5_state_layout(second));
+    second.layers[1].cache.value = require(Tensor::zeros({1, 32, 16}, DType::BF16));
+    EXPECT_NE(layout, kidi::model::qwen3_5_state_layout(second));
+    second.layers[1].cache.value = first.layers[1].cache.value;
+    second.layers[1].cache.value_quantization.dynamic_scales = {};
+    EXPECT_NE(layout, kidi::model::qwen3_5_state_layout(second));
+    second.layers = first.layers;
+    second.layers[0].convolution = require(Tensor::zeros({2, 9}, DType::F32));
+    EXPECT_NE(layout, kidi::model::qwen3_5_state_layout(second));
+}
+
 class Qwen3_5Test : public ::testing::Test {
 protected:
     void SetUp() override {

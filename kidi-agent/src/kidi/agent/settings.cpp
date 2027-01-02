@@ -152,11 +152,11 @@ auto model_reasoning_efforts(std::string_view model, std::span<const ModelProfil
     return profile ? checkpoint::package_reasoning_efforts(profile->family) : std::vector<std::string>{};
 }
 
-auto effective_reasoning_effort(const AgentSettings& current, const AgentSettings& defaults,
+auto effective_reasoning_effort(const AgentSettings& current, const AgentSettings&,
                                 std::span<const ModelProfile> models) -> std::string {
     const auto efforts = model_reasoning_efforts(current.runtime.model, models);
     if (efforts.empty()) return current.reasoning_effort;
-    if (current.reasoning_effort == defaults.reasoning_effort)
+    if (!current.reasoning_effort_overridden)
         return checkpoint::normalize_reasoning_effort(efforts, {});
     return checkpoint::normalize_reasoning_effort(efforts, current.reasoning_effort);
 }
@@ -173,7 +173,8 @@ auto permissions_for_mode(std::string_view mode) -> Result<Permissions> {
     return permissions;
 }
 
-auto validate_settings(const AgentSettings& settings) -> Result<void> {
+auto validate_settings(const AgentSettings& settings, const AgentSettings& defaults,
+                       std::span<const ModelProfile> models) -> Result<void> {
     if (!valid_backend(settings.runtime.backend))
         return invalid("backend must be auto, ynnpack, mps, vulkan, npu, or cuda[:INDEX]");
     if (!valid_precision(settings.runtime.precision))
@@ -187,10 +188,11 @@ auto validate_settings(const AgentSettings& settings) -> Result<void> {
     if (settings.runtime.draft_tokens > MAX_DRAFT_TOKENS)
         return invalid("draft-tokens must be between 0 (default) and 16");
     if (const auto perm = permissions_for_mode(settings.permissions); !perm) return std::unexpected(perm.error());
-    if (!settings.reasoning_effort.empty()) {
-        auto efforts = checkpoint::package_reasoning_efforts(settings.runtime.model);
+    const auto resolved_effort = effective_reasoning_effort(settings, defaults, models);
+    if (!resolved_effort.empty()) {
+        auto efforts = model_reasoning_efforts(settings.runtime.model, models);
         if (efforts.empty()) efforts = checkpoint::package_reasoning_efforts();
-        const auto effort = checkpoint::normalize_reasoning_effort(efforts, settings.reasoning_effort);
+        const auto effort = checkpoint::normalize_reasoning_effort(efforts, resolved_effort);
         if (!std::ranges::contains(efforts, effort)) {
             std::string list;
             for (const auto& label : efforts) {
@@ -224,11 +226,16 @@ auto load_user_settings(const std::filesystem::path& path) -> Result<Json> {
     return parsed;
 }
 
-auto apply_settings_patch(AgentSettings& target, const Json& patch, const AgentSettings& defaults) -> Result<void> {
+static auto reset_setting_unvalidated(AgentSettings& target, const AgentSettings& defaults, std::string_view raw_key,
+                                      bool* runtime_changed) -> Result<void>;
+
+auto apply_settings_patch(AgentSettings& target, const Json& patch, const AgentSettings& defaults,
+                          std::span<const ModelProfile> models) -> Result<void> {
     if (!patch.is_object()) return invalid("settings patch must be a JSON object");
     AgentSettings next = target;
     for (const auto& [raw_key, value] : patch.items()) {
         if (raw_key == "version") continue;
+        if (raw_key == "reasoning_effort_overridden") continue;
         if (raw_key == "mcp_enabled" || raw_key == "mcp") {
             if (value.is_null()) {
                 next.mcp_enabled = defaults.mcp_enabled;
@@ -248,7 +255,7 @@ auto apply_settings_patch(AgentSettings& target, const Json& patch, const AgentS
         }
         const auto key = canonical_key(raw_key);
         if (value.is_null()) {
-            if (auto r = reset_setting(next, defaults, key); !r) return r;
+            if (auto r = reset_setting_unvalidated(next, defaults, key, nullptr); !r) return r;
             continue;
         }
         if (key == "model") {
@@ -286,6 +293,7 @@ auto apply_settings_patch(AgentSettings& target, const Json& patch, const AgentS
         } else if (key == "reasoning-effort") {
             if (!value.is_string()) return invalid("reasoning_effort must be a string");
             next.reasoning_effort = value.get<std::string>();
+            next.reasoning_effort_overridden = true;
         } else if (key == "temperature") {
             if (!value.is_number()) return invalid("temperature must be a number");
             next.temperature = static_cast<float>(value.get<double>());
@@ -301,7 +309,14 @@ auto apply_settings_patch(AgentSettings& target, const Json& patch, const AgentS
             return invalid("unknown setting: " + raw_key);
         }
     }
-    if (auto valid = validate_settings(next); !valid) return valid;
+    if (patch.contains("reasoning_effort_overridden")) {
+        const auto& overridden = patch["reasoning_effort_overridden"];
+        if (!overridden.is_boolean() || !patch.contains("reasoning_effort") || !patch["reasoning_effort"].is_string())
+            return invalid("reasoning_effort_overridden requires a reasoning_effort string");
+        next.reasoning_effort_overridden = overridden.get<bool>();
+        if (!next.reasoning_effort_overridden) next.reasoning_effort = defaults.reasoning_effort;
+    }
+    if (auto valid = validate_settings(next, defaults, models); !valid) return valid;
     target = std::move(next);
     return {};
 }
@@ -322,7 +337,7 @@ auto diff_settings(const AgentSettings& current, const AgentSettings& defaults) 
     if (current.runtime.draft_tokens != defaults.runtime.draft_tokens)
         diff["draft_tokens"] = current.runtime.draft_tokens;
     if (current.permissions != defaults.permissions) diff["permissions"] = current.permissions;
-    if (current.reasoning_effort != defaults.reasoning_effort) diff["reasoning_effort"] = current.reasoning_effort;
+    if (current.reasoning_effort_overridden) diff["reasoning_effort"] = current.reasoning_effort;
     if (std::abs(current.temperature - defaults.temperature) > 1e-6F) diff["temperature"] = current.temperature;
     if (current.max_tokens != defaults.max_tokens) diff["max_tokens"] = current.max_tokens;
     if (current.system_prompt != defaults.system_prompt) diff["system_prompt"] = current.system_prompt;
@@ -336,8 +351,8 @@ auto diff_settings(const AgentSettings& current, const AgentSettings& defaults) 
 }
 
 auto save_user_settings(const AgentSettings& current, const AgentSettings& defaults,
-                        const std::filesystem::path& path) -> Result<void> {
-    if (auto valid = validate_settings(current); !valid) return valid;
+                        const std::filesystem::path& path, std::span<const ModelProfile> models) -> Result<void> {
+    if (auto valid = validate_settings(current, defaults, models); !valid) return valid;
     auto diff = diff_settings(current, defaults);
     std::error_code ec;
     if (diff.empty()) {
@@ -359,14 +374,14 @@ auto save_user_settings(const AgentSettings& current, const AgentSettings& defau
 }
 
 auto set_setting(AgentSettings& target, const AgentSettings& defaults, std::string_view raw_key,
-                 std::string_view raw_value, bool* runtime_changed) -> Result<void> {
+                 std::string_view raw_value, bool* runtime_changed, std::span<const ModelProfile> models) -> Result<void> {
     const auto key = canonical_key(raw_key);
     const auto value = trim(raw_value);
     if (runtime_changed) *runtime_changed = false;
     if (key.empty() || value.empty()) return invalid("usage: /set <key> <value>");
 
     if (lower_ascii(value) == "default" && key != "model" && key != "system-prompt")
-        return reset_setting(target, defaults, key, runtime_changed);
+        return reset_setting(target, defaults, key, runtime_changed, models);
 
     AgentSettings next = target;
     if (key.starts_with("mcp.")) {
@@ -413,6 +428,7 @@ auto set_setting(AgentSettings& target, const AgentSettings& defaults, std::stri
         next.permissions = lower_ascii(value);
     } else if (key == "reasoning-effort") {
         next.reasoning_effort = lower_ascii(value);
+        next.reasoning_effort_overridden = true;
     } else if (key == "temperature") {
         const auto t = parse_float(value);
         if (!t) return invalid("temperature expects a number in [0, 2]");
@@ -429,14 +445,14 @@ auto set_setting(AgentSettings& target, const AgentSettings& defaults, std::stri
                        "draft-tokens, permissions, effort, temperature, max-tokens, system-prompt, mcp.<name>)");
     }
 
-    if (auto valid = validate_settings(next); !valid) return valid;
+    if (auto valid = validate_settings(next, defaults, models); !valid) return valid;
     if (runtime_changed) *runtime_changed = is_runtime_key(key) && next.runtime != target.runtime;
     target = std::move(next);
     return {};
 }
 
-auto reset_setting(AgentSettings& target, const AgentSettings& defaults, std::string_view raw_key,
-                   bool* runtime_changed) -> Result<void> {
+static auto reset_setting_unvalidated(AgentSettings& target, const AgentSettings& defaults, std::string_view raw_key,
+                                      bool* runtime_changed) -> Result<void> {
     if (runtime_changed) *runtime_changed = false;
     if (trim(raw_key).empty()) {
         if (runtime_changed) *runtime_changed = target.runtime != defaults.runtime;
@@ -472,6 +488,7 @@ auto reset_setting(AgentSettings& target, const AgentSettings& defaults, std::st
         target.permissions = defaults.permissions;
     } else if (key == "reasoning-effort") {
         target.reasoning_effort = defaults.reasoning_effort;
+        target.reasoning_effort_overridden = defaults.reasoning_effort_overridden;
     } else if (key == "temperature") {
         target.temperature = defaults.temperature;
     } else if (key == "max-tokens") {
@@ -482,6 +499,18 @@ auto reset_setting(AgentSettings& target, const AgentSettings& defaults, std::st
         return invalid("unknown setting: " + std::string(raw_key));
     }
     if (runtime_changed) *runtime_changed = target.runtime != before_runtime;
+    return {};
+}
+
+auto reset_setting(AgentSettings& target, const AgentSettings& defaults, std::string_view raw_key,
+                   bool* runtime_changed, std::span<const ModelProfile> models) -> Result<void> {
+    auto next = target;
+    bool changed = false;
+    if (runtime_changed) *runtime_changed = false;
+    if (auto result = reset_setting_unvalidated(next, defaults, raw_key, &changed); !result) return result;
+    if (auto valid = validate_settings(next, defaults, models); !valid) return valid;
+    target = std::move(next);
+    if (runtime_changed) *runtime_changed = changed;
     return {};
 }
 
@@ -500,6 +529,7 @@ auto settings_to_json(const AgentSettings& settings) -> Json {
         {"draft_tokens", settings.runtime.draft_tokens},
         {"permissions", settings.permissions},
         {"reasoning_effort", settings.reasoning_effort},
+        {"reasoning_effort_overridden", settings.reasoning_effort_overridden},
         {"temperature", settings.temperature},
         {"max_tokens", settings.max_tokens},
         {"system_prompt", settings.system_prompt},
@@ -564,7 +594,7 @@ auto format_settings(const AgentSettings& current, const AgentSettings& defaults
     row("permissions", current.permissions, current.permissions != defaults.permissions);
     const auto effort = effective_reasoning.empty() ? std::string_view(current.reasoning_effort) : effective_reasoning;
     row("effort", effort.empty() ? "default" : std::string(effort),
-        current.reasoning_effort != defaults.reasoning_effort,
+        current.reasoning_effort_overridden,
         effort != current.reasoning_effort ? "model default" : std::string_view{});
     row("temperature", fmt_float(current.temperature), std::abs(current.temperature - defaults.temperature) > 1e-6F);
     row("max-tokens", std::to_string(current.max_tokens), current.max_tokens != defaults.max_tokens);

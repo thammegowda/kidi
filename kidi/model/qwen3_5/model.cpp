@@ -499,13 +499,19 @@ constexpr std::array RECURRENT_MEMBERS{&layers::Qwen3_5LayerState::convolution, 
                                        &layers::Qwen3_5LayerState::ngrams, &layers::Qwen3_5LayerState::recent};
 
 /// Calls `visit` with every tensor of `layer` a step uses; caches are marked because steps see only their first rows.
-auto visit_state(layers::Qwen3_5LayerState& layer, const auto& visit) -> void {
+auto visit_state_slots(auto& layer, const auto& visit) -> void {
     for (const auto member : RECURRENT_MEMBERS)
-        if ((layer.*member).defined()) visit(layer.*member, false);
+        visit(layer.*member, false);
     for (auto* cache : {&layer.cache.key, &layer.cache.value, &layer.index_keys})
-        if (cache->defined()) visit(*cache, true);
+        visit(*cache, true);
     for (auto* scale : {&layer.cache.key_quantization.dynamic_scales, &layer.cache.value_quantization.dynamic_scales})
-        if (scale->defined()) visit(*scale, true);
+        visit(*scale, true);
+}
+
+auto visit_state(auto& layer, const auto& visit) -> void {
+    visit_state_slots(layer, [&](auto& value, bool cache) {
+        if (value.defined()) visit(value, cache);
+    });
 }
 
 auto leading_rows(const Tensor& cache, std::int64_t rows) -> Tensor {
@@ -514,6 +520,31 @@ auto leading_rows(const Tensor& cache, std::int64_t rows) -> Tensor {
     return require(require(require(cache.select(0, 0)).narrow(0, 0, rows)).reshape({1, rows, width}));
 }
 } // namespace
+
+auto qwen3_5_state_layout(const Qwen3_5State& state) -> std::string {
+    std::string layout;
+    for (const auto& layer : state.layers) {
+        layout += "|";
+        layout += std::to_string(layer.cache.key_quantization.block_size) + ",";
+        layout += std::to_string(layer.cache.value_quantization.block_size) + ";";
+        visit_state_slots(layer, [&](const Tensor& value, bool cache) {
+            if (!value.defined()) {
+                layout += "-;";
+                return;
+            }
+            layout += std::to_string(static_cast<int>(value.dtype())) + "," +
+                      std::to_string(static_cast<int>(value.device().kind)) + "," +
+                      std::to_string(value.device().index) + "," + std::to_string(value.dimensions()) + ",";
+            const auto row_axis = cache && value.dimensions() == 3 ? 1U : 0U;
+            for (std::size_t axis = 0; axis < value.dimensions(); ++axis)
+                layout += (cache && axis == row_axis ? "*" : std::to_string(value.shape()[axis])) + ",";
+            layout += value.is_contiguous() ? "c;" : "n;";
+            if (!value.is_contiguous())
+                for (const auto stride : value.strides()) layout += std::to_string(stride) + ",";
+        });
+    }
+    return layout;
+}
 
 auto Qwen3_5Impl::device_step(std::span<const std::int32_t> tokens, const Tensor* chained, Qwen3_5State& state,
                               StepOutput output, Tensor* hidden) -> Tensor {
@@ -563,7 +594,7 @@ auto Qwen3_5Impl::device_step(std::span<const std::int32_t> tokens, const Tensor
     Tensor result;
     if (capture) {
         const auto key = "qwen_decode:" + std::to_string(rows) + ":" + std::to_string(static_cast<int>(output)) + ":" +
-                         std::to_string(static_cast<int>(require(kv_cache_dtype(state.capacity))));
+                         qwen3_5_state_layout(state);
         const auto outputs = context.replay(key, operands, run_step, false);
         if (!outputs.empty()) result = outputs[0];
     } else {
@@ -649,11 +680,34 @@ auto Qwen3_5Impl::select_batch_tokens(std::span<const std::int32_t> tokens,
             std::ranges::any_of(tokens, [&](auto token) { return token < 0 || token >= padded_vocabulary_; }))
             throw ops::Failure({ErrorCode::INVALID_ARGUMENT, "invalid Qwen batched decode tokens"});
         if (!can_batch(states)) return CausalLanguageModel::select_batch_tokens(tokens, requests);
+        const auto layout = qwen3_5_state_layout(*states.front());
+        if (std::ranges::any_of(states, [&](const auto* state) {
+                if (qwen3_5_state_layout(*state) != layout) return true;
+                for (const auto& layer : state->layers) {
+                    bool contiguous = true;
+                    visit_state(layer, [&](const Tensor& value, bool) { contiguous &= value.is_contiguous(); });
+                    if (!contiguous) return true;
+                }
+                return false;
+            }))
+            return CausalLanguageModel::select_batch_tokens(tokens, requests);
 
         // Batches are padded to a power of two, so few step shapes are captured. Padding rows all decode into one
         // unused state, whose contents do not matter.
         const auto rows = std::bit_ceil(states.size());
-        if (rows > states.size() && !padding_) padding_ = require(create_state(1));
+        if (rows > states.size() &&
+            (!padding_ || qwen3_5_state_layout(static_cast<const Qwen3_5State&>(*padding_)) != layout)) {
+            auto padding = std::make_unique<Qwen3_5State>();
+            padding->capacity = 1;
+            padding->layers = states.front()->layers;
+            for (auto& layer : padding->layers)
+                visit_state(layer, [&](Tensor& value, bool cache) {
+                    auto shape = std::vector(value.shape().begin(), value.shape().end());
+                    if (cache) shape[value.dimensions() == 3 ? 1 : 0] = cache_rows(1, device());
+                    value = require(Tensor::zeros(std::move(shape), value.dtype(), value.device()));
+                });
+            padding_ = std::move(padding);
+        }
         std::vector<std::int32_t> ids(tokens.begin(), tokens.end()), indices;
         std::vector<AxisPosition> axes;
         std::size_t end = 0;
@@ -705,7 +759,7 @@ auto Qwen3_5Impl::select_batch_tokens(std::span<const std::int32_t> tokens,
         };
         const auto staged = context_->stage_inputs(host);
         const auto key = "qwen_batch:" + std::to_string(rows) + ":" + std::to_string(cache_length) + ":" +
-                         std::to_string(static_cast<int>(require(kv_cache_dtype(states.front()->capacity))));
+                         layout;
         const auto selected =
             context_->replay_enabled() ? context_->replay(key, staged, run_step, false)[0] : run_step(staged)[0];
         for (auto* state : states) ++state->position;

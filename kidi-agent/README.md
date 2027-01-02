@@ -268,8 +268,10 @@ disable tools (`tools: []` for none). `prompts.tools` is appended to the system 
 (never with `--permissions none`), `prompts.continue` is sent once if the model replies silently after tool results,
 and `prompts.compact` enables compaction. Without `sampling:` decoding is greedy; `--temperature` overrides
 the configured temperature, and compaction summaries are always greedy. The first `reasoning_efforts` label in
-`kidi/checkpoint/packages.jsonl` is the model default (`--reasoning-effort` overrides it; summaries use `none`,
-mapped to `off` where needed). Gemma 4 and Qwen3.5 offer `off`/`on`; Inkling-2 defaults to `high` and can
+`kidi/checkpoint/packages.jsonl` is the model default, including for model profiles that identify a registered family.
+The config's `reasoning_effort` is a fallback for unregistered models. Explicit CLI or settings overrides are validated
+for the selected model and saved even when equal to that fallback; resetting the setting restores the model default.
+Summaries use `none`, mapped to `off` where needed. Gemma 4 and Qwen3.5 offer `off`/`on`; Inkling-2 defaults to `high` and can
 deliberate past the reply limit before acting. `--max-tokens` (default 16384)
 limits one reply, including reasoning and tool arguments such as a whole file passed to `write_file`.
 

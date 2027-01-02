@@ -47,6 +47,7 @@ struct AgentSettings {
     RuntimeSettings runtime;
     std::string permissions = "ask";
     std::string reasoning_effort;
+    bool reasoning_effort_overridden = false;
     float temperature = 0.6F;
     std::size_t max_tokens = 16384;
     std::string system_prompt;
@@ -61,7 +62,7 @@ auto default_settings_path() -> std::filesystem::path;
 /// Derives base settings from the active `AgentConfig` (`agent.yaml` or `--config`).
 auto default_agent_settings(const AgentConfig& config, std::int32_t default_threads = 0) -> AgentSettings;
 
-/// Uses the package's first effort as default; a different configured effort remains explicit.
+/// Uses the package's first effort unless an explicit override is present.
 auto effective_reasoning_effort(const AgentSettings& current, const AgentSettings& defaults,
                                 std::span<const ModelProfile> models) -> std::string;
 auto model_reasoning_efforts(std::string_view model, std::span<const ModelProfile> models) -> std::vector<std::string>;
@@ -70,26 +71,29 @@ auto model_reasoning_efforts(std::string_view model, std::span<const ModelProfil
 auto load_user_settings(const std::filesystem::path& path = default_settings_path()) -> Result<Json>;
 
 /// Applies a JSON override patch onto `target`, validating all values. `null` restores a field from `defaults`.
-auto apply_settings_patch(AgentSettings& target, const Json& patch, const AgentSettings& defaults) -> Result<void>;
+auto apply_settings_patch(AgentSettings& target, const Json& patch, const AgentSettings& defaults,
+                          std::span<const ModelProfile> models = {}) -> Result<void>;
 
 /// Serializes only fields where `current` differs from `defaults`.
 auto diff_settings(const AgentSettings& current, const AgentSettings& defaults) -> Json;
 
 /// Persists sparse user overrides atomically (removes the file if empty, or writes `{}`).
 auto save_user_settings(const AgentSettings& current, const AgentSettings& defaults,
-                        const std::filesystem::path& path = default_settings_path()) -> Result<void>;
+                        const std::filesystem::path& path = default_settings_path(),
+                        std::span<const ModelProfile> models = {}) -> Result<void>;
 
 /// Validates `settings` as a whole (including cross-field rules such as `--mtp` + `--prompt-lookup`).
-auto validate_settings(const AgentSettings& settings) -> Result<void>;
+auto validate_settings(const AgentSettings& settings, const AgentSettings& defaults,
+                       std::span<const ModelProfile> models = {}) -> Result<void>;
 
 /// Parses and applies one `key = value` update (accepting CLI aliases like `kv-cache`, `effort`, `temp`, `mcp.<id>`).
 /// Sets `runtime_changed` when the updated key requires rebinding the inference server.
 auto set_setting(AgentSettings& target, const AgentSettings& defaults, std::string_view key, std::string_view value,
-                 bool* runtime_changed = nullptr) -> Result<void>;
+                 bool* runtime_changed = nullptr, std::span<const ModelProfile> models = {}) -> Result<void>;
 
 /// Restores one key (or all keys when `key` is empty) to `defaults`.
 auto reset_setting(AgentSettings& target, const AgentSettings& defaults, std::string_view key = {},
-                   bool* runtime_changed = nullptr) -> Result<void>;
+                   bool* runtime_changed = nullptr, std::span<const ModelProfile> models = {}) -> Result<void>;
 
 /// Maps a permission mode (`none`, `read-only`, `ask`, `workspace-write`, `full-access`) to `Permissions`.
 auto permissions_for_mode(std::string_view mode) -> Result<Permissions>;
