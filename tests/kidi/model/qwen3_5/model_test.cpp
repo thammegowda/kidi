@@ -289,6 +289,27 @@ TEST(Qwen3_5CudaTest, PrefillDecodeAndRewindMatchReference) {
     expect_device_matches_reference(kidi::tensor::Device::cuda());
 }
 
+TEST(Qwen3_5CudaTest, UnsupportedBatchHeadWidthFallsBackToSeparateRequests) {
+    const auto device = kidi::tensor::Device::cuda();
+    if (!available(device)) GTEST_SKIP() << "CUDA unavailable";
+    const std::filesystem::path directory(KIDI_QWEN3_5_FIXTURE);
+    const kidi::ModuleScope scope(kidi::tensor::DType::F32, true, device);
+    auto model =
+        require(kidi::model::create<kidi::model::Qwen3_5Impl>(YAML::LoadFile((directory / "config.json").string())));
+    require(model->set_checkpoint(require(kidi::checkpoint::Weights::load(directory / "model.safetensors"))));
+    const auto reference = load_reference(directory / "reference.safetensors");
+    auto first = require(model->create_state(16)), second = require(model->create_state(16));
+    auto first_alone = require(model->create_state(16)), second_alone = require(model->create_state(16));
+    const std::array<kidi::model::LanguageModelState*, 2> states{first.get(), second.get()};
+    for (std::size_t step = 0; step < 2; ++step) {
+        const std::array tokens{reference.tokens[step], reference.tokens[step + 1]};
+        const std::array expected{require(model->forward_token(std::span(tokens).first(1), *first_alone)),
+                                  require(model->forward_token(std::span(tokens).last(1), *second_alone))};
+        const auto actual = values_of<std::int32_t>(require(model->select_batch_tokens(tokens, states)));
+        EXPECT_EQ(actual, (std::vector<std::int32_t>{expected.begin(), expected.end()}));
+    }
+}
+
 TEST(Qwen3_5MetalTest, PrefillDecodeAndRewindMatchReference) {
     if (!available(kidi::tensor::Device::apple_gpu())) GTEST_SKIP() << "Metal unavailable";
     expect_device_matches_reference(kidi::tensor::Device::apple_gpu());

@@ -157,6 +157,7 @@ __global__ void __launch_bounds__(GROUPS * DELTA_COLUMNS) gated_delta_rule(const
                 projected = 0.F;
 #pragma unroll
                 for (int other = 0; other < GROUPS; ++other) projected += dots[other][local];
+                __syncthreads();
             }
             const float delta = (values[token][local] - decay * projected * key_norm) * betas[token] * key_norm;
             float out[4]{};

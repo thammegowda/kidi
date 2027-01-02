@@ -630,6 +630,7 @@ auto Qwen3_5Impl::forward_device_token(const Tensor& token, LanguageModelState& 
 
 auto Qwen3_5Impl::can_batch(std::span<Qwen3_5State* const> states) const -> bool {
     return device().kind == tensor::DeviceKind::CUDA && states.size() > 1 &&
+           (head_width_ == 128 || head_width_ == 256 || head_width_ == 512) &&
            std::ranges::all_of(states, [&](const auto* state) { return can_capture(*state, state->position + 1); });
 }
 
