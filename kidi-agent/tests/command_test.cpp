@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <iostream>
 #include <optional>
@@ -139,7 +140,8 @@ protected:
         if (!bin_.empty()) std::filesystem::remove_all(bin_);
     }
 
-    auto start(bool tty = true, std::vector<std::string> extra = {}, bool no_color = false) -> void {
+    auto start(bool tty = true, std::vector<std::string> extra = {}, bool no_color = false, bool managed = false)
+        -> void {
         int child_input = -1, child_output = -1;
         int state_pipe[2] = {-1, -1};
         if (tty) {
@@ -191,11 +193,24 @@ protected:
             else
                 ::unsetenv("NO_COLOR");
             cli::ArgumentParser parser("test-code");
-            configure_parser(parser);
+            configure_parser(parser, managed);
+            if (managed && !runtime_.create_provider) {
+                runtime_.create_provider = [](chat::ChatClientOptions options, const RuntimeSettings&, bool) {
+                    return test_provider(std::move(options));
+                };
+            }
             std::vector<std::string> args{"--workspace", root_.string()};
             args.insert(args.end(), extra.begin(), extra.end());
             const std::vector<std::string_view> views(args.begin(), args.end());
-            const auto status = agent_command(parser.parse_args(views), test_provider, {}, runtime_);
+            int status = 1;
+            try {
+                status = agent_command(parser.parse_args(views), test_provider, {}, runtime_);
+            } catch (const cli::ParseError& error) {
+                std::cerr << error.what() << '\n';
+                status = 2;
+            } catch (const std::exception& error) {
+                std::cerr << error.what() << '\n';
+            }
             std::cout.flush();
             std::cerr.flush();
             if (tty) {
@@ -332,7 +347,7 @@ TEST_F(AgentTerminal, BackgroundsAndStopsACommand) {
 TEST_F(AgentTerminal, ConfiguredFallbackResolvesBeforeStartupValidation) {
     const auto config = root_ / "agent.yaml";
     std::ofstream(config) << "version: 1\nprompts: {system: Hi}\nreasoning_effort: medium\ntools: []\n";
-    start(false, {"--config", config.string(), "--model", "@nvidia/Qwen4-35B-A3B-NVFP4", "-p", "hello"});
+    start(false, {"--config", config.string(), "--model", "@nvidia/Qwen4-35B-A3B-NVFP4", "-p", "hello"}, false, true);
     finish();
     EXPECT_NE(output_text_.find("echo: hello"), std::string::npos);
 }
@@ -340,8 +355,10 @@ TEST_F(AgentTerminal, ConfiguredFallbackResolvesBeforeStartupValidation) {
 TEST_F(AgentTerminal, ExplicitCliEffortMatchingFallbackIsValidated) {
     const auto config = root_ / "agent.yaml";
     std::ofstream(config) << "version: 1\nprompts: {system: Hi}\nreasoning_effort: medium\ntools: []\n";
-    start(false, {"--config", config.string(), "--model", "@nvidia/Qwen4-35B-A3B-NVFP4",
-                  "--reasoning-effort", "medium", "-p", "hello"});
+    start(false,
+          {"--config", config.string(), "--model", "@nvidia/Qwen4-35B-A3B-NVFP4", "--reasoning-effort", "medium", "-p",
+           "hello"},
+          false, true);
     finish(1);
     EXPECT_NE(output_text_.find("reasoning-effort must be one of"), std::string::npos);
 }
